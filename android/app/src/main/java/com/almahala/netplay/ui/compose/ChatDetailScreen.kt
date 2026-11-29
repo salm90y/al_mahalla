@@ -483,7 +483,7 @@ private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolea
 fun ChatDetailScreen(
     targetUserId: String = "",
     userName: String = "محادثة",
-    isOnline: Boolean = true,
+    isOnline: Boolean = false,
     isTyping: Boolean = false,
     avatarUrl: String = "",
     onNavigateBack: () -> Unit,
@@ -494,8 +494,9 @@ fun ChatDetailScreen(
     val coroutineScope = rememberCoroutineScope()
     val myId = remember { CloudflareClient.getCurrentUserId(context) }
     val myUsername = remember { CloudflareClient.getCurrentUsername(context) }
-    val convId = remember(targetUserId, myId) {
-        CloudflareClient.getConversationId(myId, targetUserId)
+    var effectiveTargetId by remember(targetUserId) { mutableStateOf(targetUserId) }
+    val convId = remember(effectiveTargetId, myId) {
+        CloudflareClient.getConversationId(myId, effectiveTargetId)
     }
 
     var resolvedAvatar by remember(targetUserId, userName, avatarUrl) {
@@ -514,8 +515,8 @@ fun ChatDetailScreen(
                 val rawMedia = m.mediaUrl.ifEmpty { m.content }
                 val content = when (m.type) {
                     "image" -> MessageContent.Photo(listOf(rawMedia))
-                    "call", "audio_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }, isVideo = false, statusText = m.content.ifBlank { "مكالمة صوتية" })
-                    "video_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }, isVideo = true, statusText = m.content.ifBlank { "مكالمة فيديو" })
+                    "call", "audio_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = false, statusText = m.content.ifBlank { "مكالمة صوتية" })
+                    "video_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = true, statusText = m.content.ifBlank { "مكالمة فيديو" })
                     "file", "audio", "video" -> MessageContent.Document(
                         name = m.fileName.ifEmpty { m.content.ifBlank { if (m.type == "audio") "رسالة صوتية" else "ملف" } },
                         size = if (m.type == "audio") (if (m.duration > 0) "${m.duration} ثانية" else "رسالة صوتية") else "ملف",
@@ -526,7 +527,12 @@ fun ChatDetailScreen(
                     else -> MessageContent.Text(m.content)
                 }
                 val time = fmt.format(Date(m.createdAt))
-                Message(m.id, content, time, m.isOutgoing, timestampMs = m.createdAt, clientMessageId = m.id)
+                val msgStatus = when (m.msgStatus) {
+                    "failed" -> MessageStatus.FAILED
+                    "sending" -> MessageStatus.SENDING
+                    else -> MessageStatus.DELIVERED
+                }
+                Message(m.id, content, time, m.isOutgoing, status = msgStatus, timestampMs = m.createdAt, clientMessageId = m.id)
             }
         } else {
             initialMessages
@@ -547,9 +553,7 @@ fun ChatDetailScreen(
     var activeStoryToView by remember { mutableStateOf<UserStory?>(null) }
     var showNoStoryNotice by remember { mutableStateOf(false) }
 
-    // Live Incoming Call state & dismissed cache
-    var activeIncomingCall by remember { mutableStateOf<IncomingCallData?>(null) }
-    var dismissedCallIds by remember { mutableStateOf(setOf<String>()) }
+    // Live presence & typing state
     var isTargetOnline by remember { mutableStateOf(isOnline) }
     var isRemoteTyping by remember { mutableStateOf(false) }
 
@@ -562,8 +566,8 @@ fun ChatDetailScreen(
     }
 
     // Real-time WebSocket connection for instant messages, typing, and presence
-    DisposableEffect(convId, targetUserId) {
-        if (targetUserId.isNotEmpty()) {
+    DisposableEffect(convId, effectiveTargetId) {
+        if (effectiveTargetId.isNotEmpty()) {
             CloudflareClient.connectWebSocket(
                 context,
                 convId,
@@ -572,44 +576,43 @@ fun ChatDetailScreen(
                         isRemoteTyping = false
                         val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(message.createdAt))
                         val isCallType = message.type in listOf("audio_call", "video_call", "call", "call_init")
+                        val callAgeMs = CloudflareClient.estimatedServerNowMs() - message.createdAt
                         if (isCallType && !message.isMe && !CallActivity.isCallActive &&
-                            (System.currentTimeMillis() - message.createdAt < 45000) &&
-                            !dismissedCallIds.contains(message.id) &&
-                            !dismissedCallIds.contains(message.mediaUrl) &&
+                            (callAgeMs < 55_000L) &&
                             !CallSignalingManager.dismissedCallIds.contains(message.id) &&
                             !CallSignalingManager.dismissedCallIds.contains(message.mediaUrl)
                         ) {
                             val isVid = message.type == "video_call" || message.content.contains("فيديو")
-                            val callRoom = message.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }
-                            if (activeIncomingCall == null) {
-                                activeIncomingCall = IncomingCallData(
-                                    callerId = targetUserId,
+                            val callRoom = message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
+                            CallSignalingManager.presentIncomingCallFromChat(
+                                context,
+                                IncomingCallData(
+                                    callerId = effectiveTargetId,
                                     callerName = userName,
                                     callerAvatar = resolvedAvatar,
                                     callRoomId = callRoom,
                                     isVideo = isVid,
                                     timestamp = message.createdAt
                                 )
-                                CallSignalingManager.sendRingingAck(context, targetUserId, callRoom, isVid)
-                            }
+                            )
                         }
 
                         val content = when (message.type) {
                             "image" -> MessageContent.Photo(listOf(message.mediaUrl.ifBlank { message.content }))
                             "call", "audio_call" -> MessageContent.Call(
-                                message.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" },
+                                message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" },
                                 isVideo = false,
                                 statusText = message.content.ifBlank { "مكالمة صوتية" }
                             )
                             "video_call" -> MessageContent.Call(
-                                message.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" },
+                                message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" },
                                 isVideo = true,
                                 statusText = message.content.ifBlank { "مكالمة فيديو" }
                             )
                             "call_init" -> {
                                 val isVid = message.content.contains("فيديو")
                                 MessageContent.Call(
-                                    message.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" },
+                                    message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" },
                                     isVideo = isVid,
                                     statusText = message.content.ifBlank { if (isVid) "مكالمة فيديو" else "مكالمة صوتية" }
                                 )
@@ -648,7 +651,7 @@ fun ChatDetailScreen(
                     }
 
                     override fun onPresenceReceived(userId: String, username: String, status: String) {
-                        if (userId == targetUserId || username.equals(userName, ignoreCase = true)) {
+                        if (userId == effectiveTargetId || userId == targetUserId || username.equals(userName, ignoreCase = true)) {
                             isTargetOnline = status == "online"
                         }
                     }
@@ -661,10 +664,10 @@ fun ChatDetailScreen(
     }
 
     // Live presence polling for real online/offline status
-    LaunchedEffect(targetUserId) {
-        if (targetUserId.isNotEmpty()) {
+    LaunchedEffect(effectiveTargetId) {
+        if (effectiveTargetId.isNotEmpty()) {
             while (isActive) {
-                CloudflareClient.checkUserOnline(context, targetUserId) { online ->
+                CloudflareClient.checkUserOnline(context, effectiveTargetId) { online ->
                     isTargetOnline = online
                 }
                 delay(4000)
@@ -672,21 +675,22 @@ fun ChatDetailScreen(
         }
     }
 
-    // Enrich contact avatar from /users/status & friends list if still blank
+    // Resolve canonical target user ID, avatar, and strict presence
     LaunchedEffect(targetUserId, userName) {
         if (targetUserId.isNotBlank() || userName.isNotBlank()) {
             val localCached = CloudflareClient.getCachedUserAvatar(context, targetUserId, userName)
             if (localCached.isNotBlank() && resolvedAvatar.isBlank()) {
                 resolvedAvatar = localCached
             }
-            CloudflareClient.fetchUserAvatarAndStatus(context, targetUserId, userName) { fetchedAvatar, online ->
+            CloudflareClient.resolveTargetUserIdentity(context, targetUserId, userName) { rId, rName, fetchedAvatar, online ->
+                if (rId.isNotBlank() && !rId.equals(effectiveTargetId, ignoreCase = true)) {
+                    effectiveTargetId = rId
+                }
                 if (fetchedAvatar.isNotBlank()) {
                     resolvedAvatar = fetchedAvatar
-                    CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, targetUserId, userName)
+                    CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, rId.ifBlank { targetUserId }, rName.ifBlank { userName })
                 }
-                if (online) {
-                    isTargetOnline = true
-                }
+                isTargetOnline = online
             }
         }
         if (resolvedAvatar.isBlank() && (targetUserId.isNotBlank() || userName.isNotBlank())) {
@@ -695,18 +699,24 @@ fun ChatDetailScreen(
                     (targetUserId.isNotBlank() && it.id.equals(targetUserId, ignoreCase = true)) ||
                         (userName.isNotBlank() && it.username.equals(userName, ignoreCase = true))
                 }
+                if (match != null) {
+                    if (match.id.isNotBlank() && !match.id.equals(effectiveTargetId, ignoreCase = true)) {
+                        effectiveTargetId = match.id
+                    }
+                    isTargetOnline = match.isOnline
+                }
                 val norm = CloudflareClient.normalizeAvatarUrl(context, match?.avatarUrl)
                 if (norm.isNotBlank()) {
                     resolvedAvatar = norm
-                    CloudflareClient.ensureAvatarCachedLocally(context, norm, targetUserId, userName)
+                    CloudflareClient.ensureAvatarCachedLocally(context, norm, effectiveTargetId.ifBlank { targetUserId }, userName)
                 }
             }
         }
     }
 
     // Live bidirectional sync loop from Cloudflare and R2 (all disk lookups offloaded to IO)
-    LaunchedEffect(targetUserId) {
-        if (targetUserId.isNotEmpty()) {
+    LaunchedEffect(effectiveTargetId) {
+        if (effectiveTargetId.isNotEmpty()) {
             val mediaDir = File(context.filesDir, "chat_media")
             val timeFormatter = SimpleDateFormat("h:mm a", Locale.getDefault())
             var isFetchingMessages = false
@@ -718,13 +728,18 @@ fun ChatDetailScreen(
                 if (!isFetchingMessages || (nowMs - lastFetchAttemptMs > 8000L)) {
                     isFetchingMessages = true
                     lastFetchAttemptMs = nowMs
-                    CloudflareClient.fetchCloudflareMessages(context, targetUserId) { loaded ->
+                    CloudflareClient.fetchCloudflareMessages(context, effectiveTargetId) { loaded ->
                         if (loaded.isEmpty()) {
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
                         }
-                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}"
-                        if (sig == lastServerSignature && messages.isNotEmpty()) {
+                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}_${loaded.count { it.msgStatus == "failed" }}"
+                        val hasSendingConfirmed = messages.any { curr ->
+                            curr.isOutgoing && curr.status == MessageStatus.SENDING && loaded.any { lm ->
+                                (lm.id == curr.id || lm.id == curr.clientMessageId) && lm.msgStatus != "failed"
+                            }
+                        }
+                        if (!hasSendingConfirmed && sig == lastServerSignature && messages.isNotEmpty()) {
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
                         }
@@ -755,11 +770,11 @@ fun ChatDetailScreen(
                                     }
                                     val content = when (m.type) {
                                         "image" -> MessageContent.Photo(listOf(localPath))
-                                        "call", "audio_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }, isVideo = false, statusText = m.content.ifBlank { "مكالمة صوتية" })
-                                        "video_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }, isVideo = true, statusText = m.content.ifBlank { "مكالمة فيديو" })
+                                        "call", "audio_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = false, statusText = m.content.ifBlank { "مكالمة صوتية" })
+                                        "video_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = true, statusText = m.content.ifBlank { "مكالمة فيديو" })
                                         "call_init" -> {
                                             val isVid = m.content.contains("فيديو")
-                                            MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }, isVideo = isVid, statusText = m.content.ifBlank { if (isVid) "مكالمة فيديو" else "مكالمة صوتية" })
+                                            MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = isVid, statusText = m.content.ifBlank { if (isVid) "مكالمة فيديو" else "مكالمة صوتية" })
                                         }
                                         "file", "audio", "video" -> MessageContent.Document(
                                             name = m.fileName.ifEmpty { m.content.ifBlank { if (m.type == "audio") "رسالة صوتية" else "ملف" } },
@@ -771,36 +786,42 @@ fun ChatDetailScreen(
                                         else -> MessageContent.Text(m.content)
                                     }
                                     val time = timeFormatter.format(Date(m.createdAt))
-                                    Message(m.id, content, time, m.isOutgoing, timestampMs = m.createdAt, clientMessageId = m.id)
+                                    val msgStatus = when (m.msgStatus) {
+                                        "failed" -> MessageStatus.FAILED
+                                        "sending" -> MessageStatus.SENDING
+                                        else -> MessageStatus.DELIVERED
+                                    }
+                                    Message(m.id, content, time, m.isOutgoing, status = msgStatus, timestampMs = m.createdAt, clientMessageId = m.id)
                                 }
 
                                 withContext(Dispatchers.Main) {
-                                    // Check for recent incoming call signals (last 45 seconds) & ensure not from self
+                                    // Check for recent incoming call signals & surface via global ringer controller
                                     if (!CallActivity.isCallActive) {
+                                        val estNow = CloudflareClient.estimatedServerNowMs()
                                         val incomingCallMsg = loaded.lastOrNull { m ->
                                             (m.type == "audio_call" || m.type == "video_call" || m.type == "call" || m.type == "call_init") &&
                                             !m.isOutgoing &&
                                             m.senderId != myId &&
                                             m.senderId != myUsername &&
                                             !m.senderId.startsWith("user_me") &&
-                                            (System.currentTimeMillis() - m.createdAt < 45000) &&
-                                            !dismissedCallIds.contains(m.id) &&
-                                            !dismissedCallIds.contains(m.mediaUrl) &&
+                                            (estNow - m.createdAt < 55_000L) &&
                                             !CallSignalingManager.dismissedCallIds.contains(m.id) &&
                                             !CallSignalingManager.dismissedCallIds.contains(m.mediaUrl)
                                         }
-                                        if (incomingCallMsg != null && activeIncomingCall == null) {
+                                        if (incomingCallMsg != null) {
                                             val isVid = incomingCallMsg.type == "video_call" || incomingCallMsg.content.contains("فيديو")
-                                            val callRoom = incomingCallMsg.mediaUrl.ifBlank { "call_${listOf(myId, targetUserId).sorted().joinToString("_")}" }
-                                            activeIncomingCall = IncomingCallData(
-                                                callerId = targetUserId,
-                                                callerName = userName,
-                                                callerAvatar = resolvedAvatar,
-                                                callRoomId = callRoom,
-                                                isVideo = isVid,
-                                                timestamp = incomingCallMsg.createdAt
+                                            val callRoom = incomingCallMsg.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
+                                            CallSignalingManager.presentIncomingCallFromChat(
+                                                context,
+                                                IncomingCallData(
+                                                    callerId = effectiveTargetId,
+                                                    callerName = userName,
+                                                    callerAvatar = resolvedAvatar,
+                                                    callRoomId = callRoom,
+                                                    isVideo = isVid,
+                                                    timestamp = incomingCallMsg.createdAt
+                                                )
                                             )
-                                            CallSignalingManager.sendRingingAck(context, targetUserId, callRoom, isVid)
                                         }
                                     }
 
@@ -891,7 +912,7 @@ fun ChatDetailScreen(
                 Button(
                     onClick = {
                         showNoStoryNotice = false
-                        onOpenProfile(targetUserId, userName)
+                        onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, userName)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                     shape = RoundedCornerShape(12.dp)
@@ -952,11 +973,11 @@ fun ChatDetailScreen(
 
         if (!hasNet) {
             Toast.makeText(context, "تعذر الإرسال: لا يوجد اتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-        } else if (targetUserId.isNotEmpty()) {
-            CloudflareClient.updateLocalConversation(context, targetUserId, userName, resolvedAvatar, text, nowMs)
+        } else if (effectiveTargetId.isNotEmpty()) {
+            CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, text, nowMs)
             CloudflareClient.sendCloudflareMessage(
                 context = context,
-                receiverId = targetUserId,
+                receiverId = effectiveTargetId,
                 text = text,
                 type = "text",
                 messageId = clientMsgId
@@ -984,13 +1005,13 @@ fun ChatDetailScreen(
     ) {
         // 1. TOP BAR (Clean White Matching App Theme)
         ChatTopBar(
-            targetUserId = targetUserId,
+            targetUserId = effectiveTargetId,
             userName = userName,
             isOnline = isTargetOnline,
             isTyping = isTyping || isRemoteTyping,
             avatarUrl = resolvedAvatar,
             onAvatarClick = {
-                val story = StoryManager.getStoryForUser(context, targetUserId, userName)
+                val story = StoryManager.getStoryForUser(context, effectiveTargetId, userName)
                 if (story != null) {
                     activeStoryToView = story
                     showStoryDialog = true
@@ -999,7 +1020,7 @@ fun ChatDetailScreen(
                 }
             },
             onNameClick = {
-                onOpenProfile(targetUserId, userName)
+                onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, userName)
             },
             onBack = onNavigateBack
         )
@@ -1082,7 +1103,7 @@ fun ChatDetailScreen(
                                 val intent = Intent(context, CallActivity::class.java).apply {
                                     putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
                                     putExtra("isVideo", message.content.isVideo)
-                                    putExtra("targetUserId", targetUserId)
+                                    putExtra("targetUserId", effectiveTargetId)
                                     putExtra("targetUserName", userName)
                                     putExtra("targetUserAvatar", resolvedAvatar)
                                 }
@@ -1186,7 +1207,7 @@ fun ChatDetailScreen(
                                     }
                                 }
 
-                                if (targetUserId.isEmpty()) {
+                                if (effectiveTargetId.isEmpty()) {
                                     withContext(Dispatchers.Main) {
                                         messages = messages.map { m ->
                                             if (m.id == msgId) m.copy(status = MessageStatus.DELIVERED) else m
@@ -1202,10 +1223,10 @@ fun ChatDetailScreen(
                                         ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
 
                                         val convPreview = if (msgType == "image") "📷 صورة" else "📎 $displayName"
-                                        CloudflareClient.updateLocalConversation(context, targetUserId, userName, resolvedAvatar, convPreview, nowMs)
+                                        CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, convPreview, nowMs)
                                         CloudflareClient.sendCloudflareMessage(
                                             context = context,
-                                            receiverId = targetUserId,
+                                            receiverId = effectiveTargetId,
                                             text = displayName,
                                             type = msgType,
                                             mediaUrl = r2Url,
@@ -1278,7 +1299,7 @@ fun ChatDetailScreen(
                                         }
                                     }
 
-                                    if (targetUserId.isEmpty()) {
+                                    if (effectiveTargetId.isEmpty()) {
                                         withContext(Dispatchers.Main) {
                                             messages = messages.map { m ->
                                                 if (m.id == msgId) m.copy(status = MessageStatus.DELIVERED) else m
@@ -1292,10 +1313,10 @@ fun ChatDetailScreen(
                                             ChatMediaCache.register(context, r2Url, localSavedPath)
                                             ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
 
-                                            CloudflareClient.updateLocalConversation(context, targetUserId, userName, resolvedAvatar, "📷 صورة", nowMs)
+                                            CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, "📷 صورة", nowMs)
                                             CloudflareClient.sendCloudflareMessage(
                                                 context = context,
-                                                receiverId = targetUserId,
+                                                receiverId = effectiveTargetId,
                                                 text = caption,
                                                 type = "image",
                                                 mediaUrl = r2Url,
@@ -1353,10 +1374,10 @@ fun ChatDetailScreen(
                     )
                     messages = messages + localMsg
 
-                    if (targetUserId.isNotEmpty()) {
+                    if (effectiveTargetId.isNotEmpty()) {
                         CloudflareClient.sendCloudflareMessage(
                             context = context,
-                            receiverId = targetUserId,
+                            receiverId = effectiveTargetId,
                             text = locText,
                             type = "location",
                             mediaUrl = "geo:$lat,$lng",
@@ -1367,7 +1388,7 @@ fun ChatDetailScreen(
                 },
                 onTyping = {
                     val now = System.currentTimeMillis()
-                    if (now - lastTypingSentAt > 1500L && targetUserId.isNotEmpty()) {
+                    if (now - lastTypingSentAt > 1500L && effectiveTargetId.isNotEmpty()) {
                         lastTypingSentAt = now
                         CloudflareClient.sendTyping(true)
                     }
@@ -1400,7 +1421,7 @@ fun ChatDetailScreen(
 
                     if (!hasNet) {
                         Toast.makeText(context, "تعذر إرسال الصوت: لا يوجد اتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-                    } else if (targetUserId.isNotEmpty()) {
+                    } else if (effectiveTargetId.isNotEmpty()) {
                         coroutineScope.launch(Dispatchers.IO) {
                             try {
                                 val bytes = context.contentResolver.openInputStream(audioUri)?.use { it.readBytes() }
@@ -1414,10 +1435,10 @@ fun ChatDetailScreen(
                                     CloudflareClient.uploadMediaFile(context, bytes, displayName, "audio/mp4") { uploadOk, r2Url ->
                                         if (uploadOk && !r2Url.isNullOrEmpty()) {
                                             ChatMediaCache.register(context, r2Url, cachedAudio.absolutePath)
-                                            CloudflareClient.updateLocalConversation(context, targetUserId, userName, resolvedAvatar, "🎤 رسالة صوتية ($durLabel)", nowMs)
+                                            CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, "🎤 رسالة صوتية ($durLabel)", nowMs)
                                             CloudflareClient.sendCloudflareMessage(
                                                 context = context,
-                                                receiverId = targetUserId,
+                                                receiverId = effectiveTargetId,
                                                 text = "رسالة صوتية ($durLabel)",
                                                 type = "audio",
                                                 mediaUrl = r2Url,
@@ -1428,21 +1449,31 @@ fun ChatDetailScreen(
                                                 messages = messages.map { m ->
                                                     if (m.id == msgId) m.copy(status = if (sendOk) MessageStatus.DELIVERED else MessageStatus.FAILED) else m
                                                 }
+                                                if (!sendOk) {
+                                                    Toast.makeText(context, "تعذر إرسال الرسالة الصوتية", Toast.LENGTH_SHORT).show()
+                                                }
                                             }
                                         } else {
                                             messages = messages.map { m ->
                                                 if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
                                             }
+                                            Toast.makeText(context, "تعذر رفع الرسالة الصوتية", Toast.LENGTH_SHORT).show()
                                         }
                                     }
                                 } else {
-                                    messages = messages.map { m ->
-                                        if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                    withContext(Dispatchers.Main) {
+                                        messages = messages.map { m ->
+                                            if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                        }
+                                        Toast.makeText(context, "تعذر قراءة الملف الصوتي", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             } catch (_: Exception) {
-                                messages = messages.map { m ->
-                                    if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                withContext(Dispatchers.Main) {
+                                    messages = messages.map { m ->
+                                        if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                    }
+                                    Toast.makeText(context, "تعذر إرسال الرسالة الصوتية", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
@@ -1454,37 +1485,6 @@ fun ChatDetailScreen(
                 }
             )
         }
-    }
-
-    // Incoming Call Ringing Overlay
-    activeIncomingCall?.let { incCall ->
-        IncomingCallAlertModal(
-            callData = incCall,
-            onAccept = {
-                val roomId = incCall.callRoomId
-                dismissedCallIds = dismissedCallIds + roomId
-                CallSignalingManager.dismissedCallIds = CallSignalingManager.dismissedCallIds + roomId
-                activeIncomingCall = null
-                CallActivity.stopAllRingtones(context)
-
-                val intent = Intent(context, CallActivity::class.java).apply {
-                    putExtra("callID", roomId)
-                    putExtra("isVideo", incCall.isVideo)
-                    putExtra("isIncoming", true)
-                    putExtra("targetUserId", incCall.callerId)
-                    putExtra("targetUserName", incCall.callerName)
-                    putExtra("targetUserAvatar", incCall.callerAvatar)
-                }
-                context.startActivity(intent)
-            },
-            onDecline = {
-                dismissedCallIds = dismissedCallIds + incCall.callRoomId
-                CallSignalingManager.dismissedCallIds = CallSignalingManager.dismissedCallIds + incCall.callRoomId
-                CallSignalingManager.declineIncomingCall(context, incCall.callerId, incCall.callRoomId, incCall.isVideo)
-                activeIncomingCall = null
-                CallActivity.stopAllRingtones(context)
-            }
-        )
     }
 }
 
@@ -2824,7 +2824,7 @@ fun DocumentBubble(
 
             if (isOutgoing && status == MessageStatus.FAILED) {
                 Text(
-                    text = "تعذر إرسال الملف (لا يوجد اتصال بالإنترنت)",
+                    text = "تعذر إرسال الملف • تحقق من الاتصال بالإنترنت",
                     color = Color(0xFFDC2626),
                     fontFamily = TajawalFontFamily,
                     fontSize = 10.5.sp,

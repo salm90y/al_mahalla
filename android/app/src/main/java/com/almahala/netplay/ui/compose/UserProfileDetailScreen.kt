@@ -107,7 +107,7 @@ fun UserProfileDetailScreen(
                     resolvedAvatar = fetchedAvatar
                     CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, userId, uname.ifBlank { userName })
                 }
-                if (online) isUserOnline = true
+                isUserOnline = online
             }
             while (isActive) {
                 CloudflareClient.checkUserOnline(context, targetQuery) { online: Boolean ->
@@ -162,19 +162,8 @@ fun UserProfileDetailScreen(
     // Call launcher helper
     fun startRealCall(isVideo: Boolean) {
         try {
-            val myUserId = UserManager.getCurrentUser(context)?.username ?: "user_me"
+            val myUserId = CloudflareClient.getCurrentUserId(context)
             val callRoomId = "call_" + listOf(myUserId, userId.ifBlank { "partner" }).sorted().joinToString("_") + "_" + System.currentTimeMillis()
-
-            if (userId.isNotEmpty()) {
-                CloudflareClient.sendCloudflareMessage(
-                    context = context,
-                    receiverId = userId,
-                    text = if (isVideo) "مكالمة فيديو واردة" else "مكالمة صوتية واردة",
-                    type = if (isVideo) "video_call" else "audio_call",
-                    mediaUrl = callRoomId,
-                    fileName = userName
-                ) { _, _ -> }
-            }
 
             val intent = Intent(context, CallActivity::class.java).apply {
                 putExtra("callID", callRoomId)

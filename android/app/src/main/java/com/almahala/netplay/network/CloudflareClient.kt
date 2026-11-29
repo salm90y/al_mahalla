@@ -51,12 +51,91 @@ private val httpClient = OkHttpClient.Builder()
 private val mediaHttpClient = OkHttpClient.Builder()
         .dispatcher(httpDispatcher)
         .connectionPool(sharedConnectionPool)
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
     private val inFlightAvatarDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var serverClockOffsetMs: Long = 0L
+
+    @Volatile
+    private var runtimePreferredBaseUrl: String? = null
+
+    private val rawPresenceCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+
+    fun updateServerClockFromResponse(response: Response) {
+        try {
+            val serverDate = response.headers.getDate("Date")
+            if (serverDate != null) {
+                serverClockOffsetMs = serverDate.time - System.currentTimeMillis()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun estimatedServerNowMs(): Long = System.currentTimeMillis() + serverClockOffsetMs
+
+    fun cacheRawPresence(userId: String?, username: String?, status: String?, lastSeen: Long) {
+        val cleanStatus = status?.trim()?.lowercase().orEmpty()
+        if (cleanStatus.isEmpty() || lastSeen <= 0L) return
+        val entry = Pair(cleanStatus, lastSeen)
+        val uid = userId?.trim()?.lowercase().orEmpty()
+        val uname = username?.trim()?.lowercase().orEmpty()
+        if (uid.isNotEmpty()) rawPresenceCache[uid] = entry
+        if (uname.isNotEmpty()) rawPresenceCache[uname] = entry
+    }
+
+    fun isUserStrictlyOnline(status: String?, lastSeen: Long): Boolean {
+        val st = status?.trim()?.lowercase().orEmpty()
+        if (st == "offline" || st != "online") return false
+        if (lastSeen <= 0L) return false
+        return (estimatedServerNowMs() - lastSeen) <= 45_000L
+    }
+
+    private fun resolveStrictStatusFromServer(
+        userId: String?,
+        username: String?,
+        serverIsOnline: Boolean,
+        serverStatus: String?,
+        lastSeen: Long
+    ): Boolean {
+        if (lastSeen <= 0L) return false
+        if ((estimatedServerNowMs() - lastSeen) > 45_000L) return false
+        val st = serverStatus?.trim()?.lowercase().orEmpty()
+        if (st == "offline") return false
+
+        val keys = listOfNotNull(
+            userId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+            username?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        )
+        for (k in keys) {
+            val cached = rawPresenceCache[k]
+            if (cached != null && cached.first == "offline" && cached.second >= lastSeen - 5_000L) {
+                return false
+            }
+        }
+        return serverIsOnline && (st.isEmpty() || st == "online")
+    }
+
+    fun decryptWithCandidates(rawContent: String, candidateConvIds: List<String>): String {
+        if (!rawContent.startsWith("ENC::")) return rawContent
+        for (cid in candidateConvIds) {
+            if (cid.isBlank()) continue
+            val dec = ChatCryptoHelper.decrypt(rawContent, cid)
+            if (!dec.startsWith("ENC::")) return dec
+        }
+        return rawContent
+    }
+
+    private fun effectiveApiBaseUrl(context: Context): String {
+        return runtimePreferredBaseUrl ?: getBaseUrl(context)
+    }
+
+    private fun alternateApiBaseUrl(currentBase: String): String {
+        return if (currentBase == FALLBACK_BASE_URL) DEFAULT_BASE_URL else FALLBACK_BASE_URL
+    }
 
     fun downloadBytes(url: String): ByteArray? {
         val clean = url.trim()
@@ -1219,10 +1298,8 @@ clearAuthToken(context)
     ) {
         val token = getAuthToken(context)
         val myId = getCurrentUserId(context)
-        val url = "${getBaseUrl(context)}/media/upload"
         val mediaType = contentType.toMediaTypeOrNull()
-        val body = fileBytes.toRequestBody(mediaType)
-        
+
         val safeHeaderFileName = try {
             java.net.URLEncoder.encode(filename, "UTF-8")
         } catch (_: Exception) {
@@ -1234,39 +1311,59 @@ clearAuthToken(context)
             "user_me"
         }
 
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .post(body)
-            .header("X-File-Name", safeHeaderFileName)
-            .header("X-User-Id", safeHeaderUserId)
-        if (!token.isNullOrEmpty()) {
-            requestBuilder.header("Authorization", "Bearer $token")
-        }
-        httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(false, null) }
+        val primaryBase = effectiveApiBaseUrl(context)
+        fun executeUpload(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/media/upload"
+            val body = fileBytes.toRequestBody(mediaType)
+            val requestBuilder = Request.Builder()
+                .url(url)
+                .post(body)
+                .header("X-File-Name", safeHeaderFileName)
+                .header("X-User-Id", safeHeaderUserId)
+            if (!token.isNullOrEmpty()) {
+                requestBuilder.header("Authorization", "Bearer $token")
             }
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (resp.isSuccessful) {
-                        try {
-                            val json = JSONObject(resp.body?.string() ?: "{}")
-                            var mediaUrl = json.optString("media_url").ifEmpty { json.optString("url") }
-                            if (mediaUrl.isNotEmpty()) {
-                                val baseUrl = getBaseUrl(context).trimEnd('/')
-                                if (mediaUrl.contains("/media/")) {
-                                    val mediaPath = mediaUrl.substringAfter("/media/").trimStart('/')
-                                    mediaUrl = "$baseUrl/media/$mediaPath"
-                                }
-                                mainHandler.post { callback(true, mediaUrl) }
-                                return
-                            }
-                        } catch (_: Exception) {}
+            mediaHttpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        mainHandler.postDelayed({ executeUpload(alternateApiBaseUrl(baseUrl), 1) }, 400L)
+                    } else if (attempt == 1) {
+                        mainHandler.postDelayed({ executeUpload(baseUrl, 2) }, 700L)
+                    } else {
+                        mainHandler.post { callback(false, null) }
                     }
-                    mainHandler.post { callback(false, null) }
                 }
-            }
-        })
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            try {
+                                val json = JSONObject(resp.body?.string() ?: "{}")
+                                var mediaUrl = json.optString("media_url").ifEmpty { json.optString("url") }
+                                if (mediaUrl.isNotEmpty()) {
+                                    runtimePreferredBaseUrl = baseUrl
+                                    val normalizedBase = baseUrl.trimEnd('/')
+                                    if (mediaUrl.contains("/media/")) {
+                                        val mediaPath = mediaUrl.substringAfter("/media/").trimStart('/')
+                                        mediaUrl = "$normalizedBase/media/$mediaPath"
+                                    }
+                                    mainHandler.post { callback(true, mediaUrl) }
+                                    return
+                                }
+                            } catch (_: Exception) {}
+                        }
+                        if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            mainHandler.postDelayed({ executeUpload(alternateApiBaseUrl(baseUrl), 1) }, 400L)
+                        } else if (attempt == 1 && resp.code >= 500) {
+                            mainHandler.postDelayed({ executeUpload(baseUrl, 2) }, 700L)
+                        } else {
+                            mainHandler.post { callback(false, null) }
+                        }
+                    }
+                }
+            })
+        }
+        executeUpload(primaryBase, 0)
     }
     // ----------------- Friends Endpoints -----------------
     fun getFriendsList(context: Context, callback: (List<FriendItem>) -> Unit) {
@@ -1280,9 +1377,10 @@ val url = "${getBaseUrl(context)}/friends/list"
             }
 override fun onResponse(call: Call, response: Response) {
                 response.use {
-                    if (response.isSuccessful) {
+                    updateServerClockFromResponse(it)
+                    if (it.isSuccessful) {
                         try {
-                            val json = JSONObject(response.body?.string() ?: "{}")
+                            val json = JSONObject(it.body?.string() ?: "{}")
                             val array = json.optJSONArray("friends") ?: JSONArray()
                             val list = mutableListOf<FriendItem>()
                             for (i in 0 until array.length()) {
@@ -1291,6 +1389,7 @@ override fun onResponse(call: Call, response: Response) {
                                 val cleanAvatar = normalizeAvatarUrl(context, parsed.avatarUrl)
                                 val fixed = if (cleanAvatar != parsed.avatarUrl) parsed.copy(avatarUrl = cleanAvatar) else parsed
                                 cacheUserAvatar(context, fixed.id, fixed.username, fixed.avatarUrl)
+                                cacheRawPresence(fixed.id, fixed.username, fixed.status, fixed.lastSeen)
                                 list.add(fixed)
                             }
                             if (list.isNotEmpty()) {
@@ -1717,7 +1816,7 @@ val request = Request.Builder().url(url).post(body).apply {
         val encodedConv = Uri.encode(conversationId)
         val encodedUid = Uri.encode(userId)
         val encodedName = Uri.encode(username)
-        val wsUrl = getBaseUrl(appContext).replace("http://", "ws://").replace("https://", "wss://") +
+        val wsUrl = effectiveApiBaseUrl(appContext).replace("http://", "ws://").replace("https://", "wss://") +
                 "/ws/$encodedConv?userId=$encodedUid&username=$encodedName"
         val request = Request.Builder().url(wsUrl).build()
         activeWebSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
@@ -1746,19 +1845,27 @@ val request = Request.Builder().url(url).post(body).apply {
                             val uid = json.optString("userId")
                             val uname = json.optString("username")
                             val status = json.optString("status")
+                            cacheRawPresence(uid, uname, status, estimatedServerNowMs())
                             mainHandler.post { webSocketListener?.onPresenceReceived(uid, uname, status) }
                         }
                         else -> {
-                            val rawContent = json.optString("content")
-                            val decryptedContent = if (rawContent.startsWith("ENC::")) {
-                                ChatCryptoHelper.decrypt(rawContent, conversationId)
-                            } else {
-                                rawContent
-                            }
-                            val mediaUrl = json.optString("mediaUrl").ifEmpty { json.optString("media_url", "") }
-                            val fileName = json.optString("fileName").ifEmpty { json.optString("file_name", "") }
                             val senderId = json.optString("senderId").ifEmpty { json.optString("sender_id", "") }
                             val receiverId = json.optString("receiverId").ifEmpty { json.optString("receiver_id", "") }
+                            val msgConvId = json.optString("conversationId").ifEmpty { json.optString("conversation_id", "") }
+                            val rawContent = json.optString("content")
+                            val decryptedContent = decryptWithCandidates(
+                                rawContent,
+                                listOf(
+                                    msgConvId,
+                                    conversationId,
+                                    getConversationId(senderId, receiverId),
+                                    getConversationId(userId, senderId),
+                                    getConversationId(userId, receiverId),
+                                    getConversationId(username, senderId)
+                                )
+                            )
+                            val mediaUrl = json.optString("mediaUrl").ifEmpty { json.optString("media_url", "") }
+                            val fileName = json.optString("fileName").ifEmpty { json.optString("file_name", "") }
                             val createdAt = json.optLong("createdAt", json.optLong("created_at", System.currentTimeMillis()))
                             val msg = ChatMessage(
                                 id = json.optString("id", UUID.randomUUID().toString()),
@@ -1808,6 +1915,10 @@ val request = Request.Builder().url(url).post(body).apply {
         val encrypted = if (message.type == "text") ChatCryptoHelper.encrypt(message.content, message.conversationId) else message.content
         val json = JSONObject().apply {
             put("id", message.id)
+            put("conversationId", message.conversationId)
+            put("conversation_id", message.conversationId)
+            put("senderId", message.senderId)
+            put("sender_id", message.senderId)
             put("type", message.type)
             put("content", encrypted)
             put("mediaUrl", message.mediaUrl)
@@ -1816,6 +1927,7 @@ val request = Request.Builder().url(url).post(body).apply {
             put("file_name", message.fileName)
             put("duration", message.duration)
             put("receiverId", message.receiverId)
+            put("receiver_id", message.receiverId)
             put("createdAt", message.createdAt)
             put("clientToken", wsClientToken)
         }
@@ -2304,7 +2416,8 @@ override fun onResponse(call: Call, response: Response) {
         val fileName: String,
         val createdAt: Long,
         val isOutgoing: Boolean,
-        val duration: Int = 0
+        val duration: Int = 0,
+        val msgStatus: String = "delivered"
     )
 
     data class StoredConversation(
@@ -2317,7 +2430,7 @@ override fun onResponse(call: Call, response: Response) {
         val otherStatus: String = "offline",
         val otherLastSeen: Long = 0L
     ) {
-        val isOnline: Boolean get() = otherStatus == "online" || (System.currentTimeMillis() - otherLastSeen < 120_000)
+        val isOnline: Boolean get() = isUserStrictlyOnline(otherStatus, otherLastSeen)
     }
 
     private fun getLocalConversationsRaw(context: Context): List<StoredConversation> {
@@ -2363,7 +2476,7 @@ override fun onResponse(call: Call, response: Response) {
         otherAvatar: String,
         lastText: String,
         timestamp: Long,
-        status: String = "offline",
+        status: String? = null,
         lastSeen: Long = 0L
     ) {
         if (otherUserId.isBlank()) return
@@ -2378,7 +2491,7 @@ override fun onResponse(call: Call, response: Response) {
         val finalAvatar = normalizedIncomingAvatar
             .ifBlank { existingAvatar }
             .ifBlank { getCachedUserAvatar(context, otherUserId, finalName) }
-        val finalStatus = if (status != "offline") status else (current.getOrNull(existingIndex)?.otherStatus ?: "offline")
+        val finalStatus = if (!status.isNullOrBlank()) status else (current.getOrNull(existingIndex)?.otherStatus ?: "offline")
         val finalLastSeen = if (lastSeen > 0) lastSeen else (current.getOrNull(existingIndex)?.otherLastSeen ?: 0L)
         
         val updated = StoredConversation(
@@ -2416,7 +2529,7 @@ override fun onResponse(call: Call, response: Response) {
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
         val token = getAuthToken(context)
-        val url = "${getBaseUrl(context)}/conversations"
+        val url = "${effectiveApiBaseUrl(context)}/conversations"
 
         val reqBuilder = Request.Builder()
             .url(url)
@@ -2433,6 +2546,7 @@ override fun onResponse(call: Call, response: Response) {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    updateServerClockFromResponse(resp)
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
@@ -2451,12 +2565,19 @@ override fun onResponse(call: Call, response: Response) {
                                 val rawText = obj.optString("last_message_text", "")
                                 val otherStatus = obj.optString("other_status", "offline")
                                 val otherLastSeen = obj.optLong("other_last_seen", 0L)
+                                cacheRawPresence(otherId, otherName, otherStatus, otherLastSeen)
                                 val convId = getConversationId(myId, otherId)
-                                val decryptedText = if (rawText.startsWith("ENC::")) {
-                                    ChatCryptoHelper.decrypt(rawText, convId)
-                                } else {
-                                    rawText
-                                }
+                                val serverConvId = obj.optString("id", "")
+                                val decryptedText = decryptWithCandidates(
+                                    rawText,
+                                    listOf(
+                                        serverConvId,
+                                        convId,
+                                        getConversationId(myId, otherName),
+                                        getConversationId(myUsername, otherId),
+                                        getConversationId(myUsername, otherName)
+                                    )
+                                )
                                 val lastAt = obj.optLong("last_message_at", System.currentTimeMillis())
                                 updateLocalConversation(context, otherId, otherName, avatar, decryptedText, lastAt, otherStatus, otherLastSeen)
                             }
@@ -2494,7 +2615,8 @@ override fun onResponse(call: Call, response: Response) {
                         fileName = obj.optString("file_name"),
                         createdAt = obj.optLong("created_at", System.currentTimeMillis()),
                         isOutgoing = isOut,
-                        duration = obj.optInt("duration", 0)
+                        duration = obj.optInt("duration", 0),
+                        msgStatus = obj.optString("msg_status", "delivered")
                     )
                 )
             }
@@ -2517,6 +2639,7 @@ override fun onResponse(call: Call, response: Response) {
                 put("created_at", m.createdAt)
                 put("is_outgoing", m.isOutgoing)
                 put("duration", m.duration)
+                put("msg_status", m.msgStatus)
             }
             arr.put(obj)
         }
@@ -2545,80 +2668,110 @@ override fun onResponse(call: Call, response: Response) {
         val myUsername = getCurrentUsername(context)
         val convId = getConversationId(myId, targetUserId)
         val token = getAuthToken(context)
-        val url = "${getBaseUrl(context)}/messages/$convId"
+        val primaryBase = effectiveApiBaseUrl(context)
 
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
-            .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
-        if (!token.isNullOrEmpty()) {
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
-
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(getLocalChatMessages(context, convId)) }
+        fun executeFetch(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/messages/$convId"
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
+                .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
+            if (!token.isNullOrEmpty()) {
+                reqBuilder.addHeader("Authorization", "Bearer $token")
             }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (resp.isSuccessful) {
-                        try {
-                            val json = JSONObject(resp.body?.string() ?: "{}")
-                            val msgsArray = json.optJSONArray("messages") ?: JSONArray()
-                            val loaded = mutableListOf<ChatMessageItem>()
-                            for (i in 0 until msgsArray.length()) {
-                                val m = msgsArray.getJSONObject(i)
-                                val senderId = m.optString("sender_id")
-                                val receiverId = m.optString("receiver_id")
-                                val rawContent = m.optString("content", "")
-                                // Decrypt message content if encrypted
-                                val decrypted = ChatCryptoHelper.decrypt(rawContent, convId)
-                                val isOut = if (senderId.equals(myId, ignoreCase = true) || 
-                                                senderId.equals(myUsername, ignoreCase = true) ||
-                                                (senderId.startsWith("user_me") && myId.startsWith("user_me"))) {
-                                    true
-                                } else if (receiverId.equals(myId, ignoreCase = true) || receiverId.equals(myUsername, ignoreCase = true)) {
-                                    false
-                                } else {
-                                    !senderId.equals(targetUserId, ignoreCase = true)
-                                }
-                                loaded.add(
-                                    ChatMessageItem(
-                                        id = m.optString("id"),
-                                        conversationId = m.optString("conversation_id", convId),
-                                        senderId = senderId,
-                                        receiverId = receiverId,
-                                        type = m.optString("type", "text"),
-                                        content = decrypted,
-                                        mediaUrl = m.optString("media_url", ""),
-                                        fileName = m.optString("file_name", ""),
-                                        createdAt = m.optLong("created_at", System.currentTimeMillis()),
-                                        isOutgoing = isOut,
-                                        duration = m.optInt("duration", 0)
-                                    )
-                                )
-                            }
-                            saveLocalChatMessages(context, convId, loaded)
-                            if (loaded.isNotEmpty()) {
-                                val lastMsg = loaded.last()
-                                updateLocalConversation(
-                                    context,
-                                    targetUserId,
-                                    "",
-                                    "",
-                                    lastMsg.content.ifEmpty { "[${lastMsg.type}]" },
-                                    lastMsg.createdAt
-                                )
-                            }
-                            mainHandler.post { callback(loaded) }
-                            return
-                        } catch (_: Exception) {}
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        executeFetch(alternateApiBaseUrl(baseUrl), 1)
+                    } else {
+                        mainHandler.post { callback(getLocalChatMessages(context, convId)) }
                     }
-                    mainHandler.post { callback(getLocalChatMessages(context, convId)) }
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            try {
+                                runtimePreferredBaseUrl = baseUrl
+                                val json = JSONObject(resp.body?.string() ?: "{}")
+                                val msgsArray = json.optJSONArray("messages") ?: JSONArray()
+                                val loaded = mutableListOf<ChatMessageItem>()
+                                for (i in 0 until msgsArray.length()) {
+                                    val m = msgsArray.getJSONObject(i)
+                                    val senderId = m.optString("sender_id")
+                                    val receiverId = m.optString("receiver_id")
+                                    val msgConvId = m.optString("conversation_id", convId)
+                                    val rawContent = m.optString("content", "")
+                                    val decrypted = decryptWithCandidates(
+                                        rawContent,
+                                        listOf(
+                                            msgConvId,
+                                            convId,
+                                            getConversationId(senderId, receiverId),
+                                            getConversationId(myId, targetUserId),
+                                            getConversationId(myUsername, targetUserId)
+                                        )
+                                    )
+                                    val isOut = if (senderId.equals(myId, ignoreCase = true) ||
+                                                    senderId.equals(myUsername, ignoreCase = true) ||
+                                                    (senderId.startsWith("user_me") && myId.startsWith("user_me"))) {
+                                        true
+                                    } else if (receiverId.equals(myId, ignoreCase = true) || receiverId.equals(myUsername, ignoreCase = true)) {
+                                        false
+                                    } else {
+                                        !senderId.equals(targetUserId, ignoreCase = true)
+                                    }
+                                    loaded.add(
+                                        ChatMessageItem(
+                                            id = m.optString("id"),
+                                            conversationId = msgConvId,
+                                            senderId = senderId,
+                                            receiverId = receiverId,
+                                            type = m.optString("type", "text"),
+                                            content = decrypted,
+                                            mediaUrl = m.optString("media_url", ""),
+                                            fileName = m.optString("file_name", ""),
+                                            createdAt = m.optLong("created_at", System.currentTimeMillis()),
+                                            isOutgoing = isOut,
+                                            duration = m.optInt("duration", 0),
+                                            msgStatus = "delivered"
+                                        )
+                                    )
+                                }
+                                val serverIds = loaded.map { it.id }.toSet()
+                                val localUnsent = getLocalChatMessages(context, convId).filter {
+                                    it.isOutgoing && it.msgStatus == "failed" && !serverIds.contains(it.id)
+                                }
+                                val merged = (loaded + localUnsent).sortedBy { it.createdAt }
+                                saveLocalChatMessages(context, convId, merged)
+                                if (loaded.isNotEmpty()) {
+                                    val lastMsg = loaded.last()
+                                    updateLocalConversation(
+                                        context,
+                                        targetUserId,
+                                        "",
+                                        "",
+                                        lastMsg.content.ifEmpty { "[${lastMsg.type}]" },
+                                        lastMsg.createdAt,
+                                        status = null
+                                    )
+                                }
+                                mainHandler.post { callback(merged) }
+                                return
+                            } catch (_: Exception) {}
+                        }
+                        if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeFetch(alternateApiBaseUrl(baseUrl), 1)
+                        } else {
+                            mainHandler.post { callback(getLocalChatMessages(context, convId)) }
+                        }
+                    }
+                }
+            })
+        }
+        executeFetch(primaryBase, 0)
     }
 
     fun sendCloudflareMessage(
@@ -2653,13 +2806,13 @@ override fun onResponse(call: Call, response: Response) {
             fileName = fileName,
             createdAt = now,
             isOutgoing = true,
-            duration = duration
+            duration = duration,
+            msgStatus = "sending"
         )
         // Immediately save locally for zero latency
         saveLocalChatMessage(context, convId, localMsg)
-        updateLocalConversation(context, receiverId, "", "", text.ifEmpty { "[$type]" }, now)
+        updateLocalConversation(context, receiverId, "", "", text.ifEmpty { "[$type]" }, now, status = null)
 
-        val url = "${getBaseUrl(context)}/messages/send"
         val bodyObj = JSONObject().apply {
             put("id", msgId)
             put("sender_id", myId)
@@ -2673,16 +2826,7 @@ override fun onResponse(call: Call, response: Response) {
             put("duration", duration)
             put("created_at", now)
         }
-
-        val requestBody = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .post(requestBody)
-            .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
-            .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
-        if (!token.isNullOrEmpty()) {
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
+        val bodyJsonStr = bodyObj.toString()
 
         // Also push via active WebSocket if connected to this conversation for <50ms instant delivery
         if (wsActiveConvId.equals(convId, ignoreCase = true)) {
@@ -2705,31 +2849,56 @@ override fun onResponse(call: Call, response: Response) {
             } catch (_: Exception) {}
         }
 
-        val builtRequest = reqBuilder.build()
-        fun enqueueAttempt(attempt: Int) {
-            httpClient.newCall(builtRequest).enqueue(object : Callback {
+        val primaryBase = effectiveApiBaseUrl(context)
+        fun enqueueAttempt(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/messages/send"
+            val requestBody = bodyJsonStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .post(requestBody)
+                .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
+                .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
+            if (!token.isNullOrEmpty()) {
+                reqBuilder.addHeader("Authorization", "Bearer $token")
+            }
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    Log.w(TAG, "sendCloudflareMessage failure attempt=$attempt base=$baseUrl: ${e.message}")
                     if (attempt == 0) {
-                        mainHandler.postDelayed({ enqueueAttempt(1) }, 700L)
+                        mainHandler.postDelayed({ enqueueAttempt(alternateApiBaseUrl(baseUrl), 1) }, 350L)
+                    } else if (attempt == 1) {
+                        mainHandler.postDelayed({ enqueueAttempt(baseUrl, 2) }, 800L)
                     } else {
-                        mainHandler.post { callback(false, localMsg) }
+                        val failedMsg = localMsg.copy(msgStatus = "failed")
+                        saveLocalChatMessage(context, convId, failedMsg)
+                        mainHandler.post { callback(false, failedMsg) }
                     }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     response.use { resp ->
+                        updateServerClockFromResponse(resp)
                         if (resp.isSuccessful) {
-                            mainHandler.post { callback(true, localMsg) }
-                        } else if (attempt == 0 && resp.code >= 500) {
-                            mainHandler.postDelayed({ enqueueAttempt(1) }, 700L)
+                            runtimePreferredBaseUrl = baseUrl
+                            val deliveredMsg = localMsg.copy(msgStatus = "delivered")
+                            saveLocalChatMessage(context, convId, deliveredMsg)
+                            mainHandler.post { callback(true, deliveredMsg) }
+                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            Log.w(TAG, "sendCloudflareMessage HTTP ${resp.code}, switching base")
+                            mainHandler.postDelayed({ enqueueAttempt(alternateApiBaseUrl(baseUrl), 1) }, 350L)
+                        } else if (attempt == 1 && resp.code >= 500) {
+                            mainHandler.postDelayed({ enqueueAttempt(baseUrl, 2) }, 800L)
                         } else {
-                            mainHandler.post { callback(false, localMsg) }
+                            Log.e(TAG, "sendCloudflareMessage rejected HTTP ${resp.code}")
+                            val failedMsg = localMsg.copy(msgStatus = "failed")
+                            saveLocalChatMessage(context, convId, failedMsg)
+                            mainHandler.post { callback(false, failedMsg) }
                         }
                     }
                 }
             })
         }
-        enqueueAttempt(0)
+        enqueueAttempt(primaryBase, 0)
     }
 
     private fun updateLocalConversationAvatarAndStatus(
@@ -2778,6 +2947,68 @@ override fun onResponse(call: Call, response: Response) {
         getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
     }
 
+    fun resolveTargetUserIdentity(
+        context: Context,
+        userIdOrName: String,
+        usernameHint: String = "",
+        callback: (resolvedId: String, resolvedUsername: String, avatarUrl: String, isOnline: Boolean) -> Unit
+    ) {
+        val queryKey = userIdOrName.trim().ifBlank { usernameHint.trim() }
+        if (queryKey.isBlank()) {
+            mainHandler.post { callback("", "", "", false) }
+            return
+        }
+        val token = getAuthToken(context)
+        val encodedId = Uri.encode(queryKey)
+        val url = "${effectiveApiBaseUrl(context)}/users/status?userId=$encodedId"
+        val reqBuilder = Request.Builder().url(url)
+        if (!token.isNullOrEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                val cached = getCachedUserAvatar(context, userIdOrName, usernameHint)
+                mainHandler.post { callback(userIdOrName, usernameHint, cached, false) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    updateServerClockFromResponse(resp)
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val respId = json.optString("user_id", userIdOrName).ifBlank { userIdOrName }
+                            val respName = json.optString("username", usernameHint).ifBlank { usernameHint }
+                            val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))
+                            val serverOnline = json.optBoolean("is_online", false)
+                            val statusStr = json.optString("status", if (serverOnline) "online" else "offline")
+                            val lastSeen = json.optLong("last_seen", 0L)
+                            val strictOnline = resolveStrictStatusFromServer(respId, respName, serverOnline, statusStr, lastSeen)
+                            if (normAvatar.isNotBlank()) {
+                                cacheUserAvatar(context, respId, respName, normAvatar)
+                                if (userIdOrName.isNotBlank()) cacheUserAvatar(context, userIdOrName, usernameHint, normAvatar)
+                            }
+                            updateLocalConversationAvatarAndStatus(
+                                context,
+                                respId,
+                                respName,
+                                normAvatar,
+                                if (strictOnline) "online" else "offline",
+                                lastSeen
+                            )
+                            val finalAvatar = normAvatar.ifBlank { getCachedUserAvatar(context, respId, respName) }
+                            mainHandler.post { callback(respId, respName, finalAvatar, strictOnline) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    val cached = getCachedUserAvatar(context, userIdOrName, usernameHint)
+                    mainHandler.post { callback(userIdOrName, usernameHint, cached, false) }
+                }
+            }
+        })
+    }
+
     /**
      * Fetch user avatar & real-time online status from /users/status and cache locally
      */
@@ -2787,51 +3018,9 @@ override fun onResponse(call: Call, response: Response) {
         username: String = "",
         callback: (avatarUrl: String, isOnline: Boolean) -> Unit
     ) {
-        val queryKey = userId.trim().ifBlank { username.trim() }
-        if (queryKey.isBlank()) {
-            mainHandler.post { callback("", false) }
-            return
+        resolveTargetUserIdentity(context, userId, username) { _, _, avatarUrl, isOnline ->
+            callback(avatarUrl, isOnline)
         }
-        val token = getAuthToken(context)
-        val encodedId = Uri.encode(queryKey)
-        val url = "${getBaseUrl(context)}/users/status?userId=$encodedId"
-        val reqBuilder = Request.Builder().url(url)
-        if (!token.isNullOrEmpty()) {
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
-
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                val cached = getCachedUserAvatar(context, userId, username)
-                mainHandler.post { callback(cached, false) }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (resp.isSuccessful) {
-                        try {
-                            val json = JSONObject(resp.body?.string() ?: "{}")
-                            val respId = json.optString("user_id", userId)
-                            val respName = json.optString("username", username)
-                            val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))
-                            val isOnline = json.optBoolean("is_online", false)
-                            val statusStr = json.optString("status", if (isOnline) "online" else "offline")
-                            val lastSeen = json.optLong("last_seen", 0L)
-                            if (normAvatar.isNotBlank()) {
-                                cacheUserAvatar(context, respId, respName, normAvatar)
-                                if (userId.isNotBlank()) cacheUserAvatar(context, userId, username, normAvatar)
-                            }
-                            updateLocalConversationAvatarAndStatus(context, respId.ifBlank { userId }, respName.ifBlank { username }, normAvatar, statusStr, lastSeen)
-                            val finalAvatar = normAvatar.ifBlank { getCachedUserAvatar(context, userId, username) }
-                            mainHandler.post { callback(finalAvatar, isOnline) }
-                            return
-                        } catch (_: Exception) {}
-                    }
-                    val cached = getCachedUserAvatar(context, userId, username)
-                    mainHandler.post { callback(cached, false) }
-                }
-            }
-        })
     }
 
     fun fetchUserPublicProfile(
@@ -2845,7 +3034,7 @@ override fun onResponse(call: Call, response: Response) {
             return
         }
         val token = getAuthToken(context)
-        val url = "${getBaseUrl(context)}/users/status?userId=${Uri.encode(queryKey)}"
+        val url = "${effectiveApiBaseUrl(context)}/users/status?userId=${Uri.encode(queryKey)}"
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -2858,15 +3047,20 @@ override fun onResponse(call: Call, response: Response) {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    updateServerClockFromResponse(resp)
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
+                            val respId = json.optString("user_id", queryKey)
                             val uname = json.optString("username", "")
                             val dName = json.optString("display_name", "").ifBlank { uname }
                             val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))
-                            val isOnline = json.optBoolean("is_online", false)
+                            val serverOnline = json.optBoolean("is_online", false)
+                            val statusStr = json.optString("status", if (serverOnline) "online" else "offline")
+                            val lastSeen = json.optLong("last_seen", 0L)
+                            val isOnline = resolveStrictStatusFromServer(respId, uname, serverOnline, statusStr, lastSeen)
                             if (normAvatar.isNotBlank()) {
-                                cacheUserAvatar(context, json.optString("user_id", queryKey), uname, normAvatar)
+                                cacheUserAvatar(context, respId, uname, normAvatar)
                             }
                             mainHandler.post { callback(uname, dName, normAvatar, isOnline) }
                             return
@@ -2888,7 +3082,7 @@ override fun onResponse(call: Call, response: Response) {
         }
         val token = getAuthToken(context)
         val encodedId = Uri.encode(userId.trim())
-        val url = "${getBaseUrl(context)}/users/status?userId=$encodedId"
+        val url = "${effectiveApiBaseUrl(context)}/users/status?userId=$encodedId"
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -2902,19 +3096,23 @@ override fun onResponse(call: Call, response: Response) {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    updateServerClockFromResponse(resp)
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
+                            val respId = json.optString("user_id", userId)
+                            val respName = json.optString("username", "")
                             val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))
                             if (normAvatar.isNotBlank()) {
-                                val respId = json.optString("user_id", userId)
-                                val respName = json.optString("username", "")
                                 cacheUserAvatar(context, respId, respName, normAvatar)
                                 cacheUserAvatar(context, userId, respName, normAvatar)
                             }
                             if (json.has("is_online")) {
-                                val isOnline = json.optBoolean("is_online", false)
-                                mainHandler.post { callback(isOnline) }
+                                val serverOnline = json.optBoolean("is_online", false)
+                                val statusStr = json.optString("status", if (serverOnline) "online" else "offline")
+                                val lastSeen = json.optLong("last_seen", 0L)
+                                val strictOnline = resolveStrictStatusFromServer(respId, respName, serverOnline, statusStr, lastSeen)
+                                mainHandler.post { callback(strictOnline) }
                                 return
                             }
                         } catch (_: Exception) {}
@@ -2928,7 +3126,7 @@ override fun onResponse(call: Call, response: Response) {
 
     private fun checkUserOnlineViaFriends(context: Context, userId: String, callback: (Boolean) -> Unit) {
         val token = getAuthToken(context)
-        val url = "${getBaseUrl(context)}/friends/list"
+        val url = "${effectiveApiBaseUrl(context)}/friends/list"
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -2941,6 +3139,7 @@ override fun onResponse(call: Call, response: Response) {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    updateServerClockFromResponse(resp)
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
@@ -2949,10 +3148,11 @@ override fun onResponse(call: Call, response: Response) {
                                 val f = friends.getJSONObject(i)
                                 val fid = f.optString("id")
                                 val fUsername = f.optString("username")
+                                val status = f.optString("status", "offline")
+                                val lastSeen = f.optLong("last_seen", 0L)
+                                cacheRawPresence(fid, fUsername, status, lastSeen)
                                 if (fid.equals(userId, ignoreCase = true) || fUsername.equals(userId, ignoreCase = true)) {
-                                    val status = f.optString("status", "offline")
-                                    val lastSeen = f.optLong("last_seen", 0L)
-                                    val isOnline = status == "online" || (System.currentTimeMillis() - lastSeen < 120000)
+                                    val isOnline = isUserStrictlyOnline(status, lastSeen)
                                     mainHandler.post { callback(isOnline) }
                                     return
                                 }
@@ -2972,7 +3172,7 @@ override fun onResponse(call: Call, response: Response) {
         val token = getAuthToken(context)
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
-        val url = "${getBaseUrl(context)}/users/heartbeat"
+        val url = "${effectiveApiBaseUrl(context)}/users/heartbeat"
         val emptyBody = "{}".toRequestBody("application/json".toMediaType())
         val reqBuilder = Request.Builder().url(url).post(emptyBody)
         if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -2981,7 +3181,9 @@ override fun onResponse(call: Call, response: Response) {
 
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) { response.close() }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { updateServerClockFromResponse(it) }
+            }
         })
     }
 
@@ -2992,7 +3194,7 @@ override fun onResponse(call: Call, response: Response) {
         val token = getAuthToken(context)
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
-        val url = "${getBaseUrl(context)}/users/offline"
+        val url = "${effectiveApiBaseUrl(context)}/users/offline"
         val emptyBody = "{}".toRequestBody("application/json".toMediaType())
         val reqBuilder = Request.Builder().url(url).post(emptyBody)
         if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -3001,7 +3203,9 @@ override fun onResponse(call: Call, response: Response) {
 
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) { response.close() }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { updateServerClockFromResponse(it) }
+            }
         })
     }
 
@@ -3021,8 +3225,6 @@ override fun onResponse(call: Call, response: Response) {
         callback: (Boolean) -> Unit = {}
     ) {
         val token = getAuthToken(context)
-        val url = "${getBaseUrl(context)}/calls/signal"
-
         val bodyJson = JSONObject().apply {
             put("caller_id", callerId)
             put("caller_name", callerName)
@@ -3033,83 +3235,120 @@ override fun onResponse(call: Call, response: Response) {
             put("type", signalType)
             put("extra", extraInfo)
         }
-
-        val requestBody = bodyJson.toString().toRequestBody("application/json".toMediaType())
-        val reqBuilder = Request.Builder().url(url).post(requestBody)
-        if (!token.isNullOrEmpty()) {
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
+        val bodyStr = bodyJson.toString()
         val myId = getCurrentUserId(context)
-        if (myId.isNotEmpty()) {
-            val safeMyId = try { java.net.URLEncoder.encode(myId, "UTF-8") } catch (_: Exception) { myId }
-            reqBuilder.header("x-user-id", safeMyId)
-        }
+        val primaryBase = effectiveApiBaseUrl(context)
 
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(false) }
+        fun executeSignal(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/calls/signal"
+            val requestBody = bodyStr.toRequestBody("application/json".toMediaType())
+            val reqBuilder = Request.Builder().url(url).post(requestBody)
+            if (!token.isNullOrEmpty()) {
+                reqBuilder.addHeader("Authorization", "Bearer $token")
+            }
+            if (myId.isNotEmpty()) {
+                reqBuilder.header("x-user-id", safeHeaderValue(myId, "user_me"))
             }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    mainHandler.post { callback(resp.isSuccessful) }
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        executeSignal(alternateApiBaseUrl(baseUrl), 1)
+                    } else {
+                        mainHandler.post { callback(false) }
+                    }
                 }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            mainHandler.post { callback(true) }
+                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeSignal(alternateApiBaseUrl(baseUrl), 1)
+                        } else {
+                            mainHandler.post { callback(false) }
+                        }
+                    }
+                }
+            })
+        }
+        executeSignal(primaryBase, 0)
+    }
+
+    /**
+     * Check if current user has an incoming call, distinguishing network errors from confirmed empty responses
+     */
+    fun checkIncomingCallDetailed(context: Context, callback: (callObj: JSONObject?, confirmedEmpty: Boolean) -> Unit) {
+        val token = getAuthToken(context)
+        val myId = getCurrentUserId(context)
+        val myUsername = getCurrentUsername(context)
+        val encodedId = Uri.encode(myId)
+        val encodedUser = Uri.encode(myUsername)
+        val primaryBase = effectiveApiBaseUrl(context)
+
+        fun executeCheck(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/calls/incoming?userId=$encodedId&username=$encodedUser"
+            val reqBuilder = Request.Builder().url(url)
+            if (!token.isNullOrEmpty()) {
+                reqBuilder.header("Authorization", "Bearer $token")
             }
-        })
+            if (myId.isNotEmpty()) {
+                reqBuilder.header("x-user-id", safeHeaderValue(myId, "user_me"))
+            }
+            if (myUsername.isNotEmpty()) {
+                reqBuilder.header("x-user-name", safeHeaderValue(myUsername, "user"))
+            }
+
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        executeCheck(alternateApiBaseUrl(baseUrl), 1)
+                    } else {
+                        mainHandler.post { callback(null, false) }
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            try {
+                                val json = JSONObject(resp.body?.string() ?: "{}")
+                                if (json.optBoolean("has_incoming_call", false)) {
+                                    val callObj = json.optJSONObject("call")
+                                    mainHandler.post { callback(callObj, callObj == null) }
+                                    return
+                                }
+                                mainHandler.post { callback(null, true) }
+                                return
+                            } catch (_: Exception) {}
+                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeCheck(alternateApiBaseUrl(baseUrl), 1)
+                            return
+                        }
+                        mainHandler.post { callback(null, false) }
+                    }
+                }
+            })
+        }
+        executeCheck(primaryBase, 0)
     }
 
     /**
      * Check if current user has an incoming call
      */
     fun checkIncomingCall(context: Context, callback: (JSONObject?) -> Unit) {
-        val token = getAuthToken(context)
-        val myId = getCurrentUserId(context)
-        val myUsername = getCurrentUsername(context)
-        val encodedId = Uri.encode(myId)
-        val encodedUser = Uri.encode(myUsername)
-        val url = "${getBaseUrl(context)}/calls/incoming?userId=$encodedId&username=$encodedUser"
-
-        val reqBuilder = Request.Builder().url(url)
-        if (!token.isNullOrEmpty()) {
-            reqBuilder.header("Authorization", "Bearer $token")
+        checkIncomingCallDetailed(context) { callObj, _ ->
+            callback(callObj)
         }
-        if (myId.isNotEmpty()) {
-            val safeMyId = try { java.net.URLEncoder.encode(myId, "UTF-8") } catch (_: Exception) { myId }
-            reqBuilder.header("x-user-id", safeMyId)
-        }
-        if (myUsername.isNotEmpty()) {
-            val safeMyUser = try { java.net.URLEncoder.encode(myUsername, "UTF-8") } catch (_: Exception) { myUsername }
-            reqBuilder.header("x-user-name", safeMyUser)
-        }
-
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(null) }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (resp.isSuccessful) {
-                        try {
-                            val json = JSONObject(resp.body?.string() ?: "{}")
-                            if (json.optBoolean("has_incoming_call", false)) {
-                                val callObj = json.optJSONObject("call")
-                                mainHandler.post { callback(callObj) }
-                                return
-                            }
-                        } catch (_: Exception) {}
-                    }
-                    mainHandler.post { callback(null) }
-                }
-            }
-        })
     }
 
     /**
      * Get active call status by roomId
      */
     fun getCallStatus(context: Context, roomId: String, callback: (String) -> Unit) {
-        val url = "${getBaseUrl(context)}/calls/status?room_id=${Uri.encode(roomId)}"
+        val url = "${effectiveApiBaseUrl(context)}/calls/status?room_id=${Uri.encode(roomId)}"
         val token = getAuthToken(context)
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrEmpty()) {
@@ -3124,6 +3363,7 @@ override fun onResponse(call: Call, response: Response) {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    updateServerClockFromResponse(resp)
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
@@ -3148,29 +3388,46 @@ override fun onResponse(call: Call, response: Response) {
         duration: String = "",
         callback: (Boolean) -> Unit = {}
     ) {
-        val url = "${getBaseUrl(context)}/calls/respond"
         val bodyJson = JSONObject().apply {
             put("room_id", roomId)
             put("action", action)
             put("duration", duration)
         }
-        val requestBody = bodyJson.toString().toRequestBody("application/json".toMediaType())
+        val bodyStr = bodyJson.toString()
         val token = getAuthToken(context)
-        val reqBuilder = Request.Builder().url(url).post(requestBody)
-        if (!token.isNullOrEmpty()) {
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
+        val primaryBase = effectiveApiBaseUrl(context)
 
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(false) }
+        fun executeRespond(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/calls/respond"
+            val requestBody = bodyStr.toRequestBody("application/json".toMediaType())
+            val reqBuilder = Request.Builder().url(url).post(requestBody)
+            if (!token.isNullOrEmpty()) {
+                reqBuilder.addHeader("Authorization", "Bearer $token")
             }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    mainHandler.post { callback(resp.isSuccessful) }
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        executeRespond(alternateApiBaseUrl(baseUrl), 1)
+                    } else {
+                        mainHandler.post { callback(false) }
+                    }
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            mainHandler.post { callback(true) }
+                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeRespond(alternateApiBaseUrl(baseUrl), 1)
+                        } else {
+                            mainHandler.post { callback(false) }
+                        }
+                    }
+                }
+            })
+        }
+        executeRespond(primaryBase, 0)
     }
 }

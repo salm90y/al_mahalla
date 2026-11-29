@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.TextureView
 import androidx.core.content.ContextCompat
 import com.almahala.netplay.UserManager
 import im.zego.zegoexpress.ZegoExpressEngine
@@ -14,6 +15,7 @@ import im.zego.zegoexpress.callback.IZegoEventHandler
 import im.zego.zegoexpress.constants.ZegoRoomStateChangedReason
 import im.zego.zegoexpress.constants.ZegoScenario
 import im.zego.zegoexpress.constants.ZegoUpdateType
+import im.zego.zegoexpress.entity.ZegoCanvas
 import im.zego.zegoexpress.entity.ZegoEngineProfile
 import im.zego.zegoexpress.entity.ZegoRoomConfig
 import im.zego.zegoexpress.entity.ZegoStream
@@ -49,6 +51,12 @@ object ZegoCallManager {
     private val isCameraOn = AtomicBoolean(false)
     private val isFrontCamera = AtomicBoolean(true)
     private var appContextRef: Context? = null
+    @Volatile
+    private var localVideoView: TextureView? = null
+    @Volatile
+    private var remoteVideoView: TextureView? = null
+    @Volatile
+    private var activeRemoteStreamId: String? = null
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -62,6 +70,44 @@ object ZegoCallManager {
     var onCallDisconnected: ((String) -> Unit)? = null
     var onRemoteUserJoined: ((String) -> Unit)? = null
     var onRemoteUserLeft: ((String) -> Unit)? = null
+    var onRemoteStreamActiveChanged: ((Boolean) -> Unit)? = null
+
+    fun isRemoteStreamActive(): Boolean = activeRemoteStreamId != null
+
+    fun attachLocalVideoView(view: TextureView?) {
+        localVideoView = view
+        runOnMain {
+            try {
+                val engine = zegoEngine ?: return@runOnMain
+                if (view != null && isCameraOn.get()) {
+                    engine.useFrontCamera(isFrontCamera.get())
+                    engine.enableCamera(true)
+                    engine.startPreview(ZegoCanvas(view))
+                } else if (view == null) {
+                    engine.stopPreview()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "attachLocalVideoView warning: ${e.message}")
+            }
+        }
+    }
+
+    fun attachRemoteVideoView(view: TextureView?) {
+        remoteVideoView = view
+        runOnMain {
+            try {
+                val engine = zegoEngine ?: return@runOnMain
+                val streamId = activeRemoteStreamId ?: return@runOnMain
+                if (view != null) {
+                    engine.startPlayingStream(streamId, ZegoCanvas(view))
+                } else {
+                    engine.startPlayingStream(streamId)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "attachRemoteVideoView warning: ${e.message}")
+            }
+        }
+    }
 
     private fun hasRecordAudioPermission(context: Context?): Boolean {
         val ctx = context ?: appContextRef ?: return false
@@ -156,14 +202,18 @@ object ZegoCallManager {
                                         if (engine != null &&
                                             streamToPublish != null &&
                                             targetPublishRoom == joinedRoom &&
-                                            pendingMicUnmute &&
                                             hasRecordAudioPermission(appContextRef)
                                         ) {
                                             try {
                                                 engine.enableAudioCaptureDevice(true)
-                                                engine.muteMicrophone(false)
-                                                isMicMuted.set(false)
+                                                engine.muteMicrophone(!pendingMicUnmute || isMicMuted.get())
+                                                isMicMuted.set(!pendingMicUnmute || isMicMuted.get())
                                                 engine.setAudioRouteToSpeaker(isSpeakerOn.get())
+                                                if (isCameraOn.get()) {
+                                                    engine.useFrontCamera(isFrontCamera.get())
+                                                    engine.enableCamera(true)
+                                                    localVideoView?.let { engine.startPreview(ZegoCanvas(it)) }
+                                                }
                                                 if (!isPublishing.get()) {
                                                     engine.startPublishingStream(streamToPublish)
                                                     isPublishing.set(true)
@@ -199,15 +249,26 @@ object ZegoCallManager {
                                     val remoteUserId = stream.user?.userID ?: continue
                                     if (updateType == ZegoUpdateType.ADD) {
                                         Log.d(TAG, "Remote Zego stream added: $streamId")
+                                        activeRemoteStreamId = streamId
                                         try {
-                                            zegoEngine?.startPlayingStream(streamId)
+                                            val rView = remoteVideoView
+                                            if (rView != null) {
+                                                zegoEngine?.startPlayingStream(streamId, ZegoCanvas(rView))
+                                            } else {
+                                                zegoEngine?.startPlayingStream(streamId)
+                                            }
                                         } catch (_: Throwable) {}
+                                        try { onRemoteStreamActiveChanged?.invoke(true) } catch (_: Throwable) {}
                                         try { onRemoteUserJoined?.invoke(remoteUserId) } catch (_: Throwable) {}
                                     } else if (updateType == ZegoUpdateType.DELETE) {
                                         Log.d(TAG, "Remote Zego stream removed: $streamId")
+                                        if (activeRemoteStreamId == streamId) {
+                                            activeRemoteStreamId = null
+                                        }
                                         try {
                                             zegoEngine?.stopPlayingStream(streamId)
                                         } catch (_: Throwable) {}
+                                        try { onRemoteStreamActiveChanged?.invoke(activeRemoteStreamId != null) } catch (_: Throwable) {}
                                         try { onRemoteUserLeft?.invoke(remoteUserId) } catch (_: Throwable) {}
                                     }
                                 }
@@ -542,25 +603,31 @@ object ZegoCallManager {
 
                     // 2. Microphone & Camera — ONLY activate hardware capture when permission is granted!
                     try {
+                        engine.enableAudioCaptureDevice(hasAudioPerm)
                         engine.muteMicrophone(!hasAudioPerm)
                         isMicMuted.set(!hasAudioPerm)
                         val enableCam = isVideo && hasCameraPerm
+                        engine.useFrontCamera(isFrontCamera.get())
                         engine.enableCamera(enableCam)
                         isCameraOn.set(enableCam)
+                        if (enableCam) {
+                            localVideoView?.let { engine.startPreview(ZegoCanvas(it)) }
+                        } else {
+                            engine.stopPreview()
+                        }
                     } catch (_: Throwable) {}
 
                     // 3. Log in to Zego Room safely
                     val streamId = "s_${safeRoomId}_${safeUserId}"
-                    if (hasAudioPerm) {
-                        pendingPublishRoomId = safeRoomId
-                        pendingPublishStreamId = streamId
-                        pendingMicUnmute = true
-                    }
+                    pendingPublishRoomId = safeRoomId
+                    pendingPublishStreamId = streamId
+                    pendingMicUnmute = hasAudioPerm
 
                     if (!alreadyInRoom) {
                         engine.loginRoom(safeRoomId, user, roomConfig)
                     } else if (hasAudioPerm && loggedInRoomId == safeRoomId && !isPublishing.get()) {
                         try {
+                            engine.enableAudioCaptureDevice(true)
                             engine.startPublishingStream(streamId)
                             isPublishing.set(true)
                         } catch (pe: Throwable) {
@@ -568,7 +635,7 @@ object ZegoCallManager {
                         }
                     }
 
-                    Log.d(TAG, "Zego call initiated: safeRoomId=$safeRoomId, hasAudio=$hasAudioPerm, isVideo=$isVideo, isOutgoing=$isOutgoing")
+                    Log.d(TAG, "Zego call initiated: safeRoomId=$safeRoomId, hasAudio=$hasAudioPerm, hasCam=$hasCameraPerm, isVideo=$isVideo, isOutgoing=$isOutgoing")
                 } catch (e: Throwable) {
                     Log.e(TAG, "Failed to start Zego room session: ${e.message}", e)
                     onError?.invoke(e.message ?: "خطأ في بدء جلسة Zego")
@@ -612,10 +679,19 @@ object ZegoCallManager {
      */
     fun setCameraEnabled(enabled: Boolean) {
         isCameraOn.set(enabled)
-        try {
-            zegoEngine?.enableCamera(enabled)
-        } catch (e: Throwable) {
-            Log.w(TAG, "setCameraEnabled error: ${e.message}")
+        runOnMain {
+            try {
+                val engine = zegoEngine ?: return@runOnMain
+                engine.enableCamera(enabled)
+                if (enabled) {
+                    engine.useFrontCamera(isFrontCamera.get())
+                    localVideoView?.let { engine.startPreview(ZegoCanvas(it)) }
+                } else {
+                    engine.stopPreview()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "setCameraEnabled error: ${e.message}")
+            }
         }
     }
 
@@ -646,6 +722,10 @@ object ZegoCallManager {
                     engine.stopPublishingStream()
                     isPublishing.set(false)
                 }
+                activeRemoteStreamId?.let {
+                    try { engine.stopPlayingStream(it) } catch (_: Throwable) {}
+                }
+                engine.stopPreview()
                 engine.enableCamera(false)
                 engine.muteMicrophone(true)
                 val targetRoom = if (roomId.isNotEmpty()) sanitizeId(roomId, "room") else currentRoomId
@@ -657,12 +737,17 @@ object ZegoCallManager {
             Log.w(TAG, "Error leaving Zego room: ${e.message}")
         } finally {
             isPublishing.set(false)
+            isCameraOn.set(false)
+            activeRemoteStreamId = null
+            localVideoView = null
+            remoteVideoView = null
             currentRoomId = ""
             loggedInRoomId = ""
             onCallConnected = null
             onCallDisconnected = null
             onRemoteUserJoined = null
             onRemoteUserLeft = null
+            onRemoteStreamActiveChanged = null
         }
     }
 }

@@ -1,11 +1,14 @@
 package com.almahala.netplay
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Log
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
@@ -14,6 +17,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.almahala.netplay.network.CallSignalingManager
+import com.almahala.netplay.network.CallState
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
 import com.almahala.netplay.ui.compose.ModernCallScreen
@@ -39,12 +43,69 @@ class CallActivity : AppCompatActivity() {
     private var targetUserName: String = ""
     private var targetUserAvatar: String = ""
     private var audioManager: AudioManager? = null
+    private var powerManager: PowerManager? = null
+    private var proximityWakeLock: PowerManager.WakeLock? = null
     private var isEnding: Boolean = false
+    private var isMinimizing: Boolean = false
+    private var isActivityResumed: Boolean = false
+
+    @SuppressLint("WakelockTimeout")
+    private fun updateProximityWakeLock() {
+        val shouldTurnOffNearEar = isActivityResumed &&
+            isCallActive &&
+            !isEnding &&
+            !isMinimizing &&
+            !isFinishing &&
+            !isDestroyed &&
+            !CallSignalingManager.isSpeakerOn &&
+            !CallSignalingManager.isCameraOn
+
+        try {
+            if (shouldTurnOffNearEar) {
+                val pm = powerManager ?: (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.also {
+                    powerManager = it
+                } ?: return
+                if (pm.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+                    if (proximityWakeLock == null) {
+                        proximityWakeLock = pm.newWakeLock(
+                            PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+                            "almahala:call_proximity"
+                        ).apply {
+                            setReferenceCounted(false)
+                        }
+                    }
+                    val wl = proximityWakeLock
+                    if (wl != null && !wl.isHeld) {
+                        wl.acquire(60 * 60 * 1000L)
+                    }
+                }
+            } else {
+                releaseProximityWakeLock(waitForNoProximity = true)
+            }
+        } catch (e: Throwable) {
+            Log.w("CallActivity", "Proximity WakeLock update warning: ${e.message}")
+        }
+    }
+
+    private fun releaseProximityWakeLock(waitForNoProximity: Boolean) {
+        try {
+            val wl = proximityWakeLock ?: return
+            if (wl.isHeld) {
+                if (waitForNoProximity) {
+                    wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+                } else {
+                    wl.release()
+                }
+            }
+        } catch (_: Throwable) {}
+    }
 
     private fun terminateCallSafely() {
         if (isEnding) return
         isEnding = true
+        isMinimizing = false
         isCallActive = false
+        releaseProximityWakeLock(waitForNoProximity = false)
         try {
             CallSignalingManager.endCall(this)
         } catch (_: Throwable) {}
@@ -56,6 +117,11 @@ class CallActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
         // 1. Edge-to-edge status bar: header gradient seamlessly connects behind battery, wifi, and network icons
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
@@ -65,6 +131,8 @@ class CallActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = true
         }
 
+        isEnding = false
+        isMinimizing = false
         isCallActive = true
         stopAllRingtones(this)
 
@@ -77,30 +145,44 @@ class CallActivity : AppCompatActivity() {
         targetUserAvatar = intent.getStringExtra("targetUserAvatar") ?: ""
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+
+        val existingSession = CallSignalingManager.currentSession
+        val isResumingExisting = existingSession != null &&
+            existingSession.roomId == callID &&
+            CallSignalingManager.callState != CallState.ENDED &&
+            CallSignalingManager.callState != CallState.IDLE &&
+            CallSignalingManager.callState != CallState.DECLINED &&
+            CallSignalingManager.callState != CallState.TIMEOUT &&
+            CallSignalingManager.callState != CallState.FAILED
+
         try {
             audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            audioManager?.isSpeakerphoneOn = isVideo
+            @Suppress("DEPRECATION")
+            audioManager?.isSpeakerphoneOn = if (isResumingExisting) CallSignalingManager.isSpeakerOn else isVideo
         } catch (_: Exception) {}
 
-        // Start Call Signaling Session
-        if (isIncoming) {
-            CallSignalingManager.acceptIncomingCall(
-                context = this,
-                callerId = targetUserId,
-                callerName = targetUserName,
-                callerAvatar = targetUserAvatar,
-                roomId = callID,
-                isVideo = isVideo
-            )
-        } else {
-            CallSignalingManager.startOutgoingCall(
-                context = this,
-                targetUserId = targetUserId,
-                targetUserName = targetUserName,
-                targetUserAvatar = targetUserAvatar,
-                isVideo = isVideo,
-                roomId = callID
-            )
+        // Start Call Signaling Session only if not already live (e.g. returning from minimized top banner)
+        if (!isResumingExisting) {
+            if (isIncoming) {
+                CallSignalingManager.acceptIncomingCall(
+                    context = this,
+                    callerId = targetUserId,
+                    callerName = targetUserName,
+                    callerAvatar = targetUserAvatar,
+                    roomId = callID,
+                    isVideo = isVideo
+                )
+            } else {
+                CallSignalingManager.startOutgoingCall(
+                    context = this,
+                    targetUserId = targetUserId,
+                    targetUserName = targetUserName,
+                    targetUserAvatar = targetUserAvatar,
+                    isVideo = isVideo,
+                    roomId = callID
+                )
+            }
         }
 
         // Set modern Compose Call Screen matching app's theme and Arabic design
@@ -114,6 +196,8 @@ class CallActivity : AppCompatActivity() {
                         terminateCallSafely()
                     },
                     onMinimize = {
+                        isMinimizing = true
+                        releaseProximityWakeLock(waitForNoProximity = false)
                         finish()
                     },
                     onToggleMute = { muted ->
@@ -127,13 +211,16 @@ class CallActivity : AppCompatActivity() {
                         try {
                             RealVoipEngine.setSpeaker(this@CallActivity, speaker)
                             ZegoCallManager.setSpeakerEnabled(this@CallActivity, speaker)
+                            @Suppress("DEPRECATION")
                             audioManager?.isSpeakerphoneOn = speaker
                         } catch (_: Exception) {}
+                        updateProximityWakeLock()
                     },
                     onToggleCamera = { camera ->
                         try {
                             ZegoCallManager.setCameraEnabled(camera)
                         } catch (_: Exception) {}
+                        updateProximityWakeLock()
                     },
                     onSwitchCamera = {
                         try {
@@ -147,9 +234,23 @@ class CallActivity : AppCompatActivity() {
         checkAndRequestPermissions()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        updateProximityWakeLock()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isActivityResumed = false
+        releaseProximityWakeLock(waitForNoProximity = false)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        isMinimizing = false
+        updateProximityWakeLock()
     }
 
     @Deprecated("Deprecated in Java")
@@ -159,6 +260,19 @@ class CallActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        releaseProximityWakeLock(waitForNoProximity = false)
+        proximityWakeLock = null
+
+        val keepAliveMinimized = isMinimizing &&
+            !isEnding &&
+            CallSignalingManager.currentSession != null &&
+            CallSignalingManager.callState != CallState.ENDED &&
+            CallSignalingManager.callState != CallState.IDLE
+
+        if (keepAliveMinimized) {
+            return
+        }
+
         isCallActive = false
         currentActiveRoomId = ""
         if (!isEnding) {
@@ -172,6 +286,7 @@ class CallActivity : AppCompatActivity() {
         RealVoipEngine.stopVoipSession(this)
         try {
             audioManager?.mode = AudioManager.MODE_NORMAL
+            @Suppress("DEPRECATION")
             audioManager?.isSpeakerphoneOn = false
             audioManager?.isMicrophoneMute = false
         } catch (_: Exception) {}
@@ -210,6 +325,14 @@ class CallActivity : AppCompatActivity() {
                     userId = myUserId,
                     muted = CallSignalingManager.isMuted
                 )
+            }
+            val camIdx = permissions.indexOf(Manifest.permission.CAMERA)
+            if (camIdx != -1 && grantResults.getOrNull(camIdx) == PackageManager.PERMISSION_GRANTED) {
+                if (isVideo || CallSignalingManager.isCameraOn) {
+                    ZegoCallManager.setCameraEnabled(true)
+                    CallSignalingManager.isCameraOn = true
+                    updateProximityWakeLock()
+                }
             }
         }
     }

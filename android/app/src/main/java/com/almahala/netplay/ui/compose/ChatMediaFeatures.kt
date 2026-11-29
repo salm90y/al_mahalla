@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1025,38 +1026,9 @@ fun IncomingCallAlertModal(
 ) {
     val context = LocalContext.current
     
-    // Play system ringtone & vibration while ringing
-    DisposableEffect(callData.callRoomId) {
-        var ringtone: Ringtone? = null
-        var vibrator: Vibrator? = null
-        try {
-            val alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            ringtone = RingtoneManager.getRingtone(context, alertUri)
-            ringtone?.play()
-
-            vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vibratorManager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                vibratorManager?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 800, 1000, 800, 1000), 1))
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator?.vibrate(longArrayOf(0, 800, 1000, 800, 1000), 1)
-            }
-        } catch (_: Exception) {}
-
-        onDispose {
-            try {
-                ringtone?.stop()
-                vibrator?.cancel()
-            } catch (_: Exception) {}
-        }
+    // Ensure shared CallSignalingManager ringtone & vibration are active without competing instances
+    LaunchedEffect(callData.callRoomId) {
+        CallSignalingManager.ensureRecipientRingtonePlaying(context)
     }
 
     // Auto-dismiss after 45 seconds if unanswered
@@ -1084,7 +1056,7 @@ fun IncomingCallAlertModal(
     var isDeclineTriggered by remember { mutableStateOf(false) }
 
     // Real-Time Caller Presence Check (Green if online, Red if offline)
-    var isCallerOnline by remember { mutableStateOf(true) }
+    var isCallerOnline by remember { mutableStateOf(false) }
     LaunchedEffect(callData.callerId) {
         if (callData.callerId.isNotBlank()) {
             CloudflareClient.checkUserOnline(context, callData.callerId) { online: Boolean ->

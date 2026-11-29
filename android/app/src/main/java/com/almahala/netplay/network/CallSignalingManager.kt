@@ -6,7 +6,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
@@ -62,7 +64,7 @@ data class ActiveCallSession(
 
 object CallSignalingManager {
     private const val TAG = "CallSignalingManager"
-    private const val NOTIFICATION_CHANNEL_ID = "almahalla_calls_channel"
+    private const val NOTIFICATION_CHANNEL_ID = "almahalla_calls_channel_v2"
     private const val CALL_NOTIFICATION_ID = 998811
 
     // Observable states for Jetpack Compose
@@ -83,6 +85,7 @@ object CallSignalingManager {
 
     private var toneGenerator: ToneGenerator? = null
     private val toneLock = Any()
+    private val ringLock = Any()
     private val isEndingCall = java.util.concurrent.atomic.AtomicBoolean(false)
     private val isPollingStatus = java.util.concurrent.atomic.AtomicBoolean(false)
     private var ringbackJob: Job? = null
@@ -91,9 +94,26 @@ object CallSignalingManager {
     private var timeoutJob: Job? = null
     private var globalWatcherJob: Job? = null
     private var incomingRingtone: Ringtone? = null
+    private var incomingMediaPlayer: MediaPlayer? = null
+    private var ringAudioFocusRequest: Any? = null
     private var vibrator: Vibrator? = null
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+    fun presentIncomingCallFromChat(context: Context, incData: IncomingCallData) {
+        val roomId = incData.callRoomId
+        if (roomId.isBlank() || CallActivity.isCallActive || dismissedCallIds.contains(roomId)) return
+        val ageMs = CloudflareClient.estimatedServerNowMs() - incData.timestamp
+        if (ageMs > 55_000L) return
+        if (globalIncomingCall?.callRoomId != roomId) {
+            globalIncomingCall = incData
+            startRecipientRingtone(context)
+            showIncomingCallNotification(context, incData)
+            sendRingingAck(context, incData.callerId, roomId, incData.isVideo)
+        } else {
+            ensureRecipientRingtonePlaying(context)
+        }
+    }
 
     /**
      * Start Global Incoming Call Watcher across the entire application
@@ -110,16 +130,17 @@ object CallSignalingManager {
                     val myId = myUser?.username ?: CloudflareClient.getCurrentUserId(context)
 
                     if (myId.isNotBlank() && !CallActivity.isCallActive) {
-                        CloudflareClient.checkIncomingCall(context) { callObj ->
+                        CloudflareClient.checkIncomingCallDetailed(context) { callObj, confirmedEmpty ->
                             if (callObj != null) {
                                 val roomId = callObj.optString("room_id", "")
                                 val callerId = callObj.optString("caller_id", "")
                                 val callerName = callObj.optString("caller_name", callerId).ifBlank { "مستخدم" }
                                 val callerAvatar = callObj.optString("caller_avatar", "")
                                 val isVideo = callObj.optBoolean("is_video", false)
-                                val createdAt = callObj.optLong("created_at", System.currentTimeMillis())
+                                val createdAt = callObj.optLong("created_at", CloudflareClient.estimatedServerNowMs())
+                                val ageMs = CloudflareClient.estimatedServerNowMs() - createdAt
 
-                                if (roomId.isNotEmpty() && !dismissedCallIds.contains(roomId) && (System.currentTimeMillis() - createdAt < 45000)) {
+                                if (roomId.isNotEmpty() && !dismissedCallIds.contains(roomId) && ageMs < 55_000L) {
                                     val incData = IncomingCallData(
                                         callerId = callerId,
                                         callerName = callerName,
@@ -133,13 +154,13 @@ object CallSignalingManager {
                                         globalIncomingCall = incData
                                         startRecipientRingtone(context)
                                         showIncomingCallNotification(context, incData)
-                                        // Acknowledge ringing back to caller
                                         sendRingingAck(context, callerId, roomId, isVideo)
+                                    } else {
+                                        ensureRecipientRingtonePlaying(context)
                                     }
                                 }
-                            } else {
+                            } else if (confirmedEmpty) {
                                 if (globalIncomingCall != null && !CallActivity.isCallActive) {
-                                    // Call was cancelled or answered elsewhere
                                     globalIncomingCall = null
                                     stopAllSounds(context)
                                     dismissCallNotification(context)
@@ -150,7 +171,7 @@ object CallSignalingManager {
                 } catch (e: Exception) {
                     Log.w(TAG, "Watcher error: ${e.message}")
                 }
-                delay(800)
+                delay(700)
             }
         }
     }
@@ -238,6 +259,18 @@ object CallSignalingManager {
                 }
             }
         }
+        ZegoCallManager.onRemoteUserLeft = { _ ->
+            scope.launch(Dispatchers.IO) {
+                delay(900)
+                if (!isEndingCall.get() && currentSession?.roomId == roomId && callState == CallState.CONNECTED) {
+                    CloudflareClient.getCallStatus(context, roomId) { st ->
+                        if (!isEndingCall.get() && (st == "ended" || st == "declined")) {
+                            endCallWithReason(context, CallState.ENDED, "انتهت المكالمة")
+                        }
+                    }
+                }
+            }
+        }
 
         ZegoCallManager.startCall(
             context = context,
@@ -313,6 +346,30 @@ object CallSignalingManager {
         zegoConnectNotice = ""
 
         // Start Zego Call Session safely
+        ZegoCallManager.onRemoteUserJoined = { _ ->
+            scope.launch(Dispatchers.Main) {
+                if (!isEndingCall.get()) {
+                    stopAllSounds(context)
+                    if (callState != CallState.CONNECTED) {
+                        callState = CallState.CONNECTED
+                        startLiveCallTimer()
+                    }
+                }
+            }
+        }
+        ZegoCallManager.onRemoteUserLeft = { _ ->
+            scope.launch(Dispatchers.IO) {
+                delay(900)
+                if (!isEndingCall.get() && currentSession?.roomId == roomId && callState == CallState.CONNECTED) {
+                    CloudflareClient.getCallStatus(context, roomId) { st ->
+                        if (!isEndingCall.get() && (st == "ended" || st == "declined")) {
+                            endCallWithReason(context, CallState.ENDED, "انتهت المكالمة")
+                        }
+                    }
+                }
+            }
+        }
+
         val myUserId = CloudflareClient.getCurrentUserId(context)
         val myUserName = UserManager.getCurrentUser(context)?.username ?: CloudflareClient.getCurrentUsername(context)
         ZegoCallManager.startCall(
@@ -603,10 +660,31 @@ object CallSignalingManager {
             toneGenerator = null
         }
 
-        try {
-            incomingRingtone?.stop()
+        synchronized(ringLock) {
+            try {
+                incomingRingtone?.stop()
+            } catch (_: Exception) {}
             incomingRingtone = null
-        } catch (_: Exception) {}
+
+            try {
+                incomingMediaPlayer?.let { mp ->
+                    if (mp.isPlaying) mp.stop()
+                    mp.release()
+                }
+            } catch (_: Exception) {}
+            incomingMediaPlayer = null
+
+            try {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    (ringAudioFocusRequest as? AudioFocusRequest)?.let { am?.abandonAudioFocusRequest(it) }
+                    ringAudioFocusRequest = null
+                }
+                if (!CallActivity.isCallActive) {
+                    am?.mode = AudioManager.MODE_NORMAL
+                }
+            } catch (_: Exception) {}
+        }
 
         try {
             val vib = vibrator ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -619,31 +697,108 @@ object CallSignalingManager {
         } catch (_: Exception) {}
     }
 
+    fun ensureRecipientRingtonePlaying(context: Context) {
+        val alreadyPlaying = synchronized(ringLock) {
+            (incomingRingtone?.isPlaying == true) || (incomingMediaPlayer?.isPlaying == true)
+        }
+        if (!alreadyPlaying && globalIncomingCall != null && !CallActivity.isCallActive) {
+            startRecipientRingtone(context)
+        }
+    }
+
     /**
-     * Start incoming ringtone on recipient device
+     * Start incoming ringtone on recipient device immediately before call is answered
      */
     fun startRecipientRingtone(context: Context) {
-        try {
-            val alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            incomingRingtone = RingtoneManager.getRingtone(context, alertUri)
-            incomingRingtone?.play()
+        val appCtx = context.applicationContext ?: context
+        synchronized(ringLock) {
+            try {
+                val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val attrs = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                            .setAudioAttributes(attrs)
+                            .setOnAudioFocusChangeListener { }
+                            .build()
+                        ringAudioFocusRequest = req
+                        am.requestAudioFocus(req)
+                    }
+                    if (!CallActivity.isCallActive) {
+                        am.mode = AudioManager.MODE_RINGTONE
+                    }
+                }
 
-            vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
+                val alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 1000, 1200, 1000, 1200), 0))
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator?.vibrate(longArrayOf(0, 1000, 1200, 1000, 1200), 0)
+                var startedSound = false
+                if (alertUri != null) {
+                    try {
+                        incomingRingtone?.stop()
+                    } catch (_: Exception) {}
+                    val ringtone = RingtoneManager.getRingtone(appCtx, alertUri)
+                    if (ringtone != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            ringtone.isLooping = true
+                        }
+                        ringtone.audioAttributes = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                        ringtone.play()
+                        incomingRingtone = ringtone
+                        startedSound = ringtone.isPlaying
+                    }
+
+                    // Fallback looping MediaPlayer if Ringtone failed to start or is unavailable
+                    if (!startedSound) {
+                        try {
+                            incomingMediaPlayer?.release()
+                        } catch (_: Exception) {}
+                        incomingMediaPlayer = MediaPlayer().apply {
+                            setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                    .build()
+                            )
+                            setDataSource(appCtx, alertUri)
+                            isLooping = true
+                            prepare()
+                            start()
+                        }
+                    }
+                }
+
+                vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val vibAttrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    @Suppress("DEPRECATION")
+                    vibrator?.vibrate(
+                        VibrationEffect.createWaveform(longArrayOf(0, 900, 1000, 900, 1000), 0),
+                        vibAttrs
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator?.vibrate(longArrayOf(0, 900, 1000, 900, 1000), 0)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Recipient ringtone error: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Recipient ringtone error: ${e.message}")
         }
     }
 
@@ -693,15 +848,14 @@ object CallSignalingManager {
                                 }
                             }
                             "ended" -> {
-                                val elapsed = System.currentTimeMillis() - (currentSession?.startTimeMs ?: 0L)
-                                if (elapsed > 4000L && callState != CallState.ENDED && (callState == CallState.CONNECTED || callState == CallState.RINGING)) {
+                                if (callState != CallState.ENDED && callState != CallState.DECLINED) {
                                     endCallWithReason(context, CallState.ENDED, "انتهت المكالمة")
                                 }
                             }
                         }
                     }
                 }
-                delay(700)
+                delay(500)
             }
         }
     }

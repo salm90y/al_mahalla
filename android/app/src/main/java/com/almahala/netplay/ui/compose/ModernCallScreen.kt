@@ -3,7 +3,9 @@ package com.almahala.netplay.ui.compose
 import android.content.Context
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.view.TextureView
 import android.widget.Toast
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -38,6 +40,7 @@ import coil.compose.AsyncImage
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CallState
 import com.almahala.netplay.network.RealVoipEngine
+import com.almahala.netplay.network.ZegoCallManager
 
 /**
  * High-fidelity, modern Call Screen matching global reference apps:
@@ -75,6 +78,22 @@ fun ModernCallScreen(
     var showAddPersonDialog by remember { mutableStateOf(false) }
 
     var hasAutoEnded by remember { mutableStateOf(false) }
+    var hasRemoteVideo by remember { mutableStateOf(ZegoCallManager.isRemoteStreamActive()) }
+
+    DisposableEffect(Unit) {
+        hasRemoteVideo = ZegoCallManager.isRemoteStreamActive()
+        val listener: (Boolean) -> Unit = { active ->
+            hasRemoteVideo = active
+        }
+        ZegoCallManager.onRemoteStreamActiveChanged = listener
+        onDispose {
+            if (ZegoCallManager.onRemoteStreamActiveChanged === listener) {
+                ZegoCallManager.onRemoteStreamActiveChanged = null
+            }
+            ZegoCallManager.attachLocalVideoView(null)
+            ZegoCallManager.attachRemoteVideoView(null)
+        }
+    }
 
     // Auto-dismiss screen once if call ended or declined from remote
     LaunchedEffect(callState) {
@@ -108,19 +127,59 @@ fun ModernCallScreen(
 
     val timeFormatted = CallSignalingManager.formatDuration(durationSeconds)
 
+    val showVideoStage = (isVideoCall || isCameraOn) && callState != CallState.ENDED
+    val showRemoteFullVideo = showVideoStage && hasRemoteVideo
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFFF7FBFE),
-                        Color(0xFFEFF5FA),
-                        Color(0xFFE4F0F9)
-                    )
+                    colors = if (showRemoteFullVideo) {
+                        listOf(
+                            Color(0xFF0B1220),
+                            Color(0xFF111827),
+                            Color(0xFF0B1220)
+                        )
+                    } else {
+                        listOf(
+                            Color(0xFFF7FBFE),
+                            Color(0xFFEFF5FA),
+                            Color(0xFFE4F0F9)
+                        )
+                    }
                 )
             )
     ) {
+        // Remote full-screen Zego video layer when remote stream is active
+        if (showRemoteFullVideo) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).also { tv ->
+                        ZegoCallManager.attachRemoteVideoView(tv)
+                    }
+                },
+                update = { tv ->
+                    ZegoCallManager.attachRemoteVideoView(tv)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            // Subtle top/bottom gradient scrim for legibility
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Black.copy(alpha = 0.45f),
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.45f)
+                            )
+                        )
+                    )
+            )
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -183,68 +242,70 @@ fun ModernCallScreen(
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier.padding(vertical = 12.dp)
             ) {
-                // Large Avatar with Glow and Status Dot
-                Box(
-                    modifier = Modifier.size(150.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    // Outer Soft Ring
+                if (!showRemoteFullVideo) {
+                    // Large Avatar with Glow and Status Dot
                     Box(
-                        modifier = Modifier
-                            .size(150.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.6f))
-                            .border(2.dp, Color(0xFFDCEBFA), CircleShape)
-                    )
-
-                    // Inner Avatar Container
-                    Box(
-                        modifier = Modifier
-                            .size(126.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFD6E8FA)),
+                        modifier = Modifier.size(150.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        val resolvedCallAvatar = com.almahala.netplay.network.CloudflareClient.resolveAvatarModel(
-                            context,
-                            callerAvatar,
-                            CallSignalingManager.currentSession?.targetUserId,
-                            callerName
+                        // Outer Soft Ring
+                        Box(
+                            modifier = Modifier
+                                .size(150.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.6f))
+                                .border(2.dp, Color(0xFFDCEBFA), CircleShape)
                         )
-                        if (resolvedCallAvatar.toString().isNotBlank()) {
-                            AsyncImage(
-                                model = resolvedCallAvatar,
-                                contentDescription = callerName,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(CircleShape),
-                                contentScale = ContentScale.Crop
+
+                        // Inner Avatar Container
+                        Box(
+                            modifier = Modifier
+                                .size(126.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFD6E8FA)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val resolvedCallAvatar = com.almahala.netplay.network.CloudflareClient.resolveAvatarModel(
+                                context,
+                                callerAvatar,
+                                CallSignalingManager.currentSession?.targetUserId,
+                                callerName
                             )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = null,
-                                tint = Color(0xFF3B82F6),
-                                modifier = Modifier.size(76.dp)
-                            )
+                            if (resolvedCallAvatar.toString().isNotBlank()) {
+                                AsyncImage(
+                                    model = resolvedCallAvatar,
+                                    contentDescription = callerName,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape),
+                                    contentScale = ContentScale.Crop
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Person,
+                                    contentDescription = null,
+                                    tint = Color(0xFF3B82F6),
+                                    modifier = Modifier.size(76.dp)
+                                )
+                            }
                         }
+
+                        // Online / Offline Status Badge: Green if connected/ringing, Red if offline/ended
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 14.dp, bottom = 12.dp)
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (callState == CallState.CONNECTED || callState == CallState.RINGING) Color(0xFF10B981) else Color(0xFFEF4444)
+                                )
+                                .border(3.dp, Color.White, CircleShape)
+                        )
                     }
 
-                    // Online / Offline Status Badge: Green if connected/ringing, Red if offline/ended
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 14.dp, bottom = 12.dp)
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (callState == CallState.CONNECTED || callState == CallState.RINGING) Color(0xFF10B981) else Color(0xFFEF4444)
-                            )
-                            .border(3.dp, Color.White, CircleShape)
-                    )
+                    Spacer(modifier = Modifier.height(18.dp))
                 }
-
-                Spacer(modifier = Modifier.height(18.dp))
 
                 // Caller Name
                 Text(
@@ -252,7 +313,7 @@ fun ModernCallScreen(
                     fontSize = 28.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF0F2942),
+                    color = if (showRemoteFullVideo) Color.White else Color(0xFF0F2942),
                     textAlign = TextAlign.Center
                 )
 
@@ -276,7 +337,7 @@ fun ModernCallScreen(
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF1E3A5F),
+                    color = if (showRemoteFullVideo) Color.White else Color(0xFF1E3A5F),
                     textAlign = TextAlign.Center
                 )
 
@@ -432,6 +493,35 @@ fun ModernCallScreen(
                     contentDescription = "إنهاء المكالمة",
                     tint = Color.White,
                     modifier = Modifier.size(36.dp)
+                )
+            }
+        }
+
+        // Local camera PiP preview when camera is turned on
+        if (isCameraOn && callState != CallState.ENDED) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(top = 68.dp, start = 20.dp)
+                    .width(104.dp)
+                    .height(146.dp)
+                    .shadow(10.dp, RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF0F172A))
+                    .border(2.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                    .clickable { onSwitchCamera() }
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).also { tv ->
+                            ZegoCallManager.attachLocalVideoView(tv)
+                        }
+                    },
+                    update = { tv ->
+                        ZegoCallManager.attachLocalVideoView(tv)
+                    },
+                    modifier = Modifier.fillMaxSize()
                 )
             }
         }

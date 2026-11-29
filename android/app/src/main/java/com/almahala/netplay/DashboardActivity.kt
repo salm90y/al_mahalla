@@ -68,8 +68,22 @@ class DashboardActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        HeartbeatManager.startHeartbeat(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!CallActivity.isCallActive) {
+            HeartbeatManager.stopHeartbeat(this)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        HeartbeatManager.stopHeartbeat(this)
+        if (!CallActivity.isCallActive) {
+            HeartbeatManager.stopHeartbeat(this)
+        }
     }
 }

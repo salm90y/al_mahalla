@@ -54,7 +54,7 @@ data class ChatConversation(
     val lastMsg: String,
     val time: String,
     val avatar: String,
-    val isOnline: Boolean = true,
+    val isOnline: Boolean = false,
     val unreadCount: Int = 0,
     val isRead: Boolean = true,
     val category: String = "All"
@@ -120,9 +120,14 @@ fun ChatListScreen(
                             if (conv.id.isNotBlank()) put(conv.id.trim().lowercase(), fetchedAvatar)
                             if (conv.name.isNotBlank()) put(conv.name.trim().lowercase(), fetchedAvatar)
                         }
+                    }
+                    if ((fetchedAvatar.isNotBlank() && fetchedAvatar != conv.avatar) || online != conv.isOnline) {
                         conversations = conversations.map { item ->
                             if (item.id.equals(conv.id, ignoreCase = true) || item.name.equals(conv.name, ignoreCase = true)) {
-                                item.copy(avatar = fetchedAvatar, isOnline = online || item.isOnline)
+                                item.copy(
+                                    avatar = fetchedAvatar.ifBlank { item.avatar },
+                                    isOnline = online
+                                )
                             } else item
                         }
                     }

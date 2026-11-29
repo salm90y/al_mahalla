@@ -37,6 +37,7 @@ object HeartbeatManager {
         mContext = context.applicationContext
         if (isRunning) return
         isRunning = true
+        handler.removeCallbacks(heartbeatRunnable)
         handler.post(heartbeatRunnable)
     }
 
