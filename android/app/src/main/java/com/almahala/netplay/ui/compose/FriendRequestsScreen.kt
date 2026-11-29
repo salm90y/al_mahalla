@@ -25,6 +25,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.almahala.netplay.model.FriendRequestItem
 import com.almahala.netplay.network.CloudflareClient
 
@@ -219,6 +222,10 @@ fun RequestItem(
                     fontFamily = TajawalFontFamily
                 )
             }
+            val context = LocalContext.current
+            val reqName = req.fromUsername.ifEmpty { req.username }.ifEmpty { req.name }
+            val reqInitial = reqName.take(1).uppercase().ifEmpty { "ص" }
+            val reqAvatarModel = CloudflareClient.resolveAvatarModel(context, req.avatarUrl, req.fromUserId, reqName)
             Box(
                 modifier = Modifier
                     .size(42.dp)
@@ -226,12 +233,36 @@ fun RequestItem(
                     .background(Color(0xFF2563EB)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = (req.username.ifEmpty { req.name }).take(1).uppercase(),
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
+                if (reqAvatarModel.toString().isNotBlank()) {
+                    SubcomposeAsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(reqAvatarModel)
+                            .crossfade(true)
+                            .diskCachePolicy(CachePolicy.ENABLED)
+                            .memoryCachePolicy(CachePolicy.ENABLED)
+                            .build(),
+                        contentDescription = reqName,
+                        modifier = Modifier.fillMaxSize().clip(CircleShape),
+                        contentScale = ContentScale.Crop,
+                        loading = {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(reqInitial, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            }
+                        },
+                        error = {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(reqInitial, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            }
+                        }
+                    )
+                } else {
+                    Text(
+                        text = reqInitial,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                }
             }
         }
     }

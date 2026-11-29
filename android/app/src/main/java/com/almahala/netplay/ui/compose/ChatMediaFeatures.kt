@@ -118,13 +118,18 @@ fun openWithExternalApp(context: Context, fileName: String, fileUriOrPath: Strin
                 val downloadedFile = File(cacheDir, cleanName)
                 
                 if (!downloadedFile.exists() || downloadedFile.length() == 0L) {
-                    val url = java.net.URL(fileUriOrPath)
-                    val conn = url.openConnection()
-                    conn.connectTimeout = 15000
-                    conn.readTimeout = 15000
-                    conn.getInputStream().use { input ->
-                        FileOutputStream(downloadedFile).use { output ->
-                            input.copyTo(output)
+                    val bytes = CloudflareClient.downloadBytes(fileUriOrPath)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        downloadedFile.writeBytes(bytes)
+                    } else {
+                        val url = java.net.URL(fileUriOrPath)
+                        val conn = url.openConnection()
+                        conn.connectTimeout = 15000
+                        conn.readTimeout = 15000
+                        conn.getInputStream().use { input ->
+                            FileOutputStream(downloadedFile).use { output ->
+                                input.copyTo(output)
+                            }
                         }
                     }
                 }

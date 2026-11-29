@@ -45,6 +45,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.layout.ContentScale
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.UserProfile
@@ -379,24 +382,42 @@ fun FriendsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     // Mini Avatar
-                                    if (user.avatar.isNotBlank()) {
-                                        AsyncImage(
-                                            model = user.avatar,
-                                            contentDescription = displayName,
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(CircleShape),
-                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop
-                                        )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .background(Color(0xFFEEF4FB), CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                                    val searchAvatarModel = CloudflareClient.resolveAvatarModel(context, user.avatar, user.id, user.username)
+                                    val searchInitial = displayName.take(1).uppercase().ifEmpty { "ص" }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFEEF4FB), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (searchAvatarModel.toString().isNotBlank()) {
+                                            SubcomposeAsyncImage(
+                                                model = ImageRequest.Builder(context)
+                                                    .data(searchAvatarModel)
+                                                    .crossfade(true)
+                                                    .diskCachePolicy(CachePolicy.ENABLED)
+                                                    .memoryCachePolicy(CachePolicy.ENABLED)
+                                                    .build(),
+                                                contentDescription = displayName,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .clip(CircleShape),
+                                                contentScale = ContentScale.Crop,
+                                                loading = {
+                                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                        Text(searchInitial, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                    }
+                                                },
+                                                error = {
+                                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                        Text(searchInitial, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                    }
+                                                }
+                                            )
+                                        } else {
                                             Text(
-                                                text = displayName.take(1).uppercase().ifEmpty { "ص" },
+                                                text = searchInitial,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = Color(0xFF2563EB),
@@ -610,18 +631,35 @@ fun FriendsScreen(
                                                     .background(Color(0xFFEEF4FB)),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                if (friend.avatarUrl.isNotBlank()) {
-                                                    AsyncImage(
-                                                        model = friend.avatarUrl,
+                                                val friendAvatarModel = CloudflareClient.resolveAvatarModel(context, friend.avatarUrl, friend.id, friend.username)
+                                                val friendInitial = friend.name.take(1).uppercase().ifEmpty { "ص" }
+                                                if (friendAvatarModel.toString().isNotBlank()) {
+                                                    SubcomposeAsyncImage(
+                                                        model = ImageRequest.Builder(context)
+                                                            .data(friendAvatarModel)
+                                                            .crossfade(true)
+                                                            .diskCachePolicy(CachePolicy.ENABLED)
+                                                            .memoryCachePolicy(CachePolicy.ENABLED)
+                                                            .build(),
                                                         contentDescription = friend.name,
                                                         modifier = Modifier
                                                             .fillMaxSize()
                                                             .clip(CircleShape),
-                                                        contentScale = ContentScale.Crop
+                                                        contentScale = ContentScale.Crop,
+                                                        loading = {
+                                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                                Text(friendInitial, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                            }
+                                                        },
+                                                        error = {
+                                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                                Text(friendInitial, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                            }
+                                                        }
                                                     )
                                                 } else {
                                                     Text(
-                                                        text = friend.name.take(1).uppercase().ifEmpty { "ص" },
+                                                        text = friendInitial,
                                                         fontSize = 18.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         color = Color(0xFF2563EB),
@@ -754,16 +792,45 @@ fun FriendsScreen(
                                         Box(
                                             modifier = Modifier
                                                 .size(48.dp)
+                                                .clip(CircleShape)
                                                 .background(Color(0xFFEEF4FB), CircleShape),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Text(
-                                                text = reqDisplayName.take(1).uppercase().ifEmpty { "ص" },
-                                                fontSize = 18.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFF2563EB),
-                                                fontFamily = TajawalFontFamily
-                                            )
+                                            val reqAvatarModel = CloudflareClient.resolveAvatarModel(context, req.avatarUrl, req.fromUserId, reqDisplayName)
+                                            val reqInitial = reqDisplayName.take(1).uppercase().ifEmpty { "ص" }
+                                            if (reqAvatarModel.toString().isNotBlank()) {
+                                                SubcomposeAsyncImage(
+                                                    model = ImageRequest.Builder(context)
+                                                        .data(reqAvatarModel)
+                                                        .crossfade(true)
+                                                        .diskCachePolicy(CachePolicy.ENABLED)
+                                                        .memoryCachePolicy(CachePolicy.ENABLED)
+                                                        .build(),
+                                                    contentDescription = reqDisplayName,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clip(CircleShape),
+                                                    contentScale = ContentScale.Crop,
+                                                    loading = {
+                                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                            Text(reqInitial, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                        }
+                                                    },
+                                                    error = {
+                                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                            Text(reqInitial, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                        }
+                                                    }
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = reqInitial,
+                                                    fontSize = 18.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFF2563EB),
+                                                    fontFamily = TajawalFontFamily
+                                                )
+                                            }
                                         }
 
                                         Spacer(modifier = Modifier.width(14.dp))

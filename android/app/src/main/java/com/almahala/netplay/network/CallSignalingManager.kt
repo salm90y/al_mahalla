@@ -17,6 +17,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.core.app.NotificationCompat
 import com.almahala.netplay.CallActivity
@@ -72,6 +73,8 @@ object CallSignalingManager {
     var isSpeakerOn by mutableStateOf(false)
     var isCameraOn by mutableStateOf(false)
     var endCallNoticeMessage by mutableStateOf("")
+    var isZegoConnected by mutableStateOf(false)
+    var zegoConnectNotice by mutableStateOf("")
 
     // App-wide Incoming Call Alert State
     var globalIncomingCall by mutableStateOf<IncomingCallData?>(null)
@@ -185,6 +188,8 @@ object CallSignalingManager {
         isSpeakerOn = isVideo
         isCameraOn = isVideo
         endCallNoticeMessage = ""
+        isZegoConnected = false
+        zegoConnectNotice = ""
 
         // Check target online status: If target is online, quickly switch to RINGING
         CloudflareClient.checkUserOnline(context, targetUserId) { isOnline ->
@@ -242,6 +247,11 @@ object CallSignalingManager {
             isVideo = isVideo,
             isOutgoing = true,
             onConnected = {
+                isZegoConnected = true
+                zegoConnectNotice = "Zego Connect • تم الاتصال"
+                try {
+                    Toast.makeText(context.applicationContext, "Zego Connect • تم الاتصال", Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {}
                 ZegoCallManager.setMicrophoneMute(isMuted)
                 ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
             },
@@ -299,6 +309,8 @@ object CallSignalingManager {
         isSpeakerOn = isVideo
         isCameraOn = isVideo
         endCallNoticeMessage = ""
+        isZegoConnected = false
+        zegoConnectNotice = ""
 
         // Start Zego Call Session safely
         val myUserId = CloudflareClient.getCurrentUserId(context)
@@ -313,6 +325,11 @@ object CallSignalingManager {
             onConnected = {
                 if (!isEndingCall.get()) {
                     callState = CallState.CONNECTED
+                    isZegoConnected = true
+                    zegoConnectNotice = "Zego Connect • تم الاتصال"
+                    try {
+                        Toast.makeText(context.applicationContext, "Zego Connect • تم الاتصال", Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {}
                     ZegoCallManager.setMicrophoneMute(isMuted)
                     ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
                 }
@@ -454,6 +471,8 @@ object CallSignalingManager {
 
         callState = CallState.ENDED
         endCallNoticeMessage = "انتهت المكالمة • $formattedTime"
+        isZegoConnected = false
+        zegoConnectNotice = ""
 
         onComplete?.invoke()
 
@@ -483,6 +502,8 @@ object CallSignalingManager {
         RealVoipEngine.stopVoipSession(context)
         callState = reason
         endCallNoticeMessage = notice
+        isZegoConnected = false
+        zegoConnectNotice = ""
 
         if (session != null) {
             logCallRecord(
@@ -787,6 +808,8 @@ object CallSignalingManager {
         callState = CallState.IDLE
         callDurationSeconds = 0
         endCallNoticeMessage = ""
+        isZegoConnected = false
+        zegoConnectNotice = ""
         handledCallActions.clear()
     }
 

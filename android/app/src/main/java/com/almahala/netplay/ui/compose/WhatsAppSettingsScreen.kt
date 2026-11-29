@@ -302,9 +302,10 @@ fun WhatsAppSettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(contentAlignment = Alignment.BottomEnd) {
-                                if (userAvatar.isNotEmpty()) {
+                                val resolvedSelfAvatar = CloudflareClient.resolveAvatarModel(context, userAvatar, currentUser?.id, currentUser?.username)
+                                if (resolvedSelfAvatar.toString().isNotBlank()) {
                                     AsyncImage(
-                                        model = userAvatar,
+                                        model = resolvedSelfAvatar,
                                         contentDescription = userName,
                                         modifier = Modifier
                                             .size(64.dp)
@@ -1160,7 +1161,26 @@ fun WhatsAppSettingsScreen(
                             var finalAvatarUrl = userAvatar
                             if (selectedAvatarUri != null) {
                                 try {
-                                    val bytes = context.contentResolver.openInputStream(selectedAvatarUri!!)?.use { it.readBytes() }
+                                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    context.contentResolver.openInputStream(selectedAvatarUri!!)?.use {
+                                        android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+                                    }
+                                    var sample = 1
+                                    while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) {
+                                        sample *= 2
+                                    }
+                                    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                                    val bmp = context.contentResolver.openInputStream(selectedAvatarUri!!)?.use {
+                                        android.graphics.BitmapFactory.decodeStream(it, null, opts)
+                                    }
+                                    val bytes = if (bmp != null) {
+                                        val baos = java.io.ByteArrayOutputStream()
+                                        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, baos)
+                                        bmp.recycle()
+                                        baos.toByteArray()
+                                    } else {
+                                        context.contentResolver.openInputStream(selectedAvatarUri!!)?.use { it.readBytes() }
+                                    }
                                     if (bytes != null && bytes.isNotEmpty()) {
                                         val filename = "avatar_${currentUser?.username ?: "user"}_${System.currentTimeMillis()}.jpg"
                                         val latch = java.util.concurrent.CountDownLatch(1)
@@ -1170,7 +1190,7 @@ fun WhatsAppSettingsScreen(
                                             }
                                             latch.countDown()
                                         }
-                                        latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                                        latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
                                     }
                                 } catch (_: Exception) {}
                             }

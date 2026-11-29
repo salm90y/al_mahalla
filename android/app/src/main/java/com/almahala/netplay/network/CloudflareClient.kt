@@ -19,6 +19,7 @@ import  okhttp3.MediaType.Companion.toMediaTypeOrNull
 import  okhttp3.RequestBody.Companion.toRequestBody
 import  org.json.JSONArray 
 import  org.json.JSONObject
+import  java.io.File
 import  java.io.IOException 
 import  java.util.UUID
 import  java.util.concurrent.TimeUnit
@@ -34,11 +35,43 @@ object CloudflareClient {
         Log.i(TAG, "CHECK: D1 EXISTS? R2 EXISTS? KV EXISTS? GITHUB CONNECTED? DOMAIN CONNECTED? -> D1: true, R2: true, KV: true, GITHUB: true, DOMAIN: true")
     }
 private val mainHandler = Handler(Looper.getMainLooper())
+private val httpDispatcher = Dispatcher().apply {
+        maxRequests = 32
+        maxRequestsPerHost = 12
+    }
+private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
 private val httpClient = OkHttpClient.Builder()
+        .dispatcher(httpDispatcher)
+        .connectionPool(sharedConnectionPool)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
+private val mediaHttpClient = OkHttpClient.Builder()
+        .dispatcher(httpDispatcher)
+        .connectionPool(sharedConnectionPool)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+    private val inFlightAvatarDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun downloadBytes(url: String): ByteArray? {
+        val clean = url.trim()
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return null
+        return try {
+            val req = Request.Builder().url(clean).get().build()
+            mediaHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 private var activeWebSocket: WebSocket? = null
     private var webSocketListener: WebSocketMessageListener? = null
     private var wsManuallyClosed: Boolean = false
@@ -163,7 +196,116 @@ fun clearAuthToken(context: Context) {
             val suffix = trimmed.substringAfter("://", "").substringAfter("/", "")
             return if (suffix.isNotEmpty()) "$base/$suffix" else base
         }
+        if (trimmed.startsWith("http://") && trimmed.contains("googleusercontent.com")) {
+            return "https://" + trimmed.removePrefix("http://")
+        }
         return trimmed
+    }
+
+    private fun getAvatarDir(context: Context): File {
+        return File(context.filesDir, "avatar_media").apply { mkdirs() }
+    }
+
+    fun getAvatarLocalFile(context: Context, normalizedUrl: String): File {
+        val hash = kotlin.math.abs(normalizedUrl.hashCode()).toString()
+        return File(getAvatarDir(context), "avatar_$hash.jpg")
+    }
+
+    fun hasAvatarCachedLocally(context: Context, rawUrl: String?): Boolean {
+        val clean = normalizeAvatarUrl(context, rawUrl)
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false
+        val file = getAvatarLocalFile(context, clean)
+        return file.exists() && file.length() > 0L
+    }
+
+    fun ensureAvatarCachedLocally(
+        context: Context,
+        rawUrl: String?,
+        userId: String? = null,
+        username: String? = null
+    ) {
+        val clean = normalizeAvatarUrl(context, rawUrl)
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return
+        val localFile = getAvatarLocalFile(context, clean)
+        if (localFile.exists() && localFile.length() > 0L) return
+        if (!inFlightAvatarDownloads.add(clean)) return
+
+        val appCtx = context.applicationContext
+        val req = Request.Builder().url(clean).get().build()
+        mediaHttpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                inFlightAvatarDownloads.remove(clean)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use { resp ->
+                        if (resp.isSuccessful) {
+                            val bytes = resp.body?.bytes()
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                val tmp = File(getAvatarDir(appCtx), "tmp_${localFile.name}")
+                                tmp.writeBytes(bytes)
+                                tmp.renameTo(localFile)
+                                if (!userId.isNullOrBlank() || !username.isNullOrBlank()) {
+                                    cacheUserAvatar(appCtx, userId, username, clean)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    inFlightAvatarDownloads.remove(clean)
+                }
+            }
+        })
+    }
+
+    fun downloadAndCacheAvatarBlocking(
+        context: Context,
+        rawUrl: String?,
+        userId: String? = null,
+        username: String? = null
+    ): Boolean {
+        val clean = normalizeAvatarUrl(context, rawUrl)
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false
+        val localFile = getAvatarLocalFile(context, clean)
+        if (localFile.exists() && localFile.length() > 0L) return true
+        val bytes = downloadBytes(clean) ?: return false
+        return try {
+            val tmp = File(getAvatarDir(context), "tmp_${localFile.name}")
+            tmp.writeBytes(bytes)
+            tmp.renameTo(localFile)
+            if (!userId.isNullOrBlank() || !username.isNullOrBlank()) {
+                cacheUserAvatar(context, userId, username, clean)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun resolveAvatarModel(
+        context: Context,
+        rawUrl: String?,
+        userId: String? = null,
+        username: String? = null
+    ): Any {
+        val candidate = normalizeAvatarUrl(context, rawUrl).ifBlank {
+            getCachedUserAvatar(context, userId, username)
+        }
+        if (candidate.isBlank()) return ""
+        if (candidate.startsWith("/") || candidate.startsWith("file://")) {
+            val f = File(candidate.removePrefix("file://"))
+            if (f.exists() && f.length() > 0L) return f
+        }
+        if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
+            val localFile = getAvatarLocalFile(context, candidate)
+            if (localFile.exists() && localFile.length() > 0L) {
+                return localFile
+            }
+            ensureAvatarCachedLocally(context, candidate, userId, username)
+        }
+        return candidate
     }
 
     private fun loadAvatarCacheIfNeeded(context: Context) {
@@ -209,6 +351,7 @@ fun clearAuthToken(context: Context) {
                 getPrefs(context).edit().putString("user_avatar_registry_json", json.toString()).apply()
             } catch (_: Exception) {}
         }
+        ensureAvatarCachedLocally(context, clean, userId, username)
     }
 
     fun getCachedUserAvatar(context: Context, userId: String? = null, username: String? = null): String {

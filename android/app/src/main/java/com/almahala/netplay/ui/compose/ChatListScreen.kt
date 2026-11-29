@@ -97,7 +97,7 @@ fun ChatListScreen(
     }
     var conversations by remember { mutableStateOf<List<ChatConversation>>(initialConversations) }
     var friendAvatarMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    val attemptedAvatarLookups = remember { mutableStateMapOf<String, Boolean>() }
+    val attemptedAvatarLookups = remember { mutableStateMapOf<String, Long>() }
     var showAdminDialog by remember { mutableStateOf(false) }
 
     var currentUser by remember { mutableStateOf(UserManager.getCurrentUser(context)) }
@@ -108,15 +108,17 @@ fun ChatListScreen(
 
     // Proactively resolve any missing contact avatars from /users/status so avatars show in the list immediately
     LaunchedEffect(conversations) {
+        val nowMs = System.currentTimeMillis()
         conversations.forEach { conv ->
-            val lookupKey = conv.id.ifBlank { conv.name }.lowercase()
-            if (conv.avatar.isBlank() && lookupKey.isNotBlank() && attemptedAvatarLookups[lookupKey] != true) {
-                attemptedAvatarLookups[lookupKey] = true
+            val lookupKey = conv.id.ifBlank { conv.name }.trim().lowercase()
+            val lastAttempt = attemptedAvatarLookups[lookupKey] ?: 0L
+            if (conv.avatar.isBlank() && lookupKey.isNotBlank() && (nowMs - lastAttempt > 6000L)) {
+                attemptedAvatarLookups[lookupKey] = nowMs
                 CloudflareClient.fetchUserAvatarAndStatus(context, conv.id, conv.name) { fetchedAvatar, online ->
                     if (fetchedAvatar.isNotBlank()) {
                         friendAvatarMap = friendAvatarMap + buildMap {
-                            if (conv.id.isNotBlank()) put(conv.id, fetchedAvatar)
-                            if (conv.name.isNotBlank()) put(conv.name.lowercase(), fetchedAvatar)
+                            if (conv.id.isNotBlank()) put(conv.id.trim().lowercase(), fetchedAvatar)
+                            if (conv.name.isNotBlank()) put(conv.name.trim().lowercase(), fetchedAvatar)
                         }
                         conversations = conversations.map { item ->
                             if (item.id.equals(conv.id, ignoreCase = true) || item.name.equals(conv.name, ignoreCase = true)) {
@@ -136,15 +138,15 @@ fun ChatListScreen(
                 friends.forEach { f ->
                     val norm = CloudflareClient.normalizeAvatarUrl(context, f.avatarUrl)
                     if (norm.isNotBlank()) {
-                        if (f.id.isNotBlank()) map[f.id] = norm
-                        if (f.username.isNotBlank()) map[f.username.lowercase()] = norm
+                        if (f.id.isNotBlank()) map[f.id.trim().lowercase()] = norm
+                        if (f.username.isNotBlank()) map[f.username.trim().lowercase()] = norm
                     }
                 }
                 if (map.isNotEmpty()) {
                     friendAvatarMap = friendAvatarMap + map
                     conversations = conversations.map { conv ->
                         if (conv.avatar.isBlank()) {
-                            val fromFriend = map[conv.id] ?: map[conv.name.lowercase()] ?: ""
+                            val fromFriend = map[conv.id.trim().lowercase()] ?: map[conv.name.trim().lowercase()] ?: ""
                             if (fromFriend.isNotBlank()) conv.copy(avatar = fromFriend) else conv
                         } else conv
                     }
@@ -173,8 +175,8 @@ fun ChatListScreen(
                                 } catch (_: Exception) { "الآن" }
                             } else "الآن"
                             val resolvedAvatar = CloudflareClient.normalizeAvatarUrl(context, c.otherAvatar)
-                                .ifBlank { friendAvatarMap[c.otherUserId].orEmpty() }
-                                .ifBlank { friendAvatarMap[c.otherUsername.lowercase()].orEmpty() }
+                                .ifBlank { friendAvatarMap[c.otherUserId.trim().lowercase()].orEmpty() }
+                                .ifBlank { friendAvatarMap[c.otherUsername.trim().lowercase()].orEmpty() }
                                 .ifBlank { CloudflareClient.getCachedUserAvatar(context, c.otherUserId, c.otherUsername) }
                             ChatConversation(
                                 id = c.otherUserId,
@@ -539,16 +541,16 @@ fun ChatListScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         val rawAvatar = conv.avatar.ifBlank {
-                                            friendAvatarMap[conv.id]
-                                                ?: friendAvatarMap[conv.name.lowercase()]
+                                            friendAvatarMap[conv.id.trim().lowercase()]
+                                                ?: friendAvatarMap[conv.name.trim().lowercase()]
                                                 ?: CloudflareClient.getCachedUserAvatar(context, conv.id, conv.name)
                                         }
-                                        val displayAvatar = CloudflareClient.normalizeAvatarUrl(context, rawAvatar)
+                                        val displayAvatarModel = CloudflareClient.resolveAvatarModel(context, rawAvatar, conv.id, conv.name)
                                         val initialChar = conv.name.take(1).uppercase().ifEmpty { "ص" }
-                                        if (displayAvatar.isNotBlank()) {
-                                            val avatarRequest = remember(displayAvatar) {
+                                        if (displayAvatarModel.toString().isNotBlank()) {
+                                            val avatarRequest = remember(displayAvatarModel) {
                                                 ImageRequest.Builder(context)
-                                                    .data(displayAvatar)
+                                                    .data(displayAvatarModel)
                                                     .crossfade(true)
                                                     .diskCachePolicy(CachePolicy.ENABLED)
                                                     .memoryCachePolicy(CachePolicy.ENABLED)

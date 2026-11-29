@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -36,6 +37,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.model.FriendItem
@@ -86,13 +90,23 @@ fun UserProfileDetailScreen(
         )
     }
     var resolvedDisplayName by remember { mutableStateOf(userName.ifBlank { "مستخدم" }) }
+    var resolvedAvatar by remember(userId, userName, avatarUrl) {
+        mutableStateOf(
+            CloudflareClient.normalizeAvatarUrl(context, avatarUrl)
+                .ifBlank { CloudflareClient.getCachedUserAvatar(context, userId, userName) }
+        )
+    }
 
     LaunchedEffect(userId, userName) {
         val targetQuery = userId.ifBlank { userName }
         if (targetQuery.isNotBlank()) {
-            CloudflareClient.fetchUserPublicProfile(context, targetQuery) { uname, dName, _, online ->
+            CloudflareClient.fetchUserPublicProfile(context, targetQuery) { uname, dName, fetchedAvatar, online ->
                 if (uname.isNotBlank()) resolvedUsername = uname
                 if (dName.isNotBlank()) resolvedDisplayName = dName
+                if (fetchedAvatar.isNotBlank()) {
+                    resolvedAvatar = fetchedAvatar
+                    CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, userId, uname.ifBlank { userName })
+                }
                 if (online) isUserOnline = true
             }
             while (isActive) {
@@ -138,9 +152,11 @@ fun UserProfileDetailScreen(
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 220 }
     }
 
-    val displayAvatar = avatarUrl.ifEmpty {
-        matchedFriend?.avatarUrl?.ifEmpty { null }
-            ?: "https://ui-avatars.com/api/?name=${java.net.URLEncoder.encode(userName.ifEmpty { "User" }, "UTF-8")}&background=2563EB&color=fff&size=200"
+    val displayAvatar = resolvedAvatar
+        .ifBlank { CloudflareClient.normalizeAvatarUrl(context, matchedFriend?.avatarUrl) }
+        .ifBlank { CloudflareClient.getCachedUserAvatar(context, userId, userName) }
+    val displayAvatarModel = remember(displayAvatar, userId, userName) {
+        CloudflareClient.resolveAvatarModel(context, displayAvatar, userId, userName)
     }
 
     // Call launcher helper
@@ -166,7 +182,7 @@ fun UserProfileDetailScreen(
                 putExtra("isIncoming", false)
                 putExtra("targetUserId", userId)
                 putExtra("targetUserName", userName)
-                putExtra("targetUserAvatar", avatarUrl)
+                putExtra("targetUserAvatar", displayAvatar)
             }
             context.startActivity(intent)
         } catch (e: Exception) {
@@ -340,12 +356,37 @@ fun UserProfileDetailScreen(
                                 .background(Color(0xFF2563EB)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = userName.take(1).uppercase(),
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp
-                            )
+                            val initial = resolvedDisplayName.take(1).uppercase().ifEmpty { "ص" }
+                            if (displayAvatarModel.toString().isNotBlank()) {
+                                SubcomposeAsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(displayAvatarModel)
+                                        .crossfade(true)
+                                        .diskCachePolicy(CachePolicy.ENABLED)
+                                        .memoryCachePolicy(CachePolicy.ENABLED)
+                                        .build(),
+                                    contentDescription = resolvedDisplayName,
+                                    modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                    contentScale = ContentScale.Crop,
+                                    loading = {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Text(initial, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        }
+                                    },
+                                    error = {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Text(initial, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        }
+                                    }
+                                )
+                            } else {
+                                Text(
+                                    text = initial,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -420,6 +461,7 @@ fun UserProfileDetailScreen(
                                 modifier = Modifier
                                     .size(100.dp)
                                     .shadow(8.dp, CircleShape)
+                                    .clip(CircleShape)
                                     .background(
                                         brush = Brush.linearGradient(
                                             listOf(Color(0xFF2563EB), Color(0xFF1D4ED8))
@@ -429,13 +471,50 @@ fun UserProfileDetailScreen(
                                     .border(3.dp, Color.White, CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = userName.take(1).uppercase().ifEmpty { "ص" },
-                                    fontSize = 38.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    fontFamily = TajawalFontFamily
-                                )
+                                val heroInitial = resolvedDisplayName.take(1).uppercase().ifEmpty { "ص" }
+                                if (displayAvatarModel.toString().isNotBlank()) {
+                                    SubcomposeAsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(displayAvatarModel)
+                                            .crossfade(true)
+                                            .diskCachePolicy(CachePolicy.ENABLED)
+                                            .memoryCachePolicy(CachePolicy.ENABLED)
+                                            .build(),
+                                        contentDescription = resolvedDisplayName,
+                                        modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                        contentScale = ContentScale.Crop,
+                                        loading = {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = heroInitial,
+                                                    fontSize = 38.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    fontFamily = TajawalFontFamily
+                                                )
+                                            }
+                                        },
+                                        error = {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = heroInitial,
+                                                    fontSize = 38.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    fontFamily = TajawalFontFamily
+                                                )
+                                            }
+                                        }
+                                    )
+                                } else {
+                                    Text(
+                                        text = heroInitial,
+                                        fontSize = 38.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                }
                             }
                             // Online/Offline Presence Indicator (Green if online, Red if offline)
                             Box(

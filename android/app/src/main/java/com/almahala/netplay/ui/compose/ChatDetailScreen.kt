@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.drawable.BitmapDrawable
+import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -183,6 +185,8 @@ fun resolveMediaUrlString(context: Context, rawUrl: String): String {
     return "$baseUrl/media/$cleanKey"
 }
 
+private val inFlightMediaDownloads = ConcurrentHashMap.newKeySet<String>()
+
 fun ensureMediaCachedLocally(context: Context, rawUrl: String, messageId: String? = null) {
     val trimmed = rawUrl.trim()
     if (trimmed.isBlank() || trimmed.startsWith("/") || trimmed.startsWith("file://") || trimmed.startsWith("content://") || trimmed.startsWith("data:image")) return
@@ -192,7 +196,7 @@ fun ensureMediaCachedLocally(context: Context, rawUrl: String, messageId: String
 
     val mediaDir = File(context.filesDir, "chat_media").apply { mkdirs() }
     val safeHash = Math.abs(resolvedUrl.hashCode()).toString()
-    val simpleName = resolvedUrl.substringAfterLast("/").substringBefore("?")
+    val simpleName = resolvedUrl.substringAfterLast("/").substringBefore("?").ifBlank { "file" }
     val localFile = File(mediaDir, "cache_${safeHash}_$simpleName")
 
     if (localFile.exists() && localFile.length() > 0) {
@@ -202,27 +206,23 @@ fun ensureMediaCachedLocally(context: Context, rawUrl: String, messageId: String
         return
     }
 
+    if (!inFlightMediaDownloads.add(resolvedUrl)) return
+    val appCtx = context.applicationContext
     CoroutineScope(Dispatchers.IO).launch {
         try {
-            val req = okhttp3.Request.Builder().url(resolvedUrl).build()
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val bytes = resp.body?.bytes()
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        val tempFile = File(mediaDir, "temp_${safeHash}_$simpleName")
-                        tempFile.writeBytes(bytes)
-                        tempFile.renameTo(localFile)
-                        ChatMediaCache.register(context, trimmed, localFile.absolutePath)
-                        ChatMediaCache.register(context, resolvedUrl, localFile.absolutePath)
-                        if (!messageId.isNullOrEmpty()) ChatMediaCache.register(context, messageId, localFile.absolutePath)
-                    }
-                }
+            val bytes = CloudflareClient.downloadBytes(resolvedUrl)
+            if (bytes != null && bytes.isNotEmpty()) {
+                val tempFile = File(mediaDir, "temp_${safeHash}_$simpleName")
+                tempFile.writeBytes(bytes)
+                tempFile.renameTo(localFile)
+                ChatMediaCache.register(appCtx, trimmed, localFile.absolutePath)
+                ChatMediaCache.register(appCtx, resolvedUrl, localFile.absolutePath)
+                if (!messageId.isNullOrEmpty()) ChatMediaCache.register(appCtx, messageId, localFile.absolutePath)
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            inFlightMediaDownloads.remove(resolvedUrl)
+        }
     }
 }
 
@@ -400,43 +400,78 @@ fun shareImageContent(context: Context, model: Any) {
 
 private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolean): ByteArray? {
     return try {
-        val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        if (!isImage || rawBytes.isEmpty()) return rawBytes
-
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        val srcW = bounds.outWidth
-        val srcH = bounds.outHeight
-        if (srcW <= 0 || srcH <= 0) return rawBytes
-
-        if (srcW <= 1280 && srcH <= 1280 && rawBytes.size <= 350_000) {
-            return rawBytes
+        if (!isImage) {
+            return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
         }
 
+        // 1. Read EXIF orientation safely from stream without loading raw multi-MB pixels
+        val orientation = try {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Throwable) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+
+        // 2. Decode bounds first directly from InputStream
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        }
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW <= 0 || srcH <= 0) {
+            return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }
+
+        // 3. Calculate subsampling factor for fast decode <= 1280px
         var sampleSize = 1
         while (srcW / sampleSize > 1280 || srcH / sampleSize > 1280) {
             sampleSize *= 2
         }
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return rawBytes
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        var bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
 
-        val maxSide = maxOf(decoded.width, decoded.height)
+        // 4. Apply EXIF rotation/flip if needed
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        }
+        if (!matrix.isIdentity) {
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated != bitmap) bitmap.recycle()
+            bitmap = rotated
+        }
+
+        // 5. Fine-scale to max 1280px
+        val maxSide = maxOf(bitmap.width, bitmap.height)
         val scaled = if (maxSide > 1280) {
             val ratio = 1280f / maxSide.toFloat()
-            val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
-            val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
-                if (it != decoded) decoded.recycle()
+            val targetW = (bitmap.width * ratio).toInt().coerceAtLeast(1)
+            val targetH = (bitmap.height * ratio).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bitmap, targetW, targetH, true).also {
+                if (it != bitmap) bitmap.recycle()
             }
         } else {
-            decoded
+            bitmap
         }
 
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
         scaled.recycle()
-        val compressed = out.toByteArray()
-        if (compressed.isNotEmpty() && compressed.size < rawBytes.size) compressed else rawBytes
+        out.toByteArray()
     } catch (_: OutOfMemoryError) {
         null
     } catch (_: Exception) {
@@ -640,9 +675,14 @@ fun ChatDetailScreen(
     // Enrich contact avatar from /users/status & friends list if still blank
     LaunchedEffect(targetUserId, userName) {
         if (targetUserId.isNotBlank() || userName.isNotBlank()) {
+            val localCached = CloudflareClient.getCachedUserAvatar(context, targetUserId, userName)
+            if (localCached.isNotBlank() && resolvedAvatar.isBlank()) {
+                resolvedAvatar = localCached
+            }
             CloudflareClient.fetchUserAvatarAndStatus(context, targetUserId, userName) { fetchedAvatar, online ->
                 if (fetchedAvatar.isNotBlank()) {
                     resolvedAvatar = fetchedAvatar
+                    CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, targetUserId, userName)
                 }
                 if (online) {
                     isTargetOnline = true
@@ -652,12 +692,13 @@ fun ChatDetailScreen(
         if (resolvedAvatar.isBlank() && (targetUserId.isNotBlank() || userName.isNotBlank())) {
             CloudflareClient.getFriendsList(context) { friends ->
                 val match = friends.firstOrNull {
-                    (targetUserId.isNotBlank() && it.id == targetUserId) ||
+                    (targetUserId.isNotBlank() && it.id.equals(targetUserId, ignoreCase = true)) ||
                         (userName.isNotBlank() && it.username.equals(userName, ignoreCase = true))
                 }
                 val norm = CloudflareClient.normalizeAvatarUrl(context, match?.avatarUrl)
                 if (norm.isNotBlank()) {
                     resolvedAvatar = norm
+                    CloudflareClient.ensureAvatarCachedLocally(context, norm, targetUserId, userName)
                 }
             }
         }
@@ -670,6 +711,7 @@ fun ChatDetailScreen(
             val timeFormatter = SimpleDateFormat("h:mm a", Locale.getDefault())
             var isFetchingMessages = false
             var lastFetchAttemptMs = 0L
+            var lastServerSignature = ""
 
             while (isActive) {
                 val nowMs = System.currentTimeMillis()
@@ -681,6 +723,12 @@ fun ChatDetailScreen(
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
                         }
+                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}"
+                        if (sig == lastServerSignature && messages.isNotEmpty()) {
+                            isFetchingMessages = false
+                            return@fetchCloudflareMessages
+                        }
+                        lastServerSignature = sig
                         val snapshotMessages = messages
                         coroutineScope.launch(Dispatchers.IO) {
                             try {
@@ -1492,31 +1540,46 @@ fun ChatTopBar(
             Spacer(modifier = Modifier.width(4.dp))
 
             // Avatar (With Blue story ring if story exists, and initial fallback if no avatar)
+            // Note: outer Box is NOT clipped to CircleShape so the bottom-end online/offline dot renders cleanly unclipped!
             Box(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable { onAvatarClick() }
-                    .padding(if (hasStory) 2.dp else 0.dp)
-                    .background(
-                        if (hasStory) Brush.sweepGradient(listOf(Color(0xFF2563EB), Color(0xFF3B82F6), Color(0xFF60A5FA), Color(0xFF2563EB)))
-                        else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)),
-                        CircleShape
-                    )
-                    .padding(if (hasStory) 2.dp else 0.dp),
+                    .size(46.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onAvatarClick() },
                 contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .padding(if (hasStory) 2.dp else 0.dp)
+                        .background(
+                            if (hasStory) Brush.sweepGradient(listOf(Color(0xFF2563EB), Color(0xFF3B82F6), Color(0xFF60A5FA), Color(0xFF2563EB)))
+                            else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)),
+                            CircleShape
+                        )
+                        .padding(if (hasStory) 2.dp else 0.dp)
                         .clip(CircleShape)
                         .background(Color(0xFFEEF4FB))
                         .border(1.dp, Color(0xFFE2EAFD), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (avatarUrl.isNotBlank()) {
+                    val avatarModel = remember(avatarUrl, targetUserId, userName) {
+                        CloudflareClient.resolveAvatarModel(context, avatarUrl, targetUserId, userName)
+                    }
+                    if (avatarModel.toString().isNotBlank()) {
+                        val avatarRequest = remember(avatarModel) {
+                            ImageRequest.Builder(context)
+                                .data(avatarModel)
+                                .crossfade(true)
+                                .diskCachePolicy(CachePolicy.ENABLED)
+                                .memoryCachePolicy(CachePolicy.ENABLED)
+                                .networkCachePolicy(CachePolicy.ENABLED)
+                                .build()
+                        }
                         SubcomposeAsyncImage(
-                            model = avatarUrl,
+                            model = avatarRequest,
                             contentDescription = "الصورة الشخصية",
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1555,10 +1618,10 @@ fun ChatTopBar(
                         )
                     }
                 }
-                // Online/Offline presence indicator dot
+                // Online/Offline presence indicator dot (outside inner clip so it is never cut off)
                 Box(
                     modifier = Modifier
-                        .size(11.dp)
+                        .size(12.dp)
                         .align(Alignment.BottomEnd)
                         .background(if (isOnline) Color(0xFF10B981) else Color(0xFFEF4444), CircleShape)
                         .border(2.dp, Color.White, CircleShape)

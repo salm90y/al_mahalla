@@ -3,33 +3,55 @@ package com.almahala.netplay.ui.compose
 import android.content.Context
 import android.content.Intent
 import android.widget.*
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.almahala.netplay.CallActivity
+import com.almahala.netplay.network.AccountSyncManager
 import com.almahala.netplay.network.CallSignalingManager
+import com.almahala.netplay.network.CloudflareClient
 
 @Composable
 fun RootAppShell() {
     val navController = rememberNavController()
     val context = LocalContext.current
 
-    // Start App-wide Incoming Call Watcher
-    LaunchedEffect(Unit) {
+    val activeUserId = CloudflareClient.getCurrentUserId(context)
+
+    // Start App-wide Incoming Call Watcher & One-Time Per-Account Sync
+    LaunchedEffect(activeUserId) {
         CallSignalingManager.startGlobalIncomingCallWatcher(context)
+        AccountSyncManager.startSyncIfNeeded(context)
     }
 
     val incomingCall = CallSignalingManager.globalIncomingCall
@@ -504,6 +526,7 @@ fun RootAppShell() {
                 composable("login") {
                     LoginScreen(
                         onLoginSuccess = {
+                            AccountSyncManager.startSyncIfNeeded(context)
                             navController.navigate(BottomTab.Rooms.route) {
                                 popUpTo(0)
                             }
@@ -512,6 +535,75 @@ fun RootAppShell() {
                 }
             }
         }
+
+            // First-Login Account Sync Progress Counter Banner (عداد التحميل)
+            AnimatedVisibility(
+                visible = AccountSyncManager.showSyncBanner,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+                    border = BorderStroke(1.dp, Color(0xFFDBEAFE))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "حفظ ومزامنة المحادثات والملفات",
+                                fontFamily = TajawalFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = Color(0xFF0F172A)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFEFF6FF)
+                            ) {
+                                Text(
+                                    text = "${AccountSyncManager.progressPercent}% (${AccountSyncManager.completedItems}/${AccountSyncManager.totalItems})",
+                                    fontFamily = TajawalFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF2563EB),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { (AccountSyncManager.progressPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(7.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = Color(0xFF2563EB),
+                            trackColor = Color(0xFFE2E8F0)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = AccountSyncManager.statusMessage,
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.sp,
+                            color = Color(0xFF64748B)
+                        )
+                    }
+                }
+            }
 
             // Global Incoming Call Alert Modal for the whole app
             incomingCall?.let { incCall ->

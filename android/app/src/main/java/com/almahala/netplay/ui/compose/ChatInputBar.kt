@@ -37,13 +37,18 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -162,8 +167,67 @@ fun ChatInputBar(
 
     // Image editing dialog state
     var selectedImageForEditing by remember { mutableStateOf<Uri?>(null) }
+    // Captured camera photo review state (تعديل / إرسال)
+    var capturedPhotoForReview by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     // Location sharing dialog state
     var showLocationDialog by remember { mutableStateOf(false) }
+
+    // Direct Camera Capture Launcher (TakePicture -> FileProvider)
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = pendingCameraFile
+        val uri = pendingCameraUri
+        if (success && uri != null && file != null && file.exists() && file.length() > 0L) {
+            capturedPhotoForReview = uri
+        } else {
+            try { file?.delete() } catch (_: Exception) {}
+        }
+        pendingCameraFile = null
+        pendingCameraUri = null
+    }
+
+    fun launchPhoneCamera() {
+        try {
+            val dir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
+            val photoFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+            val photoUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile
+            )
+            pendingCameraFile = photoFile
+            pendingCameraUri = photoUri
+            takePictureLauncher.launch(photoUri)
+        } catch (e: Exception) {
+            Toast.makeText(context, "تعذر فتح كاميرا الهاتف", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchPhoneCamera()
+        } else {
+            Toast.makeText(context, "يرجى منح إذن الكاميرا لالتقاط الصور", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun requestAndOpenCamera() {
+        showAttachments = false
+        val hasCameraPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasCameraPerm) {
+            launchPhoneCamera()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     // Launcher for general files & media
     val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -194,7 +258,28 @@ fun ChatInputBar(
         label = "plus_rotation"
     )
 
-    // 1. Image Editor Modal if user picked a photo
+    // 0. Captured Camera Photo Review Dialog (تعديل / إرسال)
+    if (capturedPhotoForReview != null) {
+        val capturedUri = capturedPhotoForReview!!
+        CapturedPhotoReviewDialog(
+            imageUri = capturedUri,
+            onDismiss = { capturedPhotoForReview = null },
+            onRetake = {
+                capturedPhotoForReview = null
+                requestAndOpenCamera()
+            },
+            onEdit = {
+                capturedPhotoForReview = null
+                selectedImageForEditing = capturedUri
+            },
+            onSend = {
+                capturedPhotoForReview = null
+                onSendEditedPhoto(capturedUri, "", false)
+            }
+        )
+    }
+
+    // 1. Image Editor Modal if user picked a photo or chose "تعديل"
     if (selectedImageForEditing != null) {
         ImageEditorDialog(
             imageUri = selectedImageForEditing!!,
@@ -392,9 +477,9 @@ fun ChatInputBar(
 
                         Spacer(modifier = Modifier.width(6.dp))
 
-                        // Quick photo / camera action with built-in Editor
+                        // Direct phone camera capture -> opens review dialog (تعديل / إرسال)
                         IconButton(
-                            onClick = { photoPickerLauncher.launch("image/*") },
+                            onClick = { requestAndOpenCamera() },
                             modifier = Modifier.size(30.dp)
                         ) {
                             Icon(
@@ -489,6 +574,9 @@ fun ChatInputBar(
                     showAttachments = false
                     photoPickerLauncher.launch("image/*")
                 },
+                onTakeCamera = {
+                    requestAndOpenCamera()
+                },
                 onPickDocument = {
                     showAttachments = false
                     fileLauncher.launch("*/*")
@@ -510,6 +598,7 @@ fun ChatInputBar(
 @Composable
 fun AttachmentGrid(
     onPickPhoto: () -> Unit = {},
+    onTakeCamera: () -> Unit = {},
     onPickDocument: () -> Unit = {},
     onPickAudio: () -> Unit = {},
     onOpenLocation: () -> Unit = {},
@@ -538,7 +627,7 @@ fun AttachmentGrid(
                 onPickPhoto()
             }
             AttachmentIcon("الكاميرا", Color(0xFFFEF3C7), Color(0xFFD97706), Icons.Default.CameraAlt) {
-                onPickPhoto()
+                onTakeCamera()
             }
             AttachmentIcon("مستند وملف", Color(0xFFECFDF5), Color(0xFF059669), Icons.Default.InsertDriveFile) {
                 onPickDocument()
@@ -615,5 +704,132 @@ fun AttachmentIcon(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@Composable
+fun CapturedPhotoReviewDialog(
+    imageUri: Uri,
+    onDismiss: () -> Unit,
+    onRetake: () -> Unit,
+    onEdit: () -> Unit,
+    onSend: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF0B1220))
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            // Top bar: Close & Retake
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .background(Color.White.copy(alpha = 0.14f), CircleShape)
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
+                }
+
+                Text(
+                    text = "معاينة الصورة الملتقطة",
+                    color = Color.White,
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+
+                IconButton(
+                    onClick = onRetake,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .background(Color.White.copy(alpha = 0.14f), CircleShape)
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "إعادة التقاط", tint = Color.White)
+                }
+            }
+
+            // Captured photo preview
+            AsyncImage(
+                model = imageUri,
+                contentDescription = "الصورة الملتقطة",
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 68.dp, bottom = 96.dp, start = 12.dp, end = 12.dp)
+                    .clip(RoundedCornerShape(18.dp)),
+                contentScale = ContentScale.Fit
+            )
+
+            // Bottom action bar: تعديل & إرسال
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(Color(0xFF0F172A))
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onEdit,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "تعديل",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
+
+                Button(
+                    onClick = onSend,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Send,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "إرسال",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = Color.White
+                    )
+                }
+            }
+        }
     }
 }

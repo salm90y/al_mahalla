@@ -67,6 +67,8 @@ fun ModernCallScreen(
     val isSpeakerOn = CallSignalingManager.isSpeakerOn
     val isCameraOn = CallSignalingManager.isCameraOn
     val endNotice = CallSignalingManager.endCallNoticeMessage
+    val isZegoConnected = CallSignalingManager.isZegoConnected
+    val zegoNotice = CallSignalingManager.zegoConnectNotice
 
     var showKeypad by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
@@ -203,9 +205,15 @@ fun ModernCallScreen(
                             .background(Color(0xFFD6E8FA)),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (callerAvatar.isNotBlank()) {
+                        val resolvedCallAvatar = com.almahala.netplay.network.CloudflareClient.resolveAvatarModel(
+                            context,
+                            callerAvatar,
+                            CallSignalingManager.currentSession?.targetUserId,
+                            callerName
+                        )
+                        if (resolvedCallAvatar.toString().isNotBlank()) {
                             AsyncImage(
-                                model = callerAvatar,
+                                model = resolvedCallAvatar,
                                 contentDescription = callerName,
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -271,6 +279,39 @@ fun ModernCallScreen(
                     color = Color(0xFF1E3A5F),
                     textAlign = TextAlign.Center
                 )
+
+                AnimatedVisibility(
+                    visible = isZegoConnected && zegoNotice.isNotBlank() && callState != CallState.ENDED,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Surface(
+                        modifier = Modifier.padding(top = 8.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFFECFDF5),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFA7F3D0))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Verified,
+                                contentDescription = null,
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = zegoNotice,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFF047857)
+                            )
+                        }
+                    }
+                }
             }
 
             // 3. ACTION CONTROL PANEL (Rounded White Card with 6 Buttons)
