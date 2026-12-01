@@ -48,6 +48,7 @@ jobs:
           test -f android/settings.gradle.kts
           test -f android/build.gradle.kts
           test -f android/app/build.gradle.kts
+          test -f android/app/almahala-release.keystore
           test -f android/gradle/wrapper/gradle-wrapper.jar
           test -f android/gradle/wrapper/gradle-wrapper.properties
 
@@ -73,7 +74,7 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
             echo "Release keystore configured from GitHub Secrets."
           else
-            echo "KEYSTORE_BASE64 secret not set; falling back to debug signing."
+            echo "Using persistent committed keystore android/app/almahala-release.keystore for upgrade-compatible signing."
           fi
 
       - name: Build Android APK
@@ -94,7 +95,7 @@ jobs:
       - name: Upload Single APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AlMahalla-v1.5.0-APK
+          name: AlMahalla-v1.6.${{ github.run_number }}-APK
           path: android/app/build/outputs/apk/*/*.apk
           if-no-files-found: error
           retention-days: 14

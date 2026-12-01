@@ -23,8 +23,9 @@ android {
         applicationId = "com.almahala.netplay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.5.0"
+        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        versionCode = 16 + ciRunNumber
+        versionName = "1.6.$ciRunNumber"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
@@ -40,23 +41,44 @@ android {
     }
 
     signingConfigs {
+        val defaultKeystoreFile = file("almahala-release.keystore")
+        val envKsPath = System.getenv("KEYSTORE_FILE")
+            ?: (project.findProperty("KEYSTORE_FILE") as? String)
+        val envKsFile = if (!envKsPath.isNullOrBlank()) file(envKsPath) else null
+        val useEnvKeystore = envKsFile != null && envKsFile.exists()
+
         getByName("debug") {
-            // Fallback debug signing config when release keystore is not supplied
+            if (useEnvKeystore && envKsFile != null) {
+                storeFile = envKsFile
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                    ?: (project.findProperty("KEYSTORE_PASSWORD") as? String) ?: ""
+                keyAlias = System.getenv("KEY_ALIAS")
+                    ?: (project.findProperty("KEY_ALIAS") as? String) ?: ""
+                keyPassword = System.getenv("KEY_PASSWORD")
+                    ?: (project.findProperty("KEY_PASSWORD") as? String) ?: ""
+            } else if (defaultKeystoreFile.exists()) {
+                storeFile = defaultKeystoreFile
+                storeType = "PKCS12"
+                storePassword = "AlMahallaRelease2026!"
+                keyAlias = "almahala"
+                keyPassword = "AlMahallaRelease2026!"
+            }
         }
         create("release") {
-            val ksPath = System.getenv("KEYSTORE_FILE")
-                ?: (project.findProperty("KEYSTORE_FILE") as? String)
-            if (!ksPath.isNullOrBlank()) {
-                val ksFile = file(ksPath)
-                if (ksFile.exists()) {
-                    storeFile = ksFile
-                    storePassword = System.getenv("KEYSTORE_PASSWORD")
-                        ?: (project.findProperty("KEYSTORE_PASSWORD") as? String) ?: ""
-                    keyAlias = System.getenv("KEY_ALIAS")
-                        ?: (project.findProperty("KEY_ALIAS") as? String) ?: ""
-                    keyPassword = System.getenv("KEY_PASSWORD")
-                        ?: (project.findProperty("KEY_PASSWORD") as? String) ?: ""
-                }
+            if (useEnvKeystore && envKsFile != null) {
+                storeFile = envKsFile
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                    ?: (project.findProperty("KEYSTORE_PASSWORD") as? String) ?: ""
+                keyAlias = System.getenv("KEY_ALIAS")
+                    ?: (project.findProperty("KEY_ALIAS") as? String) ?: ""
+                keyPassword = System.getenv("KEY_PASSWORD")
+                    ?: (project.findProperty("KEY_PASSWORD") as? String) ?: ""
+            } else if (defaultKeystoreFile.exists()) {
+                storeFile = defaultKeystoreFile
+                storeType = "PKCS12"
+                storePassword = "AlMahallaRelease2026!"
+                keyAlias = "almahala"
+                keyPassword = "AlMahallaRelease2026!"
             }
         }
     }

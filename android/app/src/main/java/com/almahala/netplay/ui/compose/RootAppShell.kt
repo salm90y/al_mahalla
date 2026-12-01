@@ -50,8 +50,9 @@ fun RootAppShell() {
 
     // Start App-wide Incoming Call Watcher & One-Time Per-Account Sync
     LaunchedEffect(activeUserId) {
-        CallSignalingManager.startGlobalIncomingCallWatcher(context)
-        AccountSyncManager.startSyncIfNeeded(context)
+        val appCtx = context.applicationContext ?: context
+        CallSignalingManager.startGlobalIncomingCallWatcher(appCtx)
+        AccountSyncManager.startSyncIfNeeded(appCtx)
     }
 
     val incomingCall = CallSignalingManager.globalIncomingCall
@@ -606,29 +607,33 @@ fun RootAppShell() {
             }
 
             // Global Incoming Call Alert Modal for the whole app
-            incomingCall?.let { incCall ->
-                IncomingCallAlertModal(
-                    callData = incCall,
-                    onAccept = {
-                        val intent = Intent(context, CallActivity::class.java).apply {
-                            putExtra("callID", incCall.callRoomId)
-                            putExtra("isVideo", incCall.isVideo)
-                            putExtra("isIncoming", true)
-                            putExtra("targetUserId", incCall.callerId)
-                            putExtra("targetUserName", incCall.callerName)
-                            putExtra("targetUserAvatar", incCall.callerAvatar)
+            if (!CallActivity.isCallActive) {
+                incomingCall?.let { incCall ->
+                    IncomingCallAlertModal(
+                        callData = incCall,
+                        onAccept = {
+                            val intent = Intent(context, CallActivity::class.java).apply {
+                                putExtra("callID", incCall.callRoomId)
+                                putExtra("isVideo", incCall.isVideo)
+                                putExtra("isIncoming", true)
+                                putExtra("showIncomingUi", false)
+                                putExtra("autoAccept", true)
+                                putExtra("targetUserId", incCall.callerId)
+                                putExtra("targetUserName", incCall.callerName)
+                                putExtra("targetUserAvatar", incCall.callerAvatar)
+                            }
+                            context.startActivity(intent)
+                        },
+                        onDecline = {
+                            CallSignalingManager.declineIncomingCall(
+                                context = context,
+                                callerId = incCall.callerId,
+                                roomId = incCall.callRoomId,
+                                isVideo = incCall.isVideo
+                            )
                         }
-                        context.startActivity(intent)
-                    },
-                    onDecline = {
-                        CallSignalingManager.declineIncomingCall(
-                            context = context,
-                            callerId = incCall.callerId,
-                            roomId = incCall.callRoomId,
-                            isVideo = incCall.isVideo
-                        )
-                    }
-                )
+                    )
+                }
             }
         }
     }

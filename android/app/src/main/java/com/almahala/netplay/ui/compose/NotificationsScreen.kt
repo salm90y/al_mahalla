@@ -277,25 +277,29 @@ fun NotificationsScreen(
                     NotificationCard(
                         item = item,
                         onAcceptFriend = {
-                            if (item.senderName.isNotEmpty()) {
-                                CloudflareClient.acceptFriendRequest(context, item.senderName) { success, msg ->
+                            val reqId = item.id.removePrefix("req_")
+                            if (reqId.isNotEmpty() || item.senderName.isNotEmpty()) {
+                                CloudflareClient.acceptFriendRequest(context, reqId.ifEmpty { item.senderName }) { success, msg ->
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                    // Add to local friends
-                                    val newFriend = FriendItem(
-                                        id = item.senderId.ifEmpty { "u_${System.currentTimeMillis()}" },
-                                        username = item.senderName,
-                                        avatarUrl = "",
-                                        status = "online",
-                                        createdAt = System.currentTimeMillis()
-                                    )
-                                    CloudflareClient.addLocalFriend(context, newFriend)
+                                    if (item.senderId.isNotBlank()) {
+                                        val newFriend = FriendItem(
+                                            id = item.senderId,
+                                            username = item.senderName,
+                                            avatarUrl = "",
+                                            status = "online",
+                                            createdAt = System.currentTimeMillis()
+                                        )
+                                        CloudflareClient.addLocalFriend(context, newFriend)
+                                    }
+                                    CloudflareClient.getFriendsList(context) {}
                                     refreshRealNotifications()
                                 }
                             }
                         },
                         onDeclineFriend = {
-                            if (item.senderName.isNotEmpty()) {
-                                CloudflareClient.rejectFriendRequest(context, item.senderName) { success, msg ->
+                            val reqId = item.id.removePrefix("req_")
+                            if (reqId.isNotEmpty() || item.senderName.isNotEmpty()) {
+                                CloudflareClient.rejectFriendRequest(context, reqId.ifEmpty { item.senderName }) { success, msg ->
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     refreshRealNotifications()
                                 }

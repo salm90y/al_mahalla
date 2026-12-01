@@ -2,6 +2,7 @@ package com.almahala.netplay
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,8 +11,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -20,6 +26,8 @@ import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CallState
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
+import com.almahala.netplay.ui.compose.IncomingCallAlertModal
+import com.almahala.netplay.ui.compose.IncomingCallData
 import com.almahala.netplay.ui.compose.ModernCallScreen
 import com.almahala.netplay.ui.compose.NetPlayTheme
 
@@ -27,6 +35,7 @@ class CallActivity : AppCompatActivity() {
 
     companion object {
         var isCallActive: Boolean = false
+        var isRingingOnly: Boolean = false
         var currentActiveRoomId: String = ""
 
         fun stopAllRingtones(context: Context) {
@@ -48,11 +57,14 @@ class CallActivity : AppCompatActivity() {
     private var isEnding: Boolean = false
     private var isMinimizing: Boolean = false
     private var isActivityResumed: Boolean = false
+    private var isShowingIncomingUi by mutableStateOf(false)
 
     @SuppressLint("WakelockTimeout")
     private fun updateProximityWakeLock() {
         val shouldTurnOffNearEar = isActivityResumed &&
             isCallActive &&
+            !isRingingOnly &&
+            !isShowingIncomingUi &&
             !isEnding &&
             !isMinimizing &&
             !isFinishing &&
@@ -104,14 +116,53 @@ class CallActivity : AppCompatActivity() {
         if (isEnding) return
         isEnding = true
         isMinimizing = false
+        val wasRingingOnly = isRingingOnly || isShowingIncomingUi
+        isRingingOnly = false
+        isShowingIncomingUi = false
         isCallActive = false
         releaseProximityWakeLock(waitForNoProximity = false)
         try {
-            CallSignalingManager.endCall(this)
+            if (wasRingingOnly && isIncoming) {
+                CallSignalingManager.declineIncomingCall(
+                    context = this,
+                    callerId = targetUserId,
+                    roomId = callID,
+                    isVideo = isVideo
+                )
+            } else {
+                CallSignalingManager.endCall(this)
+            }
         } catch (_: Throwable) {}
         if (!isFinishing && !isDestroyed) {
             finish()
         }
+    }
+
+    private fun startAcceptedIncomingSession() {
+        isRingingOnly = false
+        isShowingIncomingUi = false
+        stopAllRingtones(this)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                km?.requestDismissKeyguard(this, null)
+            }
+        } catch (_: Throwable) {}
+        try {
+            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+            @Suppress("DEPRECATION")
+            audioManager?.isSpeakerphoneOn = isVideo
+        } catch (_: Exception) {}
+        CallSignalingManager.acceptIncomingCall(
+            context = this,
+            callerId = targetUserId,
+            callerName = targetUserName,
+            callerAvatar = targetUserAvatar,
+            roomId = callID,
+            isVideo = isVideo
+        )
+        checkAndRequestPermissions()
+        updateProximityWakeLock()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,6 +172,12 @@ class CallActivity : AppCompatActivity() {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
         }
+        @Suppress("DEPRECATION")
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        )
 
         // 1. Edge-to-edge status bar: header gradient seamlessly connects behind battery, wifi, and network icons
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -133,13 +190,13 @@ class CallActivity : AppCompatActivity() {
 
         isEnding = false
         isMinimizing = false
-        isCallActive = true
-        stopAllRingtones(this)
 
         callID = intent.getStringExtra("callID") ?: "call_${System.currentTimeMillis()}"
         currentActiveRoomId = callID
         isVideo = intent.getBooleanExtra("isVideo", false)
         isIncoming = intent.getBooleanExtra("isIncoming", false)
+        val showIncomingUi = intent.getBooleanExtra("showIncomingUi", false)
+        val autoAccept = intent.getBooleanExtra("autoAccept", false)
         targetUserId = intent.getStringExtra("targetUserId") ?: intent.getStringExtra("targetUserName") ?: "user"
         targetUserName = intent.getStringExtra("targetUserName") ?: "مستخدم"
         targetUserAvatar = intent.getStringExtra("targetUserAvatar") ?: ""
@@ -156,45 +213,79 @@ class CallActivity : AppCompatActivity() {
             CallSignalingManager.callState != CallState.TIMEOUT &&
             CallSignalingManager.callState != CallState.FAILED
 
-        try {
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = if (isResumingExisting) CallSignalingManager.isSpeakerOn else isVideo
-        } catch (_: Exception) {}
+        if (!isResumingExisting && isIncoming && showIncomingUi && !autoAccept) {
+            isRingingOnly = true
+            isShowingIncomingUi = true
+            isCallActive = true
+            CallSignalingManager.ensureRecipientRingtonePlaying(this)
+        } else {
+            isRingingOnly = false
+            isShowingIncomingUi = false
+            isCallActive = true
+            stopAllRingtones(this)
 
-        // Start Call Signaling Session only if not already live (e.g. returning from minimized top banner)
-        if (!isResumingExisting) {
-            if (isIncoming) {
-                CallSignalingManager.acceptIncomingCall(
-                    context = this,
-                    callerId = targetUserId,
-                    callerName = targetUserName,
-                    callerAvatar = targetUserAvatar,
-                    roomId = callID,
-                    isVideo = isVideo
-                )
-            } else {
-                CallSignalingManager.startOutgoingCall(
-                    context = this,
-                    targetUserId = targetUserId,
-                    targetUserName = targetUserName,
-                    targetUserAvatar = targetUserAvatar,
-                    isVideo = isVideo,
-                    roomId = callID
-                )
+            try {
+                audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+                @Suppress("DEPRECATION")
+                audioManager?.isSpeakerphoneOn = if (isResumingExisting) CallSignalingManager.isSpeakerOn else isVideo
+            } catch (_: Exception) {}
+
+            // Start Call Signaling Session only if not already live (e.g. returning from minimized top banner)
+            if (!isResumingExisting) {
+                if (isIncoming) {
+                    startAcceptedIncomingSession()
+                } else {
+                    CallSignalingManager.startOutgoingCall(
+                        context = this,
+                        targetUserId = targetUserId,
+                        targetUserName = targetUserName,
+                        targetUserAvatar = targetUserAvatar,
+                        isVideo = isVideo,
+                        roomId = callID
+                    )
+                }
             }
         }
 
         // Set modern Compose Call Screen matching app's theme and Arabic design
         setContent {
             NetPlayTheme {
-                ModernCallScreen(
-                    callerName = targetUserName,
-                    callerAvatar = targetUserAvatar,
-                    isVideoCall = isVideo,
-                    onEndCall = {
-                        terminateCallSafely()
-                    },
+                if (isShowingIncomingUi) {
+                    val activeIncoming = CallSignalingManager.globalIncomingCall
+                    LaunchedEffect(activeIncoming) {
+                        if (activeIncoming == null && isShowingIncomingUi && !isEnding) {
+                            isEnding = true
+                            isRingingOnly = false
+                            isShowingIncomingUi = false
+                            isCallActive = false
+                            finish()
+                        }
+                    }
+                    val incData = activeIncoming ?: IncomingCallData(
+                        callerId = targetUserId,
+                        callerName = targetUserName,
+                        callerAvatar = targetUserAvatar,
+                        callRoomId = callID,
+                        isVideo = isVideo,
+                        timestamp = System.currentTimeMillis()
+                    )
+                    IncomingCallAlertModal(
+                        callData = incData,
+                        onAccept = {
+                            startAcceptedIncomingSession()
+                        },
+                        onDecline = {
+                            terminateCallSafely()
+                        }
+                    )
+                } else {
+                    ModernCallScreen(
+                        callerName = targetUserName,
+                        callerAvatar = targetUserAvatar,
+                        isVideoCall = isVideo,
+                        onEndCall = {
+                            terminateCallSafely()
+                        },
                     onMinimize = {
                         isMinimizing = true
                         releaseProximityWakeLock(waitForNoProximity = false)
@@ -227,11 +318,14 @@ class CallActivity : AppCompatActivity() {
                             ZegoCallManager.switchCamera()
                         } catch (_: Exception) {}
                     }
-                )
+                    )
+                }
             }
         }
 
-        checkAndRequestPermissions()
+        if (!isShowingIncomingUi) {
+            checkAndRequestPermissions()
+        }
     }
 
     override fun onResume() {
@@ -250,7 +344,22 @@ class CallActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         isMinimizing = false
-        updateProximityWakeLock()
+        val newAutoAccept = intent.getBooleanExtra("autoAccept", false)
+        val newRoomId = intent.getStringExtra("callID")
+        if (!newRoomId.isNullOrBlank()) {
+            callID = newRoomId
+            currentActiveRoomId = newRoomId
+        }
+        targetUserId = intent.getStringExtra("targetUserId") ?: targetUserId
+        targetUserName = intent.getStringExtra("targetUserName") ?: targetUserName
+        targetUserAvatar = intent.getStringExtra("targetUserAvatar") ?: targetUserAvatar
+        isVideo = intent.getBooleanExtra("isVideo", isVideo)
+        isIncoming = intent.getBooleanExtra("isIncoming", isIncoming)
+        if (newAutoAccept && isShowingIncomingUi) {
+            startAcceptedIncomingSession()
+        } else {
+            updateProximityWakeLock()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -273,12 +382,19 @@ class CallActivity : AppCompatActivity() {
             return
         }
 
+        val wasRingingOnly = isRingingOnly || isShowingIncomingUi
+        isRingingOnly = false
+        isShowingIncomingUi = false
         isCallActive = false
         currentActiveRoomId = ""
         if (!isEnding) {
             isEnding = true
             try {
-                CallSignalingManager.endCall(this)
+                if (wasRingingOnly && isIncoming) {
+                    CallSignalingManager.declineIncomingCall(this, targetUserId, callID, isVideo)
+                } else {
+                    CallSignalingManager.endCall(this)
+                }
             } catch (_: Throwable) {}
         }
         CallSignalingManager.stopAllSounds(this)

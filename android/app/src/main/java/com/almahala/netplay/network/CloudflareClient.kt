@@ -130,11 +130,15 @@ private val mediaHttpClient = OkHttpClient.Builder()
     }
 
     private fun effectiveApiBaseUrl(context: Context): String {
-        return runtimePreferredBaseUrl ?: getBaseUrl(context)
+        val pref = runtimePreferredBaseUrl
+        if (!pref.isNullOrBlank() && !pref.contains("al-mahalla.ahmed1986y.com") && !pref.contains("api.ahmed1986y.com")) {
+            return pref
+        }
+        return getBaseUrl(context)
     }
 
     private fun alternateApiBaseUrl(currentBase: String): String {
-        return if (currentBase == FALLBACK_BASE_URL) DEFAULT_BASE_URL else FALLBACK_BASE_URL
+        return DEFAULT_BASE_URL
     }
 
     fun downloadBytes(url: String): ByteArray? {
@@ -237,8 +241,18 @@ fun getAuthToken(context: Context): String? {
     fun saveAuthToken(context: Context, token: String) {
         getPrefs(context).edit().putString(KEY_AUTH_TOKEN, token).apply()
     }
+    fun saveCurrentUserIdentity(context: Context, userId: String, username: String) {
+        getPrefs(context).edit().apply {
+            if (userId.isNotBlank()) putString("current_user_id", userId)
+            if (username.isNotBlank()) putString("current_user_name", username)
+        }.apply()
+    }
 fun clearAuthToken(context: Context) {
-        getPrefs(context).edit().remove(KEY_AUTH_TOKEN).apply()
+        getPrefs(context).edit()
+            .remove(KEY_AUTH_TOKEN)
+            .remove("current_user_id")
+            .remove("current_user_name")
+            .apply()
         UserManager.logout(context)
     }
     private val avatarCache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -562,6 +576,7 @@ val userObj = json.optJSONObject("user")
                                     email = userObj.optString("email", "")
                                 )
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatarUrl)
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 mainHandler.post { callback(true, null, profile) }
                                 return
@@ -659,6 +674,7 @@ val userObj = json.optJSONObject("user")
                                     avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
                                     email = userObj.optString("email", "")
                                 )
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 mainHandler.post { callback(true, null, profile) }
                                 return
@@ -729,6 +745,7 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                                     email = userObj.optString("email", "")
                                 )
                                 saveAuthToken(context, cleanToken)
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatar)
                                 UserManager.saveAuthenticatedSession(context, profile, cleanToken)
                                 com.almahala.netplay.AppSettingsManager.setUserName(context, dName)
@@ -828,6 +845,7 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                                     email = userObj.optString("email", emailLower).ifBlank { emailLower }
                                 )
                                 getPrefs(context).edit().putString("google_user_$emailLower", uname).apply()
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatarUrl)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 UserManager.addUser(context, profile)
@@ -3209,6 +3227,39 @@ override fun onResponse(call: Call, response: Response) {
         })
     }
 
+    fun resolveCallTargetId(context: Context, rawTargetId: String, rawTargetName: String): String {
+        val cleanId = rawTargetId.trim()
+        val cleanName = rawTargetName.trim()
+        val isSyntheticLocalId = cleanId.isBlank() || Regex("^u_\\d{10,}$").matches(cleanId)
+
+        val friends = getLocalFriends(context)
+        val matchedFriend = friends.firstOrNull { f ->
+            (!isSyntheticLocalId && (f.id.equals(cleanId, ignoreCase = true) || f.username.equals(cleanId, ignoreCase = true))) ||
+                (cleanName.isNotBlank() && (f.username.equals(cleanName, ignoreCase = true) || f.name.equals(cleanName, ignoreCase = true)))
+        }
+        if (matchedFriend != null) {
+            if (matchedFriend.id.isNotBlank() && !Regex("^u_\\d{10,}$").matches(matchedFriend.id)) {
+                return matchedFriend.id
+            }
+            if (matchedFriend.username.isNotBlank()) {
+                return matchedFriend.username
+            }
+        }
+
+        val cachedUsers = UserManager.getAllUsers(context)
+        val matchedUser = cachedUsers.firstOrNull { u ->
+            (!isSyntheticLocalId && (u.id.equals(cleanId, ignoreCase = true) || u.username.equals(cleanId, ignoreCase = true))) ||
+                (cleanName.isNotBlank() && (u.username.equals(cleanName, ignoreCase = true) || u.fullName.equals(cleanName, ignoreCase = true)))
+        }
+        if (matchedUser != null) {
+            if (matchedUser.id.isNotBlank()) return matchedUser.id
+            if (matchedUser.username.isNotBlank()) return matchedUser.username
+        }
+
+        if (!isSyntheticLocalId) return cleanId
+        return cleanName.ifBlank { cleanId }
+    }
+
     /**
      * Send Real-Time Call Signal
      */
@@ -3224,20 +3275,23 @@ override fun onResponse(call: Call, response: Response) {
         extraInfo: String = "",
         callback: (Boolean) -> Unit = {}
     ) {
-        val token = getAuthToken(context)
+        val appCtx = context.applicationContext ?: context
+        val token = getAuthToken(appCtx)
+        val myId = getCurrentUserId(appCtx)
+        val myUsername = getCurrentUsername(appCtx)
+        val effectiveReceiver = resolveCallTargetId(appCtx, receiverId, extraInfo.ifBlank { receiverId })
         val bodyJson = JSONObject().apply {
-            put("caller_id", callerId)
-            put("caller_name", callerName)
+            put("caller_id", callerId.ifBlank { myId })
+            put("caller_name", callerName.ifBlank { myUsername })
             put("caller_avatar", callerAvatar)
-            put("receiver_id", receiverId)
+            put("receiver_id", effectiveReceiver)
             put("room_id", roomId)
             put("is_video", isVideo)
             put("type", signalType)
             put("extra", extraInfo)
         }
         val bodyStr = bodyJson.toString()
-        val myId = getCurrentUserId(context)
-        val primaryBase = effectiveApiBaseUrl(context)
+        val primaryBase = effectiveApiBaseUrl(appCtx)
 
         fun executeSignal(baseUrl: String, attempt: Int) {
             val url = "$baseUrl/calls/signal"
@@ -3246,14 +3300,19 @@ override fun onResponse(call: Call, response: Response) {
             if (!token.isNullOrEmpty()) {
                 reqBuilder.addHeader("Authorization", "Bearer $token")
             }
-            if (myId.isNotEmpty()) {
+            if (myId.isNotEmpty() && myId != "user_me") {
                 reqBuilder.header("x-user-id", safeHeaderValue(myId, "user_me"))
+            }
+            if (myUsername.isNotEmpty() && myUsername != "أنا") {
+                reqBuilder.header("x-user-name", safeHeaderValue(myUsername, "user"))
             }
 
             httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (attempt == 0) {
-                        executeSignal(alternateApiBaseUrl(baseUrl), 1)
+                    Log.w(TAG, "sendCallSignal failure attempt=$attempt type=$signalType err=${e.message}")
+                    if (attempt < 2) {
+                        val nextDelay = if (attempt == 0) 350L else 850L
+                        mainHandler.postDelayed({ executeSignal(DEFAULT_BASE_URL, attempt + 1) }, nextDelay)
                     } else {
                         mainHandler.post { callback(false) }
                     }
@@ -3264,9 +3323,11 @@ override fun onResponse(call: Call, response: Response) {
                         updateServerClockFromResponse(resp)
                         if (resp.isSuccessful) {
                             mainHandler.post { callback(true) }
-                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
-                            executeSignal(alternateApiBaseUrl(baseUrl), 1)
+                        } else if (attempt < 2 && (resp.code == 404 || resp.code >= 500)) {
+                            val nextDelay = if (attempt == 0) 350L else 850L
+                            mainHandler.postDelayed({ executeSignal(DEFAULT_BASE_URL, attempt + 1) }, nextDelay)
                         } else {
+                            Log.w(TAG, "sendCallSignal rejected HTTP ${resp.code} type=$signalType")
                             mainHandler.post { callback(false) }
                         }
                     }
@@ -3280,12 +3341,17 @@ override fun onResponse(call: Call, response: Response) {
      * Check if current user has an incoming call, distinguishing network errors from confirmed empty responses
      */
     fun checkIncomingCallDetailed(context: Context, callback: (callObj: JSONObject?, confirmedEmpty: Boolean) -> Unit) {
-        val token = getAuthToken(context)
-        val myId = getCurrentUserId(context)
-        val myUsername = getCurrentUsername(context)
-        val encodedId = Uri.encode(myId)
-        val encodedUser = Uri.encode(myUsername)
-        val primaryBase = effectiveApiBaseUrl(context)
+        val appCtx = context.applicationContext ?: context
+        val token = getAuthToken(appCtx)
+        val myId = getCurrentUserId(appCtx)
+        val myUsername = getCurrentUsername(appCtx)
+        if ((myId.isBlank() || myId == "user_me") && (myUsername.isBlank() || myUsername == "أنا") && token.isNullOrEmpty()) {
+            mainHandler.post { callback(null, false) }
+            return
+        }
+        val encodedId = Uri.encode(if (myId == "user_me") "" else myId)
+        val encodedUser = Uri.encode(if (myUsername == "أنا") "" else myUsername)
+        val primaryBase = effectiveApiBaseUrl(appCtx)
 
         fun executeCheck(baseUrl: String, attempt: Int) {
             val url = "$baseUrl/calls/incoming?userId=$encodedId&username=$encodedUser"
@@ -3293,17 +3359,17 @@ override fun onResponse(call: Call, response: Response) {
             if (!token.isNullOrEmpty()) {
                 reqBuilder.header("Authorization", "Bearer $token")
             }
-            if (myId.isNotEmpty()) {
+            if (myId.isNotEmpty() && myId != "user_me") {
                 reqBuilder.header("x-user-id", safeHeaderValue(myId, "user_me"))
             }
-            if (myUsername.isNotEmpty()) {
+            if (myUsername.isNotEmpty() && myUsername != "أنا") {
                 reqBuilder.header("x-user-name", safeHeaderValue(myUsername, "user"))
             }
 
             httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (attempt == 0) {
-                        executeCheck(alternateApiBaseUrl(baseUrl), 1)
+                        mainHandler.postDelayed({ executeCheck(DEFAULT_BASE_URL, 1) }, 300L)
                     } else {
                         mainHandler.post { callback(null, false) }
                     }
@@ -3324,7 +3390,7 @@ override fun onResponse(call: Call, response: Response) {
                                 return
                             } catch (_: Exception) {}
                         } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
-                            executeCheck(alternateApiBaseUrl(baseUrl), 1)
+                            mainHandler.postDelayed({ executeCheck(DEFAULT_BASE_URL, 1) }, 300L)
                             return
                         }
                         mainHandler.post { callback(null, false) }

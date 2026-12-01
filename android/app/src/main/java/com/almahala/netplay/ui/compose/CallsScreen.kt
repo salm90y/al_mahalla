@@ -145,10 +145,11 @@ fun CallsScreen(
                 Button(
                     onClick = {
                         val nameToCall = inputName.trim().ifEmpty { "صديق" }
+                        val resolvedId = CloudflareClient.resolveCallTargetId(context, nameToCall, nameToCall)
                         val intent = Intent(context, CallActivity::class.java).apply {
                             putExtra("callID", "call_${System.currentTimeMillis()}")
                             putExtra("isVideo", false)
-                            putExtra("targetUserId", nameToCall)
+                            putExtra("targetUserId", resolvedId)
                             putExtra("targetUserName", nameToCall)
                         }
                         showStartCallDialog = false
@@ -412,11 +413,12 @@ fun CallsScreen(
                             // Left Side (End in RTL): Call action button
                             IconButton(
                                 onClick = {
+                                    val resolvedId = CloudflareClient.resolveCallTargetId(context, call.name, call.name)
                                     val intent = Intent(context, CallActivity::class.java).apply {
-                                        putExtra("callID", "call_${call.name.hashCode()}_${System.currentTimeMillis()}")
+                                        putExtra("callID", "call_${resolvedId.hashCode()}_${System.currentTimeMillis()}")
                                         putExtra("isVideo", call.isVideo)
                                         putExtra("isIncoming", false)
-                                        putExtra("targetUserId", call.name)
+                                        putExtra("targetUserId", resolvedId)
                                         putExtra("targetUserName", call.name)
                                         putExtra("targetUserAvatar", call.avatar)
                                     }

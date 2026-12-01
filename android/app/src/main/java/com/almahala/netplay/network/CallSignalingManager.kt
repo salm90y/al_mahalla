@@ -23,6 +23,7 @@ import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.core.app.NotificationCompat
 import com.almahala.netplay.CallActivity
+import com.almahala.netplay.DashboardActivity
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.ui.compose.CallHistoryManager
 import com.almahala.netplay.ui.compose.CallStatus
@@ -32,6 +33,7 @@ import kotlinx.coroutines.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class CallState {
     IDLE,
@@ -82,12 +84,15 @@ object CallSignalingManager {
     var globalIncomingCall by mutableStateOf<IncomingCallData?>(null)
     var dismissedCallIds by mutableStateOf(setOf<String>())
     private val handledCallActions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val launchedIncomingActivityRooms = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private var toneGenerator: ToneGenerator? = null
     private val toneLock = Any()
     private val ringLock = Any()
-    private val isEndingCall = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val isPollingStatus = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val isEndingCall = AtomicBoolean(false)
+    private val isPollingStatus = AtomicBoolean(false)
+    private val isCheckingIncoming = AtomicBoolean(false)
+    private var lastCheckStartMs: Long = 0L
     private var ringbackJob: Job? = null
     private var durationJob: Job? = null
     private var signalingJob: Job? = null
@@ -101,17 +106,108 @@ object CallSignalingManager {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     fun presentIncomingCallFromChat(context: Context, incData: IncomingCallData) {
+        val appCtx = context.applicationContext ?: context
         val roomId = incData.callRoomId
-        if (roomId.isBlank() || CallActivity.isCallActive || dismissedCallIds.contains(roomId)) return
-        val ageMs = CloudflareClient.estimatedServerNowMs() - incData.timestamp
-        if (ageMs > 55_000L) return
+        val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
+        if (roomId.isBlank() || activeConnected || dismissedCallIds.contains(roomId)) return
+        val rawAgeMs = CloudflareClient.estimatedServerNowMs() - incData.timestamp
+        val ageMs = if (rawAgeMs < -30_000L) 0L else rawAgeMs
+        if (ageMs > 60_000L) return
+        handleIncomingCallDetected(appCtx, incData)
+    }
+
+    private fun handleIncomingCallDetected(appCtx: Context, incData: IncomingCallData) {
+        val roomId = incData.callRoomId
+        val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
+        if (roomId.isBlank() || activeConnected || dismissedCallIds.contains(roomId)) return
         if (globalIncomingCall?.callRoomId != roomId) {
             globalIncomingCall = incData
-            startRecipientRingtone(context)
-            showIncomingCallNotification(context, incData)
-            sendRingingAck(context, incData.callerId, roomId, incData.isVideo)
+            startRecipientRingtone(appCtx)
+            showIncomingCallNotification(appCtx, incData)
+            sendRingingAck(appCtx, incData.callerId, roomId, incData.isVideo)
+
+            // If user is not actively on DashboardActivity (e.g. locked screen, game room, or background),
+            // wake CallActivity directly in ringing mode in addition to fullScreenIntent notification.
+            if (!DashboardActivity.isInForeground && !CallActivity.isCallActive && launchedIncomingActivityRooms.add(roomId)) {
+                try {
+                    val wakeIntent = Intent(appCtx, CallActivity::class.java).apply {
+                        action = "com.almahala.netplay.WAKE_INCOMING_$roomId"
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        putExtra("callID", roomId)
+                        putExtra("isVideo", incData.isVideo)
+                        putExtra("isIncoming", true)
+                        putExtra("showIncomingUi", true)
+                        putExtra("autoAccept", false)
+                        putExtra("targetUserId", incData.callerId)
+                        putExtra("targetUserName", incData.callerName)
+                        putExtra("targetUserAvatar", incData.callerAvatar)
+                    }
+                    appCtx.startActivity(wakeIntent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Direct wake startActivity skipped (relying on fullScreenIntent notification): ${e.message}")
+                }
+            }
         } else {
-            ensureRecipientRingtonePlaying(context)
+            ensureRecipientRingtonePlaying(appCtx)
+        }
+    }
+
+    /**
+     * Single deduplicated incoming-call check usable from both ForegroundService and Activity watcher.
+     */
+    fun pollIncomingCallOnce(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val myUser = UserManager.getCurrentUser(appCtx)
+        val hasToken = !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
+        val myId = myUser?.username ?: CloudflareClient.getCurrentUserId(appCtx)
+        val hasIdentity = hasToken || (myId.isNotBlank() && myId != "user_me")
+        val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
+        if (!hasIdentity || activeConnected) return
+
+        val nowMs = System.currentTimeMillis()
+        if (isCheckingIncoming.get() && (nowMs - lastCheckStartMs > 12_000L)) {
+            isCheckingIncoming.set(false)
+        }
+        if (!isCheckingIncoming.compareAndSet(false, true)) return
+        lastCheckStartMs = nowMs
+
+        try {
+            CloudflareClient.checkIncomingCallDetailed(appCtx) { callObj, confirmedEmpty ->
+                isCheckingIncoming.set(false)
+                if (callObj != null) {
+                    val roomId = callObj.optString("room_id", "")
+                    val callerId = callObj.optString("caller_id", "")
+                    val callerName = callObj.optString("caller_name", callerId).ifBlank { "مستخدم" }
+                    val callerAvatar = CloudflareClient.normalizeAvatarUrl(appCtx, callObj.optString("caller_avatar", ""))
+                    val isVideo = callObj.optBoolean("is_video", false)
+                    val createdAt = callObj.optLong("created_at", CloudflareClient.estimatedServerNowMs())
+                    val rawAgeMs = CloudflareClient.estimatedServerNowMs() - createdAt
+                    val ageMs = if (rawAgeMs < -30_000L) 0L else rawAgeMs
+
+                    if (roomId.isNotEmpty() && !dismissedCallIds.contains(roomId) && ageMs < 60_000L) {
+                        val incData = IncomingCallData(
+                            callerId = callerId,
+                            callerName = callerName,
+                            callerAvatar = callerAvatar,
+                            callRoomId = roomId,
+                            isVideo = isVideo,
+                            timestamp = createdAt
+                        )
+                        handleIncomingCallDetected(appCtx, incData)
+                    }
+                } else if (confirmedEmpty) {
+                    if (globalIncomingCall != null && (!CallActivity.isCallActive || CallActivity.isRingingOnly)) {
+                        globalIncomingCall = null
+                        stopAllSounds(appCtx)
+                        dismissCallNotification(appCtx)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            isCheckingIncoming.set(false)
+            Log.w(TAG, "pollIncomingCallOnce error: ${e.message}")
         }
     }
 
@@ -119,59 +215,23 @@ object CallSignalingManager {
      * Start Global Incoming Call Watcher across the entire application
      */
     fun startGlobalIncomingCallWatcher(context: Context) {
-        if (globalWatcherJob != null && globalWatcherJob?.isActive == true) return
+        val appCtx = context.applicationContext ?: context
+        createCallNotificationChannel(appCtx)
+        IncomingCallMonitorService.start(appCtx)
 
-        createCallNotificationChannel(context)
+        if (globalWatcherJob != null && globalWatcherJob?.isActive == true) {
+            pollIncomingCallOnce(appCtx)
+            return
+        }
 
         globalWatcherJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 try {
-                    val myUser = UserManager.getCurrentUser(context)
-                    val myId = myUser?.username ?: CloudflareClient.getCurrentUserId(context)
-
-                    if (myId.isNotBlank() && !CallActivity.isCallActive) {
-                        CloudflareClient.checkIncomingCallDetailed(context) { callObj, confirmedEmpty ->
-                            if (callObj != null) {
-                                val roomId = callObj.optString("room_id", "")
-                                val callerId = callObj.optString("caller_id", "")
-                                val callerName = callObj.optString("caller_name", callerId).ifBlank { "مستخدم" }
-                                val callerAvatar = callObj.optString("caller_avatar", "")
-                                val isVideo = callObj.optBoolean("is_video", false)
-                                val createdAt = callObj.optLong("created_at", CloudflareClient.estimatedServerNowMs())
-                                val ageMs = CloudflareClient.estimatedServerNowMs() - createdAt
-
-                                if (roomId.isNotEmpty() && !dismissedCallIds.contains(roomId) && ageMs < 55_000L) {
-                                    val incData = IncomingCallData(
-                                        callerId = callerId,
-                                        callerName = callerName,
-                                        callerAvatar = callerAvatar,
-                                        callRoomId = roomId,
-                                        isVideo = isVideo,
-                                        timestamp = createdAt
-                                    )
-
-                                    if (globalIncomingCall?.callRoomId != roomId) {
-                                        globalIncomingCall = incData
-                                        startRecipientRingtone(context)
-                                        showIncomingCallNotification(context, incData)
-                                        sendRingingAck(context, callerId, roomId, isVideo)
-                                    } else {
-                                        ensureRecipientRingtonePlaying(context)
-                                    }
-                                }
-                            } else if (confirmedEmpty) {
-                                if (globalIncomingCall != null && !CallActivity.isCallActive) {
-                                    globalIncomingCall = null
-                                    stopAllSounds(context)
-                                    dismissCallNotification(context)
-                                }
-                            }
-                        }
-                    }
+                    pollIncomingCallOnce(appCtx)
                 } catch (e: Exception) {
                     Log.w(TAG, "Watcher error: ${e.message}")
                 }
-                delay(700)
+                delay(750)
             }
         }
     }
@@ -187,16 +247,18 @@ object CallSignalingManager {
         isVideo: Boolean,
         roomId: String = "call_${System.currentTimeMillis()}"
     ) {
+        val appCtx = context.applicationContext ?: context
         isEndingCall.set(false)
-        stopAllSounds(context)
+        stopAllSounds(appCtx)
         timeoutJob?.cancel()
         timeoutJob = null
 
-        val cleanAvatar = CloudflareClient.normalizeAvatarUrl(context, targetUserAvatar)
-            .ifBlank { CloudflareClient.getCachedUserAvatar(context, targetUserId, targetUserName) }
+        val resolvedTargetId = CloudflareClient.resolveCallTargetId(appCtx, targetUserId, targetUserName).ifBlank { targetUserId }
+        val cleanAvatar = CloudflareClient.normalizeAvatarUrl(appCtx, targetUserAvatar)
+            .ifBlank { CloudflareClient.getCachedUserAvatar(appCtx, resolvedTargetId, targetUserName) }
         val session = ActiveCallSession(
             roomId = roomId,
-            targetUserId = targetUserId,
+            targetUserId = resolvedTargetId,
             targetUserName = targetUserName,
             targetUserAvatar = cleanAvatar,
             isVideo = isVideo,
@@ -213,7 +275,7 @@ object CallSignalingManager {
         zegoConnectNotice = ""
 
         // Check target online status: If target is online, quickly switch to RINGING
-        CloudflareClient.checkUserOnline(context, targetUserId) { isOnline ->
+        CloudflareClient.checkUserOnline(appCtx, resolvedTargetId) { isOnline ->
             if (isOnline && (callState == CallState.OUTGOING || callState == CallState.CONNECTING)) {
                 callState = CallState.RINGING
             }
@@ -222,25 +284,72 @@ object CallSignalingManager {
         // Start Caller Ringback Tone (نغمة انتظار / رنين للمتصل)
         startCallerRingbackTone()
 
-        val myUser = UserManager.getCurrentUser(context)
-        val myId = CloudflareClient.getCurrentUserId(context)
-        val myName = myUser?.fullName?.ifEmpty { myUser.username } ?: CloudflareClient.getCurrentUsername(context)
+        val myUser = UserManager.getCurrentUser(appCtx)
+        val myId = CloudflareClient.getCurrentUserId(appCtx)
+        val myName = myUser?.fullName?.ifEmpty { myUser.username } ?: CloudflareClient.getCurrentUsername(appCtx)
         val myAvatar = myUser?.avatarUrl ?: ""
 
-        // Send real-time call signal
+        // Send real-time call signal with automatic fallback resolution & reinforcement ping
         CloudflareClient.sendCallSignal(
-            context = context,
+            context = appCtx,
             callerId = myId,
             callerName = myName,
             callerAvatar = myAvatar,
-            receiverId = targetUserId,
+            receiverId = resolvedTargetId,
             roomId = roomId,
             isVideo = isVideo,
-            signalType = "call_init"
-        )
+            signalType = "call_init",
+            extraInfo = targetUserName
+        ) { signalSent ->
+            if (!signalSent && !isEndingCall.get() && currentSession?.roomId == roomId) {
+                CloudflareClient.resolveTargetUserIdentity(appCtx, resolvedTargetId, targetUserName) { srvId, srvUsername, _, _ ->
+                    val fallbackReceiver = srvId.ifBlank { srvUsername }.ifBlank { targetUserName }
+                    if (fallbackReceiver.isNotBlank() && !isEndingCall.get() && currentSession?.roomId == roomId) {
+                        CloudflareClient.sendCallSignal(
+                            context = appCtx,
+                            callerId = myId,
+                            callerName = myName,
+                            callerAvatar = myAvatar,
+                            receiverId = fallbackReceiver,
+                            roomId = roomId,
+                            isVideo = isVideo,
+                            signalType = "call_init",
+                            extraInfo = targetUserName
+                        ) { retryOk ->
+                            if (!retryOk && !isEndingCall.get() && currentSession?.roomId == roomId) {
+                                try {
+                                    Toast.makeText(appCtx, "تعذر إرسال إشارة الاتصال، تحقق من الشبكة", Toast.LENGTH_SHORT).show()
+                                } catch (_: Exception) {}
+                                endCallWithReason(appCtx, CallState.FAILED, "تعذر الوصول للطرف الآخر")
+                            }
+                        }
+                    } else if (!isEndingCall.get() && currentSession?.roomId == roomId) {
+                        endCallWithReason(appCtx, CallState.FAILED, "تعذر الوصول للطرف الآخر")
+                    }
+                }
+            }
+        }
+
+        // Safety reinforcement signal if still OUTGOING after 1.8s (ensures delivery across transient mobile drops)
+        scope.launch(Dispatchers.IO) {
+            delay(1800)
+            if (!isEndingCall.get() && currentSession?.roomId == roomId && callState == CallState.OUTGOING) {
+                CloudflareClient.sendCallSignal(
+                    context = appCtx,
+                    callerId = myId,
+                    callerName = myName,
+                    callerAvatar = myAvatar,
+                    receiverId = resolvedTargetId,
+                    roomId = roomId,
+                    isVideo = isVideo,
+                    signalType = "call_init",
+                    extraInfo = targetUserName
+                )
+            }
+        }
 
         // Start signaling poll loop
-        startSignalingPoller(context.applicationContext, roomId, targetUserId, isOutgoing = true)
+        startSignalingPoller(appCtx, roomId, resolvedTargetId, isOutgoing = true)
 
         // Start Zego Audio & Video Call Engine
         ZegoCallManager.onRemoteUserJoined = { _ ->
@@ -680,7 +789,7 @@ object CallSignalingManager {
                     (ringAudioFocusRequest as? AudioFocusRequest)?.let { am?.abandonAudioFocusRequest(it) }
                     ringAudioFocusRequest = null
                 }
-                if (!CallActivity.isCallActive) {
+                if (!CallActivity.isCallActive || CallActivity.isRingingOnly) {
                     am?.mode = AudioManager.MODE_NORMAL
                 }
             } catch (_: Exception) {}
@@ -701,7 +810,8 @@ object CallSignalingManager {
         val alreadyPlaying = synchronized(ringLock) {
             (incomingRingtone?.isPlaying == true) || (incomingMediaPlayer?.isPlaying == true)
         }
-        if (!alreadyPlaying && globalIncomingCall != null && !CallActivity.isCallActive) {
+        val canRing = !CallActivity.isCallActive || CallActivity.isRingingOnly
+        if (!alreadyPlaying && globalIncomingCall != null && canRing) {
             startRecipientRingtone(context)
         }
     }
@@ -727,7 +837,7 @@ object CallSignalingManager {
                         ringAudioFocusRequest = req
                         am.requestAudioFocus(req)
                     }
-                    if (!CallActivity.isCallActive) {
+                    if (!CallActivity.isCallActive || CallActivity.isRingingOnly) {
                         am.mode = AudioManager.MODE_RINGTONE
                     }
                 }
@@ -861,62 +971,110 @@ object CallSignalingManager {
     }
 
     fun createCallNotificationChannel(context: Context) {
+        val appCtx = context.applicationContext ?: context
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val name = "المكالمات الواردة"
             val descriptionText = "إشعارات ونغمات المكالمات الصوتية والفيديو"
             val importance = NotificationManager.IMPORTANCE_HIGH
             val channel = NotificationChannel(NOTIFICATION_CHANNEL_ID, name, importance).apply {
                 description = descriptionText
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                 enableVibration(true)
+                vibrationPattern = longArrayOf(0, 800, 700, 800)
                 val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 setSound(soundUri, AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build())
             }
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val notificationManager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.createNotificationChannel(channel)
         }
     }
 
     private fun showIncomingCallNotification(context: Context, callData: IncomingCallData) {
         try {
-            val intent = Intent(context, CallActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            val appCtx = context.applicationContext ?: context
+            createCallNotificationChannel(appCtx)
+
+            val baseReqCode = callData.callRoomId.hashCode()
+            val ringScreenIntent = Intent(appCtx, CallActivity::class.java).apply {
+                action = "com.almahala.netplay.INCOMING_${callData.callRoomId}"
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra("callID", callData.callRoomId)
                 putExtra("isVideo", callData.isVideo)
                 putExtra("isIncoming", true)
+                putExtra("showIncomingUi", true)
+                putExtra("autoAccept", false)
                 putExtra("targetUserId", callData.callerId)
                 putExtra("targetUserName", callData.callerName)
                 putExtra("targetUserAvatar", callData.callerAvatar)
             }
-            val pendingIntent = PendingIntent.getActivity(
-                context,
-                0,
-                intent,
+            val fullScreenPendingIntent = PendingIntent.getActivity(
+                appCtx,
+                baseReqCode,
+                ringScreenIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val answerIntent = Intent(appCtx, CallActivity::class.java).apply {
+                action = "com.almahala.netplay.ANSWER_${callData.callRoomId}"
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra("callID", callData.callRoomId)
+                putExtra("isVideo", callData.isVideo)
+                putExtra("isIncoming", true)
+                putExtra("showIncomingUi", false)
+                putExtra("autoAccept", true)
+                putExtra("targetUserId", callData.callerId)
+                putExtra("targetUserName", callData.callerName)
+                putExtra("targetUserAvatar", callData.callerAvatar)
+            }
+            val answerPendingIntent = PendingIntent.getActivity(
+                appCtx,
+                baseReqCode + 1,
+                answerIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val declineIntent = Intent(appCtx, CallActionReceiver::class.java).apply {
+                action = CallActionReceiver.ACTION_DECLINE_CALL
+                putExtra("roomId", callData.callRoomId)
+                putExtra("callerId", callData.callerId)
+                putExtra("isVideo", callData.isVideo)
+            }
+            val declinePendingIntent = PendingIntent.getBroadcast(
+                appCtx,
+                baseReqCode + 2,
+                declineIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
             val callTypeStr = if (callData.isVideo) "مكالمة فيديو واردة" else "مكالمة صوتية واردة"
-            val builder = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
+            val builder = NotificationCompat.Builder(appCtx, NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_menu_call)
                 .setContentTitle(callTypeStr)
                 .setContentText(callData.callerName)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setAutoCancel(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(false)
                 .setOngoing(true)
-                .setFullScreenIntent(pendingIntent, true)
-                .setContentIntent(pendingIntent)
+                .setFullScreenIntent(fullScreenPendingIntent, true)
+                .setContentIntent(fullScreenPendingIntent)
+                .addAction(android.R.drawable.ic_menu_call, "رد", answerPendingIntent)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "رفض", declinePendingIntent)
 
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val notificationManager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.notify(CALL_NOTIFICATION_ID, builder.build())
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "showIncomingCallNotification warning: ${e.message}")
+        }
     }
 
     fun dismissCallNotification(context: Context) {
         try {
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val appCtx = context.applicationContext ?: context
+            val notificationManager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.cancel(CALL_NOTIFICATION_ID)
         } catch (_: Exception) {}
     }
@@ -965,6 +1123,7 @@ object CallSignalingManager {
         isZegoConnected = false
         zegoConnectNotice = ""
         handledCallActions.clear()
+        launchedIncomingActivityRooms.clear()
     }
 
     fun formatDuration(seconds: Int): String {

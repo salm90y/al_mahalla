@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.IncomingCallMonitorService
 import com.almahala.netplay.ui.compose.LoginScreen
 import com.almahala.netplay.ui.compose.NetPlayTheme
 import com.almahala.netplay.ui.compose.TajawalFontFamily
@@ -49,6 +50,7 @@ class AuthActivity : AppCompatActivity() {
         val currentUser = UserManager.getCurrentUser(this)
         val existingToken = CloudflareClient.getAuthToken(this)
         if (currentUser != null && !existingToken.isNullOrEmpty()) {
+            IncomingCallMonitorService.start(this)
             startActivity(Intent(this, DashboardActivity::class.java))
             finish()
             return
@@ -58,6 +60,7 @@ class AuthActivity : AppCompatActivity() {
         if (!existingToken.isNullOrEmpty()) {
             CloudflareClient.checkAuth(this) { isAuthenticated, _ ->
                 if (isAuthenticated) {
+                    IncomingCallMonitorService.start(this)
                     startActivity(Intent(this, DashboardActivity::class.java))
                     finish()
                 }
@@ -95,6 +98,7 @@ class AuthActivity : AppCompatActivity() {
                     "مرحباً بك ${user.fullName.ifEmpty { user.username }}",
                     Toast.LENGTH_SHORT
                 ).show()
+                IncomingCallMonitorService.start(this)
                 startActivity(Intent(this@AuthActivity, DashboardActivity::class.java))
                 finish()
             } else {
@@ -122,6 +126,7 @@ class AuthActivity : AppCompatActivity() {
                 Box(modifier = Modifier.fillMaxSize()) {
                     LoginScreen(
                         onLoginSuccess = { _ ->
+                            IncomingCallMonitorService.start(this@AuthActivity)
                             startActivity(Intent(this@AuthActivity, DashboardActivity::class.java))
                             finish()
                         }

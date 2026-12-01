@@ -13,10 +13,16 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.HeartbeatManager
+import com.almahala.netplay.network.IncomingCallMonitorService
 import com.almahala.netplay.ui.compose.NetPlayTheme
 import com.almahala.netplay.ui.compose.RootAppShell
 
 class DashboardActivity : AppCompatActivity() {
+
+    companion object {
+        @Volatile
+        var isInForeground: Boolean = false
+    }
 
     private val requestAllPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -27,8 +33,9 @@ class DashboardActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 1. Initialize notification channels immediately
+        // 1. Initialize notification channels & sticky incoming-call monitor immediately
         CallSignalingManager.createCallNotificationChannel(this)
+        IncomingCallMonitorService.start(this)
 
         // 2. Request all required app permissions & notifications on install/launch
         checkAndRequestAllPermissions()
@@ -71,10 +78,23 @@ class DashboardActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         HeartbeatManager.startHeartbeat(this)
+        IncomingCallMonitorService.start(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isInForeground = true
+        CallSignalingManager.pollIncomingCallOnce(this)
+    }
+
+    override fun onPause() {
+        isInForeground = false
+        super.onPause()
     }
 
     override fun onStop() {
         super.onStop()
+        isInForeground = false
         if (!CallActivity.isCallActive) {
             HeartbeatManager.stopHeartbeat(this)
         }
@@ -82,6 +102,7 @@ class DashboardActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isInForeground = false
         if (!CallActivity.isCallActive) {
             HeartbeatManager.stopHeartbeat(this)
         }
