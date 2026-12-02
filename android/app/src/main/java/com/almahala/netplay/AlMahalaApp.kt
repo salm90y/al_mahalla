@@ -22,6 +22,7 @@ class AlMahalaApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppSettingsManager.ensureNotificationsDefaultEnabled(this)
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
         MessageNotificationHelper.ensureMessageChannel(this)
         CallSignalingManager.createCallNotificationChannel(this)
@@ -29,7 +30,9 @@ class AlMahalaApp : Application() {
         val hasSession = UserManager.getCurrentUser(this) != null ||
             !CloudflareClient.getAuthToken(this).isNullOrEmpty()
         if (hasSession) {
-            HeartbeatManager.startHeartbeat(this)
+            if (HeartbeatManager.isAppTaskAlive(this)) {
+                HeartbeatManager.startHeartbeat(this)
+            }
             CallSignalingManager.startGlobalIncomingCallWatcher(this)
             BackgroundSyncScheduler.ensureScheduled(this)
         }

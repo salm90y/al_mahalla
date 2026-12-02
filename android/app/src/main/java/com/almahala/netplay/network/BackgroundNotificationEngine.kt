@@ -13,27 +13,34 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.DashboardActivity
 import com.almahala.netplay.UserManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Coordinates silent background notifications (incoming calls + messages) and clean
+ * Coordinates background notifications (incoming calls + messages + media/files) and clean
  * task-removal offline detection without showing any persistent status bar banner.
  */
 object MessageNotificationHelper {
     private const val TAG = "MessageNotifHelper"
-    private const val CHANNEL_ID = "almahalla_messages_channel_v1"
+    private const val CHANNEL_ID = "almahalla_messages_channel_v2"
+    private const val CHANNEL_SILENT_ID = "almahalla_messages_silent_v2"
     private const val PREFS_NOTIF = "almahala_msg_notif_state"
+    private val isCheckingMessages = AtomicBoolean(false)
+    @Volatile
+    private var lastMessageCheckStartMs: Long = 0L
 
     @Volatile
     var activeOpenChatTargetId: String = ""
@@ -55,18 +62,36 @@ object MessageNotificationHelper {
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "الرسائل الواردة",
+                    "الرسائل والملفات الواردة",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "إشعارات الرسائل الجديدة من الأصدقاء"
+                    description = "إشعارات الرسائل والصور والملفات الواردة"
                     enableVibration(true)
+                    enableLights(true)
                     vibrationPattern = longArrayOf(0, 220, 120, 220)
                     lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), null)
+                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), audioAttrs)
                 }
                 nm.createNotificationChannel(channel)
+            }
+            if (nm.getNotificationChannel(CHANNEL_SILENT_ID) == null) {
+                val silentChannel = NotificationChannel(
+                    CHANNEL_SILENT_ID,
+                    "الإشعارات الصامتة",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "إشعارات صامتة بدون صوت أو اهتزاز"
+                    enableVibration(false)
+                    setSound(null, null)
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                }
+                nm.createNotificationChannel(silentChannel)
             }
         } catch (_: Throwable) {}
     }
@@ -77,8 +102,8 @@ object MessageNotificationHelper {
             val prefs = context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE)
             val existing = prefs.getStringSet("self_msg_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
             existing.add(messageId)
-            if (existing.size > 150) {
-                val trimmed = existing.toList().takeLast(100).toSet()
+            if (existing.size > 200) {
+                val trimmed = existing.toList().takeLast(140).toSet()
                 prefs.edit().putStringSet("self_msg_ids", trimmed).apply()
             } else {
                 prefs.edit().putStringSet("self_msg_ids", existing).apply()
@@ -100,80 +125,150 @@ object MessageNotificationHelper {
         } catch (_: Throwable) {}
     }
 
+    private fun formatNotificationPreview(rawText: String, showPreview: Boolean): Pair<String, Boolean> {
+        val trimmed = rawText.trim()
+        val isCallSignal = trimmed == "[audio_call]" || trimmed == "[video_call]" ||
+            trimmed == "[call]" || trimmed == "[call_init]" ||
+            trimmed.startsWith("مكالمة صوتية واردة") || trimmed.startsWith("مكالمة فيديو واردة")
+        if (isCallSignal) {
+            return Pair("📞 مكالمة واردة", true)
+        }
+        if (!showPreview) {
+            return Pair("لديك رسالة جديدة", false)
+        }
+        val formatted = when {
+            trimmed == "[image]" || trimmed == "صورة" -> "📷 أرسل لك صورة"
+            trimmed == "[audio]" || trimmed == "رسالة صوتية" -> "🎤 أرسل لك رسالة صوتية"
+            trimmed == "[video]" -> "🎬 أرسل لك مقطع فيديو"
+            trimmed == "[file]" || trimmed == "ملف" -> "📎 أرسل لك ملفاً مرفقاً"
+            trimmed.startsWith("ENC::") -> "💬 رسالة جديدة"
+            trimmed.isBlank() -> "💬 رسالة جديدة"
+            else -> trimmed
+        }
+        return Pair(formatted, false)
+    }
+
     fun checkNewIncomingMessagesAndNotify(context: Context) {
         val appCtx = context.applicationContext ?: context
         val hasSession = UserManager.getCurrentUser(appCtx) != null ||
             !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
         if (!hasSession) return
+        if (!AppSettingsManager.isNotificationsEnabled(appCtx)) return
+
+        val nowMs = System.currentTimeMillis()
+        if (isCheckingMessages.get() && (nowMs - lastMessageCheckStartMs > 12_000L)) {
+            isCheckingMessages.set(false)
+        }
+        if (!isCheckingMessages.compareAndSet(false, true)) return
+        lastMessageCheckStartMs = nowMs
 
         val prefs = appCtx.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE)
         val selfIds = prefs.getStringSet("self_msg_ids", emptySet()) ?: emptySet()
-        val firstInitKey = "notif_baseline_initialized"
+        val notifiedIds = prefs.getStringSet("notified_msg_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
+        val firstInitKey = "notif_baseline_initialized_v2"
         val isBaselineInit = prefs.getBoolean(firstInitKey, false)
 
-        CloudflareClient.fetchConversationsForNotificationCheck(appCtx) { previews ->
-            if (!isBaselineInit) {
-                val editor = prefs.edit().putBoolean(firstInitKey, true)
-                previews.forEach { p ->
-                    val k = "last_notified_at_${p.otherUserId.trim().lowercase()}"
-                    editor.putLong(k, p.lastMessageAt)
-                    if (p.lastMessageId.isNotBlank()) {
-                        editor.putString("last_notified_id_${p.otherUserId.trim().lowercase()}", p.lastMessageId)
+        try {
+            CloudflareClient.fetchConversationsForNotificationCheck(appCtx) { previews ->
+                isCheckingMessages.set(false)
+                try {
+                    val estNow = CloudflareClient.estimatedServerNowMs()
+                    if (!isBaselineInit) {
+                        val editor = prefs.edit().putBoolean(firstInitKey, true)
+                        for (p in previews) {
+                            val cleanOther = p.otherUserId.trim().lowercase()
+                            if (cleanOther.isEmpty()) continue
+                            val isRecent = p.lastMessageAt > 0L && (estNow - p.lastMessageAt) <= 90_000L
+                            if (!isRecent) {
+                                editor.putLong("last_notified_at_$cleanOther", p.lastMessageAt)
+                                if (p.lastMessageId.isNotBlank()) {
+                                    editor.putString("last_notified_id_$cleanOther", p.lastMessageId)
+                                    notifiedIds.add(p.lastMessageId)
+                                }
+                            }
+                        }
+                        editor.putStringSet("notified_msg_ids", notifiedIds.toList().takeLast(250).toSet())
+                        editor.apply()
                     }
+
+                    val myId = CloudflareClient.getCurrentUserId(appCtx)
+                    val myName = CloudflareClient.getCurrentUsername(appCtx)
+                    val openChatLower = activeOpenChatTargetId.trim().lowercase()
+                    val showPreview = AppSettingsManager.isMessagePreview(appCtx)
+                    val updatedNotifiedIds = prefs.getStringSet("notified_msg_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
+                    var idsChanged = false
+
+                    for (p in previews) {
+                        val cleanOther = p.otherUserId.trim().lowercase()
+                        if (cleanOther.isEmpty()) continue
+                        if (cleanOther == myId.trim().lowercase() || cleanOther == myName.trim().lowercase()) continue
+                        if (p.lastMessageAt <= 0L) continue
+
+                        val keyTime = "last_notified_at_$cleanOther"
+                        val keyId = "last_notified_id_$cleanOther"
+                        val prevAt = prefs.getLong(keyTime, 0L)
+                        val prevId = prefs.getString(keyId, "") ?: ""
+
+                        val isAlreadyNotified = if (p.lastMessageId.isNotBlank()) {
+                            updatedNotifiedIds.contains(p.lastMessageId) || p.lastMessageId == prevId
+                        } else {
+                            p.lastMessageAt <= prevAt
+                        }
+                        if (isAlreadyNotified) continue
+
+                        // Update stored watermark regardless so we never notify twice for the same message
+                        prefs.edit()
+                            .putLong(keyTime, maxOf(prevAt, p.lastMessageAt))
+                            .putString(keyId, p.lastMessageId)
+                            .apply()
+                        if (p.lastMessageId.isNotBlank()) {
+                            updatedNotifiedIds.add(p.lastMessageId)
+                            idsChanged = true
+                        }
+
+                        // Skip if sent by current user
+                        if (p.lastMessageId.isNotBlank() && selfIds.contains(p.lastMessageId)) continue
+                        val convId = CloudflareClient.getConversationId(myId, p.otherUserId)
+                        val localMsgs = CloudflareClient.getLocalChatMessages(appCtx, convId)
+                        val matchedLocal = localMsgs.firstOrNull {
+                            (p.lastMessageId.isNotBlank() && it.id == p.lastMessageId) ||
+                                (kotlin.math.abs(it.createdAt - p.lastMessageAt) < 2000L && it.isOutgoing)
+                        }
+                        if (matchedLocal != null && matchedLocal.isOutgoing) continue
+
+                        val (formattedPreview, isCallSignal) = formatNotificationPreview(p.lastMessageText, showPreview)
+                        if (isCallSignal) {
+                            CallSignalingManager.pollIncomingCallOnce(appCtx)
+                            continue
+                        }
+
+                        // Skip notification banner ONLY if user currently has this exact chat open in foreground
+                        if (DashboardActivity.isInForeground && openChatLower.isNotEmpty() &&
+                            (openChatLower == cleanOther || openChatLower == p.otherUsername.trim().lowercase())
+                        ) {
+                            continue
+                        }
+
+                        showMessageNotification(
+                            context = appCtx,
+                            otherUserId = p.otherUserId,
+                            otherUsername = p.otherUsername.ifBlank { p.otherUserId },
+                            messagePreview = formattedPreview
+                        )
+                    }
+
+                    if (idsChanged) {
+                        prefs.edit()
+                            .putStringSet("notified_msg_ids", updatedNotifiedIds.toList().takeLast(250).toSet())
+                            .apply()
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "checkNewIncomingMessages processing error: ${e.message}")
                 }
-                editor.apply()
-                return@fetchConversationsForNotificationCheck
             }
-
-            val myId = CloudflareClient.getCurrentUserId(appCtx)
-            val myName = CloudflareClient.getCurrentUsername(appCtx)
-            val openChatLower = activeOpenChatTargetId.trim().lowercase()
-
-            for (p in previews) {
-                val cleanOther = p.otherUserId.trim().lowercase()
-                if (cleanOther.isEmpty()) continue
-                if (cleanOther == myId.trim().lowercase() || cleanOther == myName.trim().lowercase()) continue
-                if (p.lastMessageAt <= 0L) continue
-
-                val keyTime = "last_notified_at_$cleanOther"
-                val keyId = "last_notified_id_$cleanOther"
-                val prevAt = prefs.getLong(keyTime, 0L)
-                val prevId = prefs.getString(keyId, "") ?: ""
-
-                if (p.lastMessageAt <= prevAt || (p.lastMessageId.isNotBlank() && p.lastMessageId == prevId)) {
-                    continue
-                }
-
-                // Update stored watermark regardless so we never notify twice for the same message
-                prefs.edit()
-                    .putLong(keyTime, p.lastMessageAt)
-                    .putString(keyId, p.lastMessageId)
-                    .apply()
-
-                // Skip if sent by current user
-                if (p.lastMessageId.isNotBlank() && selfIds.contains(p.lastMessageId)) continue
-                val convId = CloudflareClient.getConversationId(myId, p.otherUserId)
-                val localMsgs = CloudflareClient.getLocalChatMessages(appCtx, convId)
-                val matchedLocal = localMsgs.firstOrNull {
-                    (p.lastMessageId.isNotBlank() && it.id == p.lastMessageId) ||
-                        (kotlin.math.abs(it.createdAt - p.lastMessageAt) < 2000L && it.isOutgoing)
-                }
-                if (matchedLocal != null && matchedLocal.isOutgoing) continue
-
-                // Skip notification banner if user currently has this exact chat open in foreground
-                if (DashboardActivity.isInForeground && openChatLower.isNotEmpty() &&
-                    (openChatLower == cleanOther || openChatLower == p.otherUsername.trim().lowercase())
-                ) {
-                    continue
-                }
-
-                showMessageNotification(
-                    context = appCtx,
-                    otherUserId = p.otherUserId,
-                    otherUsername = p.otherUsername.ifBlank { p.otherUserId },
-                    messagePreview = p.lastMessageText.ifBlank { "رسالة جديدة" }
-                )
-            }
+        } catch (e: Throwable) {
+            isCheckingMessages.set(false)
+            Log.w(TAG, "checkNewIncomingMessages error: ${e.message}")
         }
     }
 
@@ -184,7 +279,17 @@ object MessageNotificationHelper {
         messagePreview: String
     ) {
         try {
+            if (!AppSettingsManager.isNotificationsEnabled(context)) return
             ensureMessageChannel(context)
+
+            val mutedChatIds = try {
+                context.getSharedPreferences("chat_list_prefs", Context.MODE_PRIVATE)
+                    .getStringSet("muted_chat_ids", emptySet()) ?: emptySet()
+            } catch (_: Throwable) { emptySet() }
+            val isPeerMuted = mutedChatIds.any { it.equals(otherUserId, ignoreCase = true) }
+            val playSound = AppSettingsManager.shouldPlayMessageSound(context) && !isPeerMuted
+
+            val activeChannel = if (playSound) CHANNEL_ID else CHANNEL_SILENT_ID
             val notifId = otherUserId.trim().lowercase().hashCode()
             val openIntent = Intent(context, DashboardActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -198,20 +303,26 @@ object MessageNotificationHelper {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            val builder = NotificationCompat.Builder(context, activeChannel)
                 .setSmallIcon(android.R.drawable.sym_action_chat)
                 .setContentTitle(otherUsername)
                 .setContentText(messagePreview)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(messagePreview))
+                .setPriority(if (playSound) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(true)
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setOnlyAlertOnce(false)
                 .setContentIntent(pendingIntent)
-                .build()
+
+            if (playSound) {
+                builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+            } else {
+                builder.setSilent(true)
+            }
 
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.notify(notifId, notification)
+            nm?.notify(notifId, builder.build())
         } catch (e: Throwable) {
             Log.w(TAG, "showMessageNotification warning: ${e.message}")
         }
@@ -229,13 +340,20 @@ class AppTaskMonitorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
+        HeartbeatManager.setAppTaskAlive(this, true)
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val appCtx = applicationContext ?: this
         try {
-            HeartbeatManager.stopHeartbeat(appCtx, sendOfflineSignal = true)
+            HeartbeatManager.setAppTaskAlive(appCtx, false)
+            HeartbeatManager.stopHeartbeat(appCtx, sendOfflineSignal = false)
+            val offlineThread = Thread {
+                CloudflareClient.sendOfflineSync(appCtx)
+            }
+            offlineThread.start()
+            offlineThread.join(1400L)
             BackgroundSyncScheduler.scheduleWhenClosed(appCtx)
         } catch (_: Throwable) {}
         super.onTaskRemoved(rootIntent)
@@ -249,6 +367,7 @@ class AppTaskMonitorService : Service() {
                 !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
             if (!hasSession) return
             try {
+                HeartbeatManager.setAppTaskAlive(appCtx, true)
                 appCtx.startService(Intent(appCtx, AppTaskMonitorService::class.java))
             } catch (_: Throwable) {}
         }
@@ -256,6 +375,7 @@ class AppTaskMonitorService : Service() {
         fun stop(context: Context) {
             val appCtx = context.applicationContext ?: context
             try {
+                HeartbeatManager.setAppTaskAlive(appCtx, false)
                 appCtx.stopService(Intent(appCtx, AppTaskMonitorService::class.java))
             } catch (_: Throwable) {}
         }
@@ -281,6 +401,9 @@ class BackgroundNotificationJobService : JobService() {
 
         jobScope.launch {
             try {
+                if (HeartbeatManager.isAppTaskAlive(appCtx) && !AppSettingsManager.isHideOnline(appCtx)) {
+                    CloudflareClient.sendHeartbeat(appCtx)
+                }
                 CallSignalingManager.pollIncomingCallOnce(appCtx)
                 MessageNotificationHelper.checkNewIncomingMessagesAndNotify(appCtx)
             } catch (_: Throwable) {
@@ -312,6 +435,9 @@ class BackgroundPollReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
+                if (HeartbeatManager.isAppTaskAlive(appCtx) && !AppSettingsManager.isHideOnline(appCtx)) {
+                    CloudflareClient.sendHeartbeat(appCtx)
+                }
                 CallSignalingManager.pollIncomingCallOnce(appCtx)
                 MessageNotificationHelper.checkNewIncomingMessagesAndNotify(appCtx)
                 BackgroundSyncScheduler.ensureScheduled(appCtx)
@@ -337,7 +463,7 @@ object BackgroundSyncScheduler {
             !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
         if (!hasSession) return
         rescheduleJob(appCtx)
-        scheduleAlarm(appCtx, 25_000L)
+        scheduleAlarm(appCtx, 15_000L)
     }
 
     fun scheduleWhenClosed(context: Context) {
@@ -356,7 +482,7 @@ object BackgroundSyncScheduler {
             val builder = JobInfo.Builder(JOB_ID_BG_POLL, comp)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setMinimumLatency(15_000L)
-                .setOverrideDeadline(40_000L)
+                .setOverrideDeadline(35_000L)
             try {
                 builder.setPersisted(true)
             } catch (_: Throwable) {}
@@ -377,11 +503,27 @@ object BackgroundSyncScheduler {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val triggerAt = SystemClock.elapsedRealtime() + delayMs
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
             } else {
                 am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
             }
+        } catch (_: SecurityException) {
+            try {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                val intent = Intent(context, BackgroundPollReceiver::class.java).apply {
+                    action = BackgroundPollReceiver.ACTION_BACKGROUND_POLL
+                }
+                val pi = PendingIntent.getBroadcast(
+                    context,
+                    ALARM_REQ_CODE,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
+            } catch (_: Throwable) {}
         } catch (_: Throwable) {}
     }
 

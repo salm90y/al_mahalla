@@ -3,17 +3,41 @@ package com.almahala.netplay.network
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.almahala.netplay.AppSettingsManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 object HeartbeatManager {
 
+    private const val PREFS_PRESENCE = "almahala_presence_state"
+    private const val KEY_APP_TASK_ALIVE = "app_task_alive"
+
     private val handler = Handler(Looper.getMainLooper())
 
     private var mContext: Context? = null
 
     private var isRunning = false
+
+    fun setAppTaskAlive(context: Context, alive: Boolean) {
+        try {
+            (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_PRESENCE, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_APP_TASK_ALIVE, alive)
+                .apply()
+        } catch (_: Throwable) {}
+    }
+
+    fun isAppTaskAlive(context: Context): Boolean {
+        return try {
+            (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_PRESENCE, Context.MODE_PRIVATE)
+                .getBoolean(KEY_APP_TASK_ALIVE, false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private val heartbeatRunnable = object : Runnable {
 
@@ -28,8 +52,12 @@ object HeartbeatManager {
                 }
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        CloudflareClient.sendHeartbeat(context)
-                        ApiService.post(context, "/api/users/heartbeat", "{}")
+                        if (AppSettingsManager.isHideOnline(context)) {
+                            CloudflareClient.sendOffline(context)
+                        } else {
+                            CloudflareClient.sendHeartbeat(context)
+                            ApiService.post(context, "/api/users/heartbeat", "{}")
+                        }
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
@@ -42,7 +70,9 @@ object HeartbeatManager {
     }
 
     fun startHeartbeat(context: Context) {
-        mContext = context.applicationContext
+        val appCtx = context.applicationContext ?: context
+        mContext = appCtx
+        setAppTaskAlive(appCtx, true)
         if (isRunning) return
         isRunning = true
         handler.removeCallbacks(heartbeatRunnable)
@@ -53,10 +83,13 @@ object HeartbeatManager {
         isRunning = false
         handler.removeCallbacks(heartbeatRunnable)
         val ctx = context ?: mContext
+        if (ctx != null) {
+            setAppTaskAlive(ctx, false)
+        }
         if (sendOfflineSignal && ctx != null) {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    CloudflareClient.sendOffline(ctx)
+                    CloudflareClient.sendOfflineSync(ctx)
                 } catch (_: Exception) {}
             }
         }

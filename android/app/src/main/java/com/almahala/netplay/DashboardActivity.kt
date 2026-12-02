@@ -11,6 +11,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -50,10 +51,12 @@ class DashboardActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 1. Ensure channels & cancel any legacy persistent banner notification
+        // 1. Ensure notifications are enabled by default, ensure channels, cancel legacy banner
+        AppSettingsManager.ensureNotificationsDefaultEnabled(this)
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
         MessageNotificationHelper.ensureMessageChannel(this)
         CallSignalingManager.createCallNotificationChannel(this)
+        HeartbeatManager.setAppTaskAlive(this, true)
         AppTaskMonitorService.startIfForeground(this)
         BackgroundSyncScheduler.ensureScheduled(this)
 
@@ -98,12 +101,22 @@ class DashboardActivity : AppCompatActivity() {
 
         if (permissionsToRequest.isNotEmpty()) {
             requestAllPermissionsLauncher.launch(permissionsToRequest.toTypedArray())
+        } else if (!NotificationManagerCompat.from(this).areNotificationsEnabled() &&
+            AppSettingsManager.isNotificationsEnabled(this)
+        ) {
+            try {
+                val intent = Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+                startActivity(intent)
+            } catch (_: Throwable) {}
         }
     }
 
     override fun onStart() {
         super.onStart()
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
+        HeartbeatManager.setAppTaskAlive(this, true)
         HeartbeatManager.startHeartbeat(this)
         AppTaskMonitorService.startIfForeground(this)
         BackgroundSyncScheduler.ensureScheduled(this)
@@ -113,6 +126,7 @@ class DashboardActivity : AppCompatActivity() {
         super.onResume()
         isInForeground = true
         CallSignalingManager.pollIncomingCallOnce(this)
+        MessageNotificationHelper.checkNewIncomingMessagesAndNotify(this)
     }
 
     override fun onPause() {

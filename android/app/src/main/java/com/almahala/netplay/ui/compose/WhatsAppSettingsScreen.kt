@@ -103,6 +103,8 @@ fun WhatsAppSettingsScreen(
     var sendOnEnter by remember { mutableStateOf(AppSettingsManager.isSendOnEnter(context)) }
 
     // Notifications
+    var notificationsEnabled by remember { mutableStateOf(AppSettingsManager.isNotificationsEnabled(context)) }
+    var silentNotifications by remember { mutableStateOf(AppSettingsManager.isSilentNotifications(context)) }
     var messageTone by remember { mutableStateOf(AppSettingsManager.getMessageTone(context)) }
     var messageVibrate by remember { mutableStateOf(AppSettingsManager.getMessageVibrate(context)) }
     var popupNotification by remember { mutableStateOf(AppSettingsManager.isPopupNotification(context)) }
@@ -596,6 +598,34 @@ fun WhatsAppSettingsScreen(
                         onToggle = { toggleExpand("notifications") }
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SettingsSwitchSubItem(
+                                title = "تفعيل الإشعارات (الرسائل والملفات والمكالمات)",
+                                checked = notificationsEnabled,
+                                onCheckedChange = {
+                                    notificationsEnabled = it
+                                    AppSettingsManager.setNotificationsEnabled(context, it)
+                                    Toast.makeText(
+                                        context,
+                                        if (it) "تم تفعيل الإشعارات" else "تم إيقاف الإشعارات",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+
+                            SettingsSwitchSubItem(
+                                title = "جعل الإشعارات صامتة",
+                                checked = silentNotifications,
+                                onCheckedChange = {
+                                    silentNotifications = it
+                                    AppSettingsManager.setSilentNotifications(context, it)
+                                    Toast.makeText(
+                                        context,
+                                        if (it) "الإشعارات الآن صامتة" else "تم تفعيل صوت الإشعارات",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+
                             SettingsSubItem(
                                 title = "نغمة الرسائل الفردية",
                                 subtitle = messageTone,

@@ -22,6 +22,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.core.app.NotificationCompat
+import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.DashboardActivity
 import com.almahala.netplay.UserManager
@@ -67,6 +68,7 @@ data class ActiveCallSession(
 object CallSignalingManager {
     private const val TAG = "CallSignalingManager"
     private const val NOTIFICATION_CHANNEL_ID = "almahalla_calls_channel_v2"
+    private const val NOTIFICATION_SILENT_CHANNEL_ID = "almahalla_calls_silent_v2"
     private const val CALL_NOTIFICATION_ID = 998811
 
     // Observable states for Jetpack Compose
@@ -246,14 +248,14 @@ object CallSignalingManager {
             while (isActive) {
                 try {
                     pollIncomingCallOnce(appCtx)
-                    if (tick % 5 == 0) {
+                    if (tick % 3 == 0) {
                         MessageNotificationHelper.checkNewIncomingMessagesAndNotify(appCtx)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Watcher error: ${e.message}")
                 }
                 tick++
-                delay(750)
+                delay(700)
             }
         }
     }
@@ -857,6 +859,7 @@ object CallSignalingManager {
      */
     fun startRecipientRingtone(context: Context) {
         val appCtx = context.applicationContext ?: context
+        if (!AppSettingsManager.shouldPlayCallSound(appCtx)) return
         synchronized(ringLock) {
             try {
                 val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -1009,6 +1012,7 @@ object CallSignalingManager {
     fun createCallNotificationChannel(context: Context) {
         val appCtx = context.applicationContext ?: context
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val notificationManager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             val name = "المكالمات الواردة"
             val descriptionText = "إشعارات ونغمات المكالمات الصوتية والفيديو"
             val importance = NotificationManager.IMPORTANCE_HIGH
@@ -1023,15 +1027,31 @@ object CallSignalingManager {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build())
             }
-            val notificationManager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.createNotificationChannel(channel)
+
+            if (notificationManager?.getNotificationChannel(NOTIFICATION_SILENT_CHANNEL_ID) == null) {
+                val silentChannel = NotificationChannel(
+                    NOTIFICATION_SILENT_CHANNEL_ID,
+                    "مكالمات صامتة",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "إشعارات المكالمات في الوضع الصامت"
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+                notificationManager?.createNotificationChannel(silentChannel)
+            }
         }
     }
 
     private fun showIncomingCallNotification(context: Context, callData: IncomingCallData) {
         try {
             val appCtx = context.applicationContext ?: context
+            if (!AppSettingsManager.isNotificationsEnabled(appCtx)) return
             createCallNotificationChannel(appCtx)
+            val playSound = AppSettingsManager.shouldPlayCallSound(appCtx)
+            val targetChannel = if (playSound) NOTIFICATION_CHANNEL_ID else NOTIFICATION_SILENT_CHANNEL_ID
 
             val baseReqCode = callData.callRoomId.hashCode()
             val ringScreenIntent = Intent(appCtx, CallActivity::class.java).apply {
@@ -1086,11 +1106,11 @@ object CallSignalingManager {
             )
 
             val callTypeStr = if (callData.isVideo) "مكالمة فيديو واردة" else "مكالمة صوتية واردة"
-            val builder = NotificationCompat.Builder(appCtx, NOTIFICATION_CHANNEL_ID)
+            val builder = NotificationCompat.Builder(appCtx, targetChannel)
                 .setSmallIcon(android.R.drawable.ic_menu_call)
                 .setContentTitle(callTypeStr)
                 .setContentText(callData.callerName)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setPriority(if (playSound) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_DEFAULT)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(false)
@@ -1099,6 +1119,10 @@ object CallSignalingManager {
                 .setContentIntent(fullScreenPendingIntent)
                 .addAction(android.R.drawable.ic_menu_call, "رد", answerPendingIntent)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "رفض", declinePendingIntent)
+
+            if (!playSound) {
+                builder.setSilent(true)
+            }
 
             val notificationManager = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             notificationManager?.notify(CALL_NOTIFICATION_ID, builder.build())

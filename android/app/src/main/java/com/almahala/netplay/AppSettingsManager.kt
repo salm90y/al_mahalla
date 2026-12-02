@@ -53,6 +53,8 @@ const val KEY_CHAT_FONT_SIZE = "chat_font_size" // Float 12f - 24f
 const val KEY_SEND_ON_ENTER = "send_on_enter" // Boolean
 const val KEY_CHAT_WALLPAPER = "chat_wallpaper" // String
 // Notifications
+const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
+    const val KEY_SILENT_NOTIFICATIONS = "silent_notifications"
 const val KEY_MESSAGE_TONE = "message_tone"
     const val KEY_MESSAGE_VIBRATE = "message_vibrate"
     const val KEY_MESSAGE_POPUP = "message_popup"
@@ -104,6 +106,8 @@ val chatFontSizeState = mutableStateOf(15f)
 val isSendOnEnterState = mutableStateOf(true)
 val chatWallpaperState = mutableStateOf("default")
     // Notifications
+    val isNotificationsEnabledState = mutableStateOf(true)
+    val isSilentNotificationsState = mutableStateOf(false)
     val messageToneState = mutableStateOf("Apex")
 val messageVibrateState = mutableStateOf("افتراضي")
 val isPopupNotificationState = mutableStateOf(true)
@@ -157,6 +161,8 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         chatFontSizeState.value = p.getFloat(KEY_CHAT_FONT_SIZE, 15f)
         isSendOnEnterState.value = p.getBoolean(KEY_SEND_ON_ENTER, true)
         chatWallpaperState.value = p.getString(KEY_CHAT_WALLPAPER, "default") ?: "default"
+        isNotificationsEnabledState.value = p.getBoolean(KEY_NOTIFICATIONS_ENABLED, true)
+        isSilentNotificationsState.value = p.getBoolean(KEY_SILENT_NOTIFICATIONS, false)
         messageToneState.value = p.getString(KEY_MESSAGE_TONE, "Apex") ?: "Apex"
         messageVibrateState.value = p.getString(KEY_MESSAGE_VIBRATE, "افتراضي") ?: "افتراضي"
         isPopupNotificationState.value = p.getBoolean(KEY_MESSAGE_POPUP, true)
@@ -279,6 +285,46 @@ fun setChatWallpaper(context: Context, wallpaper: String) {
     // =========================================================================
 // NOTIFICATIONS & SOUNDS (100% REAL AUDIO & VIBRATION)
 // =========================================================================
+    fun ensureNotificationsDefaultEnabled(context: Context) {
+        initIfNeeded(context)
+        val p = getPrefs(context)
+        if (!p.contains(KEY_NOTIFICATIONS_ENABLED)) {
+            isNotificationsEnabledState.value = true
+            p.edit()
+                .putBoolean(KEY_NOTIFICATIONS_ENABLED, true)
+                .putBoolean(KEY_SILENT_NOTIFICATIONS, false)
+                .putBoolean(KEY_MESSAGE_POPUP, true)
+                .putBoolean(KEY_IN_APP_SOUNDS, true)
+                .putBoolean(KEY_MESSAGE_PREVIEW, true)
+                .apply()
+        }
+    }
+    fun isNotificationsEnabled(context: Context): Boolean {
+        initIfNeeded(context)
+        return isNotificationsEnabledState.value
+    }
+    fun setNotificationsEnabled(context: Context, enabled: Boolean) {
+        isNotificationsEnabledState.value = enabled
+        getPrefs(context).edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, enabled).apply()
+    }
+    fun isSilentNotifications(context: Context): Boolean {
+        initIfNeeded(context)
+        return isSilentNotificationsState.value
+    }
+    fun setSilentNotifications(context: Context, silent: Boolean) {
+        isSilentNotificationsState.value = silent
+        getPrefs(context).edit().putBoolean(KEY_SILENT_NOTIFICATIONS, silent).apply()
+    }
+    fun shouldPlayMessageSound(context: Context): Boolean {
+        if (!isNotificationsEnabled(context) || isSilentNotifications(context)) return false
+        val tone = getMessageTone(context)
+        return !tone.startsWith("None", ignoreCase = true) && !tone.startsWith("صامت")
+    }
+    fun shouldPlayCallSound(context: Context): Boolean {
+        if (!isNotificationsEnabled(context) || isSilentNotifications(context)) return false
+        val tone = getCallRingtone(context)
+        return !tone.startsWith("None", ignoreCase = true) && !tone.startsWith("صامت")
+    }
     fun getMessageTone(context: Context): String {
         initIfNeeded(context)
         return messageToneState.value

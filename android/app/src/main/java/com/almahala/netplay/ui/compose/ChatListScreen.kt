@@ -3,9 +3,12 @@ package com.almahala.netplay.ui.compose
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,17 +33,20 @@ import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,6 +76,7 @@ data class ChatConversation(
     val category: String = "All"
 )
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ChatListScreen(
     navController: NavController,
@@ -529,6 +536,7 @@ fun ChatListScreen(
                 )
             }
         ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -677,12 +685,17 @@ fun ChatListScreen(
                 // 7. تقييد
                 AvatarSheetActionRow(
                     icon = {
-                        Icon(
-                            imageVector = Icons.Default.VisibilityOff,
-                            contentDescription = "تقييد",
-                            tint = Color(0xFF050505),
-                            modifier = Modifier.size(23.dp)
-                        )
+                        Canvas(modifier = Modifier.size(21.dp)) {
+                            val r = size.minDimension / 2f
+                            drawCircle(color = Color(0xFF050505), radius = r)
+                            drawLine(
+                                color = Color.White,
+                                start = Offset(size.width * 0.22f, size.height * 0.78f),
+                                end = Offset(size.width * 0.78f, size.height * 0.22f),
+                                strokeWidth = 2.4.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                        }
                     },
                     label = if (isRestricted) "إلغاء التقييد" else "تقييد",
                     onClick = {
@@ -728,6 +741,7 @@ fun ChatListScreen(
                         deleteTargetConv = sheetConv
                     }
                 )
+            }
             }
         }
     }
@@ -866,7 +880,6 @@ fun ChatListScreen(
                         .height(42.dp)
                         .clip(RoundedCornerShape(21.dp))
                         .background(Color(0xFFEEF4FB))
-                        .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(21.dp))
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1058,22 +1071,29 @@ fun ChatListScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                if (conv.id.startsWith("group_")) {
-                                    Toast.makeText(context, "مجموعة ${conv.name} جاهزة للمحادثة", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    if (manualUnreadIds.contains(conv.id)) {
-                                        val updatedUnread = manualUnreadIds - conv.id
-                                        manualUnreadIds = updatedUnread
-                                        chatPrefs.edit().putStringSet("manual_unread_ids", updatedUnread).apply()
+                            .combinedClickable(
+                                onClick = {
+                                    if (conv.id.startsWith("group_")) {
+                                        Toast.makeText(context, "مجموعة ${conv.name} جاهزة للمحادثة", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        if (manualUnreadIds.contains(conv.id)) {
+                                            val updatedUnread = manualUnreadIds - conv.id
+                                            manualUnreadIds = updatedUnread
+                                            chatPrefs.edit().putStringSet("manual_unread_ids", updatedUnread).apply()
+                                        }
+                                        CloudflareClient.setLocalConversationUnreadCount(context, conv.id, 0)
+                                        conversations = conversations.map { item ->
+                                            if (item.id == conv.id) item.copy(unreadCount = 0, isRead = true) else item
+                                        }
+                                        navController.navigate("chat_detail/${conv.id}/$encodedName")
                                     }
-                                    CloudflareClient.setLocalConversationUnreadCount(context, conv.id, 0)
-                                    conversations = conversations.map { item ->
-                                        if (item.id == conv.id) item.copy(unreadCount = 0, isRead = true) else item
+                                },
+                                onLongClick = {
+                                    if (!conv.id.startsWith("group_")) {
+                                        selectedAvatarSheetConv = conv
                                     }
-                                    navController.navigate("chat_detail/${conv.id}/$encodedName")
                                 }
-                            }
+                            )
                     ) {
                         Row(
                             modifier = Modifier
@@ -1234,13 +1254,6 @@ fun ChatListScreen(
                                 }
                             }
                         }
-
-                        // Hairline subtle divider for clean free-form layout
-                        HorizontalDivider(
-                            modifier = Modifier.padding(start = 82.dp, end = 20.dp),
-                            thickness = 0.6.dp,
-                            color = Color(0xFFF1F5F9)
-                        )
                     }
                 }
             }

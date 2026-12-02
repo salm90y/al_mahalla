@@ -91,7 +91,7 @@ private val mediaHttpClient = OkHttpClient.Builder()
         val st = status?.trim()?.lowercase().orEmpty()
         if (st == "offline" || st != "online") return false
         if (lastSeen <= 0L) return false
-        return (estimatedServerNowMs() - lastSeen) <= 45_000L
+        return (estimatedServerNowMs() - lastSeen) <= 900_000L
     }
 
     fun getCachedLastSeenMs(userIdOrName: String): Long {
@@ -115,7 +115,7 @@ private val mediaHttpClient = OkHttpClient.Builder()
         lastSeen: Long
     ): Boolean {
         if (lastSeen <= 0L) return false
-        if ((estimatedServerNowMs() - lastSeen) > 45_000L) return false
+        if ((estimatedServerNowMs() - lastSeen) > 900_000L) return false
         val st = serverStatus?.trim()?.lowercase().orEmpty()
         if (st == "offline") return false
 
@@ -3420,7 +3420,7 @@ override fun onResponse(call: Call, response: Response) {
     }
 
     /**
-     * Send offline signal when app closes or goes to background
+     * Send offline signal when app closes or user logs out
      */
     fun sendOffline(context: Context) {
         val token = getAuthToken(context)
@@ -3439,6 +3439,32 @@ override fun onResponse(call: Call, response: Response) {
                 response.use { updateServerClockFromResponse(it) }
             }
         })
+    }
+
+    /**
+     * Synchronous offline signal for onTaskRemoved so server updates before process terminates
+     */
+    fun sendOfflineSync(context: Context) {
+        try {
+            val token = getAuthToken(context)
+            val myId = getCurrentUserId(context)
+            val myUsername = getCurrentUsername(context)
+            val url = "${effectiveApiBaseUrl(context)}/users/offline"
+            val emptyBody = "{}".toRequestBody("application/json".toMediaType())
+            val reqBuilder = Request.Builder().url(url).post(emptyBody)
+            if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+            if (myId.isNotEmpty()) reqBuilder.addHeader("x-user-id", safeHeaderValue(myId, "user_me"))
+            if (myUsername.isNotEmpty()) reqBuilder.addHeader("x-user-name", safeHeaderValue(myUsername, "user"))
+
+            val shortClient = httpClient.newBuilder()
+                .connectTimeout(1500, TimeUnit.MILLISECONDS)
+                .readTimeout(1500, TimeUnit.MILLISECONDS)
+                .writeTimeout(1500, TimeUnit.MILLISECONDS)
+                .build()
+            shortClient.newCall(reqBuilder.build()).execute().use { resp ->
+                updateServerClockFromResponse(resp)
+            }
+        } catch (_: Throwable) {}
     }
 
     fun resolveCallTargetId(context: Context, rawTargetId: String, rawTargetName: String): String {
