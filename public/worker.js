@@ -120,6 +120,47 @@ var ChatRoomDO = class {
     }
   }
 };
+var isolateSchemaReady = false;
+var isolateUserCache = /* @__PURE__ */ new Map();
+var isolateHeartbeatWrite = /* @__PURE__ */ new Map();
+var isolatePresenceCache = /* @__PURE__ */ new Map();
+function isD1QuotaOrLockError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return msg.includes("d1_error") || msg.includes("exceeded") || msg.includes("daily row") || msg.includes("limit") || msg.includes("quota");
+}
+async function cacheUserProfileKv(env, user, provider, sub) {
+  if (!env?.SESSIONS || !user?.id) return;
+  try {
+    const cleanUser = {
+      id: user.id,
+      username: user.username,
+      display_name: user.display_name || user.username,
+      email: user.email || "",
+      phone: user.phone || "",
+      avatar_url: user.avatar_url || "",
+      status: user.status || "online",
+      auth_provider: user.auth_provider || provider || "local",
+      oauth_sub: user.oauth_sub || sub || "",
+      created_at: user.created_at || Date.now(),
+      last_seen: user.last_seen || Date.now(),
+      needs_d1_sync: !!user.needs_d1_sync
+    };
+    await env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(cleanUser));
+    if (cleanUser.username) {
+      await env.SESSIONS.put(
+        `username_map:${String(cleanUser.username).toLowerCase()}`,
+        JSON.stringify({ id: cleanUser.id, username: cleanUser.username })
+      );
+    }
+    if (provider && sub) {
+      await env.SESSIONS.put(`oauth_user:${provider}:${sub}`, JSON.stringify(cleanUser));
+    }
+    if (cleanUser.email) {
+      await env.SESSIONS.put(`email_user:${String(cleanUser.email).trim().toLowerCase()}`, JSON.stringify(cleanUser));
+    }
+  } catch (_) {
+  }
+}
 async function hashPassword(password, salt = "ps1_combat_salt_2026") {
   const enc = new TextEncoder().encode(password + salt);
   const hash = await crypto.subtle.digest("SHA-256", enc);
@@ -267,13 +308,26 @@ async function verifyOAuthState(state, expectedProvider, env, jwtSecret) {
   }
   return true;
 }
-async function buildUniqueUsername(db, rawBase, seedSource) {
+async function buildUniqueUsername(db, env, rawBase, seedSource) {
   const cleaned = rawBase.toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "").slice(0, 14) || "user";
   const hashSeed = (await hashPassword(`AlMahallaHandle:${seedSource}`)).slice(0, 6);
   const baseCandidate = cleaned.length >= 3 ? cleaned : `${cleaned}_${hashSeed.slice(0, 4)}`;
   let finalUsername = baseCandidate;
   for (let attempt = 0; attempt < 10; attempt++) {
-    const clash = await db.prepare("SELECT id FROM users WHERE LOWER(username) = ?").bind(finalUsername).first();
+    let clash = null;
+    if (db) {
+      try {
+        clash = await db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE LIMIT 1").bind(finalUsername).first();
+      } catch (e) {
+        if (env.SESSIONS) {
+          clash = await env.SESSIONS.get(`username_map:${finalUsername}`).catch(() => null);
+        } else {
+          break;
+        }
+      }
+    } else if (env.SESSIONS) {
+      clash = await env.SESSIONS.get(`username_map:${finalUsername}`).catch(() => null);
+    }
     if (!clash) break;
     if (attempt === 0) {
       finalUsername = `${baseCandidate.slice(0, 11)}_${hashSeed.slice(0, 4)}`;
@@ -291,39 +345,68 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
   const cleanDisplayName = params.displayName.trim().slice(0, 60);
   const cleanAvatar = params.avatarUrl.trim();
   let existingUser = null;
-  if (cleanEmail) {
-    existingUser = await env.DB.prepare(
-      `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, created_at, last_seen
-       FROM users
-       WHERE ((auth_provider = ? AND oauth_sub = ?) OR LOWER(COALESCE(email, '')) = ?)
-         AND COALESCE(password_hash, '') != 'auto_gen'
-       LIMIT 1`
-    ).bind(params.provider, params.sub, cleanEmail).first();
-  } else {
-    existingUser = await env.DB.prepare(
-      `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, created_at, last_seen
-       FROM users
-       WHERE auth_provider = ? AND oauth_sub = ?
-         AND COALESCE(password_hash, '') != 'auto_gen'
-       LIMIT 1`
-    ).bind(params.provider, params.sub).first();
+  let d1Available = !!env.DB;
+  if (env.DB) {
+    try {
+      existingUser = await env.DB.prepare(
+        `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, password_hash, created_at, last_seen
+         FROM users
+         WHERE auth_provider = ? AND oauth_sub = ?
+         LIMIT 1`
+      ).bind(params.provider, params.sub).first();
+      if (!existingUser && cleanEmail) {
+        existingUser = await env.DB.prepare(
+          `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, password_hash, created_at, last_seen
+           FROM users
+           WHERE email = ? COLLATE NOCASE
+           LIMIT 1`
+        ).bind(cleanEmail).first();
+      }
+      if (existingUser && existingUser.password_hash === "auto_gen") {
+        existingUser = null;
+      }
+    } catch (e) {
+      if (isD1QuotaOrLockError(e)) {
+        d1Available = false;
+      } else {
+        throw e;
+      }
+    }
+  }
+  if (!existingUser && !d1Available && env.SESSIONS) {
+    try {
+      const bySubRaw = await env.SESSIONS.get(`oauth_user:${params.provider}:${params.sub}`);
+      if (bySubRaw) existingUser = JSON.parse(bySubRaw);
+      if (!existingUser && cleanEmail) {
+        const byEmailRaw = await env.SESSIONS.get(`email_user:${cleanEmail}`);
+        if (byEmailRaw) existingUser = JSON.parse(byEmailRaw);
+      }
+    } catch (_) {
+    }
   }
   if (existingUser) {
     const nextDisplayName = cleanDisplayName || existingUser.display_name || existingUser.username;
     const nextAvatar = existingUser.avatar_url && existingUser.avatar_url.includes("/media/avatars/") ? existingUser.avatar_url : cleanAvatar || existingUser.avatar_url || "";
     const nextEmail = existingUser.email || cleanEmail;
-    await env.DB.prepare(
-      `UPDATE users
-       SET status = 'online',
-           last_seen = ?,
-           display_name = ?,
-           avatar_url = ?,
-           email = COALESCE(email, ?),
-           auth_provider = ?,
-           oauth_sub = ?,
-           email_verified = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_verified, 0) END
-       WHERE id = ?`
-    ).bind(now, nextDisplayName, nextAvatar, nextEmail, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
+    if (d1Available && env.DB) {
+      try {
+        await env.DB.prepare(
+          `UPDATE users
+           SET status = 'online',
+               last_seen = ?,
+               display_name = ?,
+               avatar_url = ?,
+               email = COALESCE(email, ?),
+               auth_provider = ?,
+               oauth_sub = ?,
+               email_verified = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_verified, 0) END
+           WHERE id = ?`
+        ).bind(now, nextDisplayName, nextAvatar, nextEmail, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
+      } catch (e) {
+        if (!isD1QuotaOrLockError(e)) throw e;
+        d1Available = false;
+      }
+    }
     existingUser = {
       ...existingUser,
       display_name: nextDisplayName,
@@ -332,31 +415,39 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
       auth_provider: params.provider,
       oauth_sub: params.sub,
       status: "online",
-      last_seen: now
+      last_seen: now,
+      needs_d1_sync: !d1Available || !!existingUser.needs_d1_sync
     };
   } else {
     const rawBase = cleanEmail ? cleanEmail.split("@")[0] : cleanDisplayName || `${params.provider === "facebook" ? "fb" : "g"}_${params.sub.slice(-6)}`;
-    const finalUsername = await buildUniqueUsername(env.DB, rawBase, `${params.provider}:${params.sub}:${cleanEmail || ""}`);
+    const finalUsername = await buildUniqueUsername(d1Available ? env.DB : null, env, rawBase, `${params.provider}:${params.sub}:${cleanEmail || ""}`);
     const userId = crypto.randomUUID();
     const passHash = await hashPassword(`AlMahallaOAuth:${params.provider}:${params.sub}:${userId}`);
     const resolvedDisplayName = cleanDisplayName || finalUsername;
-    await env.DB.prepare(
-      `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-       VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      userId,
-      finalUsername,
-      resolvedDisplayName,
-      cleanEmail,
-      passHash,
-      cleanAvatar,
-      params.provider,
-      params.sub,
-      params.emailVerified ? 1 : 0,
-      now,
-      now,
-      userId
-    ).run();
+    if (d1Available && env.DB) {
+      try {
+        await env.DB.prepare(
+          `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          userId,
+          finalUsername,
+          resolvedDisplayName,
+          cleanEmail,
+          passHash,
+          cleanAvatar,
+          params.provider,
+          params.sub,
+          params.emailVerified ? 1 : 0,
+          now,
+          now,
+          userId
+        ).run();
+      } catch (e) {
+        if (!isD1QuotaOrLockError(e)) throw e;
+        d1Available = false;
+      }
+    }
     existingUser = {
       id: userId,
       username: finalUsername,
@@ -367,25 +458,45 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
       auth_provider: params.provider,
       oauth_sub: params.sub,
       created_at: now,
-      last_seen: now
+      last_seen: now,
+      needs_d1_sync: !d1Available
     };
   }
   const token = await signJwt({ id: existingUser.id, username: existingUser.username }, jwtSecret);
   const expiry = now + 30 * 24 * 3600 * 1e3;
-  await env.DB.prepare(
-    "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-  ).bind(token, existingUser.id, expiry, now).run();
+  if (d1Available && env.DB) {
+    try {
+      await env.DB.prepare(
+        "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
+      ).bind(token, existingUser.id, expiry, now).run();
+    } catch (_) {
+    }
+  }
+  await cacheUserProfileKv(env, existingUser, params.provider, params.sub);
   if (env.SESSIONS) {
-    await env.SESSIONS.put(
-      `session:${token}`,
-      JSON.stringify({ id: existingUser.id, username: existingUser.username }),
-      { expirationTtl: 30 * 86400 }
-    );
+    try {
+      await env.SESSIONS.put(
+        `session:${token}`,
+        JSON.stringify({ id: existingUser.id, username: existingUser.username }),
+        { expirationTtl: 30 * 86400 }
+      );
+    } catch (_) {
+    }
   }
   return { token, user: existingUser };
 }
-async function ensureAllTables(db) {
-  if (!db) return;
+async function ensureAllTables(db, env) {
+  if (!db || isolateSchemaReady) return;
+  if (env?.SESSIONS) {
+    try {
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v5");
+      if (cachedFlag === "1") {
+        isolateSchemaReady = true;
+        return;
+      }
+    } catch (_) {
+    }
+  }
   const queries = [
     `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -413,9 +524,10 @@ async function ensureAllTables(db) {
     `ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'offline'`,
     `ALTER TABLE users ADD COLUMN last_seen INTEGER`,
     `ALTER TABLE users ADD COLUMN livekit_identity TEXT`,
-    `DELETE FROM friend_requests WHERE from_user_id IN (SELECT id FROM users WHERE password_hash = 'auto_gen') OR to_user_id IN (SELECT id FROM users WHERE password_hash = 'auto_gen')`,
-    `DELETE FROM friendships WHERE user1_id IN (SELECT id FROM users WHERE password_hash = 'auto_gen') OR user2_id IN (SELECT id FROM users WHERE password_hash = 'auto_gen')`,
-    `DELETE FROM users WHERE password_hash = 'auto_gen'`,
+    `CREATE INDEX IF NOT EXISTS idx_users_id_nocase ON users(id COLLATE NOCASE)`,
+    `CREATE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)`,
+    `CREATE INDEX IF NOT EXISTS idx_users_email_nocase ON users(email COLLATE NOCASE)`,
+    `CREATE INDEX IF NOT EXISTS idx_users_oauth ON users(auth_provider, oauth_sub)`,
     `CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
@@ -441,6 +553,8 @@ async function ensureAllTables(db) {
       mute_type TEXT DEFAULT 'none',
       UNIQUE(user1_id, user2_id)
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_friendships_u1 ON friendships(user1_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_friendships_u2 ON friendships(user2_id)`,
     `CREATE TABLE IF NOT EXISTS friend_requests (
       id TEXT PRIMARY KEY,
       from_user_id TEXT NOT NULL,
@@ -449,6 +563,8 @@ async function ensureAllTables(db) {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_user_id, status)`,
+    `CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests(from_user_id, status)`,
     `CREATE TABLE IF NOT EXISTS conversations (
       id TEXT PRIMARY KEY,
       user1_id TEXT NOT NULL,
@@ -460,6 +576,8 @@ async function ensureAllTables(db) {
       unread_count_user2 INTEGER DEFAULT 0,
       UNIQUE(user1_id, user2_id)
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_conversations_u1 ON conversations(user1_id COLLATE NOCASE, last_message_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_conversations_u2 ON conversations(user2_id COLLATE NOCASE, last_message_at DESC)`,
     `CREATE TABLE IF NOT EXISTS private_messages (
       id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL,
@@ -477,6 +595,22 @@ async function ensureAllTables(db) {
       is_read INTEGER DEFAULT 0,
       is_delivered INTEGER DEFAULT 1
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_private_messages_conv_created ON private_messages(conversation_id COLLATE NOCASE, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_private_messages_sender_recv ON private_messages(sender_id COLLATE NOCASE, receiver_id COLLATE NOCASE, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_private_messages_recv_read ON private_messages(receiver_id COLLATE NOCASE, is_read)`,
+    `CREATE TABLE IF NOT EXISTS active_calls (
+      room_id TEXT PRIMARY KEY,
+      caller_id TEXT,
+      caller_name TEXT,
+      caller_avatar TEXT,
+      receiver_id TEXT,
+      is_video INTEGER,
+      status TEXT,
+      created_at INTEGER,
+      updated_at INTEGER,
+      duration TEXT
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_active_calls_recv ON active_calls(receiver_id COLLATE NOCASE, status, created_at DESC)`,
     `CREATE TABLE IF NOT EXISTS tv_channels (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -492,11 +626,20 @@ async function ensureAllTables(db) {
     `CREATE INDEX IF NOT EXISTS idx_tv_channels_name ON tv_channels(name)`,
     `CREATE INDEX IF NOT EXISTS idx_tv_channels_cat ON tv_channels(category)`
   ];
+  let quotaHit = false;
   for (const q of queries) {
     try {
       await db.prepare(q).run();
     } catch (e) {
+      if (isD1QuotaOrLockError(e)) {
+        quotaHit = true;
+        break;
+      }
     }
+  }
+  if (quotaHit) {
+    isolateSchemaReady = true;
+    return;
   }
   try {
     const countCheck = await db.prepare("SELECT COUNT(*) as cnt FROM tv_channels").first();
@@ -533,6 +676,13 @@ async function ensureAllTables(db) {
     }
   } catch (_) {
   }
+  isolateSchemaReady = true;
+  if (env?.SESSIONS) {
+    try {
+      await env.SESSIONS.put("schema_ready_v5", "1", { expirationTtl: 30 * 86400 });
+    } catch (_) {
+    }
+  }
 }
 var index_default = {
   async fetch(request, env, ctx) {
@@ -551,46 +701,91 @@ var index_default = {
       status,
       headers: { "Content-Type": "application/json; charset=utf-8", ...corsHeaders }
     });
+    async function resolveUserFast(rawKey) {
+      const cleanKey = String(rawKey || "").trim();
+      if (!cleanKey || cleanKey === "null" || cleanKey === "undefined") return null;
+      const lower = cleanKey.toLowerCase();
+      const now = Date.now();
+      const cached = isolateUserCache.get(lower);
+      if (cached && now - cached.ts < 3e5) {
+        return { id: cached.id, username: cached.username };
+      }
+      if (env.SESSIONS) {
+        try {
+          const kvMap = await env.SESSIONS.get(`username_map:${lower}`);
+          if (kvMap) {
+            const parsed = JSON.parse(kvMap);
+            if (parsed?.id) {
+              isolateUserCache.set(lower, { id: parsed.id, username: parsed.username, ts: now });
+              return { id: parsed.id, username: parsed.username };
+            }
+          }
+          const kvProf = await env.SESSIONS.get(`user_profile:${cleanKey}`);
+          if (kvProf) {
+            const parsed = JSON.parse(kvProf);
+            if (parsed?.id) {
+              isolateUserCache.set(lower, { id: parsed.id, username: parsed.username, ts: now });
+              return { id: parsed.id, username: parsed.username };
+            }
+          }
+        } catch (_) {
+        }
+      }
+      if (env.DB) {
+        try {
+          let user = await env.DB.prepare(
+            "SELECT id, username FROM users WHERE id COLLATE NOCASE = ? LIMIT 1"
+          ).bind(cleanKey).first();
+          if (!user) {
+            user = await env.DB.prepare(
+              "SELECT id, username FROM users WHERE username COLLATE NOCASE = ? LIMIT 1"
+            ).bind(cleanKey).first();
+          }
+          if (user) {
+            const entry = { id: user.id, username: user.username, ts: now };
+            isolateUserCache.set(lower, entry);
+            isolateUserCache.set(String(user.id).toLowerCase(), entry);
+            isolateUserCache.set(String(user.username).toLowerCase(), entry);
+            return { id: user.id, username: user.username };
+          }
+        } catch (_) {
+        }
+      }
+      return null;
+    }
     async function getAuthUser() {
       const authHeader = request.headers.get("Authorization") || request.headers.get("authorization");
       if (authHeader && authHeader.startsWith("Bearer ")) {
-        const token = authHeader.substring(7);
+        const token = authHeader.substring(7).trim();
+        const verified = await verifyJwt(token, jwtSecret);
+        if (verified && verified.id) {
+          return { id: verified.id, username: verified.username || "" };
+        }
         if (env.SESSIONS) {
-          const sessionData = await env.SESSIONS.get(`session:${token}`);
-          if (sessionData) {
-            try {
+          try {
+            const sessionData = await env.SESSIONS.get(`session:${token}`);
+            if (sessionData) {
               const s = JSON.parse(sessionData);
               if (s && s.id) return s;
-            } catch {
             }
+          } catch {
           }
-        }
-        const verified = await verifyJwt(token, jwtSecret);
-        if (verified) {
-          if (env.SESSIONS) {
-            await env.SESSIONS.put(`session:${token}`, JSON.stringify(verified), { expirationTtl: 86400 });
-          }
-          return verified;
         }
       }
       const headerUserId = request.headers.get("x-user-id") || request.headers.get("X-User-Id");
       if (headerUserId && headerUserId !== "null" && headerUserId !== "undefined" && headerUserId.trim() !== "") {
         const cleanHeaderId = headerUserId.trim();
-        if (env.DB) {
-          try {
-            const user = await env.DB.prepare("SELECT id, username FROM users WHERE id = ? OR LOWER(username) = ?").bind(cleanHeaderId, cleanHeaderId.toLowerCase()).first();
-            if (user) {
-              return { id: user.id, username: user.username };
-            }
-          } catch (_) {
-          }
-        }
+        const resolved = await resolveUserFast(cleanHeaderId);
+        if (resolved) return resolved;
         const headerUserName = request.headers.get("x-user-name") || request.headers.get("X-User-Name") || cleanHeaderId;
         return { id: cleanHeaderId, username: headerUserName };
       }
       return null;
     }
     try {
+      if (env.DB && !isolateSchemaReady) {
+        await ensureAllTables(env.DB, env);
+      }
       if (url.pathname.startsWith("/ws/")) {
         const roomId = url.pathname.replace("/ws/", "");
         const id = env.CHAT_ROOM.idFromName(roomId);
@@ -665,59 +860,27 @@ var index_default = {
         }
         const cleanUsername = String(username).trim().toLowerCase();
         const lookupKey = cleanUsername === "ahemd" || cleanUsername === "ahmed" ? "ahmed" : cleanUsername;
+        const adminUserObj = {
+          id: "u_ahmed_1986",
+          username: "ahmed",
+          email: "ahmed1986y5@gmail.com",
+          avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
+          status: "online",
+          created_at: 1786312402310,
+          last_seen: Date.now()
+        };
         if (lookupKey === "ahmed" && password === "123456") {
-          const adminId = "u_ahmed_1986";
+          const adminId = adminUserObj.id;
           const passHash2 = await hashPassword("123456");
           const now2 = Date.now();
-          try {
-            await env.DB.prepare(`
-              CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                username TEXT UNIQUE NOT NULL,
-                email TEXT,
-              phone TEXT,
-                password_hash TEXT NOT NULL,
-                avatar_url TEXT,
-                status TEXT DEFAULT 'offline',
-                created_at INTEGER NOT NULL,
-                last_seen INTEGER NOT NULL,
-                livekit_identity TEXT
-              )
-            `).run();
-            await env.DB.prepare(`
-              CREATE TABLE IF NOT EXISTS sessions (
-                token TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                expiry INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
-              )
-            `).run();
+          if (env.DB) {
             try {
-              await env.DB.prepare("ALTER TABLE users ADD COLUMN email TEXT").run();
-            } catch (e) {
+              await env.DB.prepare(`
+                INSERT OR REPLACE INTO users (id, username, email, password_hash, avatar_url, status, created_at, last_seen, livekit_identity)
+                VALUES (?, 'ahmed', 'ahmed1986y5@gmail.com', ?, 'https://api.ahmed1986y.com/media/avatars/ahmed.jpg', 'online', ?, ?, ?)
+              `).bind(adminId, passHash2, now2, now2, adminId).run();
+            } catch (_) {
             }
-            try {
-              await env.DB.prepare("ALTER TABLE users ADD COLUMN avatar_url TEXT").run();
-            } catch (e) {
-            }
-            try {
-              await env.DB.prepare("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'offline'").run();
-            } catch (e) {
-            }
-            try {
-              await env.DB.prepare("ALTER TABLE users ADD COLUMN last_seen INTEGER").run();
-            } catch (e) {
-            }
-            try {
-              await env.DB.prepare("ALTER TABLE users ADD COLUMN livekit_identity TEXT").run();
-            } catch (e) {
-            }
-            await env.DB.prepare(`
-              INSERT OR REPLACE INTO users (id, username, email, password_hash, avatar_url, status, created_at, last_seen, livekit_identity)
-              VALUES (?, 'ahmed', 'ahmed1986y5@gmail.com', ?, 'https://api.ahmed1986y.com/media/avatars/ahmed.jpg', 'online', ?, ?, ?)
-            `).bind(adminId, passHash2, now2, now2, adminId).run();
-          } catch (err) {
-            console.error("Auto-seed error:", err);
           }
           const token2 = await signJwt({ id: adminId, username: "ahmed" }, jwtSecret);
           const expiry2 = now2 + 30 * 24 * 3600 * 1e3;
@@ -727,28 +890,29 @@ var index_default = {
                 "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
               ).bind(token2, adminId, expiry2, now2).run();
             }
-            if (env.SESSIONS) {
+          } catch (_) {
+          }
+          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now2 });
+          if (env.SESSIONS) {
+            try {
               await env.SESSIONS.put(`session:${token2}`, JSON.stringify({ id: adminId, username: "ahmed" }), { expirationTtl: 30 * 86400 });
+            } catch (_) {
             }
-          } catch {
           }
           return json({
             success: true,
             token: token2,
-            user: {
-              id: adminId,
-              username: "ahmed",
-              email: "ahmed1986y5@gmail.com",
-              avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
-              status: "online",
-              created_at: 1786312402310,
-              last_seen: now2
-            }
+            user: { ...adminUserObj, last_seen: now2 }
           });
         }
-        const user = await env.DB.prepare(
-          "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, created_at, last_seen FROM users WHERE username = ?"
-        ).bind(lookupKey).first();
+        let user = null;
+        try {
+          user = await env.DB.prepare(
+            "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? LIMIT 1"
+          ).bind(lookupKey).first();
+        } catch (e) {
+          if (!isD1QuotaOrLockError(e)) throw e;
+        }
         if (!user) {
           return json({ error: "\u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u062F\u062E\u0648\u0644 \u063A\u064A\u0631 \u0635\u062D\u064A\u062D\u0629" }, 401);
         }
@@ -757,39 +921,106 @@ var index_default = {
           return json({ error: "\u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u062F\u062E\u0648\u0644 \u063A\u064A\u0631 \u0635\u062D\u064A\u062D\u0629" }, 401);
         }
         const now = Date.now();
-        await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ?").bind(now, user.id).run();
+        try {
+          await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ?").bind(now, user.id).run();
+        } catch (_) {
+        }
         const token = await signJwt({ id: user.id, username: user.username }, jwtSecret);
         const expiry = now + 30 * 24 * 3600 * 1e3;
-        await env.DB.prepare(
-          "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-        ).bind(token, user.id, expiry, now).run();
+        try {
+          await env.DB.prepare(
+            "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
+          ).bind(token, user.id, expiry, now).run();
+        } catch (_) {
+        }
+        const finalUser = {
+          id: user.id,
+          username: user.username,
+          display_name: user.display_name || user.username,
+          email: user.email || "",
+          avatar_url: user.avatar_url || "",
+          status: "online",
+          auth_provider: user.auth_provider || "local",
+          created_at: user.created_at,
+          last_seen: now
+        };
+        await cacheUserProfileKv(env, finalUser);
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username }), { expirationTtl: 30 * 86400 });
+          try {
+            await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username }), { expirationTtl: 30 * 86400 });
+          } catch (_) {
+          }
         }
         return json({
           success: true,
           token,
-          user: {
-            id: user.id,
-            username: user.username,
-            display_name: user.display_name || user.username,
-            email: user.email || "",
-            avatar_url: user.avatar_url || "",
-            status: "online",
-            auth_provider: user.auth_provider || "local",
-            created_at: user.created_at,
-            last_seen: now
-          }
+          user: finalUser
         });
       }
       if ((url.pathname === "/auth/me" || url.pathname === "/api/auth/me") && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D - \u0627\u0644\u062C\u0644\u0633\u0629 \u0645\u0646\u062A\u0647\u064A\u0629" }, 401);
-        await ensureAllTables(env.DB);
-        const user = await env.DB.prepare(
-          "SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, last_seen, created_at FROM users WHERE id = ?"
-        ).bind(auth.id).first();
-        if (!user) return json({ error: "\u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 401);
+        let user = null;
+        if (env.DB) {
+          try {
+            user = await env.DB.prepare(
+              "SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, last_seen, created_at FROM users WHERE id = ? LIMIT 1"
+            ).bind(auth.id).first();
+          } catch (e) {
+            if (!isD1QuotaOrLockError(e)) {
+              console.error("/auth/me D1 error:", e);
+            }
+          }
+        }
+        if (!user && env.SESSIONS) {
+          try {
+            const kvRaw = await env.SESSIONS.get(`user_profile:${auth.id}`);
+            if (kvRaw) {
+              user = JSON.parse(kvRaw);
+              if (user?.needs_d1_sync && env.DB) {
+                try {
+                  const passHash = await hashPassword(`AlMahallaOAuth:${user.auth_provider || "google"}:${user.oauth_sub || user.id}:${user.id}`);
+                  await env.DB.prepare(
+                    `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+                     VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, ?, 1, ?, ?, ?)`
+                  ).bind(
+                    user.id,
+                    user.username,
+                    user.display_name || user.username,
+                    user.email || null,
+                    passHash,
+                    user.avatar_url || "",
+                    user.auth_provider || "google",
+                    user.oauth_sub || "",
+                    user.created_at || Date.now(),
+                    Date.now(),
+                    user.id
+                  ).run();
+                  user.needs_d1_sync = false;
+                  await cacheUserProfileKv(env, user, user.auth_provider, user.oauth_sub);
+                } catch (_) {
+                }
+              }
+            }
+          } catch (_) {
+          }
+        }
+        if (!user) {
+          user = {
+            id: auth.id,
+            username: auth.username || "user",
+            display_name: auth.username || "\u0645\u0633\u062A\u062E\u062F\u0645",
+            email: "",
+            phone: "",
+            avatar_url: "",
+            status: "online",
+            auth_provider: "local",
+            last_seen: Date.now(),
+            created_at: Date.now()
+          };
+        } else {
+          await cacheUserProfileKv(env, user);
+        }
         return json({ success: true, user });
       }
       if ((url.pathname === "/auth/google/start" || url.pathname === "/api/auth/google/start") && method === "GET") {
@@ -826,7 +1057,7 @@ var index_default = {
         if (!googleClientId || !googleClientSecret) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0625\u0639\u062F\u0627\u062F\u0627\u062A Google OAuth \u063A\u064A\u0631 \u0645\u0643\u062A\u0645\u0644\u0629 \u0639\u0644\u0649 \u0627\u0644\u062E\u0627\u062F\u0645")}`);
         }
-        if (!env.DB) {
+        if (!env.DB && !env.SESSIONS) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u063A\u064A\u0631 \u0645\u062A\u0635\u0644\u0629")}`);
         }
         const redirectUri = `${url.origin}${url.pathname}`;
@@ -852,7 +1083,6 @@ var index_default = {
         if (!userInfoResp.ok || !userInfo.sub || !userInfo.email) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0644\u0645 \u064A\u062A\u0645 \u0627\u0633\u062A\u0644\u0627\u0645 \u0628\u064A\u0627\u0646\u0627\u062A \u062D\u0633\u0627\u0628 Google \u0627\u0644\u0645\u0648\u062B\u0642\u0629")}`);
         }
-        await ensureAllTables(env.DB);
         const { token } = await upsertVerifiedOAuthUser(env, jwtSecret, {
           provider: "google",
           sub: String(userInfo.sub),
@@ -896,7 +1126,7 @@ var index_default = {
         if (!fbAppId || !fbAppSecret) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0625\u0639\u062F\u0627\u062F\u0627\u062A Facebook Login \u063A\u064A\u0631 \u0645\u0643\u062A\u0645\u0644\u0629 \u0639\u0644\u0649 \u0627\u0644\u062E\u0627\u062F\u0645")}`);
         }
-        if (!env.DB) {
+        if (!env.DB && !env.SESSIONS) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u063A\u064A\u0631 \u0645\u062A\u0635\u0644\u0629")}`);
         }
         const redirectUri = `${url.origin}${url.pathname}`;
@@ -918,7 +1148,6 @@ var index_default = {
         if (!fbMeResp.ok || !fbUser.id) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u062A\u0639\u0630\u0631 \u0642\u0631\u0627\u0621\u0629 \u0628\u064A\u0627\u0646\u0627\u062A \u062D\u0633\u0627\u0628 \u0641\u064A\u0633\u0628\u0648\u0643 \u0627\u0644\u0645\u0648\u062B\u0642")}`);
         }
-        await ensureAllTables(env.DB);
         const { token } = await upsertVerifiedOAuthUser(env, jwtSecret, {
           provider: "facebook",
           sub: String(fbUser.id),
@@ -930,8 +1159,7 @@ var index_default = {
         return redirectToApp(`almahala://auth/callback?token=${encodeURIComponent(token)}`);
       }
       if ((url.pathname === "/auth/google" || url.pathname === "/api/auth/google") && method === "POST") {
-        if (!env.DB) return json({ error: "\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u063A\u064A\u0631 \u0645\u062A\u0635\u0644\u0629 \u0628\u0627\u0644\u0633\u064A\u0631\u0641\u0631 (Missing D1 Binding)" }, 500);
-        await ensureAllTables(env.DB);
+        if (!env.DB && !env.SESSIONS) return json({ error: "\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u063A\u064A\u0631 \u0645\u062A\u0635\u0644\u0629 \u0628\u0627\u0644\u0633\u064A\u0631\u0641\u0631 (Missing D1 Binding)" }, 500);
         const body = await request.json().catch(() => ({}));
         const idToken = String(body.id_token || body.idToken || "").trim();
         if (!idToken) {
@@ -1384,27 +1612,61 @@ var index_default = {
         });
       }
       if ((url.pathname === "/users/status" || url.pathname === "/api/users/status") && method === "GET") {
-        const targetUserId = String(url.searchParams.get("userId") || url.searchParams.get("username") || "").trim().replace(/^@+/, "").toLowerCase();
+        const targetUserId = String(url.searchParams.get("userId") || url.searchParams.get("username") || "").trim().replace(/^@+/, "");
         if (!targetUserId) return json({ error: "Missing userId" }, 400);
+        const lowerTarget = targetUserId.toLowerCase();
+        const now = Date.now();
+        const cachedStatus = isolatePresenceCache.get(lowerTarget);
+        if (cachedStatus && now - cachedStatus.ts < 12e3) {
+          return json(cachedStatus.data);
+        }
         if (env.DB) {
-          await ensureAllTables(env.DB);
-          const uDb = await env.DB.prepare(
-            "SELECT id, username, display_name, avatar_url, status, last_seen FROM users WHERE LOWER(id) = ? OR LOWER(username) = ?"
-          ).bind(targetUserId, targetUserId).first();
-          if (uDb) {
-            const now = Date.now();
-            const lastSeen = Number(uDb.last_seen || 0);
-            const isOnline = uDb.status === "online" || now - lastSeen < 12e4;
-            return json({
-              success: true,
-              user_id: uDb.id,
-              username: uDb.username,
-              display_name: uDb.display_name || uDb.username,
-              avatar_url: uDb.avatar_url || "",
-              is_online: isOnline,
-              status: isOnline ? "online" : "offline",
-              last_seen: lastSeen
-            });
+          try {
+            let uDb = await env.DB.prepare(
+              "SELECT id, username, display_name, avatar_url, status, last_seen FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
+            ).bind(targetUserId).first();
+            if (!uDb) {
+              uDb = await env.DB.prepare(
+                "SELECT id, username, display_name, avatar_url, status, last_seen FROM users WHERE username = ? COLLATE NOCASE LIMIT 1"
+              ).bind(targetUserId).first();
+            }
+            if (uDb) {
+              const lastSeen = Number(uDb.last_seen || 0);
+              const isOnline = uDb.status === "online" || uDb.status !== "offline" && now - lastSeen < 12e4;
+              const payload = {
+                success: true,
+                user_id: uDb.id,
+                username: uDb.username,
+                display_name: uDb.display_name || uDb.username,
+                avatar_url: uDb.avatar_url || "",
+                is_online: isOnline,
+                status: isOnline ? "online" : "offline",
+                last_seen: lastSeen
+              };
+              isolatePresenceCache.set(lowerTarget, { data: payload, ts: now });
+              return json(payload);
+            }
+          } catch (_) {
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const kvPres = await env.SESSIONS.get(`presence:${lowerTarget}`);
+            if (kvPres) {
+              const p = JSON.parse(kvPres);
+              const isOnline = p.status === "online" || p.status !== "offline" && now - Number(p.last_seen || 0) < 9e5;
+              return json({
+                success: true,
+                user_id: p.user_id || targetUserId,
+                username: p.username || targetUserId,
+                display_name: p.display_name || p.username || targetUserId,
+                avatar_url: p.avatar_url || "",
+                is_online: isOnline,
+                status: isOnline ? "online" : "offline",
+                last_seen: Number(p.last_seen || 0)
+              });
+            }
+          } catch (_) {
           }
         }
         return json({ success: true, is_online: false, status: "offline", last_seen: 0 });
@@ -1413,7 +1675,6 @@ var index_default = {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
         if (!env.DB) return json({ success: true, users: [] });
-        await ensureAllTables(env.DB);
         const rawQuery = String(url.searchParams.get("q") || "").trim().replace(/^@+/, "").toLowerCase();
         try {
           let rows;
@@ -1433,12 +1694,12 @@ var index_default = {
                WHERE id != ?
                  AND COALESCE(password_hash, '') != 'auto_gen'
                  AND (
-                   LOWER(username) LIKE ?
-                   OR LOWER(COALESCE(display_name, '')) LIKE ?
-                   OR LOWER(COALESCE(email, '')) LIKE ?
-                   OR LOWER(id) = ?
+                   username LIKE ?
+                   OR COALESCE(display_name, '') LIKE ?
+                   OR COALESCE(email, '') LIKE ?
+                   OR id = ? COLLATE NOCASE
                  )
-               ORDER BY CASE WHEN LOWER(username) = ? THEN 0 WHEN LOWER(username) LIKE ? THEN 1 ELSE 2 END, last_seen DESC
+               ORDER BY CASE WHEN username = ? COLLATE NOCASE THEN 0 WHEN username LIKE ? THEN 1 ELSE 2 END, last_seen DESC
                LIMIT 30`
             ).bind(auth.id, pattern, pattern, pattern, rawQuery, rawQuery, `${rawQuery}%`).all();
           }
@@ -1450,8 +1711,6 @@ var index_default = {
       if ((url.pathname === "/users/profile" || url.pathname === "/api/users/profile") && (method === "POST" || method === "PUT")) {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (!env.DB) return json({ error: "Missing D1 Binding" }, 500);
-        await ensureAllTables(env.DB);
         const body = await request.json().catch(() => ({}));
         const updates = [];
         const params = [];
@@ -1463,13 +1722,29 @@ var index_default = {
           updates.push("avatar_url = ?");
           params.push(body.avatar_url.trim());
         }
-        if (updates.length > 0) {
-          params.push(auth.id);
-          await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
+        let updated = null;
+        if (env.DB) {
+          try {
+            if (updates.length > 0) {
+              params.push(auth.id);
+              await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
+            }
+            updated = await env.DB.prepare(
+              "SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, last_seen, created_at FROM users WHERE id = ? LIMIT 1"
+            ).bind(auth.id).first();
+          } catch (_) {
+          }
         }
-        const updated = await env.DB.prepare(
-          "SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, last_seen, created_at FROM users WHERE id = ?"
-        ).bind(auth.id).first();
+        if (!updated && env.SESSIONS) {
+          try {
+            const rawKv = await env.SESSIONS.get(`user_profile:${auth.id}`);
+            updated = rawKv ? JSON.parse(rawKv) : { id: auth.id, username: auth.username };
+            if (typeof body.display_name === "string" && body.display_name.trim()) updated.display_name = body.display_name.trim().slice(0, 60);
+            if (typeof body.avatar_url === "string") updated.avatar_url = body.avatar_url.trim();
+          } catch (_) {
+          }
+        }
+        if (updated) await cacheUserProfileKv(env, updated);
         return json({ success: true, user: updated });
       }
       if ((url.pathname === "/users/heartbeat" || url.pathname === "/api/users/heartbeat") && method === "POST") {
@@ -1477,13 +1752,34 @@ var index_default = {
         const userId = auth?.id || request.headers.get("x-user-id");
         const username = auth?.username || request.headers.get("x-user-name");
         const now = Date.now();
-        if (env.DB && (userId || username)) {
-          await ensureAllTables(env.DB);
-          const target = String(userId || username).trim().toLowerCase();
-          await env.DB.prepare(
-            "UPDATE users SET status = 'online', last_seen = ? WHERE LOWER(id) = ? OR LOWER(username) = ?"
-          ).bind(now, target, target).run();
-          return json({ success: true, status: "online", last_seen: now });
+        if (userId || username) {
+          const target = String(userId || username).trim();
+          const lowerTarget = target.toLowerCase();
+          const lastWrite = isolateHeartbeatWrite.get(lowerTarget) || 0;
+          if (now - lastWrite > 25e3) {
+            isolateHeartbeatWrite.set(lowerTarget, now);
+            isolatePresenceCache.delete(lowerTarget);
+            if (env.SESSIONS) {
+              try {
+                await env.SESSIONS.put(
+                  `presence:${lowerTarget}`,
+                  JSON.stringify({ user_id: userId || target, username: username || target, status: "online", last_seen: now }),
+                  { expirationTtl: 3600 }
+                );
+              } catch (_) {
+              }
+            }
+            if (env.DB) {
+              try {
+                if (userId) {
+                  await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, userId).run();
+                } else {
+                  await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE username = ? COLLATE NOCASE").bind(now, target).run();
+                }
+              } catch (_) {
+              }
+            }
+          }
         }
         return json({ success: true, status: "online", last_seen: now });
       }
@@ -1492,12 +1788,31 @@ var index_default = {
         const userId = auth?.id || request.headers.get("x-user-id");
         const username = auth?.username || request.headers.get("x-user-name");
         const now = Date.now();
-        if (env.DB && (userId || username)) {
-          await ensureAllTables(env.DB);
-          const target = String(userId || username).trim().toLowerCase();
-          await env.DB.prepare(
-            "UPDATE users SET status = 'offline', last_seen = ? WHERE LOWER(id) = ? OR LOWER(username) = ?"
-          ).bind(now, target, target).run();
+        if (userId || username) {
+          const target = String(userId || username).trim();
+          const lowerTarget = target.toLowerCase();
+          isolateHeartbeatWrite.delete(lowerTarget);
+          isolatePresenceCache.delete(lowerTarget);
+          if (env.SESSIONS) {
+            try {
+              await env.SESSIONS.put(
+                `presence:${lowerTarget}`,
+                JSON.stringify({ user_id: userId || target, username: username || target, status: "offline", last_seen: now }),
+                { expirationTtl: 3600 }
+              );
+            } catch (_) {
+            }
+          }
+          if (env.DB) {
+            try {
+              if (userId) {
+                await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, userId).run();
+              } else {
+                await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE username = ? COLLATE NOCASE").bind(now, target).run();
+              }
+            } catch (_) {
+            }
+          }
         }
         return json({ success: true, status: "offline" });
       }
@@ -1559,18 +1874,12 @@ var index_default = {
           location_lng = 0
         } = body;
         if (!receiver_id) return json({ error: "Receiver ID is required" }, 400);
-        if (env.DB) await ensureAllTables(env.DB);
         let senderId = String(rawSender).trim();
         let receiverId = String(receiver_id).trim();
-        if (env.DB) {
-          try {
-            const sDb = await env.DB.prepare("SELECT id, username FROM users WHERE id = ? OR LOWER(username) = ?").bind(senderId, senderId.toLowerCase()).first();
-            if (sDb) senderId = sDb.id;
-            const rDb = await env.DB.prepare("SELECT id, username FROM users WHERE id = ? OR LOWER(username) = ?").bind(receiverId, receiverId.toLowerCase()).first();
-            if (rDb) receiverId = rDb.id;
-          } catch (_) {
-          }
-        }
+        const resolvedSender = await resolveUserFast(senderId);
+        if (resolvedSender) senderId = resolvedSender.id;
+        const resolvedReceiver = await resolveUserFast(receiverId);
+        if (resolvedReceiver) receiverId = resolvedReceiver.id;
         const sortedIds = [senderId.toLowerCase(), receiverId.toLowerCase()].sort();
         const canonicalConvId = `${sortedIds[0]}_${sortedIds[1]}`;
         const clientConvId = body.conversation_id && String(body.conversation_id).trim() ? String(body.conversation_id).trim().toLowerCase() : canonicalConvId;
@@ -1678,20 +1987,16 @@ var index_default = {
         const currentUserId = auth?.id || request.headers.get("x-user-id");
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
         const reqConvParam = url.pathname.replace("/messages/", "").trim();
-        const limit = Number(url.searchParams.get("limit")) || 200;
-        if (env.DB) await ensureAllTables(env.DB);
+        const limit = Math.min(200, Number(url.searchParams.get("limit")) || 200);
         const myIdentifiers = [String(currentUserId).trim().toLowerCase()];
-        if (auth?.username) myIdentifiers.push(auth.username.trim().toLowerCase());
-        if (env.DB) {
-          try {
-            const meDb = await env.DB.prepare(
-              "SELECT id, username FROM users WHERE id = ? OR LOWER(username) = ?"
-            ).bind(currentUserId, String(currentUserId).toLowerCase()).first();
-            if (meDb) {
-              if (!myIdentifiers.includes(meDb.id.toLowerCase())) myIdentifiers.push(meDb.id.toLowerCase());
-              if (!myIdentifiers.includes(meDb.username.toLowerCase())) myIdentifiers.push(meDb.username.toLowerCase());
-            }
-          } catch (_) {
+        if (auth?.username) {
+          const uLower = auth.username.trim().toLowerCase();
+          if (!myIdentifiers.includes(uLower)) myIdentifiers.push(uLower);
+        } else {
+          const resolvedMe = await resolveUserFast(String(currentUserId));
+          if (resolvedMe) {
+            if (!myIdentifiers.includes(resolvedMe.id.toLowerCase())) myIdentifiers.push(resolvedMe.id.toLowerCase());
+            if (!myIdentifiers.includes(resolvedMe.username.toLowerCase())) myIdentifiers.push(resolvedMe.username.toLowerCase());
           }
         }
         const lowerParam = reqConvParam.toLowerCase();
@@ -1700,45 +2005,48 @@ var index_default = {
           try {
             const direct = await env.DB.prepare(
               `SELECT * FROM private_messages 
-               WHERE LOWER(conversation_id) = ? 
+               WHERE conversation_id = ? COLLATE NOCASE 
                ORDER BY created_at ASC LIMIT ?`
             ).bind(lowerParam, limit).all();
             d1Messages = direct.results || [];
-            const allUsersRes = await env.DB.prepare("SELECT id, username FROM users").all();
-            const allUsers = allUsersRes.results || [];
-            let otherUser = null;
-            for (const u of allUsers) {
-              const uid = u.id.toLowerCase();
-              const uname = u.username.toLowerCase();
-              if (myIdentifiers.includes(uid) || myIdentifiers.includes(uname)) continue;
-              if (lowerParam === uid || lowerParam === uname || lowerParam.includes(uid) || lowerParam.includes(uname)) {
-                otherUser = u;
-                break;
+            if (d1Messages.length === 0) {
+              let candidateOther = lowerParam;
+              for (const myId of myIdentifiers) {
+                if (lowerParam.startsWith(`${myId}_`)) {
+                  candidateOther = lowerParam.slice(myId.length + 1);
+                  break;
+                }
+                if (lowerParam.endsWith(`_${myId}`)) {
+                  candidateOther = lowerParam.slice(0, lowerParam.length - myId.length - 1);
+                  break;
+                }
               }
-            }
-            if (otherUser) {
-              const otherIds = [otherUser.id.toLowerCase(), otherUser.username.toLowerCase()];
-              const sortedPair = [myIdentifiers[0], otherIds[0]].sort();
-              const canonicalKey = `${sortedPair[0]}_${sortedPair[1]}`;
-              const paired = await env.DB.prepare(
-                `SELECT * FROM private_messages 
-                 WHERE LOWER(conversation_id) = ? 
-                    OR LOWER(conversation_id) = ?
-                    OR (LOWER(sender_id) IN (${myIdentifiers.map(() => "?").join(",")}) AND LOWER(receiver_id) IN (${otherIds.map(() => "?").join(",")}))
-                    OR (LOWER(sender_id) IN (${otherIds.map(() => "?").join(",")}) AND LOWER(receiver_id) IN (${myIdentifiers.map(() => "?").join(",")}))
-                 ORDER BY created_at ASC LIMIT ?`
-              ).bind(
-                canonicalKey,
-                lowerParam,
-                ...myIdentifiers,
-                ...otherIds,
-                ...otherIds,
-                ...myIdentifiers,
-                limit
-              ).all();
-              const pairedMsgs = paired.results || [];
-              if (pairedMsgs.length >= d1Messages.length) {
-                d1Messages = pairedMsgs;
+              const otherUser = candidateOther ? await resolveUserFast(candidateOther) : null;
+              if (otherUser) {
+                const otherIds = [otherUser.id.toLowerCase(), otherUser.username.toLowerCase()];
+                const sortedPair = [myIdentifiers[0], otherIds[0]].sort();
+                const canonicalKey = `${sortedPair[0]}_${sortedPair[1]}`;
+                const senderMine = myIdentifiers.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+                const recvOther = otherIds.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+                const senderOther = otherIds.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+                const recvMine = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+                const paired = await env.DB.prepare(
+                  `SELECT * FROM private_messages 
+                   WHERE conversation_id = ? COLLATE NOCASE 
+                      OR conversation_id = ? COLLATE NOCASE
+                      OR ((${senderMine}) AND (${recvOther}))
+                      OR ((${senderOther}) AND (${recvMine}))
+                   ORDER BY created_at ASC LIMIT ?`
+                ).bind(
+                  canonicalKey,
+                  lowerParam,
+                  ...myIdentifiers,
+                  ...otherIds,
+                  ...otherIds,
+                  ...myIdentifiers,
+                  limit
+                ).all();
+                d1Messages = paired.results || [];
               }
             }
           } catch (e) {
@@ -1749,7 +2057,7 @@ var index_default = {
         for (const m of d1Messages) {
           combined.set(m.id, m);
         }
-        if (env.MEDIA_BUCKET && combined.size < limit) {
+        if (env.MEDIA_BUCKET && combined.size === 0) {
           try {
             const list = await env.MEDIA_BUCKET.list({
               prefix: `messages/${lowerParam}/`,
@@ -1770,13 +2078,16 @@ var index_default = {
           }
         }
         const finalMessages = Array.from(combined.values()).sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
-        try {
-          if (env.DB) {
+        const hasUnread = finalMessages.some(
+          (m) => Number(m.is_read || 0) === 0 && myIdentifiers.includes(String(m.receiver_id || "").toLowerCase())
+        );
+        if (hasUnread && env.DB) {
+          try {
             await env.DB.prepare(
-              "UPDATE private_messages SET is_read = 1 WHERE (LOWER(conversation_id) = ? OR LOWER(receiver_id) = ?) AND LOWER(receiver_id) = ?"
-            ).bind(lowerParam, String(currentUserId).toLowerCase(), String(currentUserId).toLowerCase()).run();
+              "UPDATE private_messages SET is_read = 1 WHERE conversation_id = ? COLLATE NOCASE AND receiver_id = ? COLLATE NOCASE AND is_read = 0"
+            ).bind(lowerParam, String(currentUserId)).run();
+          } catch (_) {
           }
-        } catch (_) {
         }
         return json({ messages: finalMessages });
       }
@@ -1791,37 +2102,45 @@ var index_default = {
         const signalType = String(body.type || "call_init").trim();
         const extra = String(body.extra || "").trim();
         const now = Date.now();
+        let resolvedReceiverName = receiverId;
+        const resolvedReceiver = await resolveUserFast(receiverId);
+        if (resolvedReceiver) {
+          receiverId = resolvedReceiver.id.toLowerCase();
+          resolvedReceiverName = resolvedReceiver.username.toLowerCase();
+        }
+        const callRecord = {
+          room_id: roomId,
+          caller_id: senderId,
+          caller_name: senderName,
+          caller_avatar: body.caller_avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(senderName)}&background=random`,
+          receiver_id: receiverId,
+          is_video: isVideo,
+          status: signalType === "call_init" ? "calling" : signalType === "call_ringing" ? "ringing" : signalType === "call_accepted" ? "connected" : signalType === "call_declined" ? "declined" : "ended",
+          created_at: now
+        };
+        if (env.SESSIONS && receiverId) {
+          try {
+            const kvKeys = Array.from(/* @__PURE__ */ new Set([`incoming_call:${receiverId}`, `incoming_call:${resolvedReceiverName}`]));
+            if (signalType === "call_init" || signalType === "call_ringing") {
+              for (const k of kvKeys) {
+                await env.SESSIONS.put(k, JSON.stringify(callRecord), { expirationTtl: 70 });
+              }
+            } else {
+              for (const k of kvKeys) {
+                await env.SESSIONS.delete(k);
+              }
+            }
+          } catch (_) {
+          }
+        }
         if (env.DB) {
           try {
-            await ensureAllTables(env.DB);
-            await env.DB.prepare(
-              `CREATE TABLE IF NOT EXISTS active_calls (
-                room_id TEXT PRIMARY KEY,
-                caller_id TEXT,
-                caller_name TEXT,
-                caller_avatar TEXT,
-                receiver_id TEXT,
-                is_video INTEGER,
-                status TEXT,
-                created_at INTEGER,
-                updated_at INTEGER,
-                duration TEXT
-              )`
-            ).run();
-            try {
-              const rUser = await env.DB.prepare("SELECT id, username FROM users WHERE LOWER(id) = ? OR LOWER(username) = ?").bind(receiverId, receiverId).first();
-              if (rUser) {
-                receiverId = rUser.id.toLowerCase();
-              }
-            } catch (_) {
-            }
             if (signalType === "call_init") {
-              const avatar = body.caller_avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(senderName)}&background=random`;
               await env.DB.prepare(
                 `INSERT INTO active_calls (room_id, caller_id, caller_name, caller_avatar, receiver_id, is_video, status, created_at, updated_at, duration)
                  VALUES (?, ?, ?, ?, ?, ?, 'calling', ?, ?, '')
                  ON CONFLICT(room_id) DO UPDATE SET status='calling', caller_id=excluded.caller_id, caller_name=excluded.caller_name, caller_avatar=excluded.caller_avatar, receiver_id=excluded.receiver_id, is_video=excluded.is_video, created_at=excluded.created_at, updated_at=excluded.updated_at, duration=''`
-              ).bind(roomId, senderId, senderName, avatar, receiverId, isVideo ? 1 : 0, now, now).run();
+              ).bind(roomId, senderId, senderName, callRecord.caller_avatar, receiverId, isVideo ? 1 : 0, now, now).run();
             } else if (signalType === "call_ringing") {
               await env.DB.prepare("UPDATE active_calls SET status='ringing', updated_at=? WHERE room_id=?").bind(now, roomId).run();
             } else if (signalType === "call_accepted") {
@@ -1851,65 +2170,48 @@ var index_default = {
         const myId = String(auth?.id || request.headers.get("x-user-id") || url.searchParams.get("userId") || "").trim().toLowerCase();
         const myUsername = String(auth?.username || request.headers.get("x-user-name") || url.searchParams.get("username") || "").trim().toLowerCase();
         const now = Date.now();
-        if (env.DB) {
+        const myIdentifiers = [];
+        if (myId && myId !== "user_me") myIdentifiers.push(myId);
+        if (myUsername && myUsername !== "user_me" && !myIdentifiers.includes(myUsername)) myIdentifiers.push(myUsername);
+        if (myIdentifiers.length > 0 && env.DB) {
           try {
-            await ensureAllTables(env.DB);
-            await env.DB.prepare(
-              `CREATE TABLE IF NOT EXISTS active_calls (
-                room_id TEXT PRIMARY KEY,
-                caller_id TEXT,
-                caller_name TEXT,
-                caller_avatar TEXT,
-                receiver_id TEXT,
-                is_video INTEGER,
-                status TEXT,
-                created_at INTEGER,
-                updated_at INTEGER,
-                duration TEXT
-              )`
-            ).run();
-            const myIdentifiers = [];
-            if (myId && myId !== "user_me") myIdentifiers.push(myId);
-            if (myUsername && myUsername !== "user_me" && !myIdentifiers.includes(myUsername)) myIdentifiers.push(myUsername);
-            try {
-              const queryParam = myId || myUsername;
-              if (queryParam) {
-                const uDb = await env.DB.prepare("SELECT id, username FROM users WHERE LOWER(id) = ? OR LOWER(username) = ?").bind(queryParam, queryParam).first();
-                if (uDb) {
-                  const dbId = uDb.id.toLowerCase();
-                  const dbUser = uDb.username.toLowerCase();
-                  if (!myIdentifiers.includes(dbId)) myIdentifiers.push(dbId);
-                  if (!myIdentifiers.includes(dbUser)) myIdentifiers.push(dbUser);
+            const recvClause = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+            const res = await env.DB.prepare(
+              `SELECT * FROM active_calls 
+               WHERE (${recvClause})
+                 AND (status = 'calling' OR status = 'ringing') 
+                 AND created_at > ?
+               ORDER BY created_at DESC LIMIT 1`
+            ).bind(...myIdentifiers, now - 6e4).first();
+            if (res) {
+              return json({
+                has_incoming_call: true,
+                call: {
+                  room_id: res.room_id,
+                  caller_id: res.caller_id,
+                  caller_name: res.caller_name,
+                  caller_avatar: res.caller_avatar,
+                  is_video: res.is_video === 1,
+                  status: res.status,
+                  created_at: res.created_at
                 }
-              }
-            } catch (_) {
-            }
-            if (myIdentifiers.length > 0) {
-              const placeholders = myIdentifiers.map(() => "?").join(",");
-              const res = await env.DB.prepare(
-                `SELECT * FROM active_calls 
-                 WHERE LOWER(receiver_id) IN (${placeholders})
-                   AND (status = 'calling' OR status = 'ringing') 
-                   AND created_at > ?
-                 ORDER BY created_at DESC LIMIT 1`
-              ).bind(...myIdentifiers, now - 6e4).first();
-              if (res) {
-                return json({
-                  has_incoming_call: true,
-                  call: {
-                    room_id: res.room_id,
-                    caller_id: res.caller_id,
-                    caller_name: res.caller_name,
-                    caller_avatar: res.caller_avatar,
-                    is_video: res.is_video === 1,
-                    status: res.status,
-                    created_at: res.created_at
-                  }
-                });
-              }
+              });
             }
           } catch (e) {
-            console.error("Error checking incoming call:", e);
+            if (env.SESSIONS) {
+              for (const ident of myIdentifiers) {
+                try {
+                  const kvCallRaw = await env.SESSIONS.get(`incoming_call:${ident}`);
+                  if (kvCallRaw) {
+                    const kvCall = JSON.parse(kvCallRaw);
+                    if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && now - Number(kvCall.created_at || 0) < 6e4) {
+                      return json({ has_incoming_call: true, call: kvCall });
+                    }
+                  }
+                } catch (_) {
+                }
+              }
+            }
           }
         }
         return json({ has_incoming_call: false });
@@ -1918,7 +2220,7 @@ var index_default = {
         const roomId = url.searchParams.get("room_id") || "";
         if (env.DB && roomId) {
           try {
-            const res = await env.DB.prepare("SELECT * FROM active_calls WHERE room_id = ?").bind(roomId).first();
+            const res = await env.DB.prepare("SELECT * FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
             if (res) {
               return json({ success: true, status: res.status, call: res });
             }
@@ -1951,50 +2253,88 @@ var index_default = {
         const auth = await getAuthUser();
         const currentUserId = auth?.id || request.headers.get("x-user-id");
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
-        if (env.DB) await ensureAllTables(env.DB);
         let userIds = [String(currentUserId).trim().toLowerCase()];
-        if (auth?.username) userIds.push(auth.username.trim().toLowerCase());
-        try {
-          const uDb = await env.DB.prepare("SELECT id, username FROM users WHERE id = ? OR LOWER(username) = ?").bind(currentUserId, String(currentUserId).toLowerCase()).first();
-          if (uDb) {
-            if (!userIds.includes(uDb.id.toLowerCase())) userIds.push(uDb.id.toLowerCase());
-            if (!userIds.includes(uDb.username.toLowerCase())) userIds.push(uDb.username.toLowerCase());
+        if (auth?.username) {
+          const uname = auth.username.trim().toLowerCase();
+          if (!userIds.includes(uname)) userIds.push(uname);
+        } else {
+          const resolvedMe = await resolveUserFast(String(currentUserId));
+          if (resolvedMe) {
+            if (!userIds.includes(resolvedMe.id.toLowerCase())) userIds.push(resolvedMe.id.toLowerCase());
+            if (!userIds.includes(resolvedMe.username.toLowerCase())) userIds.push(resolvedMe.username.toLowerCase());
           }
-        } catch (_) {
         }
         const placeholders = userIds.map(() => "?").join(",");
-        const convs = await env.DB.prepare(
-          `SELECT c.*, 
-                  COALESCE(u.id, CASE WHEN LOWER(c.user1_id) IN (${placeholders}) THEN c.user2_id ELSE c.user1_id END) as other_user_id,
-                  COALESCE(u.username, CASE WHEN LOWER(c.user1_id) IN (${placeholders}) THEN c.user2_id ELSE c.user1_id END) as other_username,
-                  COALESCE(u.avatar_url, '') as other_avatar,
-                  COALESCE(u.status, 'offline') as other_status,
-                  COALESCE(u.last_seen, 0) as other_last_seen
-           FROM conversations c
-           LEFT JOIN users u ON (LOWER(u.id) = LOWER(CASE WHEN LOWER(c.user1_id) IN (${placeholders}) THEN c.user2_id ELSE c.user1_id END)
-                                 OR LOWER(u.username) = LOWER(CASE WHEN LOWER(c.user1_id) IN (${placeholders}) THEN c.user2_id ELSE c.user1_id END))
-           WHERE LOWER(c.user1_id) IN (${placeholders}) OR LOWER(c.user2_id) IN (${placeholders})
-           ORDER BY c.last_message_at DESC`
-        ).bind(...userIds, ...userIds, ...userIds, ...userIds, ...userIds, ...userIds).all();
-        return json({ conversations: convs.results || [] });
+        const u1Or = userIds.map(() => "c.user1_id = ? COLLATE NOCASE").join(" OR ");
+        const u2Or = userIds.map(() => "c.user2_id = ? COLLATE NOCASE").join(" OR ");
+        const u1RawIn = `LOWER(c.user1_id) IN (${placeholders})`;
+        if (env.DB) {
+          try {
+            const convs = await env.DB.prepare(
+              `SELECT c.*, 
+                      COALESCE(u.id, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_user_id,
+                      COALESCE(u.username, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_username,
+                      COALESCE(u.avatar_url, '') as other_avatar,
+                      COALESCE(u.status, 'offline') as other_status,
+                      COALESCE(u.last_seen, 0) as other_last_seen
+               FROM conversations c
+               LEFT JOIN users u ON u.id COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)
+               WHERE (${u1Or}) OR (${u2Or})
+               ORDER BY c.last_message_at DESC
+               LIMIT 60`
+            ).bind(...userIds, ...userIds, ...userIds, ...userIds, ...userIds).all();
+            const results = convs.results || [];
+            if (env.SESSIONS) {
+              try {
+                await env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(results), { expirationTtl: 600 });
+              } catch (_) {
+              }
+            }
+            return json({ conversations: results });
+          } catch (_) {
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const cachedRaw = await env.SESSIONS.get(`conv_cache:${userIds[0]}`);
+            if (cachedRaw) return json({ conversations: JSON.parse(cachedRaw) });
+          } catch (_) {
+          }
+        }
+        return json({ conversations: [] });
       }
       if (url.pathname === "/friends/list" && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (env.DB) await ensureAllTables(env.DB);
         try {
-          const friends = await env.DB.prepare(
-            `SELECT f.id as friendship_id, f.created_at as friendship_date, f.is_blocked, f.blocked_by, f.mute_until, f.mute_type,
-                    u.id, u.username, u.display_name, u.avatar_url, u.status, u.last_seen
-             FROM friendships f
-             JOIN users u ON (u.id = CASE WHEN f.user1_id = ? THEN f.user2_id ELSE f.user1_id END)
-             WHERE (f.user1_id = ? OR f.user2_id = ?)
-             ORDER BY u.status = 'online' DESC, u.last_seen DESC`
-          ).bind(auth.id, auth.id, auth.id).all();
-          return json({ friends: friends.results || [] });
+          if (env.DB) {
+            const friends = await env.DB.prepare(
+              `SELECT f.id as friendship_id, f.created_at as friendship_date, f.is_blocked, f.blocked_by, f.mute_until, f.mute_type,
+                      u.id, u.username, u.display_name, u.avatar_url, u.status, u.last_seen
+               FROM friendships f
+               JOIN users u ON (u.id = CASE WHEN f.user1_id = ? THEN f.user2_id ELSE f.user1_id END)
+               WHERE (f.user1_id = ? OR f.user2_id = ?)
+               ORDER BY u.status = 'online' DESC, u.last_seen DESC`
+            ).bind(auth.id, auth.id, auth.id).all();
+            const list = friends.results || [];
+            if (env.SESSIONS) {
+              try {
+                await env.SESSIONS.put(`friends_cache:${auth.id}`, JSON.stringify(list), { expirationTtl: 600 });
+              } catch (_) {
+              }
+            }
+            return json({ friends: list });
+          }
         } catch (err) {
-          return json({ friends: [] });
+          if (env.SESSIONS) {
+            try {
+              const cachedRaw = await env.SESSIONS.get(`friends_cache:${auth.id}`);
+              if (cachedRaw) return json({ friends: JSON.parse(cachedRaw) });
+            } catch (_) {
+            }
+          }
         }
+        return json({ friends: [] });
       }
       if (url.pathname === "/friends/request" && method === "POST") {
         const auth = await getAuthUser();
