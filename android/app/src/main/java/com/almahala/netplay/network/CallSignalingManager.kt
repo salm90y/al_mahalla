@@ -120,11 +120,23 @@ object CallSignalingManager {
         val roomId = incData.callRoomId
         val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
         if (roomId.isBlank() || activeConnected || dismissedCallIds.contains(roomId)) return
+        val normalizedInitial = CloudflareClient.normalizeAvatarUrl(appCtx, incData.callerAvatar)
+            .ifBlank { CloudflareClient.getCachedUserAvatar(appCtx, incData.callerId, incData.callerName) }
+        val enrichedData = if (normalizedInitial != incData.callerAvatar) {
+            incData.copy(callerAvatar = normalizedInitial)
+        } else incData
         if (globalIncomingCall?.callRoomId != roomId) {
-            globalIncomingCall = incData
+            globalIncomingCall = enrichedData
+            if (normalizedInitial.isBlank() && (incData.callerId.isNotBlank() || incData.callerName.isNotBlank())) {
+                CloudflareClient.fetchUserAvatarAndStatus(appCtx, incData.callerId, incData.callerName) { fetchedAvatar, _ ->
+                    if (fetchedAvatar.isNotBlank() && globalIncomingCall?.callRoomId == roomId) {
+                        globalIncomingCall = globalIncomingCall?.copy(callerAvatar = fetchedAvatar)
+                    }
+                }
+            }
             startRecipientRingtone(appCtx)
-            showIncomingCallNotification(appCtx, incData)
-            sendRingingAck(appCtx, incData.callerId, roomId, incData.isVideo)
+            showIncomingCallNotification(appCtx, enrichedData)
+            sendRingingAck(appCtx, enrichedData.callerId, roomId, enrichedData.isVideo)
 
             // If user is not actively on DashboardActivity (e.g. locked screen, game room, or background),
             // wake CallActivity directly in ringing mode in addition to fullScreenIntent notification.
@@ -136,13 +148,13 @@ object CallSignalingManager {
                             Intent.FLAG_ACTIVITY_SINGLE_TOP or
                             Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                         putExtra("callID", roomId)
-                        putExtra("isVideo", incData.isVideo)
+                        putExtra("isVideo", enrichedData.isVideo)
                         putExtra("isIncoming", true)
                         putExtra("showIncomingUi", true)
                         putExtra("autoAccept", false)
-                        putExtra("targetUserId", incData.callerId)
-                        putExtra("targetUserName", incData.callerName)
-                        putExtra("targetUserAvatar", incData.callerAvatar)
+                        putExtra("targetUserId", enrichedData.callerId)
+                        putExtra("targetUserName", enrichedData.callerName)
+                        putExtra("targetUserAvatar", enrichedData.callerAvatar)
                     }
                     appCtx.startActivity(wakeIntent)
                 } catch (e: Exception) {
@@ -150,6 +162,9 @@ object CallSignalingManager {
                 }
             }
         } else {
+            if (normalizedInitial.isNotBlank() && globalIncomingCall?.callerAvatar.isNullOrBlank()) {
+                globalIncomingCall = globalIncomingCall?.copy(callerAvatar = normalizedInitial)
+            }
             ensureRecipientRingtonePlaying(appCtx)
         }
     }
@@ -281,8 +296,11 @@ object CallSignalingManager {
         isZegoConnected = false
         zegoConnectNotice = ""
 
-        // Check target online status: If target is online, quickly switch to RINGING
-        CloudflareClient.checkUserOnline(appCtx, resolvedTargetId) { isOnline ->
+        // Check target online status & hydrate avatar: If target is online, quickly switch to RINGING
+        CloudflareClient.fetchUserAvatarAndStatus(appCtx, resolvedTargetId, targetUserName) { fetchedAvatar, isOnline ->
+            if (fetchedAvatar.isNotBlank() && currentSession?.roomId == roomId) {
+                currentSession = currentSession?.copy(targetUserAvatar = fetchedAvatar)
+            }
             if (isOnline && (callState == CallState.OUTGOING || callState == CallState.CONNECTING)) {
                 callState = CallState.RINGING
             }
@@ -294,7 +312,8 @@ object CallSignalingManager {
         val myUser = UserManager.getCurrentUser(appCtx)
         val myId = CloudflareClient.getCurrentUserId(appCtx)
         val myName = myUser?.fullName?.ifEmpty { myUser.username } ?: CloudflareClient.getCurrentUsername(appCtx)
-        val myAvatar = myUser?.avatarUrl ?: ""
+        val myAvatar = CloudflareClient.normalizeAvatarUrl(appCtx, myUser?.avatarUrl)
+            .ifBlank { CloudflareClient.getCachedUserAvatar(appCtx, myId, myName) }
 
         // Send real-time call signal with automatic fallback resolution & reinforcement ping
         CloudflareClient.sendCallSignal(
@@ -461,6 +480,14 @@ object CallSignalingManager {
         isZegoConnected = false
         zegoConnectNotice = ""
 
+        if (cleanAvatar.isBlank() && (callerId.isNotBlank() || callerName.isNotBlank())) {
+            CloudflareClient.fetchUserAvatarAndStatus(context, callerId, callerName) { fetchedAvatar, _ ->
+                if (fetchedAvatar.isNotBlank() && currentSession?.roomId == roomId) {
+                    currentSession = currentSession?.copy(targetUserAvatar = fetchedAvatar)
+                }
+            }
+        }
+
         // Start Zego Call Session safely
         ZegoCallManager.onRemoteUserJoined = { _ ->
             scope.launch(Dispatchers.Main) {
@@ -519,11 +546,13 @@ object CallSignalingManager {
 
         // Send acceptance signal to caller
         CloudflareClient.respondToCall(context, roomId, "accept")
+        val myAcceptAvatar = CloudflareClient.normalizeAvatarUrl(context, UserManager.getCurrentUser(context)?.avatarUrl)
+            .ifBlank { CloudflareClient.getCachedUserAvatar(context, myUserId, myUserName) }
         CloudflareClient.sendCallSignal(
             context = context,
-            callerId = CloudflareClient.getCurrentUserId(context),
-            callerName = UserManager.getCurrentUser(context)?.username ?: "user",
-            callerAvatar = UserManager.getCurrentUser(context)?.avatarUrl ?: "",
+            callerId = myUserId,
+            callerName = myUserName,
+            callerAvatar = myAcceptAvatar,
             receiverId = callerId,
             roomId = roomId,
             isVideo = isVideo,
@@ -1098,12 +1127,14 @@ object CallSignalingManager {
     ) {
         try {
             val timeFormatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+            val resolvedAvatar = CloudflareClient.normalizeAvatarUrl(context, currentSession?.targetUserAvatar)
+                .ifBlank { CloudflareClient.getCachedUserAvatar(context, currentSession?.targetUserId, name) }
             CallHistoryManager.addRecord(
                 context,
                 RealCallRecord(
                     id = "call_rec_${System.currentTimeMillis()}",
                     name = name,
-                    avatar = "https://ui-avatars.com/api/?name=$name&background=random",
+                    avatar = resolvedAvatar,
                     time = "$timeFormatted • $timeOrDuration",
                     isVideo = isVideo,
                     status = status

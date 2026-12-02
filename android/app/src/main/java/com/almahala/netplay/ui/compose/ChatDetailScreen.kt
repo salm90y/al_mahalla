@@ -29,6 +29,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -39,13 +42,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -401,15 +407,37 @@ fun shareImageContent(context: Context, model: Any) {
     } catch (_: Exception) {}
 }
 
+private fun openUriStreamSafe(context: Context, uri: Uri): java.io.InputStream? {
+    try {
+        context.contentResolver.openInputStream(uri)?.let { return it }
+    } catch (_: Exception) {}
+    val rawPath = uri.path
+    if ((uri.scheme == null || uri.scheme == "file") && !rawPath.isNullOrBlank()) {
+        val f = File(rawPath)
+        if (f.exists() && f.canRead()) {
+            return f.inputStream()
+        }
+    }
+    return null
+}
+
+private fun readRawUriBytes(context: Context, uri: Uri): ByteArray? {
+    return try {
+        openUriStreamSafe(context, uri)?.use { it.readBytes() }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolean): ByteArray? {
     return try {
         if (!isImage) {
-            return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            return readRawUriBytes(context, uri)
         }
 
         // 1. Read EXIF orientation safely from stream without loading raw multi-MB pixels
         val orientation = try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
+            openUriStreamSafe(context, uri)?.use { stream ->
                 ExifInterface(stream).getAttributeInt(
                     ExifInterface.TAG_ORIENTATION,
                     ExifInterface.ORIENTATION_NORMAL
@@ -421,13 +449,13 @@ private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolea
 
         // 2. Decode bounds first directly from InputStream
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { stream ->
+        openUriStreamSafe(context, uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, bounds)
         }
         val srcW = bounds.outWidth
         val srcH = bounds.outHeight
         if (srcW <= 0 || srcH <= 0) {
-            return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            return readRawUriBytes(context, uri)
         }
 
         // 3. Calculate subsampling factor for fast decode <= 1280px
@@ -439,9 +467,9 @@ private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolea
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.RGB_565
         }
-        var bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+        var bitmap = openUriStreamSafe(context, uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } ?: return readRawUriBytes(context, uri)
 
         // 4. Apply EXIF rotation/flip if needed
         val matrix = Matrix()
@@ -474,11 +502,12 @@ private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolea
         val out = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
         scaled.recycle()
-        out.toByteArray()
+        val compressed = out.toByteArray()
+        if (compressed.isNotEmpty()) compressed else readRawUriBytes(context, uri)
     } catch (_: OutOfMemoryError) {
-        null
+        readRawUriBytes(context, uri)
     } catch (_: Exception) {
-        null
+        readRawUriBytes(context, uri)
     }
 }
 
@@ -957,29 +986,7 @@ fun ChatDetailScreen(
         }
     }
 
-    // Full screen interactive photo viewer dialog
-    if (activePhotoViewer != null) {
-        val photoData = activePhotoViewer!!
-        FullscreenPhotoViewerDialog(
-            data = photoData,
-            onDismiss = { activePhotoViewer = null },
-            onSave = {
-                saveImageToGallery(context, resolveMediaUrl(context, photoData.url)) { _, msg ->
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                }
-            },
-            onShare = {
-                shareImageContent(context, resolveMediaUrl(context, photoData.url))
-            },
-            onDelete = {
-                val msgIdToDelete = photoData.messageId
-                messages = messages.filter { it.id != msgIdToDelete }
-                CloudflareClient.deleteLocalChatMessage(context, convId, msgIdToDelete)
-                activePhotoViewer = null
-                Toast.makeText(context, "تم حذف الصورة من المحادثة", Toast.LENGTH_SHORT).show()
-            }
-        )
-    }
+    // Photo viewer dialog is rendered cleanly below sendOrRetryText so reply sending works directly.
 
     // Story Viewer Dialog
     if (showStoryDialog && activeStoryToView != null) {
@@ -1035,18 +1042,20 @@ fun ChatDetailScreen(
     }
 
     fun sendOrRetryText(text: String, retryMsgId: String? = null) {
-        val hasNet = isNetworkAvailable(context)
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) return
         val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
         val nowMs = System.currentTimeMillis()
         val clientMsgId = retryMsgId ?: "msg_${nowMs}_${java.util.UUID.randomUUID().toString().take(8)}"
+        val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
 
         if (retryMsgId == null) {
             val localMsg = Message(
                 id = clientMsgId,
-                content = MessageContent.Text(text),
+                content = MessageContent.Text(cleanText),
                 timestamp = now,
                 isOutgoing = true,
-                status = if (hasNet) MessageStatus.SENDING else MessageStatus.FAILED,
+                status = MessageStatus.SENDING,
                 timestampMs = nowMs,
                 clientMessageId = clientMsgId
             )
@@ -1054,19 +1063,17 @@ fun ChatDetailScreen(
         } else {
             messages = messages.map { m ->
                 if (m.clientMessageId == clientMsgId || m.id == clientMsgId) {
-                    m.copy(status = if (hasNet) MessageStatus.SENDING else MessageStatus.FAILED)
+                    m.copy(status = MessageStatus.SENDING)
                 } else m
             }
         }
 
-        if (!hasNet) {
-            Toast.makeText(context, "تعذر الإرسال: لا يوجد اتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-        } else if (effectiveTargetId.isNotEmpty()) {
-            CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, text, nowMs)
+        if (receiverTarget.isNotEmpty()) {
+            CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, cleanText, nowMs)
             CloudflareClient.sendCloudflareMessage(
                 context = context,
-                receiverId = effectiveTargetId,
-                text = text,
+                receiverId = receiverTarget,
+                text = cleanText,
                 type = "text",
                 messageId = clientMsgId
             ) { success, confirmedItem ->
@@ -1081,14 +1088,42 @@ fun ChatDetailScreen(
                     } else m
                 }
                 if (!success) {
-                    Toast.makeText(context, "تعذر الإرسال: اضغط على الرسالة لإعادة المحاولة", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "تعذر إرسال الرسالة، اضغط لإعادة المحاولة", Toast.LENGTH_SHORT).show()
                 }
             }
         } else {
             messages = messages.map { m ->
-                if (m.clientMessageId == clientMsgId || m.id == clientMsgId) m.copy(status = MessageStatus.SENT) else m
+                if (m.clientMessageId == clientMsgId || m.id == clientMsgId) m.copy(status = MessageStatus.FAILED) else m
             }
+            Toast.makeText(context, "تعذر تحديد المستلم", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    // Full screen interactive photo viewer dialog
+    if (activePhotoViewer != null) {
+        val photoData = activePhotoViewer!!
+        FullscreenPhotoViewerDialog(
+            data = photoData,
+            onDismiss = { activePhotoViewer = null },
+            onSave = {
+                saveImageToGallery(context, resolveMediaUrl(context, photoData.url)) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onShare = {
+                shareImageContent(context, resolveMediaUrl(context, photoData.url))
+            },
+            onDelete = {
+                val msgIdToDelete = photoData.messageId
+                messages = messages.filter { it.id != msgIdToDelete }
+                CloudflareClient.deleteLocalChatMessage(context, convId, msgIdToDelete)
+                activePhotoViewer = null
+                Toast.makeText(context, "تم حذف الصورة من المحادثة", Toast.LENGTH_SHORT).show()
+            },
+            onSendReply = { replyText ->
+                sendOrRetryText(replyText)
+            }
+        )
     }
 
     Column(
@@ -1270,7 +1305,7 @@ fun ChatDetailScreen(
             ChatInputBar(
                 onSendText = { text -> sendOrRetryText(text) },
                 onSendFile = { uri, mimeType ->
-                    val hasNet = isNetworkAvailable(context)
+                    val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val msgType = when {
                         mimeType.startsWith("image/") -> "image"
                         mimeType.startsWith("audio/") -> "audio"
@@ -1282,7 +1317,6 @@ fun ChatDetailScreen(
                     val msgId = "msg_${nowMs}_${(100..999).random()}"
                     val previewUrl = uri.toString()
 
-                    // Show bubble immediately on Main Thread without blocking UI
                     val localMsg = Message(
                         id = msgId,
                         content = when (msgType) {
@@ -1291,47 +1325,145 @@ fun ChatDetailScreen(
                         },
                         timestamp = now,
                         isOutgoing = true,
-                        status = if (hasNet) MessageStatus.SENDING else MessageStatus.FAILED,
+                        status = MessageStatus.SENDING,
                         timestampMs = nowMs,
                         clientMessageId = msgId
                     )
                     messages = (messages + localMsg).sortedBy { it.timestampMs }
 
-                    if (!hasNet) {
-                        Toast.makeText(context, if (msgType == "image") "تعذر إرسال الصورة: لا يوجد اتصال بالإنترنت" else "تعذر إرسال الملف: لا يوجد اتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-                    } else {
-                        coroutineScope.launch(Dispatchers.IO) {
+                    coroutineScope.launch(Dispatchers.IO) {
+                        try {
+                            var displayName = "file_$nowMs"
                             try {
-                                var displayName = "file_$nowMs"
-                                try {
-                                    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                                        if (nameIndex != -1 && cursor.moveToFirst()) {
-                                            val n = cursor.getString(nameIndex)
-                                            if (!n.isNullOrBlank()) displayName = n
-                                        }
+                                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                    if (nameIndex != -1 && cursor.moveToFirst()) {
+                                        val n = cursor.getString(nameIndex)
+                                        if (!n.isNullOrBlank()) displayName = n
                                     }
-                                } catch (_: Exception) {}
-
-                                if (!displayName.contains(".")) {
-                                    val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
-                                    if (!ext.isNullOrBlank()) displayName = "$displayName.$ext"
                                 }
+                            } catch (_: Exception) {}
 
-                                val fileBytes = readAndPrepareMediaBytes(context, uri, isImage = (msgType == "image"))
-                                if (fileBytes == null || fileBytes.isEmpty()) {
-                                    withContext(Dispatchers.Main) {
+                            if (!displayName.contains(".")) {
+                                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+                                if (!ext.isNullOrBlank()) displayName = "$displayName.$ext"
+                            }
+
+                            val fileBytes = readAndPrepareMediaBytes(context, uri, isImage = (msgType == "image"))
+                            if (fileBytes == null || fileBytes.isEmpty()) {
+                                withContext(Dispatchers.Main) {
+                                    messages = messages.map { m ->
+                                        if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                    }
+                                    Toast.makeText(context, "تعذر قراءة الملف المرفق", Toast.LENGTH_SHORT).show()
+                                }
+                                return@launch
+                            }
+
+                            val mediaDir = File(context.filesDir, "chat_media").apply { mkdirs() }
+                            val localFile = File(mediaDir, "img_${msgId}_$displayName")
+                            localFile.writeBytes(fileBytes)
+                            val localSavedPath = localFile.absolutePath
+
+                            ChatMediaCache.register(context, msgId, localSavedPath)
+                            ChatMediaCache.register(context, displayName, localSavedPath)
+                            ChatMediaCache.register(context, "img_$msgId", localSavedPath)
+
+                            withContext(Dispatchers.Main) {
+                                messages = messages.map { m ->
+                                    if (m.id == msgId) {
+                                        m.copy(
+                                            content = when (msgType) {
+                                                "image" -> MessageContent.Photo(listOf(localSavedPath))
+                                                else -> MessageContent.Document(displayName, "مرفق وسائط", msgType, mediaUrl = localSavedPath)
+                                            }
+                                        )
+                                    } else m
+                                }
+                            }
+
+                            if (receiverTarget.isEmpty()) {
+                                withContext(Dispatchers.Main) {
+                                    messages = messages.map { m ->
+                                        if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                    }
+                                    Toast.makeText(context, "تعذر تحديد المستلم", Toast.LENGTH_SHORT).show()
+                                }
+                                return@launch
+                            }
+
+                            val uploadMime = if (msgType == "image") "image/jpeg" else mimeType
+                            CloudflareClient.uploadMediaFile(context, fileBytes, displayName, uploadMime) { success, r2Url ->
+                                if (success && !r2Url.isNullOrEmpty()) {
+                                    ChatMediaCache.register(context, r2Url, localSavedPath)
+                                    ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
+
+                                    val convPreview = if (msgType == "image") "📷 صورة" else "📎 $displayName"
+                                    CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, convPreview, nowMs)
+                                    CloudflareClient.sendCloudflareMessage(
+                                        context = context,
+                                        receiverId = receiverTarget,
+                                        text = displayName,
+                                        type = msgType,
+                                        mediaUrl = r2Url,
+                                        fileName = displayName,
+                                        messageId = msgId
+                                    ) { sendSuccess, confirmedItem ->
+                                        val nextStatus = when {
+                                            !sendSuccess -> MessageStatus.FAILED
+                                            confirmedItem?.msgStatus == "delivered" || isTargetOnline -> MessageStatus.DELIVERED
+                                            else -> MessageStatus.SENT
+                                        }
                                         messages = messages.map { m ->
-                                            if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                            if (m.id == msgId) m.copy(status = nextStatus) else m
                                         }
-                                        Toast.makeText(context, "تعذر قراءة الملف المرفق", Toast.LENGTH_SHORT).show()
+                                        if (!sendSuccess) {
+                                            Toast.makeText(context, "تعذر إرسال المرفق: خطأ في الاتصال", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                    return@launch
+                                } else {
+                                    messages = messages.map { m ->
+                                        if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                    }
+                                    Toast.makeText(context, if (msgType == "image") "تعذر إرسال الصورة، حاول مرة أخرى" else "تعذر إرسال الملف، حاول مرة أخرى", Toast.LENGTH_SHORT).show()
                                 }
+                            }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            withContext(Dispatchers.Main) {
+                                messages = messages.map { m ->
+                                    if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
+                                }
+                                Toast.makeText(context, "تعذر الإرسال: فشل النقل", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                },
+                onSendEditedPhoto = { editedUri, caption, isViewTwice ->
+                    val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
+                    val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+                    val nowMs = System.currentTimeMillis()
+                    val msgId = "msg_${nowMs}_${(100..999).random()}"
+                    val displayName = "photo_${nowMs}.jpg"
 
+                    val localMsg = Message(
+                        id = msgId,
+                        content = MessageContent.Photo(listOf(editedUri.toString())),
+                        timestamp = now,
+                        isOutgoing = true,
+                        status = MessageStatus.SENDING,
+                        timestampMs = nowMs,
+                        clientMessageId = msgId
+                    )
+                    messages = (messages + localMsg).sortedBy { it.timestampMs }
+
+                    coroutineScope.launch(Dispatchers.IO) {
+                        try {
+                            val bytes = readAndPrepareMediaBytes(context, editedUri, isImage = true)
+                            if (bytes != null && bytes.isNotEmpty()) {
                                 val mediaDir = File(context.filesDir, "chat_media").apply { mkdirs() }
                                 val localFile = File(mediaDir, "img_${msgId}_$displayName")
-                                localFile.writeBytes(fileBytes)
+                                localFile.writeBytes(bytes)
                                 val localSavedPath = localFile.absolutePath
 
                                 ChatMediaCache.register(context, msgId, localSavedPath)
@@ -1340,39 +1472,31 @@ fun ChatDetailScreen(
 
                                 withContext(Dispatchers.Main) {
                                     messages = messages.map { m ->
-                                        if (m.id == msgId) {
-                                            m.copy(
-                                                content = when (msgType) {
-                                                    "image" -> MessageContent.Photo(listOf(localSavedPath))
-                                                    else -> MessageContent.Document(displayName, "مرفق وسائط", msgType, mediaUrl = localSavedPath)
-                                                }
-                                            )
-                                        } else m
+                                        if (m.id == msgId) m.copy(content = MessageContent.Photo(listOf(localSavedPath))) else m
                                     }
                                 }
 
-                                if (effectiveTargetId.isEmpty()) {
+                                if (receiverTarget.isEmpty()) {
                                     withContext(Dispatchers.Main) {
                                         messages = messages.map { m ->
-                                            if (m.id == msgId) m.copy(status = MessageStatus.DELIVERED) else m
+                                            if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
                                         }
+                                        Toast.makeText(context, "تعذر تحديد المستلم", Toast.LENGTH_SHORT).show()
                                     }
                                     return@launch
                                 }
 
-                                val uploadMime = if (msgType == "image") "image/jpeg" else mimeType
-                                CloudflareClient.uploadMediaFile(context, fileBytes, displayName, uploadMime) { success, r2Url ->
+                                CloudflareClient.uploadMediaFile(context, bytes, displayName, "image/jpeg") { success, r2Url ->
                                     if (success && !r2Url.isNullOrEmpty()) {
                                         ChatMediaCache.register(context, r2Url, localSavedPath)
                                         ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
 
-                                        val convPreview = if (msgType == "image") "📷 صورة" else "📎 $displayName"
-                                        CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, convPreview, nowMs)
+                                        CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, "📷 صورة", nowMs)
                                         CloudflareClient.sendCloudflareMessage(
                                             context = context,
-                                            receiverId = effectiveTargetId,
-                                            text = displayName,
-                                            type = msgType,
+                                            receiverId = receiverTarget,
+                                            text = caption,
+                                            type = "image",
                                             mediaUrl = r2Url,
                                             fileName = displayName,
                                             messageId = msgId
@@ -1386,132 +1510,37 @@ fun ChatDetailScreen(
                                                 if (m.id == msgId) m.copy(status = nextStatus) else m
                                             }
                                             if (!sendSuccess) {
-                                                Toast.makeText(context, "تعذر إرسال المرفق: خطأ في الاتصال", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, "تعذر إرسال الصورة: خطأ في الاتصال", Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     } else {
                                         messages = messages.map { m ->
                                             if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
                                         }
-                                        Toast.makeText(context, if (msgType == "image") "تعذر إرسال الصورة: تحقق من الاتصال بالإنترنت" else "تعذر إرسال الملف: تحقق من الاتصال بالإنترنت", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "تعذر رفع الصورة، حاول مرة أخرى", Toast.LENGTH_SHORT).show()
                                     }
                                 }
-                            } catch (e: Exception) {
-                                e.printStackTrace()
+                            } else {
                                 withContext(Dispatchers.Main) {
                                     messages = messages.map { m ->
                                         if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
                                     }
-                                    Toast.makeText(context, "تعذر الإرسال: فشل النقل", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "تعذر قراءة ملف الصورة", Toast.LENGTH_SHORT).show()
                                 }
                             }
-                        }
-                    }
-                },
-                onSendEditedPhoto = { editedUri, caption, isViewTwice ->
-                    val hasNet = isNetworkAvailable(context)
-                    val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
-                    val nowMs = System.currentTimeMillis()
-                    val msgId = "msg_${nowMs}_${(100..999).random()}"
-                    val displayName = "photo_${nowMs}.jpg"
-
-                    val localMsg = Message(
-                        id = msgId,
-                        content = MessageContent.Photo(listOf(editedUri.toString())),
-                        timestamp = now,
-                        isOutgoing = true,
-                        status = if (hasNet) MessageStatus.SENDING else MessageStatus.FAILED,
-                        timestampMs = nowMs,
-                        clientMessageId = msgId
-                    )
-                    messages = (messages + localMsg).sortedBy { it.timestampMs }
-
-                    if (!hasNet) {
-                        Toast.makeText(context, "تعذر إرسال الصورة: لا يوجد اتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-                    } else {
-                        coroutineScope.launch(Dispatchers.IO) {
-                            try {
-                                val bytes = readAndPrepareMediaBytes(context, editedUri, isImage = true)
-                                if (bytes != null && bytes.isNotEmpty()) {
-                                    val mediaDir = File(context.filesDir, "chat_media").apply { mkdirs() }
-                                    val localFile = File(mediaDir, "img_${msgId}_$displayName")
-                                    localFile.writeBytes(bytes)
-                                    val localSavedPath = localFile.absolutePath
-
-                                    ChatMediaCache.register(context, msgId, localSavedPath)
-                                    ChatMediaCache.register(context, displayName, localSavedPath)
-                                    ChatMediaCache.register(context, "img_$msgId", localSavedPath)
-
-                                    withContext(Dispatchers.Main) {
-                                        messages = messages.map { m ->
-                                            if (m.id == msgId) m.copy(content = MessageContent.Photo(listOf(localSavedPath))) else m
-                                        }
-                                    }
-
-                                    if (effectiveTargetId.isEmpty()) {
-                                        withContext(Dispatchers.Main) {
-                                            messages = messages.map { m ->
-                                                if (m.id == msgId) m.copy(status = MessageStatus.DELIVERED) else m
-                                            }
-                                        }
-                                        return@launch
-                                    }
-
-                                    CloudflareClient.uploadMediaFile(context, bytes, displayName, "image/jpeg") { success, r2Url ->
-                                        if (success && !r2Url.isNullOrEmpty()) {
-                                            ChatMediaCache.register(context, r2Url, localSavedPath)
-                                            ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
-
-                                            CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, "📷 صورة", nowMs)
-                                            CloudflareClient.sendCloudflareMessage(
-                                                context = context,
-                                                receiverId = effectiveTargetId,
-                                                text = caption,
-                                                type = "image",
-                                                mediaUrl = r2Url,
-                                                fileName = displayName,
-                                                messageId = msgId
-                                            ) { sendSuccess, confirmedItem ->
-                                                val nextStatus = when {
-                                                    !sendSuccess -> MessageStatus.FAILED
-                                                    confirmedItem?.msgStatus == "delivered" || isTargetOnline -> MessageStatus.DELIVERED
-                                                    else -> MessageStatus.SENT
-                                                }
-                                                messages = messages.map { m ->
-                                                    if (m.id == msgId) m.copy(status = nextStatus) else m
-                                                }
-                                                if (!sendSuccess) {
-                                                    Toast.makeText(context, "تعذر إرسال الصورة: خطأ في الاتصال", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        } else {
-                                            messages = messages.map { m ->
-                                                if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
-                                            }
-                                            Toast.makeText(context, "تعذر إرسال الصورة: تحقق من الاتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                } else {
-                                    withContext(Dispatchers.Main) {
-                                        messages = messages.map { m ->
-                                            if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
-                                        }
-                                        Toast.makeText(context, "تعذر قراءة ملف الصورة", Toast.LENGTH_SHORT).show()
-                                    }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            withContext(Dispatchers.Main) {
+                                messages = messages.map { m ->
+                                    if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
                                 }
-                            } catch (e: Exception) {
-                                e.printStackTrace()
-                                withContext(Dispatchers.Main) {
-                                    messages = messages.map { m ->
-                                        if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
-                                    }
-                                    Toast.makeText(context, "تعذر الإرسال: فشل النقل", Toast.LENGTH_SHORT).show()
-                                }
+                                Toast.makeText(context, "تعذر الإرسال: فشل النقل", Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
                 },
                 onSendLocation = { lat, lng, address, dist, dur ->
+                    val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                     val msgId = "msg_${System.currentTimeMillis()}_${(100..999).random()}"
                     val locText = if (address.isNotBlank()) address else "موقع جغرافي ($lat, $lng)"
@@ -1528,10 +1557,10 @@ fun ChatDetailScreen(
                     )
                     messages = messages + localMsg
 
-                    if (effectiveTargetId.isNotEmpty()) {
+                    if (receiverTarget.isNotEmpty()) {
                         CloudflareClient.sendCloudflareMessage(
                             context = context,
-                            receiverId = effectiveTargetId,
+                            receiverId = receiverTarget,
                             text = locText,
                             type = "location",
                             mediaUrl = "geo:$lat,$lng",
@@ -1548,7 +1577,7 @@ fun ChatDetailScreen(
                     }
                 },
                 onSendVoiceNote = { audioUri, durationSec ->
-                    val hasNet = isNetworkAvailable(context)
+                    val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                     val nowMs = System.currentTimeMillis()
                     val msgId = "msg_${nowMs}_${(100..999).random()}"
@@ -1567,18 +1596,16 @@ fun ChatDetailScreen(
                         ),
                         timestamp = now,
                         isOutgoing = true,
-                        status = if (hasNet) MessageStatus.SENDING else MessageStatus.FAILED,
+                        status = MessageStatus.SENDING,
                         timestampMs = nowMs,
                         clientMessageId = msgId
                     )
                     messages = (messages + localMsg).sortedBy { it.timestampMs }
 
-                    if (!hasNet) {
-                        Toast.makeText(context, "تعذر إرسال الصوت: لا يوجد اتصال بالإنترنت", Toast.LENGTH_SHORT).show()
-                    } else if (effectiveTargetId.isNotEmpty()) {
+                    if (receiverTarget.isNotEmpty()) {
                         coroutineScope.launch(Dispatchers.IO) {
                             try {
-                                val bytes = context.contentResolver.openInputStream(audioUri)?.use { it.readBytes() }
+                                val bytes = readRawUriBytes(context, audioUri)
                                 if (bytes != null && bytes.isNotEmpty()) {
                                     val mediaDir = File(context.filesDir, "chat_media").apply { mkdirs() }
                                     val cachedAudio = File(mediaDir, displayName)
@@ -1589,10 +1616,10 @@ fun ChatDetailScreen(
                                     CloudflareClient.uploadMediaFile(context, bytes, displayName, "audio/mp4") { uploadOk, r2Url ->
                                         if (uploadOk && !r2Url.isNullOrEmpty()) {
                                             ChatMediaCache.register(context, r2Url, cachedAudio.absolutePath)
-                                            CloudflareClient.updateLocalConversation(context, effectiveTargetId, userName, resolvedAvatar, "🎤 رسالة صوتية ($durLabel)", nowMs)
+                                            CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, "🎤 رسالة صوتية ($durLabel)", nowMs)
                                             CloudflareClient.sendCloudflareMessage(
                                                 context = context,
-                                                receiverId = effectiveTargetId,
+                                                receiverId = receiverTarget,
                                                 text = "رسالة صوتية ($durLabel)",
                                                 type = "audio",
                                                 mediaUrl = r2Url,
@@ -1638,8 +1665,9 @@ fun ChatDetailScreen(
                         }
                     } else {
                         messages = messages.map { m ->
-                            if (m.id == msgId) m.copy(status = MessageStatus.DELIVERED) else m
+                            if (m.id == msgId) m.copy(status = MessageStatus.FAILED) else m
                         }
+                        Toast.makeText(context, "تعذر تحديد المستلم", Toast.LENGTH_SHORT).show()
                     }
                 }
             )
@@ -2605,11 +2633,16 @@ fun FullscreenPhotoViewerDialog(
     onDismiss: () -> Unit,
     onSave: () -> Unit,
     onShare: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onSendReply: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showQuickReactions by remember { mutableStateOf(false) }
+    var replyText by remember { mutableStateOf("") }
     val imageModel = remember(data.url) { resolveMediaUrl(context, data.url) }
+    val messengerBlue = Color(0xFF006AFF)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -2619,52 +2652,140 @@ fun FullscreenPhotoViewerDialog(
             dismissOnClickOutside = false
         )
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xF2090D16))
+                .background(Color.White)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
         ) {
-            // Main Photo Display
+            // 1. TOP BAR (Pure white background; Start/Right: blue X; End/Left: MoreVert, Download, AddToPhotos)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "إغلاق",
+                        tint = messengerBlue,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(onClick = onSave) {
+                        Icon(
+                            imageVector = Icons.Default.AddToPhotos,
+                            contentDescription = "حفظ في الألبوم",
+                            tint = messengerBlue,
+                            modifier = Modifier.size(23.dp)
+                        )
+                    }
+
+                    IconButton(onClick = onSave) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "تنزيل",
+                            tint = messengerBlue,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+
+                    Box {
+                        IconButton(onClick = { showMoreMenu = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "المزيد",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false },
+                            modifier = Modifier.background(Color.White)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("حفظ الصورة", fontFamily = TajawalFontFamily, color = Color(0xFF050505)) },
+                                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null, tint = messengerBlue) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onSave()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("مشاركة", fontFamily = TajawalFontFamily, color = Color(0xFF050505)) },
+                                leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, tint = messengerBlue) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onShare()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("حذف من المحادثة", fontFamily = TajawalFontFamily, color = Color(0xFFDC2626)) },
+                                leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = Color(0xFFDC2626)) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showDeleteConfirm = true
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. CENTER PHOTO CARD (Rounded corners on pure white background matching Screenshot 3)
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(vertical = 72.dp, horizontal = 10.dp),
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 SubcomposeAsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(imageModel)
                         .crossfade(true)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .networkCachePolicy(CachePolicy.ENABLED)
                         .build(),
                     contentDescription = "عرض الصورة كاملة",
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp)),
                     contentScale = ContentScale.Fit,
                     loading = {
                         Box(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(260.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color(0xFFF0F2F5)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(38.dp),
-                                    color = Color(0xFF38BDF8),
-                                    strokeWidth = 3.dp
-                                )
-                                Text(
-                                    text = "جاري تحميل الصورة بدقة عالية...",
-                                    color = Color(0xFFE2E8F0),
-                                    fontFamily = TajawalFontFamily,
-                                    fontSize = 13.sp
-                                )
-                            }
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(34.dp),
+                                color = messengerBlue,
+                                strokeWidth = 3.dp
+                            )
                         }
                     },
                     error = {
                         Box(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(260.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color(0xFFF0F2F5)),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(
@@ -2674,12 +2795,12 @@ fun FullscreenPhotoViewerDialog(
                                 Icon(
                                     imageVector = Icons.Default.BrokenImage,
                                     contentDescription = null,
-                                    tint = Color(0xFF94A3B8),
-                                    modifier = Modifier.size(48.dp)
+                                    tint = Color(0xFF8A8D91),
+                                    modifier = Modifier.size(44.dp)
                                 )
                                 Text(
-                                    text = "تعذر تحميل الصورة بدقة كاملة",
-                                    color = Color(0xFF94A3B8),
+                                    text = "تعذر تحميل الصورة",
+                                    color = Color(0xFF65676B),
                                     fontFamily = TajawalFontFamily,
                                     fontSize = 13.sp
                                 )
@@ -2689,185 +2810,149 @@ fun FullscreenPhotoViewerDialog(
                 )
             }
 
-            // Top Header Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.85f), Color.Transparent)
-                        )
-                    )
-                    .statusBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                // Close Button & Sender Info
+            // Quick emoji reaction strip when emoji button tapped
+            if (showQuickReactions) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color(0xFFF0F2F5))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.White.copy(alpha = 0.15f), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "إغلاق",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    Column {
+                    listOf("👍", "❤️", "😂", "😮", "😢", "🙏").forEach { emoji ->
                         Text(
-                            text = data.senderName,
-                            color = Color.White,
-                            fontFamily = TajawalFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
-                        )
-                        Text(
-                            text = data.timestamp,
-                            color = Color(0xFF94A3B8),
-                            fontFamily = TajawalFontFamily,
-                            fontSize = 11.5.sp
-                        )
-                    }
-                }
-
-                // Top Quick Action Icons
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    IconButton(
-                        onClick = onSave,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.White.copy(alpha = 0.15f), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = "حفظ",
-                            tint = Color.White,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onShare,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.White.copy(alpha = 0.15f), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Share,
-                            contentDescription = "مشاركة",
-                            tint = Color.White,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { showDeleteConfirm = true },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color(0x33EF4444), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "حذف",
-                            tint = Color(0xFFEF4444),
-                            modifier = Modifier.size(19.dp)
+                            text = emoji,
+                            fontSize = 22.sp,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    showQuickReactions = false
+                                    onSendReply(emoji)
+                                    Toast.makeText(context, "تم إرسال التفاعل $emoji", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
             }
 
-            // Bottom Action Bar
-            Box(
+            // 3. BOTTOM ACTION BAR (Pure white matching Screenshot 3: Start ThumbUp, Center "رسالة" pill, End Image & Emoji)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f))
-                        )
-                    )
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .background(Color.White)
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                // Start (Right edge in RTL): Blue ThumbUp
+                IconButton(
+                    onClick = {
+                        onSendReply("👍")
+                        Toast.makeText(context, "تم إرسال 👍", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ThumbUp,
+                        contentDescription = "إعجاب",
+                        tint = messengerBlue,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                // Center: Soft gray pill with "رسالة" placeholder
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color(0xFFF0F2F5))
+                        .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Save Button
-                    Button(
-                        onClick = onSave,
-                        modifier = Modifier.weight(1f).height(44.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "حفظ الصورة",
-                            fontFamily = TajawalFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                            fontSize = 13.5.sp
-                        )
+                    BasicTextField(
+                        value = replyText,
+                        onValueChange = { replyText = it },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                val msg = replyText.trim()
+                                if (msg.isNotEmpty()) {
+                                    onSendReply(msg)
+                                    replyText = ""
+                                    Toast.makeText(context, "تم إرسال الرد", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ),
+                        textStyle = TextStyle(
+                            color = Color(0xFF050505),
+                            fontSize = 14.sp,
+                            fontFamily = TajawalFontFamily
+                        ),
+                        cursorBrush = SolidColor(messengerBlue),
+                        modifier = Modifier.weight(1f),
+                        decorationBox = { innerTextField ->
+                            if (replyText.isEmpty()) {
+                                Text(
+                                    text = "رسالة",
+                                    color = Color(0xFF65676B),
+                                    fontSize = 14.sp,
+                                    fontFamily = TajawalFontFamily
+                                )
+                            }
+                            innerTextField()
+                        }
+                    )
+                    if (replyText.isNotBlank()) {
+                        IconButton(
+                            onClick = {
+                                val msg = replyText.trim()
+                                if (msg.isNotEmpty()) {
+                                    onSendReply(msg)
+                                    replyText = ""
+                                    Toast.makeText(context, "تم إرسال الرد", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Send,
+                                contentDescription = "إرسال",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
+                }
 
-                    // Share Button
-                    OutlinedButton(
-                        onClick = onShare,
-                        modifier = Modifier.weight(1f).height(44.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0x55FFFFFF)),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Share,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "مشاركة",
-                            fontFamily = TajawalFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            color = Color.White,
-                            fontSize = 13.5.sp
-                        )
-                    }
+                // End (Left side in RTL): Gallery icon & Emoji-plus icon
+                IconButton(
+                    onClick = onShare,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = "مشاركة الصورة",
+                        tint = messengerBlue,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
 
-                    // Delete Button
-                    IconButton(
-                        onClick = { showDeleteConfirm = true },
-                        modifier = Modifier
-                            .size(44.dp)
-                            .background(Color(0x33EF4444), RoundedCornerShape(14.dp))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "حذف الصورة",
-                            tint = Color(0xFFEF4444),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                IconButton(
+                    onClick = { showQuickReactions = !showQuickReactions },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AddReaction,
+                        contentDescription = "تفاعل",
+                        tint = messengerBlue,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
         }

@@ -1,6 +1,8 @@
 package com.almahala.netplay.ui.compose
 
+import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,9 +20,17 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoNotDisturbOn
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -99,6 +109,31 @@ fun ChatListScreen(
     var friendAvatarMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     val attemptedAvatarLookups = remember { mutableStateMapOf<String, Long>() }
     var showAdminDialog by remember { mutableStateOf(false) }
+
+    val chatPrefs = remember { context.getSharedPreferences("chat_list_prefs", Context.MODE_PRIVATE) }
+    var pinnedIds by remember { mutableStateOf(chatPrefs.getStringSet("pinned_chat_ids", emptySet())?.toSet() ?: emptySet()) }
+    var archivedIds by remember { mutableStateOf(chatPrefs.getStringSet("archived_chat_ids", emptySet())?.toSet() ?: emptySet()) }
+    var mutedIds by remember { mutableStateOf(chatPrefs.getStringSet("muted_chat_ids", emptySet())?.toSet() ?: emptySet()) }
+    var restrictedIds by remember { mutableStateOf(chatPrefs.getStringSet("restricted_chat_ids", emptySet())?.toSet() ?: emptySet()) }
+    var blockedIds by remember { mutableStateOf(chatPrefs.getStringSet("blocked_chat_ids", emptySet())?.toSet() ?: emptySet()) }
+    var manualUnreadIds by remember { mutableStateOf(chatPrefs.getStringSet("manual_unread_ids", emptySet())?.toSet() ?: emptySet()) }
+    var showArchivedOnly by remember { mutableStateOf(false) }
+    var localGroupNames by remember {
+        mutableStateOf(
+            chatPrefs.getString("local_group_chats", "")
+                ?.split("|")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?: emptyList()
+        )
+    }
+
+    var selectedAvatarSheetConv by remember { mutableStateOf<ChatConversation?>(null) }
+    var photoPreviewConv by remember { mutableStateOf<ChatConversation?>(null) }
+    var groupTargetConv by remember { mutableStateOf<ChatConversation?>(null) }
+    var groupNameInput by remember { mutableStateOf("") }
+    var blockTargetConv by remember { mutableStateOf<ChatConversation?>(null) }
+    var deleteTargetConv by remember { mutableStateOf<ChatConversation?>(null) }
 
     var currentUser by remember { mutableStateOf(UserManager.getCurrentUser(context)) }
     val isAdmin = remember(currentUser) {
@@ -203,8 +238,31 @@ fun ChatListScreen(
         }
     }
 
-    val filteredConversations = conversations.filter {
-        searchQuery.isEmpty() || it.name.contains(searchQuery, ignoreCase = true) || it.lastMsg.contains(searchQuery, ignoreCase = true)
+    val visibleBase = when {
+        selectedTab == 1 -> localGroupNames.mapIndexed { idx, gName ->
+            ChatConversation(
+                id = "group_${idx}_${gName.hashCode()}",
+                name = gName,
+                lastMsg = "مجموعة دردشة نشطة",
+                time = "الآن",
+                avatar = "",
+                isOnline = true,
+                category = "Groups"
+            )
+        }
+        selectedTab == 2 -> emptyList()
+        showArchivedOnly -> conversations.filter { archivedIds.contains(it.id) && !blockedIds.contains(it.id) }
+        else -> conversations.filter { !archivedIds.contains(it.id) && !blockedIds.contains(it.id) }
+    }
+
+    val filteredConversations = visibleBase
+        .filter {
+            searchQuery.isEmpty() || it.name.contains(searchQuery, ignoreCase = true) || it.lastMsg.contains(searchQuery, ignoreCase = true)
+        }
+        .sortedByDescending { pinnedIds.contains(it.id) }
+
+    val archivedCount = remember(conversations, archivedIds, blockedIds) {
+        conversations.count { archivedIds.contains(it.id) && !blockedIds.contains(it.id) }
     }
 
     if (showAdminDialog) {
@@ -229,6 +287,449 @@ fun ChatListScreen(
             containerColor = Color.White,
             shape = RoundedCornerShape(20.dp)
         )
+    }
+
+    // 1. Avatar Preview Dialog ("فتح صورة الدردشة")
+    photoPreviewConv?.let { pConv ->
+        val pRawAvatar = pConv.avatar.ifBlank {
+            friendAvatarMap[pConv.id.trim().lowercase()]
+                ?: friendAvatarMap[pConv.name.trim().lowercase()]
+                ?: CloudflareClient.getCachedUserAvatar(context, pConv.id, pConv.name)
+        }
+        val pAvatarModel = CloudflareClient.resolveAvatarModel(context, pRawAvatar, pConv.id, pConv.name)
+        val pInitial = pConv.name.take(1).uppercase().ifEmpty { "ص" }
+        val encodedPName = try { java.net.URLEncoder.encode(pConv.name, "UTF-8") } catch (_: Exception) { pConv.name }
+        AlertDialog(
+            onDismissRequest = { photoPreviewConv = null },
+            containerColor = Color.White,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = pConv.name,
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = Color(0xFF0F172A),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(180.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEEF4FB)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (pAvatarModel.toString().isNotBlank()) {
+                            SubcomposeAsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(pAvatarModel)
+                                    .crossfade(true)
+                                    .diskCachePolicy(CachePolicy.ENABLED)
+                                    .memoryCachePolicy(CachePolicy.ENABLED)
+                                    .build(),
+                                contentDescription = pConv.name,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(CircleShape),
+                                contentScale = ContentScale.Crop,
+                                error = {
+                                    Text(
+                                        text = pInitial,
+                                        fontSize = 52.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF2563EB),
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                }
+                            )
+                        } else {
+                            Text(
+                                text = pInitial,
+                                fontSize = 52.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF2563EB),
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        photoPreviewConv = null
+                        navController.navigate("user_profile/${pConv.id}/$encodedPName")
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF006AFF)),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("الملف الشخصي", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { photoPreviewConv = null }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                }
+            }
+        )
+    }
+
+    // 2. Group Creation Dialog ("إنشاء دردشة جماعية مع ...")
+    groupTargetConv?.let { gConv ->
+        AlertDialog(
+            onDismissRequest = { groupTargetConv = null },
+            containerColor = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    text = "إنشاء دردشة جماعية مع ${gConv.name}",
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    color = Color(0xFF0F172A)
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = groupNameInput,
+                    onValueChange = { groupNameInput = it },
+                    label = { Text("اسم المجموعة", fontFamily = TajawalFontFamily) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = groupNameInput.trim().ifBlank { "مجموعة ${gConv.name}" }
+                        val updated = (listOf(trimmed) + localGroupNames).distinct()
+                        localGroupNames = updated
+                        chatPrefs.edit().putString("local_group_chats", updated.joinToString("|")).apply()
+                        groupTargetConv = null
+                        selectedTab = 1
+                        Toast.makeText(context, "تم إنشاء المجموعة \"$trimmed\"", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF006AFF)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("إنشاء", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { groupTargetConv = null }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                }
+            }
+        )
+    }
+
+    // 3. Block Confirmation Dialog ("حظر")
+    blockTargetConv?.let { bConv ->
+        AlertDialog(
+            onDismissRequest = { blockTargetConv = null },
+            containerColor = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text("حظر ${bConv.name}", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+            },
+            text = {
+                Text("هل أنت متأكد من حظر ${bConv.name}؟ لن يتمكن من إرسال رسائل أو الاتصال بك.", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val updatedBlocked = blockedIds + bConv.id
+                        blockedIds = updatedBlocked
+                        chatPrefs.edit().putStringSet("blocked_chat_ids", updatedBlocked).apply()
+                        CloudflareClient.blockFriend(context, bConv.id) {}
+                        CloudflareClient.removeLocalConversation(context, bConv.id)
+                        conversations = conversations.filterNot { it.id == bConv.id }
+                        blockTargetConv = null
+                        Toast.makeText(context, "تم حظر ${bConv.name}", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE53935)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("حظر", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { blockTargetConv = null }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                }
+            }
+        )
+    }
+
+    // 4. Delete Conversation Confirmation Dialog ("حذف")
+    deleteTargetConv?.let { dConv ->
+        AlertDialog(
+            onDismissRequest = { deleteTargetConv = null },
+            containerColor = Color.White,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text("حذف الدردشة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+            },
+            text = {
+                Text("هل تريد حذف محادثتك مع ${dConv.name} نهائياً؟", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        CloudflareClient.removeLocalConversation(context, dConv.id)
+                        conversations = conversations.filterNot { it.id == dConv.id }
+                        deleteTargetConv = null
+                        Toast.makeText(context, "تم حذف الدردشة", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE53935)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("حذف", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetConv = null }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                }
+            }
+        )
+    }
+
+    // 5. Avatar-Tap ModalBottomSheet matching the attached Messenger reference screenshot
+    selectedAvatarSheetConv?.let { sheetConv ->
+        val isPinned = pinnedIds.contains(sheetConv.id)
+        val isArchived = archivedIds.contains(sheetConv.id)
+        val isMuted = mutedIds.contains(sheetConv.id)
+        val isRestricted = restrictedIds.contains(sheetConv.id)
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+        ModalBottomSheet(
+            onDismissRequest = { selectedAvatarSheetConv = null },
+            sheetState = sheetState,
+            containerColor = Color.White,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 12.dp, bottom = 6.dp)
+                        .width(38.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0xFF9E9E9E))
+                )
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 14.dp)
+            ) {
+                // 1. تثبيت
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.PushPin,
+                            contentDescription = "تثبيت",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = if (isPinned) "إلغاء التثبيت" else "تثبيت",
+                    onClick = {
+                        val updated = if (isPinned) pinnedIds - sheetConv.id else pinnedIds + sheetConv.id
+                        pinnedIds = updated
+                        chatPrefs.edit().putStringSet("pinned_chat_ids", updated).apply()
+                        selectedAvatarSheetConv = null
+                        Toast.makeText(context, if (isPinned) "تم إلغاء التثبيت" else "تم تثبيت الدردشة", Toast.LENGTH_SHORT).show()
+                    }
+                )
+
+                // 2. أرشفة
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.Inventory2,
+                            contentDescription = "أرشفة",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = if (isArchived) "إلغاء الأرشفة" else "أرشفة",
+                    onClick = {
+                        val updated = if (isArchived) archivedIds - sheetConv.id else archivedIds + sheetConv.id
+                        archivedIds = updated
+                        chatPrefs.edit().putStringSet("archived_chat_ids", updated).apply()
+                        if (isArchived && updated.isEmpty()) showArchivedOnly = false
+                        selectedAvatarSheetConv = null
+                        Toast.makeText(context, if (isArchived) "تمت إزالة الأرشفة" else "تمت أرشفة الدردشة", Toast.LENGTH_SHORT).show()
+                    }
+                )
+
+                // 3. كتم
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = if (isMuted) Icons.Default.NotificationsOff else Icons.Default.Notifications,
+                            contentDescription = "كتم",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = if (isMuted) "إلغاء الكتم" else "كتم",
+                    onClick = {
+                        val updated = if (isMuted) mutedIds - sheetConv.id else mutedIds + sheetConv.id
+                        mutedIds = updated
+                        chatPrefs.edit().putStringSet("muted_chat_ids", updated).apply()
+                        CloudflareClient.muteFriend(context, sheetConv.id, if (isMuted) "off" else "forever") {}
+                        selectedAvatarSheetConv = null
+                        Toast.makeText(context, if (isMuted) "تم إلغاء كتم الإشعارات" else "تم كتم إشعارات ${sheetConv.name}", Toast.LENGTH_SHORT).show()
+                    }
+                )
+
+                // 4. إنشاء دردشة جماعية مع [اسم الصديق]
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.Groups,
+                            contentDescription = "إنشاء دردشة جماعية",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    },
+                    label = "إنشاء دردشة جماعية مع ${sheetConv.name}",
+                    onClick = {
+                        selectedAvatarSheetConv = null
+                        groupNameInput = "مجموعة ${sheetConv.name}"
+                        groupTargetConv = sheetConv
+                    }
+                )
+
+                // 5. فتح صورة الدردشة
+                AvatarSheetActionRow(
+                    icon = {
+                        Box(modifier = Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier
+                                    .size(11.dp)
+                                    .offset(x = (-4).dp, y = (-4).dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF050505))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .offset(x = 1.dp, y = 1.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF050505))
+                                    .border(1.2.dp, Color.White, CircleShape)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .offset(x = 5.dp, y = 5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF050505))
+                                    .border(1.2.dp, Color.White, CircleShape)
+                            )
+                        }
+                    },
+                    label = "فتح صورة الدردشة",
+                    onClick = {
+                        selectedAvatarSheetConv = null
+                        photoPreviewConv = sheetConv
+                    }
+                )
+
+                // 6. تمييز كغير مقروءة
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.MarkEmailUnread,
+                            contentDescription = "تمييز كغير مقروءة",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = "تمييز كغير مقروءة",
+                    onClick = {
+                        val updatedUnread = manualUnreadIds + sheetConv.id
+                        manualUnreadIds = updatedUnread
+                        chatPrefs.edit().putStringSet("manual_unread_ids", updatedUnread).apply()
+                        CloudflareClient.setLocalConversationUnreadCount(context, sheetConv.id, 1)
+                        conversations = conversations.map { item ->
+                            if (item.id == sheetConv.id) item.copy(unreadCount = maxOf(item.unreadCount, 1), isRead = false) else item
+                        }
+                        selectedAvatarSheetConv = null
+                    }
+                )
+
+                // 7. تقييد
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.VisibilityOff,
+                            contentDescription = "تقييد",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = if (isRestricted) "إلغاء التقييد" else "تقييد",
+                    onClick = {
+                        val updated = if (isRestricted) restrictedIds - sheetConv.id else restrictedIds + sheetConv.id
+                        restrictedIds = updated
+                        chatPrefs.edit().putStringSet("restricted_chat_ids", updated).apply()
+                        selectedAvatarSheetConv = null
+                        Toast.makeText(context, if (isRestricted) "تم إلغاء تقييد ${sheetConv.name}" else "تم تقييد ${sheetConv.name}", Toast.LENGTH_SHORT).show()
+                    }
+                )
+
+                // 8. حظر
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.DoNotDisturbOn,
+                            contentDescription = "حظر",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = "حظر",
+                    onClick = {
+                        selectedAvatarSheetConv = null
+                        blockTargetConv = sheetConv
+                    }
+                )
+
+                // 9. حذف (Red)
+                AvatarSheetActionRow(
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "حذف",
+                            tint = Color(0xFFE53935),
+                            modifier = Modifier.size(23.dp)
+                        )
+                    },
+                    label = "حذف",
+                    textColor = Color(0xFFE53935),
+                    onClick = {
+                        selectedAvatarSheetConv = null
+                        deleteTargetConv = sheetConv
+                    }
+                )
+            }
+        }
     }
 
     Scaffold(
@@ -424,6 +925,44 @@ fun ChatListScreen(
                 }
             }
 
+            // Archive filter banner when archived conversations exist
+            if (selectedTab == 0 && (archivedCount > 0 || showArchivedOnly)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showArchivedOnly = !showArchivedOnly }
+                        .padding(horizontal = 24.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Inventory2,
+                            contentDescription = "المؤرشفة",
+                            tint = Color(0xFF2563EB),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = if (showArchivedOnly) "العودة إلى كل الدردشات" else "الدردشات المؤرشفة ($archivedCount)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFF0F172A)
+                        )
+                    }
+                    if (showArchivedOnly) {
+                        Text(
+                            text = "عرض الكل",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFF2563EB)
+                        )
+                    }
+                }
+            }
+
             // 4. Content (Empty State or Free-form Conversations List)
             if (filteredConversations.isEmpty()) {
                 Box(
@@ -513,11 +1052,27 @@ fun ChatListScreen(
                 ) {
                 items(filteredConversations, key = { it.id.ifBlank { it.name } }) { conv ->
                     val encodedName = try { java.net.URLEncoder.encode(conv.name, "UTF-8") } catch (_: Exception) { conv.name }
+                    val isPinned = pinnedIds.contains(conv.id)
+                    val isMuted = mutedIds.contains(conv.id)
+                    val hasUnread = conv.unreadCount > 0 || manualUnreadIds.contains(conv.id)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                navController.navigate("chat_detail/${conv.id}/$encodedName")
+                                if (conv.id.startsWith("group_")) {
+                                    Toast.makeText(context, "مجموعة ${conv.name} جاهزة للمحادثة", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    if (manualUnreadIds.contains(conv.id)) {
+                                        val updatedUnread = manualUnreadIds - conv.id
+                                        manualUnreadIds = updatedUnread
+                                        chatPrefs.edit().putStringSet("manual_unread_ids", updatedUnread).apply()
+                                    }
+                                    CloudflareClient.setLocalConversationUnreadCount(context, conv.id, 0)
+                                    conversations = conversations.map { item ->
+                                        if (item.id == conv.id) item.copy(unreadCount = 0, isRead = true) else item
+                                    }
+                                    navController.navigate("chat_detail/${conv.id}/$encodedName")
+                                }
                             }
                     ) {
                         Row(
@@ -535,7 +1090,9 @@ fun ChatListScreen(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clickable {
-                                            navController.navigate("user_profile/${conv.id}/$encodedName")
+                                            if (!conv.id.startsWith("group_")) {
+                                                selectedAvatarSheetConv = conv
+                                            }
                                         }
                                 ) {
                                     Box(
@@ -616,25 +1173,46 @@ fun ChatListScreen(
                                 Spacer(modifier = Modifier.width(14.dp))
 
                                 Column {
-                                    Text(
-                                        text = conv.name,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF0F172A),
-                                        fontFamily = TajawalFontFamily
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = conv.name,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF0F172A),
+                                            fontFamily = TajawalFontFamily
+                                        )
+                                        if (isPinned) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Icon(
+                                                imageVector = Icons.Default.PushPin,
+                                                contentDescription = "مثبتة",
+                                                tint = Color(0xFF2563EB),
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                        if (isMuted) {
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Icon(
+                                                imageVector = Icons.Default.NotificationsOff,
+                                                contentDescription = "مكتومة",
+                                                tint = Color(0xFF94A3B8),
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = conv.lastMsg,
                                         fontSize = 12.sp,
-                                        color = Color(0xFF64748B),
+                                        fontWeight = if (hasUnread) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (hasUnread) Color(0xFF0F172A) else Color(0xFF64748B),
                                         fontFamily = TajawalFontFamily,
                                         maxLines = 1
                                     )
                                 }
                             }
 
-                            // 2. Left Side (End in RTL): Time & Indicator
+                            // 2. Left Side (End in RTL): Time & Unread Indicator
                             Column(
                                 horizontalAlignment = Alignment.End,
                                 verticalArrangement = Arrangement.Center
@@ -642,9 +1220,18 @@ fun ChatListScreen(
                                 Text(
                                     text = conv.time,
                                     fontSize = 12.sp,
-                                    color = Color(0xFF94A3B8),
+                                    color = if (hasUnread) Color(0xFF006AFF) else Color(0xFF94A3B8),
+                                    fontWeight = if (hasUnread) FontWeight.Bold else FontWeight.Normal,
                                     fontFamily = TajawalFontFamily
                                 )
+                                if (hasUnread) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .background(Color(0xFF006AFF), CircleShape)
+                                    )
+                                }
                             }
                         }
 
@@ -659,5 +1246,37 @@ fun ChatListScreen(
             }
         }
         }
+    }
+}
+
+@Composable
+private fun AvatarSheetActionRow(
+    icon: @Composable () -> Unit,
+    label: String,
+    textColor: Color = Color(0xFF050505),
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier.size(26.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            icon()
+        }
+        Spacer(modifier = Modifier.width(18.dp))
+        Text(
+            text = label,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = TajawalFontFamily,
+            color = textColor,
+            maxLines = 1
+        )
     }
 }

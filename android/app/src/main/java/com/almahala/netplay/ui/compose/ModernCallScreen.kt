@@ -37,8 +37,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CallState
+import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
 
@@ -56,6 +60,7 @@ fun ModernCallScreen(
     callerName: String,
     callerAvatar: String = "",
     isVideoCall: Boolean = false,
+    targetUserId: String = "",
     onEndCall: () -> Unit,
     onMinimize: () -> Unit = onEndCall,
     onToggleMute: (Boolean) -> Unit = {},
@@ -72,6 +77,26 @@ fun ModernCallScreen(
     val endNotice = CallSignalingManager.endCallNoticeMessage
     val isZegoConnected = CallSignalingManager.isZegoConnected
     val zegoNotice = CallSignalingManager.zegoConnectNotice
+
+    val effectiveTargetId = targetUserId.ifBlank { CallSignalingManager.currentSession?.targetUserId.orEmpty() }
+    val sessionAvatar = CallSignalingManager.currentSession?.targetUserAvatar.orEmpty()
+    var liveAvatarUrl by remember(callerAvatar, sessionAvatar, effectiveTargetId, callerName) {
+        mutableStateOf(
+            CloudflareClient.normalizeAvatarUrl(context, sessionAvatar)
+                .ifBlank { CloudflareClient.normalizeAvatarUrl(context, callerAvatar) }
+                .ifBlank { CloudflareClient.getCachedUserAvatar(context, effectiveTargetId, callerName) }
+        )
+    }
+
+    LaunchedEffect(effectiveTargetId, callerName) {
+        if (effectiveTargetId.isNotBlank() || callerName.isNotBlank()) {
+            CloudflareClient.fetchUserAvatarAndStatus(context, effectiveTargetId, callerName) { fetchedAvatar, _ ->
+                if (fetchedAvatar.isNotBlank()) {
+                    liveAvatarUrl = fetchedAvatar
+                }
+            }
+        }
+    }
 
     var showKeypad by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
@@ -265,20 +290,51 @@ fun ModernCallScreen(
                                 .background(Color(0xFFD6E8FA)),
                             contentAlignment = Alignment.Center
                         ) {
-                            val resolvedCallAvatar = com.almahala.netplay.network.CloudflareClient.resolveAvatarModel(
-                                context,
-                                callerAvatar,
-                                CallSignalingManager.currentSession?.targetUserId,
-                                callerName
-                            )
+                            val resolvedCallAvatar = remember(liveAvatarUrl, effectiveTargetId, callerName) {
+                                CloudflareClient.resolveAvatarModel(
+                                    context,
+                                    liveAvatarUrl,
+                                    effectiveTargetId,
+                                    callerName
+                                )
+                            }
                             if (resolvedCallAvatar.toString().isNotBlank()) {
-                                AsyncImage(
-                                    model = resolvedCallAvatar,
+                                val avatarRequest = remember(resolvedCallAvatar) {
+                                    ImageRequest.Builder(context)
+                                        .data(resolvedCallAvatar)
+                                        .crossfade(true)
+                                        .diskCachePolicy(CachePolicy.ENABLED)
+                                        .memoryCachePolicy(CachePolicy.ENABLED)
+                                        .networkCachePolicy(CachePolicy.ENABLED)
+                                        .build()
+                                }
+                                SubcomposeAsyncImage(
+                                    model = avatarRequest,
                                     contentDescription = callerName,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .clip(CircleShape),
-                                    contentScale = ContentScale.Crop
+                                    contentScale = ContentScale.Crop,
+                                    loading = {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.Person,
+                                                contentDescription = null,
+                                                tint = Color(0xFF3B82F6),
+                                                modifier = Modifier.size(76.dp)
+                                            )
+                                        }
+                                    },
+                                    error = {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.Person,
+                                                contentDescription = null,
+                                                tint = Color(0xFF3B82F6),
+                                                modifier = Modifier.size(76.dp)
+                                            )
+                                        }
+                                    }
                                 )
                             } else {
                                 Icon(

@@ -74,6 +74,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.Dispatchers
@@ -311,69 +314,94 @@ fun ImageEditorDialog(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // Main Top Bar: Actions
+            // Main Top Bar: Clean translucent dark strip matching Screenshot 4 (Start: ArrowForward, End: Pen, Aa, Rotate, 2, More)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "إلغاء", tint = Color.White)
+                    Icon(
+                        imageVector = Icons.Default.ArrowForward,
+                        contentDescription = "رجوع",
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp)
+                    )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    // Rotate
-                    IconButton(
-                        onClick = { rotationAngle = (rotationAngle + 90f) % 360f },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.White.copy(alpha = 0.15f), CircleShape)
-                    ) {
-                        Icon(Icons.Default.RotateRight, contentDescription = "تدوير", tint = Color.White, modifier = Modifier.size(20.dp))
-                    }
-
-                    // Text Overlay Toggle
-                    IconButton(
-                        onClick = { isTextOverlayActive = !isTextOverlayActive },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(if (isTextOverlayActive) Color(0xFF2563EB) else Color.White.copy(alpha = 0.15f), CircleShape)
-                    ) {
-                        Icon(Icons.Default.TextFields, contentDescription = "كتابة", tint = Color.White, modifier = Modifier.size(20.dp))
-                    }
-
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     // Drawing / Pen Toggle
                     IconButton(
                         onClick = { isDrawingMode = !isDrawingMode },
                         modifier = Modifier
-                            .size(38.dp)
-                            .background(if (isDrawingMode) Color(0xFF2563EB) else Color.White.copy(alpha = 0.15f), CircleShape)
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(if (isDrawingMode) Color(0xFF2563EB) else Color.Transparent)
                     ) {
-                        Icon(Icons.Default.Draw, contentDescription = "رسم يدوي", tint = Color.White, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Default.Gesture, contentDescription = "رسم يدوي", tint = Color.White, modifier = Modifier.size(22.dp))
+                    }
+
+                    // Aa Text Overlay Toggle
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(if (isTextOverlayActive) Color(0xFF2563EB) else Color.Transparent)
+                            .clickable { isTextOverlayActive = !isTextOverlayActive },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Aa",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp
+                        )
+                    }
+
+                    // Rotate
+                    IconButton(
+                        onClick = { rotationAngle = (rotationAngle + 90f) % 360f },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(Icons.Default.RotateRight, contentDescription = "تدوير", tint = Color.White, modifier = Modifier.size(22.dp))
                     }
 
                     // View Twice ("مشاهدة مرتين") Toggle
-                    IconButton(
-                        onClick = {
-                            isViewTwice = !isViewTwice
-                            if (isViewTwice) {
-                                Toast.makeText(context, "تم تفعيل المشاهدة لمرتين فقط • محمي من الحفظ واللقطات", Toast.LENGTH_SHORT).show()
-                            }
-                        },
+                    Box(
                         modifier = Modifier
-                            .size(38.dp)
-                            .background(if (isViewTwice) Color(0xFF10B981) else Color.White.copy(alpha = 0.15f), CircleShape)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (isViewTwice) Color(0xFF10B981) else Color.White.copy(alpha = 0.2f))
+                            .clickable {
+                                isViewTwice = !isViewTwice
+                                if (isViewTwice) {
+                                    Toast.makeText(context, "تم تفعيل المشاهدة لمرتين فقط • محمي من الحفظ واللقطات", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "2",
                             color = Color.White,
                             fontWeight = FontWeight.Black,
-                            fontSize = 17.sp,
+                            fontSize = 15.sp,
                             fontFamily = TajawalFontFamily
                         )
+                    }
+
+                    // More / Cycle Filters
+                    IconButton(
+                        onClick = {
+                            val allFilters = ImageFilterType.values()
+                            selectedFilter = allFilters[(selectedFilter.ordinal + 1) % allFilters.size]
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(Icons.Default.MoreHoriz, contentDescription = "تغيير الفلتر", tint = Color.White, modifier = Modifier.size(24.dp))
                     }
                 }
             }
@@ -382,7 +410,7 @@ fun ImageEditorDialog(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 60.dp, bottom = 140.dp),
+                    .padding(top = 56.dp, bottom = 140.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Box(
@@ -1055,12 +1083,22 @@ fun IncomingCallAlertModal(
     var isAnswerTriggered by remember { mutableStateOf(false) }
     var isDeclineTriggered by remember { mutableStateOf(false) }
 
-    // Real-Time Caller Presence Check (Green if online, Red if offline)
+    // Real-Time Caller Presence & Avatar Check
     var isCallerOnline by remember { mutableStateOf(false) }
-    LaunchedEffect(callData.callerId) {
-        if (callData.callerId.isNotBlank()) {
-            CloudflareClient.checkUserOnline(context, callData.callerId) { online: Boolean ->
+    var resolvedCallerAvatar by remember(callData.callerId, callData.callerName, callData.callerAvatar) {
+        mutableStateOf(
+            CloudflareClient.normalizeAvatarUrl(context, callData.callerAvatar)
+                .ifBlank { CloudflareClient.getCachedUserAvatar(context, callData.callerId, callData.callerName) }
+        )
+    }
+    LaunchedEffect(callData.callerId, callData.callerName) {
+        val lookupKey = callData.callerId.ifBlank { callData.callerName }
+        if (lookupKey.isNotBlank()) {
+            CloudflareClient.fetchUserAvatarAndStatus(context, callData.callerId, callData.callerName) { fetchedAvatar, online ->
                 isCallerOnline = online
+                if (fetchedAvatar.isNotBlank()) {
+                    resolvedCallerAvatar = fetchedAvatar
+                }
             }
         }
     }
@@ -1162,14 +1200,46 @@ fun IncomingCallAlertModal(
                                 .background(Color(0xFFD6E8FA)),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (callData.callerAvatar.isNotBlank()) {
-                                AsyncImage(
-                                    model = callData.callerAvatar,
+                            val avatarModel = remember(resolvedCallerAvatar, callData.callerId, callData.callerName) {
+                                CloudflareClient.resolveAvatarModel(context, resolvedCallerAvatar, callData.callerId, callData.callerName)
+                            }
+                            if (avatarModel.toString().isNotBlank()) {
+                                val avatarRequest = remember(avatarModel) {
+                                    ImageRequest.Builder(context)
+                                        .data(avatarModel)
+                                        .crossfade(true)
+                                        .diskCachePolicy(CachePolicy.ENABLED)
+                                        .memoryCachePolicy(CachePolicy.ENABLED)
+                                        .networkCachePolicy(CachePolicy.ENABLED)
+                                        .build()
+                                }
+                                SubcomposeAsyncImage(
+                                    model = avatarRequest,
                                     contentDescription = callData.callerName,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .clip(CircleShape),
-                                    contentScale = ContentScale.Crop
+                                    contentScale = ContentScale.Crop,
+                                    loading = {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.Person,
+                                                contentDescription = null,
+                                                tint = Color(0xFF3B82F6),
+                                                modifier = Modifier.size(76.dp)
+                                            )
+                                        }
+                                    },
+                                    error = {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.Person,
+                                                contentDescription = null,
+                                                tint = Color(0xFF3B82F6),
+                                                modifier = Modifier.size(76.dp)
+                                            )
+                                        }
+                                    }
                                 )
                             } else {
                                 Icon(

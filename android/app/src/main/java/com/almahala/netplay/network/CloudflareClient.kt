@@ -43,17 +43,17 @@ private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
 private val httpClient = OkHttpClient.Builder()
         .dispatcher(httpDispatcher)
         .connectionPool(sharedConnectionPool)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(35, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 private val mediaHttpClient = OkHttpClient.Builder()
         .dispatcher(httpDispatcher)
         .connectionPool(sharedConnectionPool)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(45, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
     private val inFlightAvatarDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -199,11 +199,14 @@ fun setBaseUrl(context: Context, url: String) {
         getPrefs(context).edit().putString(KEY_BASE_URL, url.trimEnd('/')).apply()
     }
 fun getAuthToken(context: Context): String? {
-        val direct = getPrefs(context).getString(KEY_AUTH_TOKEN, null)
-        if (!direct.isNullOrEmpty()) return direct
+        val sanitize: (String?) -> String? = { raw ->
+            raw?.trim()?.filter { it.code in 0x20..0x7E }?.takeIf { it.isNotEmpty() }
+        }
+        val direct = sanitize(getPrefs(context).getString(KEY_AUTH_TOKEN, null))
+        if (direct != null) return direct
         val sessionPrefs = context.getSharedPreferences("ps1_cloudflare_session", Context.MODE_PRIVATE)
-        val sessionToken = sessionPrefs.getString("jwt_token", null)
-        if (!sessionToken.isNullOrEmpty()) {
+        val sessionToken = sanitize(sessionPrefs.getString("jwt_token", null))
+        if (sessionToken != null) {
             saveAuthToken(context, sessionToken)
             return sessionToken
         }
@@ -254,7 +257,8 @@ fun getAuthToken(context: Context): String? {
         return listOf(clean1, clean2).sorted().joinToString("_")
     }
     fun saveAuthToken(context: Context, token: String) {
-        getPrefs(context).edit().putString(KEY_AUTH_TOKEN, token).apply()
+        val clean = token.trim().filter { it.code in 0x20..0x7E }
+        getPrefs(context).edit().putString(KEY_AUTH_TOKEN, clean).apply()
     }
     fun saveCurrentUserIdentity(context: Context, userId: String, username: String) {
         getPrefs(context).edit().apply {
@@ -289,6 +293,7 @@ fun clearAuthToken(context: Context) {
         val trimmed = rawUrl?.trim().orEmpty()
         if (trimmed.isBlank()) return ""
         if (trimmed.contains("images.unsplash.com/photo-1506794778202-cad84cf45f1d")) return ""
+        if (trimmed.contains("ui-avatars.com", ignoreCase = true)) return ""
         if (trimmed.equals("null", ignoreCase = true) || trimmed.equals("undefined", ignoreCase = true)) return ""
         val base = getBaseUrl(context).trimEnd('/')
         if (trimmed.startsWith("/")) {
@@ -2600,6 +2605,54 @@ override fun onResponse(call: Call, response: Response) {
         getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
     }
 
+    fun setLocalConversationUnreadCount(context: Context, otherUserId: String, unreadCount: Int) {
+        if (otherUserId.isBlank()) return
+        val current = getLocalConversationsRaw(context).toMutableList()
+        val idx = current.indexOfFirst { it.otherUserId.equals(otherUserId, ignoreCase = true) }
+        if (idx < 0) return
+        current[idx] = current[idx].copy(unreadCount = unreadCount.coerceAtLeast(0))
+        val arr = JSONArray()
+        current.forEach { c ->
+            arr.put(JSONObject().apply {
+                put("other_user_id", c.otherUserId)
+                put("other_username", c.otherUsername)
+                put("other_avatar", c.otherAvatar)
+                put("last_message_text", c.lastMessageText)
+                put("last_message_at", c.lastMessageAt)
+                put("unread_count", c.unreadCount)
+                put("other_status", c.otherStatus)
+                put("other_last_seen", c.otherLastSeen)
+            })
+        }
+        getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
+    }
+
+    fun removeLocalConversation(context: Context, otherUserId: String) {
+        if (otherUserId.isBlank()) return
+        val current = getLocalConversationsRaw(context).filterNot {
+            it.otherUserId.equals(otherUserId, ignoreCase = true)
+        }
+        val arr = JSONArray()
+        current.forEach { c ->
+            arr.put(JSONObject().apply {
+                put("other_user_id", c.otherUserId)
+                put("other_username", c.otherUsername)
+                put("other_avatar", c.otherAvatar)
+                put("last_message_text", c.lastMessageText)
+                put("last_message_at", c.lastMessageAt)
+                put("unread_count", c.unreadCount)
+                put("other_status", c.otherStatus)
+                put("other_last_seen", c.otherLastSeen)
+            })
+        }
+        val myId = getCurrentUserId(context)
+        val convId = getConversationId(myId, otherUserId)
+        getPrefs(context).edit()
+            .putString("local_conversations_list", arr.toString())
+            .remove("local_chat_$convId")
+            .apply()
+    }
+
     fun fetchConversations(context: Context, callback: (List<StoredConversation>) -> Unit) {
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
@@ -2911,7 +2964,7 @@ override fun onResponse(call: Call, response: Response) {
                                 }
                                 val serverIds = loaded.map { it.id }.toSet()
                                 val localUnsent = getLocalChatMessages(context, convId).filter {
-                                    it.isOutgoing && it.msgStatus == "failed" && !serverIds.contains(it.id)
+                                    it.isOutgoing && (it.msgStatus == "failed" || it.msgStatus == "sending") && !serverIds.contains(it.id)
                                 }
                                 val merged = (loaded + localUnsent).sortedBy { it.createdAt }
                                 saveLocalChatMessages(context, convId, merged)
@@ -2954,9 +3007,10 @@ override fun onResponse(call: Call, response: Response) {
         duration: Int = 0,
         callback: (Boolean, ChatMessageItem?) -> Unit
     ) {
+        val cleanReceiverId = receiverId.trim()
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
-        val convId = getConversationId(myId, receiverId)
+        val convId = getConversationId(myId, cleanReceiverId)
         val token = getAuthToken(context)
         val msgId = messageId
         val now = System.currentTimeMillis()
@@ -2968,7 +3022,7 @@ override fun onResponse(call: Call, response: Response) {
             id = msgId,
             conversationId = convId,
             senderId = myId,
-            receiverId = receiverId,
+            receiverId = cleanReceiverId,
             type = type,
             content = text,
             mediaUrl = mediaUrl,
@@ -2981,7 +3035,13 @@ override fun onResponse(call: Call, response: Response) {
         // Immediately save locally for zero latency & mark self-sent so we don't notify ourselves
         MessageNotificationHelper.recordSelfSentMessageId(context, msgId)
         saveLocalChatMessage(context, convId, localMsg)
-        updateLocalConversation(context, receiverId, "", "", text.ifEmpty { "[$type]" }, now, status = null)
+        if (cleanReceiverId.isEmpty()) {
+            val failedMsg = localMsg.copy(msgStatus = "failed")
+            saveLocalChatMessage(context, convId, failedMsg)
+            mainHandler.post { callback(false, failedMsg) }
+            return
+        }
+        updateLocalConversation(context, cleanReceiverId, "", "", text.ifEmpty { "[$type]" }, now, status = null)
 
         val bodyObj = JSONObject().apply {
             put("id", msgId)

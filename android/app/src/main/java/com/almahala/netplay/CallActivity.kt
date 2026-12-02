@@ -279,10 +279,13 @@ class CallActivity : AppCompatActivity() {
                         }
                     )
                 } else {
+                    val resolvedAvatarForCall = CallSignalingManager.currentSession?.targetUserAvatar
+                        ?.ifBlank { targetUserAvatar } ?: targetUserAvatar
                     ModernCallScreen(
                         callerName = targetUserName,
-                        callerAvatar = targetUserAvatar,
+                        callerAvatar = resolvedAvatarForCall,
                         isVideoCall = isVideo,
+                        targetUserId = targetUserId,
                         onEndCall = {
                             terminateCallSafely()
                         },

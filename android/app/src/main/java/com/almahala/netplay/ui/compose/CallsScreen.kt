@@ -36,6 +36,9 @@ import com.almahala.netplay.SettingsActivity
 import com.almahala.netplay.network.CloudflareClient
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -121,6 +124,7 @@ fun CallsScreen(
     val tabs = listOf("الكل", "الفائتة")
     var searchQuery by remember { mutableStateOf("") }
     var callRecords by remember { mutableStateOf<List<RealCallRecord>>(emptyList()) }
+    var friendAvatarMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var showStartCallDialog by remember { mutableStateOf(false) }
 
     fun refreshHistory() {
@@ -129,6 +133,34 @@ fun CallsScreen(
 
     LaunchedEffect(Unit) {
         refreshHistory()
+        CloudflareClient.getFriendsList(context) { friends ->
+            if (friends.isNotEmpty()) {
+                val map = mutableMapOf<String, String>()
+                friends.forEach { f ->
+                    val norm = CloudflareClient.normalizeAvatarUrl(context, f.avatarUrl)
+                    if (norm.isNotBlank()) {
+                        if (f.id.isNotBlank()) map[f.id.trim().lowercase()] = norm
+                        if (f.username.isNotBlank()) map[f.username.trim().lowercase()] = norm
+                        if (f.name.isNotBlank()) map[f.name.trim().lowercase()] = norm
+                    }
+                }
+                if (map.isNotEmpty()) friendAvatarMap = friendAvatarMap + map
+            }
+        }
+    }
+
+    LaunchedEffect(callRecords) {
+        callRecords.forEach { rec ->
+            val key = rec.name.trim().lowercase()
+            val curNorm = CloudflareClient.normalizeAvatarUrl(context, rec.avatar)
+            if (curNorm.isBlank() && key.isNotBlank() && friendAvatarMap[key].isNullOrBlank()) {
+                CloudflareClient.fetchUserAvatarAndStatus(context, "", rec.name) { fetched, _ ->
+                    if (fetched.isNotBlank()) {
+                        friendAvatarMap = friendAvatarMap + (key to fetched)
+                    }
+                }
+            }
+        }
     }
 
     val filteredCalls = callRecords.filter {
@@ -357,18 +389,54 @@ fun CallsScreen(
                                             .background(Color(0xFFEEF4FB)),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        if (call.avatar.isNotBlank()) {
-                                            AsyncImage(
-                                                model = call.avatar,
+                                        val cleanCallAvatar = CloudflareClient.normalizeAvatarUrl(context, call.avatar)
+                                            .ifBlank { friendAvatarMap[call.name.trim().lowercase()].orEmpty() }
+                                            .ifBlank { CloudflareClient.getCachedUserAvatar(context, null, call.name) }
+                                        val displayCallAvatar = CloudflareClient.resolveAvatarModel(context, cleanCallAvatar, null, call.name)
+                                        val initialChar = call.name.take(1).uppercase().ifEmpty { "ص" }
+                                        if (displayCallAvatar.toString().isNotBlank()) {
+                                            val avatarRequest = remember(displayCallAvatar) {
+                                                ImageRequest.Builder(context)
+                                                    .data(displayCallAvatar)
+                                                    .crossfade(true)
+                                                    .diskCachePolicy(CachePolicy.ENABLED)
+                                                    .memoryCachePolicy(CachePolicy.ENABLED)
+                                                    .networkCachePolicy(CachePolicy.ENABLED)
+                                                    .build()
+                                            }
+                                            SubcomposeAsyncImage(
+                                                model = avatarRequest,
                                                 contentDescription = call.name,
                                                 modifier = Modifier
                                                     .fillMaxSize()
                                                     .clip(CircleShape),
-                                                contentScale = ContentScale.Crop
+                                                contentScale = ContentScale.Crop,
+                                                loading = {
+                                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = initialChar,
+                                                            fontSize = 18.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color(0xFF2563EB),
+                                                            fontFamily = TajawalFontFamily
+                                                        )
+                                                    }
+                                                },
+                                                error = {
+                                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = initialChar,
+                                                            fontSize = 18.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color(0xFF2563EB),
+                                                            fontFamily = TajawalFontFamily
+                                                        )
+                                                    }
+                                                }
                                             )
                                         } else {
                                             Text(
-                                                text = call.name.take(1).uppercase().ifEmpty { "ص" },
+                                                text = initialChar,
                                                 fontSize = 18.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = Color(0xFF2563EB),
