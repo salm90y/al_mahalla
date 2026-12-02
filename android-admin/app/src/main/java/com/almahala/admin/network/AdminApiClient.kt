@@ -380,7 +380,7 @@ object AdminApiClient {
             put("title", title.trim())
             put("content", content.trim())
             put("priority", priority)
-            put("author", "إدارة المحلة")
+            put("author", "المحله ادمن")
             put("created_at", System.currentTimeMillis())
         }
         executeWithFallback(context, "/api/admin/broadcast", "POST", body.toString()) { ok, _, err ->

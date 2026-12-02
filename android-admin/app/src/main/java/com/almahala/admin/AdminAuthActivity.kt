@@ -75,12 +75,12 @@ class AdminAuthActivity : AppCompatActivity() {
             if (success && user != null) {
                 Toast.makeText(
                     this,
-                    "مرحباً بك أيها المدير ${user.displayName}",
+                    "تم التحقق من المدير: ${user.displayName}",
                     Toast.LENGTH_SHORT
                 ).show()
                 openMainConsole()
             } else {
-                val msg = errMsg ?: "تعذر التحقق من صلاحية الحساب"
+                val msg = errMsg ?: "تعذر التحقق من صلاحية المدير"
                 errorMessage = msg
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
@@ -98,12 +98,12 @@ class AdminAuthActivity : AppCompatActivity() {
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
         val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-        insetsController.isAppearanceLightStatusBars = true
-        insetsController.isAppearanceLightNavigationBars = true
+        insetsController.isAppearanceLightStatusBars = false
+        insetsController.isAppearanceLightNavigationBars = false
         insetsController.show(WindowInsetsCompat.Type.statusBars())
 
         setContent {
-            AlMahalaAdminTheme(darkTheme = false) {
+            AlMahalaAdminTheme(darkTheme = true) {
                 AdminLoginScreen(
                     isLoading = isVerifying,
                     errorMessage = errorMessage,

@@ -24,26 +24,31 @@ val TajawalFontFamily = FontFamily(
     Font(R.font.tajawal_black, FontWeight.Black)
 )
 
-val AdminBlue = Color(0xFF2563EB)
-val AdminBlueDark = Color(0xFF1D4ED8)
-val AdminNavy = Color(0xFF0F172A)
-val AdminSlate = Color(0xFF64748B)
-val AdminBgLight = Color(0xFFF0F6FF)
-val AdminCardLight = Color(0xFFFFFFFF)
-val AdminBorderLight = Color(0xFFE2E8F0)
+// Dedicated Operations & Administration Palette (Obsidian + Emerald + Gold)
+val ConsoleBgDark = Color(0xFF090D16)
+val ConsolePanelDark = Color(0xFF111827)
+val ConsoleElevatedDark = Color(0xFF162032)
+val ConsoleBorderDark = Color(0xFF24324A)
+val ConsoleTextPrimaryDark = Color(0xFFF1F5F9)
+val ConsoleTextMutedDark = Color(0xFF94A3B8)
 
-val AdminBgDark = Color(0xFF0F172A)
-val AdminCardDark = Color(0xFF1E293B)
-val AdminBorderDark = Color(0xFF334155)
+val ConsoleBgLight = Color(0xFFF3F4F6)
+val ConsolePanelLight = Color(0xFFFFFFFF)
+val ConsoleElevatedLight = Color(0xFFF9FAFB)
+val ConsoleBorderLight = Color(0xFFD1D5DB)
+val ConsoleTextPrimaryLight = Color(0xFF111827)
+val ConsoleTextMutedLight = Color(0xFF4B5563)
 
-val StatusEmerald = Color(0xFF10B981)
-val StatusRose = Color(0xFFDC2626)
-val StatusAmber = Color(0xFFD97706)
-val StatusIndigo = Color(0xFF4F46E5)
+val CommandEmerald = Color(0xFF10B981)
+val CommandEmeraldDark = Color(0xFF059669)
+val CommandGold = Color(0xFFF59E0B)
+val CommandCyan = Color(0xFF06B6D4)
+val CommandRose = Color(0xFFEF4444)
+val CommandViolet = Color(0xFF8B5CF6)
 
 @Composable
 fun AlMahalaAdminTheme(
-    darkTheme: Boolean = false,
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val view = LocalView.current
@@ -64,21 +69,29 @@ fun AlMahalaAdminTheme(
 
     val colorScheme = if (darkTheme) {
         darkColorScheme(
-            primary = AdminBlue,
-            background = AdminBgDark,
-            surface = AdminCardDark,
-            onPrimary = Color.White,
-            onBackground = Color(0xFFF8FAFC),
-            onSurface = Color(0xFFF8FAFC)
+            primary = CommandEmerald,
+            secondary = CommandGold,
+            tertiary = CommandCyan,
+            background = ConsoleBgDark,
+            surface = ConsolePanelDark,
+            surfaceVariant = ConsoleElevatedDark,
+            outline = ConsoleBorderDark,
+            onPrimary = Color(0xFF042F2E),
+            onBackground = ConsoleTextPrimaryDark,
+            onSurface = ConsoleTextPrimaryDark
         )
     } else {
         lightColorScheme(
-            primary = AdminBlue,
-            background = AdminBgLight,
-            surface = AdminCardLight,
+            primary = CommandEmeraldDark,
+            secondary = CommandGold,
+            tertiary = CommandCyan,
+            background = ConsoleBgLight,
+            surface = ConsolePanelLight,
+            surfaceVariant = ConsoleElevatedLight,
+            outline = ConsoleBorderLight,
             onPrimary = Color.White,
-            onBackground = AdminNavy,
-            onSurface = AdminNavy
+            onBackground = ConsoleTextPrimaryLight,
+            onSurface = ConsoleTextPrimaryLight
         )
     }
 

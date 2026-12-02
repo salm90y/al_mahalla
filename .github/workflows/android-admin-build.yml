@@ -1,25 +1,19 @@
-name: Build Admin Android APK
+name: Build AlMahala Admin APK
 
 on:
   push:
     branches:
       - main
       - master
-    paths:
-      - 'android-admin/**'
-      - '.github/workflows/android-admin-build.yml'
   pull_request:
     branches:
       - main
       - master
-    paths:
-      - 'android-admin/**'
-      - '.github/workflows/android-admin-build.yml'
   workflow_dispatch:
 
 jobs:
   build-admin-apk:
-    name: Build Admin Android APK
+    name: Build المحله ادمن APK
     runs-on: ubuntu-latest
     timeout-minutes: 25
 

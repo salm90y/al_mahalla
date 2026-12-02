@@ -4,13 +4,24 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Outer Octagon Frame -->
+    <path
+        android:fillColor="#FF111827"
+        android:strokeColor="#FF10B981"
+        android:strokeWidth="3"
+        android:pathData="M38,24 L70,24 L84,38 L84,70 L70,84 L38,84 L24,70 L24,38 Z" />
+    <!-- Inner Command Bars / Sliders -->
+    <path
+        android:fillColor="#FF10B981"
+        android:pathData="M36,41 L72,41 L72,46 L36,46 Z" />
+    <path
+        android:fillColor="#FFF59E0B"
+        android:pathData="M36,52 L60,52 L60,57 L36,57 Z" />
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M36,63 L66,63 L66,68 L36,68 Z" />
+    <!-- Control Nodes -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M54,24 L78,34 L78,52 C78,67 67.8,80.6 54,84.5 C40.2,80.6 30,67 30,52 L30,34 Z" />
-    <path
-        android:fillColor="#FF2563EB"
-        android:pathData="M54,31 L71,38.5 L71,52 C71,63.2 63.7,73.3 54,76.8 C44.3,73.3 37,63.2 37,52 L37,38.5 Z" />
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M49.5,60.2 L42.8,53.5 L45.6,50.7 L49.5,54.6 L62.4,41.7 L65.2,44.5 Z" />
+        android:pathData="M65,54.5 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
 </vector>

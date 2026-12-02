@@ -27,17 +27,16 @@ class AdminMainActivity : AppCompatActivity() {
             return
         }
 
-        // Re-verify manager session against server in background
         AdminApiClient.verifyStoredSession(this) { ok, _ ->
             if (!ok) {
-                Toast.makeText(this, "انتهت صلاحية جلسة المدير، يرجى تسجيل الدخول مجدداً", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً", Toast.LENGTH_SHORT).show()
                 startActivity(Intent(this, AdminAuthActivity::class.java))
                 finish()
             }
         }
 
         val themePrefs = getSharedPreferences("almahala_admin_theme", Context.MODE_PRIVATE)
-        val initialDark = themePrefs.getBoolean("dark_mode", false)
+        val initialDark = themePrefs.getBoolean("dark_mode", true)
 
         setContent {
             var isDark by remember { mutableStateOf(initialDark) }
