@@ -55,6 +55,22 @@ fun RootAppShell() {
         AccountSyncManager.startSyncIfNeeded(appCtx)
     }
 
+    val pendingOpenChat = com.almahala.netplay.DashboardActivity.pendingOpenChat
+    LaunchedEffect(pendingOpenChat) {
+        if (pendingOpenChat != null) {
+            val (chatId, chatName) = pendingOpenChat
+            com.almahala.netplay.DashboardActivity.pendingOpenChat = null
+            if (chatId.isNotBlank()) {
+                val encoded = try { java.net.URLEncoder.encode(chatName.ifBlank { chatId }, "UTF-8") } catch (_: Exception) { chatName }
+                try {
+                    navController.navigate("chat_detail/$chatId/$encoded") {
+                        launchSingleTop = true
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     val incomingCall = CallSignalingManager.globalIncomingCall
     val activeCallSession = CallSignalingManager.currentSession
 

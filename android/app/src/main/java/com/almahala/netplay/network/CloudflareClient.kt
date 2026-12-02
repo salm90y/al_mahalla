@@ -94,6 +94,19 @@ private val mediaHttpClient = OkHttpClient.Builder()
         return (estimatedServerNowMs() - lastSeen) <= 45_000L
     }
 
+    fun getCachedLastSeenMs(userIdOrName: String): Long {
+        val k = userIdOrName.trim().lowercase()
+        if (k.isEmpty()) return 0L
+        return rawPresenceCache[k]?.second ?: 0L
+    }
+
+    fun isTargetCurrentlyOnlineCached(userIdOrName: String): Boolean {
+        val k = userIdOrName.trim().lowercase()
+        if (k.isEmpty()) return false
+        val entry = rawPresenceCache[k] ?: return false
+        return isUserStrictlyOnline(entry.first, entry.second)
+    }
+
     private fun resolveStrictStatusFromServer(
         userId: String?,
         username: String?,
@@ -164,8 +177,10 @@ private var activeWebSocket: WebSocket? = null
     private val wsPendingQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     interface WebSocketMessageListener {
         fun onMessageReceived(message: ChatMessage)
-fun onTypingReceived(username: String, isTyping: Boolean)
-fun onPresenceReceived(userId: String, username: String, status: String)
+        fun onTypingReceived(username: String, isTyping: Boolean)
+        fun onPresenceReceived(userId: String, username: String, status: String)
+        fun onReadReceiptReceived(senderId: String, upToTimestamp: Long) {}
+        fun onDeliveredReceiptReceived(senderId: String, messageId: String) {}
     }
 private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1866,6 +1881,16 @@ val request = Request.Builder().url(url).post(body).apply {
                             cacheRawPresence(uid, uname, status, estimatedServerNowMs())
                             mainHandler.post { webSocketListener?.onPresenceReceived(uid, uname, status) }
                         }
+                        "read_receipt" -> {
+                            val uid = json.optString("userId").ifEmpty { json.optString("senderId") }
+                            val upToTs = json.optLong("upToTimestamp", estimatedServerNowMs())
+                            mainHandler.post { webSocketListener?.onReadReceiptReceived(uid, upToTs) }
+                        }
+                        "delivered_receipt" -> {
+                            val uid = json.optString("userId").ifEmpty { json.optString("senderId") }
+                            val msgId = json.optString("messageId", "")
+                            mainHandler.post { webSocketListener?.onDeliveredReceiptReceived(uid, msgId) }
+                        }
                         else -> {
                             val senderId = json.optString("senderId").ifEmpty { json.optString("sender_id", "") }
                             val receiverId = json.optString("receiverId").ifEmpty { json.optString("receiver_id", "") }
@@ -1960,6 +1985,28 @@ val request = Request.Builder().url(url).post(body).apply {
         val json = JSONObject().apply {
             put("type", "typing")
             put("isTyping", isTyping)
+            put("clientToken", wsClientToken)
+        }
+        activeWebSocket?.send(json.toString())
+    }
+
+    fun sendReadReceipt(context: Context, upToTimestamp: Long) {
+        val uid = getCurrentUserId(context)
+        val json = JSONObject().apply {
+            put("type", "read_receipt")
+            put("userId", uid)
+            put("upToTimestamp", upToTimestamp)
+            put("clientToken", wsClientToken)
+        }
+        activeWebSocket?.send(json.toString())
+    }
+
+    fun sendDeliveredReceipt(context: Context, messageId: String) {
+        val uid = getCurrentUserId(context)
+        val json = JSONObject().apply {
+            put("type", "delivered_receipt")
+            put("userId", uid)
+            put("messageId", messageId)
             put("clientToken", wsClientToken)
         }
         activeWebSocket?.send(json.toString())
@@ -2435,7 +2482,17 @@ override fun onResponse(call: Call, response: Response) {
         val createdAt: Long,
         val isOutgoing: Boolean,
         val duration: Int = 0,
-        val msgStatus: String = "delivered"
+        val msgStatus: String = "sent",
+        val isRead: Boolean = false,
+        val isDelivered: Boolean = true
+    )
+
+    data class NotificationConvPreview(
+        val otherUserId: String,
+        val otherUsername: String,
+        val lastMessageId: String,
+        val lastMessageText: String,
+        val lastMessageAt: Long
     )
 
     data class StoredConversation(
@@ -2607,6 +2664,80 @@ override fun onResponse(call: Call, response: Response) {
         })
     }
 
+    fun fetchConversationsForNotificationCheck(
+        context: Context,
+        callback: (List<NotificationConvPreview>) -> Unit
+    ) {
+        val appCtx = context.applicationContext ?: context
+        val myId = getCurrentUserId(appCtx)
+        val myUsername = getCurrentUsername(appCtx)
+        val token = getAuthToken(appCtx)
+        if ((myId.isBlank() || myId == "user_me") && token.isNullOrEmpty()) {
+            callback(emptyList())
+            return
+        }
+        val url = "${effectiveApiBaseUrl(appCtx)}/conversations"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
+            .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
+        if (!token.isNullOrEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                callback(emptyList())
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    updateServerClockFromResponse(resp)
+                    if (!resp.isSuccessful) {
+                        callback(emptyList())
+                        return
+                    }
+                    try {
+                        val json = JSONObject(resp.body?.string() ?: "{}")
+                        val arr = json.optJSONArray("conversations") ?: JSONArray()
+                        val list = mutableListOf<NotificationConvPreview>()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            val otherId = obj.optString("other_user_id", obj.optString("id"))
+                            val otherName = obj.optString("other_username", obj.optString("name", otherId))
+                            val lastMsgId = obj.optString("last_message_id", "")
+                            val rawText = obj.optString("last_message_text", "")
+                            val convId = getConversationId(myId, otherId)
+                            val serverConvId = obj.optString("id", "")
+                            val decryptedText = decryptWithCandidates(
+                                rawText,
+                                listOf(
+                                    serverConvId,
+                                    convId,
+                                    getConversationId(myId, otherName),
+                                    getConversationId(myUsername, otherId),
+                                    getConversationId(myUsername, otherName)
+                                )
+                            )
+                            val lastAt = obj.optLong("last_message_at", 0L)
+                            list.add(
+                                NotificationConvPreview(
+                                    otherUserId = otherId,
+                                    otherUsername = otherName,
+                                    lastMessageId = lastMsgId,
+                                    lastMessageText = decryptedText,
+                                    lastMessageAt = lastAt
+                                )
+                            )
+                        }
+                        callback(list)
+                    } catch (_: Exception) {
+                        callback(emptyList())
+                    }
+                }
+            }
+        })
+    }
+
     fun getLocalChatMessages(context: Context, convId: String): List<ChatMessageItem> {
         val prefs = getPrefs(context)
         val raw = prefs.getString("local_chat_$convId", null) ?: return emptyList()
@@ -2634,7 +2765,9 @@ override fun onResponse(call: Call, response: Response) {
                         createdAt = obj.optLong("created_at", System.currentTimeMillis()),
                         isOutgoing = isOut,
                         duration = obj.optInt("duration", 0),
-                        msgStatus = obj.optString("msg_status", "delivered")
+                        msgStatus = obj.optString("msg_status", "sent"),
+                        isRead = obj.optBoolean("is_read", false),
+                        isDelivered = obj.optBoolean("is_delivered", true)
                     )
                 )
             }
@@ -2658,6 +2791,8 @@ override fun onResponse(call: Call, response: Response) {
                 put("is_outgoing", m.isOutgoing)
                 put("duration", m.duration)
                 put("msg_status", m.msgStatus)
+                put("is_read", m.isRead)
+                put("is_delivered", m.isDelivered)
             }
             arr.put(obj)
         }
@@ -2741,6 +2876,20 @@ override fun onResponse(call: Call, response: Response) {
                                     } else {
                                         !senderId.equals(targetUserId, ignoreCase = true)
                                     }
+                                    val rawRead = m.optInt("is_read", 0) == 1 || m.optBoolean("is_read", false)
+                                    val rawDelivered = m.optInt("is_delivered", 1) == 1 || m.optBoolean("is_delivered", true)
+                                    val msgCreatedAt = m.optLong("created_at", System.currentTimeMillis())
+                                    val targetLastSeen = getCachedLastSeenMs(targetUserId)
+                                        .coerceAtLeast(getCachedLastSeenMs(receiverId))
+                                    val recipientReached = isTargetCurrentlyOnlineCached(targetUserId) ||
+                                        isTargetCurrentlyOnlineCached(receiverId) ||
+                                        (targetLastSeen > 0L && targetLastSeen >= msgCreatedAt)
+                                    val computedStatus = when {
+                                        rawRead -> "read"
+                                        recipientReached -> "delivered"
+                                        rawDelivered -> "sent"
+                                        else -> "sent"
+                                    }
                                     loaded.add(
                                         ChatMessageItem(
                                             id = m.optString("id"),
@@ -2751,10 +2900,12 @@ override fun onResponse(call: Call, response: Response) {
                                             content = decrypted,
                                             mediaUrl = m.optString("media_url", ""),
                                             fileName = m.optString("file_name", ""),
-                                            createdAt = m.optLong("created_at", System.currentTimeMillis()),
+                                            createdAt = msgCreatedAt,
                                             isOutgoing = isOut,
                                             duration = m.optInt("duration", 0),
-                                            msgStatus = "delivered"
+                                            msgStatus = computedStatus,
+                                            isRead = rawRead,
+                                            isDelivered = rawDelivered || recipientReached
                                         )
                                     )
                                 }
@@ -2827,7 +2978,8 @@ override fun onResponse(call: Call, response: Response) {
             duration = duration,
             msgStatus = "sending"
         )
-        // Immediately save locally for zero latency
+        // Immediately save locally for zero latency & mark self-sent so we don't notify ourselves
+        MessageNotificationHelper.recordSelfSentMessageId(context, msgId)
         saveLocalChatMessage(context, convId, localMsg)
         updateLocalConversation(context, receiverId, "", "", text.ifEmpty { "[$type]" }, now, status = null)
 
@@ -2898,9 +3050,11 @@ override fun onResponse(call: Call, response: Response) {
                         updateServerClockFromResponse(resp)
                         if (resp.isSuccessful) {
                             runtimePreferredBaseUrl = baseUrl
-                            val deliveredMsg = localMsg.copy(msgStatus = "delivered")
-                            saveLocalChatMessage(context, convId, deliveredMsg)
-                            mainHandler.post { callback(true, deliveredMsg) }
+                            val recipientOnline = isTargetCurrentlyOnlineCached(receiverId)
+                            val deliveredStatus = if (recipientOnline) "delivered" else "sent"
+                            val confirmedMsg = localMsg.copy(msgStatus = deliveredStatus, isDelivered = true, isRead = false)
+                            saveLocalChatMessage(context, convId, confirmedMsg)
+                            mainHandler.post { callback(true, confirmedMsg) }
                         } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
                             Log.w(TAG, "sendCloudflareMessage HTTP ${resp.code}, switching base")
                             mainHandler.postDelayed({ enqueueAttempt(alternateApiBaseUrl(baseUrl), 1) }, 350L)

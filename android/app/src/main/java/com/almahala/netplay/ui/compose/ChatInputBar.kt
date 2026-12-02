@@ -302,22 +302,48 @@ fun ChatInputBar(
         )
     }
 
-    val primaryBlueGradient = remember {
-        Brush.linearGradient(
-            colors = listOf(Color(0xFF2563EB), Color(0xFF1D4ED8))
-        )
-    }
+    var showEmojiPicker by remember { mutableStateOf(false) }
+    var forceShowActionIcons by remember { mutableStateOf(false) }
+    val showAllLeftActions = text.isEmpty() || forceShowActionIcons
+
+    val messengerBlue = Color(0xFF006AFF)
+    val messengerPillBg = Color(0xFFF0F2F5)
+    val quickEmojis = remember { listOf("👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "👏", "🥰", "🤝", "🌹", "💯") }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(Color.White)
     ) {
-        HorizontalDivider(thickness = 1.dp, color = Color(0xFFE2E8F0))
+        if (showEmojiPicker && !isRecording) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFF8FAFC))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                quickEmojis.forEach { emoji ->
+                    Text(
+                        text = emoji,
+                        fontSize = 22.sp,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                text += emoji
+                                onTyping()
+                            }
+                            .padding(horizontal = 2.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             contentAlignment = Alignment.BottomCenter
         ) {
             if (isRecording) {
@@ -338,7 +364,7 @@ fun ChatInputBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 46.dp)
+                        .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color(0xFFFEF2F2), RoundedCornerShape(24.dp))
                         .border(1.dp, Color(0xFFFECACA), RoundedCornerShape(24.dp))
@@ -346,13 +372,11 @@ fun ChatInputBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Cancel button
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
                             .background(Color(0xFFFEE2E2), CircleShape)
-                            .border(1.dp, Color(0xFFFCA5A5), CircleShape)
                             .clickable { stopAndReleaseRecorder(saveAndSend = false) },
                         contentAlignment = Alignment.Center
                     ) {
@@ -364,7 +388,6 @@ fun ChatInputBar(
                         )
                     }
 
-                    // Pulsing red indicator & duration
                     Row(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
@@ -385,13 +408,11 @@ fun ChatInputBar(
                         )
                     }
 
-                    // Send Voice Note button
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
-                            .shadow(6.dp, CircleShape)
+                            .size(36.dp)
                             .clip(CircleShape)
-                            .background(primaryBlueGradient, CircleShape)
+                            .background(messengerBlue, CircleShape)
                             .clickable { stopAndReleaseRecorder(saveAndSend = true) },
                         contentAlignment = Alignment.Center
                     ) {
@@ -407,16 +428,12 @@ fun ChatInputBar(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // 1. Attachment (+) Button
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFF1F5F9), CircleShape)
-                            .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                            .clickable {
+                    // 1. Messenger Actions on Start/Right edge (+, Camera, Gallery, Mic)
+                    if (showAllLeftActions) {
+                        IconButton(
+                            onClick = {
                                 coroutineScope.launch {
                                     if (showAttachments) {
                                         sheetState.hide()
@@ -426,48 +443,108 @@ fun ChatInputBar(
                                     }
                                 }
                             },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "مرفقات",
-                            tint = Color(0xFF2563EB),
-                            modifier = Modifier
-                                .size(22.dp)
-                                .rotate(rotation)
-                        )
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AddCircle,
+                                contentDescription = "مرفقات",
+                                tint = messengerBlue,
+                                modifier = Modifier
+                                    .size(25.dp)
+                                    .rotate(rotation)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { requestAndOpenCamera() },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CameraAlt,
+                                contentDescription = "التقاط صورة",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { photoPickerLauncher.launch("image/*") },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Image,
+                                contentDescription = "معرض الصور",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                val hasPerm = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasPerm) {
+                                    startVoiceRecording()
+                                } else {
+                                    recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = "تسجيل صوتي",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { forceShowActionIcons = true },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = "إظهار الأدوات",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
                     }
 
-                    // 2. Center Text Field & Actions
+                    // 2. Center Messenger Pill Input ("رسالة" + smiley button)
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(Color(0xFFF8FAFC), RoundedCornerShape(24.dp))
-                            .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(24.dp))
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(messengerPillBg, RoundedCornerShape(22.dp))
+                            .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         BasicTextField(
                             value = text,
                             onValueChange = {
                                 text = it
+                                if (it.isNotEmpty()) forceShowActionIcons = false
                                 onTyping()
                             },
                             modifier = Modifier.weight(1f),
+                            maxLines = 4,
                             textStyle = TextStyle(
-                                fontSize = 15.sp,
+                                fontSize = 15.5.sp,
                                 fontFamily = TajawalFontFamily,
-                                color = Color(0xFF0F172A)
+                                color = Color(0xFF050505)
                             ),
-                            cursorBrush = SolidColor(Color(0xFF2563EB)),
+                            cursorBrush = SolidColor(messengerBlue),
                             decorationBox = { innerTextField ->
                                 if (text.isEmpty()) {
                                     Text(
-                                        text = "اكتب رسالة...",
-                                        color = Color(0xFF94A3B8),
-                                        fontSize = 14.sp,
+                                        text = "رسالة",
+                                        color = Color(0xFF65676B),
+                                        fontSize = 15.sp,
                                         fontFamily = TajawalFontFamily
                                     )
                                 }
@@ -475,76 +552,63 @@ fun ChatInputBar(
                             }
                         )
 
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
 
-                        // Direct phone camera capture -> opens review dialog (تعديل / إرسال)
                         IconButton(
-                            onClick = { requestAndOpenCamera() },
-                            modifier = Modifier.size(30.dp)
+                            onClick = { showEmojiPicker = !showEmojiPicker },
+                            modifier = Modifier.size(28.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CameraAlt,
-                                contentDescription = "التقاط صورة",
-                                tint = Color(0xFF64748B),
-                                modifier = Modifier.size(19.dp)
+                                imageVector = Icons.Default.EmojiEmotions,
+                                contentDescription = "رموز تعبيرية",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                     }
 
-                    // 3. Send or Mic Button
+                    // 3. Thumbs Up (empty) OR Send (typing)
                     var lastSendTimestamp by remember { mutableLongStateOf(0L) }
                     if (text.isNotBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .shadow(6.dp, CircleShape)
-                                .clip(CircleShape)
-                                .background(primaryBlueGradient, CircleShape)
-                                .clickable {
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastSendTimestamp > 350L) {
-                                        lastSendTimestamp = now
-                                        val trimmed = text.trim()
-                                        if (trimmed.isNotEmpty()) {
-                                            onSendText(trimmed)
-                                            text = ""
-                                        }
+                        IconButton(
+                            onClick = {
+                                val now = System.currentTimeMillis()
+                                if (now - lastSendTimestamp > 300L) {
+                                    lastSendTimestamp = now
+                                    val trimmed = text.trim()
+                                    if (trimmed.isNotEmpty()) {
+                                        onSendText(trimmed)
+                                        text = ""
+                                        forceShowActionIcons = false
+                                        showEmojiPicker = false
                                     }
-                                },
-                            contentAlignment = Alignment.Center
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Send,
                                 contentDescription = "إرسال",
-                                tint = Color.White,
-                                modifier = Modifier.size(19.dp)
+                                tint = messengerBlue,
+                                modifier = Modifier.size(23.dp)
                             )
                         }
                     } else {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFF1F5F9), CircleShape)
-                                .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                                .clickable {
-                                    val hasPerm = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (hasPerm) {
-                                        startVoiceRecording()
-                                    } else {
-                                        recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
+                        IconButton(
+                            onClick = {
+                                val now = System.currentTimeMillis()
+                                if (now - lastSendTimestamp > 300L) {
+                                    lastSendTimestamp = now
+                                    onSendText("👍")
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = "تسجيل صوتي",
-                                tint = Color(0xFF2563EB),
-                                modifier = Modifier.size(20.dp)
+                                imageVector = Icons.Default.ThumbUp,
+                                contentDescription = "إعجاب",
+                                tint = messengerBlue,
+                                modifier = Modifier.size(23.dp)
                             )
                         }
                     }

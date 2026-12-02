@@ -83,6 +83,7 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
      */
     fun logout(context: Context) {
         getPrefs(context).edit().clear().apply()
+        com.almahala.netplay.network.HeartbeatManager.stopHeartbeat(context, sendOfflineSignal = true)
         com.almahala.netplay.network.IncomingCallMonitorService.stop(context)
     }
 fun deleteAccount(context: Context, username: String) {

@@ -217,6 +217,8 @@ object CallSignalingManager {
     fun startGlobalIncomingCallWatcher(context: Context) {
         val appCtx = context.applicationContext ?: context
         createCallNotificationChannel(appCtx)
+        MessageNotificationHelper.ensureMessageChannel(appCtx)
+        MessageNotificationHelper.cancelLegacyMonitorNotification(appCtx)
         IncomingCallMonitorService.start(appCtx)
 
         if (globalWatcherJob != null && globalWatcherJob?.isActive == true) {
@@ -225,12 +227,17 @@ object CallSignalingManager {
         }
 
         globalWatcherJob = scope.launch(Dispatchers.IO) {
+            var tick = 0
             while (isActive) {
                 try {
                     pollIncomingCallOnce(appCtx)
+                    if (tick % 5 == 0) {
+                        MessageNotificationHelper.checkNewIncomingMessagesAndNotify(appCtx)
+                    }
                 } catch (e: Exception) {
                     Log.w(TAG, "Watcher error: ${e.message}")
                 }
+                tick++
                 delay(750)
             }
         }

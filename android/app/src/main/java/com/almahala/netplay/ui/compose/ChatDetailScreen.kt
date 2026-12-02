@@ -71,6 +71,8 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
+import com.almahala.netplay.network.MessageNotificationHelper
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -79,6 +81,7 @@ enum class MessageStatus {
     SENDING,
     SENT,
     DELIVERED,
+    READ,
     FAILED
 }
 
@@ -530,7 +533,10 @@ fun ChatDetailScreen(
                 val msgStatus = when (m.msgStatus) {
                     "failed" -> MessageStatus.FAILED
                     "sending" -> MessageStatus.SENDING
-                    else -> MessageStatus.DELIVERED
+                    "read" -> MessageStatus.READ
+                    "delivered" -> MessageStatus.DELIVERED
+                    "sent" -> MessageStatus.SENT
+                    else -> if (m.isRead) MessageStatus.READ else if (m.isDelivered) MessageStatus.DELIVERED else MessageStatus.SENT
                 }
                 Message(m.id, content, time, m.isOutgoing, status = msgStatus, timestampMs = m.createdAt, clientMessageId = m.id)
             }
@@ -553,9 +559,26 @@ fun ChatDetailScreen(
     var activeStoryToView by remember { mutableStateOf<UserStory?>(null) }
     var showNoStoryNotice by remember { mutableStateOf(false) }
 
-    // Live presence & typing state
+    // Live presence, last seen & typing state
     var isTargetOnline by remember { mutableStateOf(isOnline) }
+    var targetLastSeenMs by remember(effectiveTargetId) {
+        mutableLongStateOf(CloudflareClient.getCachedLastSeenMs(effectiveTargetId))
+    }
     var isRemoteTyping by remember { mutableStateOf(false) }
+    var lastReadReceiptSentAt by remember(effectiveTargetId) { mutableLongStateOf(0L) }
+
+    // Tell notification engine this chat is currently open on screen
+    DisposableEffect(effectiveTargetId) {
+        MessageNotificationHelper.activeOpenChatTargetId = effectiveTargetId
+        if (effectiveTargetId.isNotBlank()) {
+            MessageNotificationHelper.markConversationReadLocally(context, effectiveTargetId, System.currentTimeMillis())
+        }
+        onDispose {
+            if (MessageNotificationHelper.activeOpenChatTargetId.equals(effectiveTargetId, ignoreCase = true)) {
+                MessageNotificationHelper.activeOpenChatTargetId = ""
+            }
+        }
+    }
 
     // Auto-clear remote typing indicator after 4s if no follow-up event arrives
     LaunchedEffect(isRemoteTyping) {
@@ -634,13 +657,20 @@ fun ChatDetailScreen(
                             content = content,
                             timestamp = timeStr,
                             isOutgoing = message.isMe,
-                            status = MessageStatus.DELIVERED,
+                            status = if (message.isMe) {
+                                if (isTargetOnline) MessageStatus.DELIVERED else MessageStatus.SENT
+                            } else MessageStatus.READ,
                             timestampMs = message.createdAt,
                             clientMessageId = message.id
                         )
                         val exists = messages.any { it.id == uiMsg.id || it.clientMessageId == uiMsg.clientMessageId }
                         if (!exists) {
                             messages = (messages + uiMsg).sortedBy { it.timestampMs }
+                        }
+                        if (!message.isMe) {
+                            MessageNotificationHelper.markConversationReadLocally(context, effectiveTargetId, message.createdAt)
+                            CloudflareClient.sendReadReceipt(context, message.createdAt)
+                            lastReadReceiptSentAt = maxOf(lastReadReceiptSentAt, message.createdAt)
                         }
                     }
 
@@ -653,22 +683,58 @@ fun ChatDetailScreen(
                     override fun onPresenceReceived(userId: String, username: String, status: String) {
                         if (userId == effectiveTargetId || userId == targetUserId || username.equals(userName, ignoreCase = true)) {
                             isTargetOnline = status == "online"
+                            if (status == "online") {
+                                targetLastSeenMs = System.currentTimeMillis()
+                                messages = messages.map { m ->
+                                    if (m.isOutgoing && m.status == MessageStatus.SENT) {
+                                        m.copy(status = MessageStatus.DELIVERED)
+                                    } else m
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onReadReceiptReceived(senderId: String, upToTimestamp: Long) {
+                        if (!senderId.equals(myId, ignoreCase = true)) {
+                            messages = messages.map { m ->
+                                if (m.isOutgoing && m.timestampMs <= upToTimestamp &&
+                                    (m.status == MessageStatus.SENT || m.status == MessageStatus.DELIVERED || m.status == MessageStatus.SENDING)
+                                ) {
+                                    m.copy(status = MessageStatus.READ)
+                                } else m
+                            }
+                        }
+                    }
+
+                    override fun onDeliveredReceiptReceived(senderId: String, messageId: String) {
+                        if (!senderId.equals(myId, ignoreCase = true)) {
+                            messages = messages.map { m ->
+                                if (m.isOutgoing && (m.id == messageId || m.clientMessageId == messageId) &&
+                                    (m.status == MessageStatus.SENT || m.status == MessageStatus.SENDING)
+                                ) {
+                                    m.copy(status = MessageStatus.DELIVERED)
+                                } else m
+                            }
                         }
                     }
                 }
             )
+            val latestTs = messages.lastOrNull()?.timestampMs ?: System.currentTimeMillis()
+            CloudflareClient.sendReadReceipt(context, latestTs)
         }
         onDispose {
             CloudflareClient.disconnectWebSocket()
         }
     }
 
-    // Live presence polling for real online/offline status
+    // Live presence polling for real online/offline status & last seen
     LaunchedEffect(effectiveTargetId) {
         if (effectiveTargetId.isNotEmpty()) {
             while (isActive) {
                 CloudflareClient.checkUserOnline(context, effectiveTargetId) { online ->
                     isTargetOnline = online
+                    val cachedSeen = CloudflareClient.getCachedLastSeenMs(effectiveTargetId)
+                    if (cachedSeen > 0L) targetLastSeenMs = cachedSeen
                 }
                 delay(4000)
             }
@@ -733,7 +799,7 @@ fun ChatDetailScreen(
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
                         }
-                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}_${loaded.count { it.msgStatus == "failed" }}"
+                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}_${loaded.count { it.msgStatus == "failed" }}_${loaded.count { it.isRead || it.msgStatus == "read" }}_${loaded.count { it.msgStatus == "delivered" }}"
                         val hasSendingConfirmed = messages.any { curr ->
                             curr.isOutgoing && curr.status == MessageStatus.SENDING && loaded.any { lm ->
                                 (lm.id == curr.id || lm.id == curr.clientMessageId) && lm.msgStatus != "failed"
@@ -789,12 +855,25 @@ fun ChatDetailScreen(
                                     val msgStatus = when (m.msgStatus) {
                                         "failed" -> MessageStatus.FAILED
                                         "sending" -> MessageStatus.SENDING
-                                        else -> MessageStatus.DELIVERED
+                                        "read" -> MessageStatus.READ
+                                        "delivered" -> MessageStatus.DELIVERED
+                                        "sent" -> MessageStatus.SENT
+                                        else -> if (m.isRead) MessageStatus.READ else if (m.isDelivered) MessageStatus.DELIVERED else MessageStatus.SENT
                                     }
                                     Message(m.id, content, time, m.isOutgoing, status = msgStatus, timestampMs = m.createdAt, clientMessageId = m.id)
                                 }
 
                                 withContext(Dispatchers.Main) {
+                                    // Send real-time WebSocket read receipt when new incoming messages appear while chat is open
+                                    val maxIncomingTs = loaded.filter { !it.isOutgoing }.maxOfOrNull { it.createdAt } ?: 0L
+                                    if (maxIncomingTs > lastReadReceiptSentAt) {
+                                        lastReadReceiptSentAt = maxIncomingTs
+                                        CloudflareClient.sendReadReceipt(context, maxIncomingTs)
+                                        MessageNotificationHelper.markConversationReadLocally(context, effectiveTargetId, maxIncomingTs)
+                                    }
+                                    val freshLastSeen = CloudflareClient.getCachedLastSeenMs(effectiveTargetId)
+                                    if (freshLastSeen > 0L) targetLastSeenMs = freshLastSeen
+
                                     // Check for recent incoming call signals & surface via global ringer controller
                                     if (!CallActivity.isCallActive) {
                                         val estNow = CloudflareClient.estimatedServerNowMs()
@@ -830,8 +909,17 @@ fun ChatDetailScreen(
                                     val pending = messages.filter { curr ->
                                         curr.isOutgoing && !loadedIds.contains(curr.id) && !loadedClientIds.contains(curr.clientMessageId)
                                     }
+                                    val existingById = messages.associateBy { it.clientMessageId.ifEmpty { it.id } }
                                     val newMerged = (mapped + pending)
                                         .distinctBy { it.clientMessageId.ifEmpty { it.id } }
+                                        .map { item ->
+                                            val prevItem = existingById[item.clientMessageId.ifEmpty { item.id }]
+                                            if (prevItem != null && prevItem.status == MessageStatus.READ && item.status != MessageStatus.FAILED) {
+                                                item.copy(status = MessageStatus.READ)
+                                            } else {
+                                                item
+                                            }
+                                        }
                                         .sortedBy { it.timestampMs }
 
                                     if (newMerged.size != messages.size || newMerged.map { it.id to it.status } != messages.map { it.id to it.status }) {
@@ -981,10 +1069,15 @@ fun ChatDetailScreen(
                 text = text,
                 type = "text",
                 messageId = clientMsgId
-            ) { success, _ ->
+            ) { success, confirmedItem ->
+                val resolvedStatus = when {
+                    !success -> MessageStatus.FAILED
+                    confirmedItem?.msgStatus == "delivered" || isTargetOnline -> MessageStatus.DELIVERED
+                    else -> MessageStatus.SENT
+                }
                 messages = messages.map { m ->
                     if (m.clientMessageId == clientMsgId || m.id == clientMsgId) {
-                        m.copy(status = if (success) MessageStatus.DELIVERED else MessageStatus.FAILED)
+                        if (m.status == MessageStatus.READ && success) m else m.copy(status = resolvedStatus)
                     } else m
                 }
                 if (!success) {
@@ -993,7 +1086,7 @@ fun ChatDetailScreen(
             }
         } else {
             messages = messages.map { m ->
-                if (m.clientMessageId == clientMsgId || m.id == clientMsgId) m.copy(status = MessageStatus.DELIVERED) else m
+                if (m.clientMessageId == clientMsgId || m.id == clientMsgId) m.copy(status = MessageStatus.SENT) else m
             }
         }
     }
@@ -1001,13 +1094,14 @@ fun ChatDetailScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(getAppScreenBackground())
+            .background(Color.White)
     ) {
-        // 1. TOP BAR (Clean White Matching App Theme)
+        // 1. TOP BAR (Pure Messenger White Design Matching Screenshots)
         ChatTopBar(
             targetUserId = effectiveTargetId,
             userName = userName,
             isOnline = isTargetOnline,
+            lastSeenMs = targetLastSeenMs,
             isTyping = isTyping || isRemoteTyping,
             avatarUrl = resolvedAvatar,
             onAvatarClick = {
@@ -1025,92 +1119,142 @@ fun ChatDetailScreen(
             onBack = onNavigateBack
         )
 
-        // 2. SCROLLABLE MESSAGES (Always strictly Left-to-Right for chat bubbles: outgoing on Right, incoming on Left)
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(vertical = 12.dp)
-            ) {
-                items(
-                    items = messages,
-                    key = { it.clientMessageId.ifEmpty { it.id } },
-                    contentType = { it.content::class.java.simpleName }
-                ) { message ->
-                    when (message.content) {
-                        is MessageContent.Text -> TextBubble(
-                            text = message.content.text,
-                            timestamp = message.timestamp,
-                            isOutgoing = message.isOutgoing,
-                            status = message.status,
-                            onRetry = if (message.isOutgoing && message.status == MessageStatus.FAILED) {
-                                { sendOrRetryText(message.content.text, message.clientMessageId.ifEmpty { message.id }) }
-                            } else null
-                        )
-                        is MessageContent.Photo -> {
-                            if (message.content.urls.size == 1) {
-                                SinglePhotoBubble(
-                                    url = message.content.urls.first(),
-                                    timestamp = message.timestamp,
-                                    isOutgoing = message.isOutgoing,
-                                    status = message.status,
-                                    onPhotoClick = { clickedUrl ->
-                                        activePhotoViewer = FullscreenPhotoViewerData(
-                                            url = clickedUrl,
-                                            messageId = message.id,
-                                            timestamp = message.timestamp,
-                                            isOutgoing = message.isOutgoing,
-                                            senderName = if (message.isOutgoing) "أنت" else userName
-                                        )
-                                    }
-                                )
-                            } else {
-                                MultiPhotoBubble(
-                                    urls = message.content.urls,
-                                    timestamp = message.timestamp,
-                                    isOutgoing = message.isOutgoing,
-                                    status = message.status,
-                                    onPhotoClick = { clickedUrl ->
-                                        activePhotoViewer = FullscreenPhotoViewerData(
-                                            url = clickedUrl,
-                                            messageId = message.id,
-                                            timestamp = message.timestamp,
-                                            isOutgoing = message.isOutgoing,
-                                            senderName = if (message.isOutgoing) "أنت" else userName
-                                        )
-                                    }
-                                )
-                            }
-                        }
-                        is MessageContent.Document -> DocumentBubble(
-                            content = message.content,
-                            timestamp = message.timestamp,
-                            isOutgoing = message.isOutgoing,
-                            status = message.status
-                        )
-                        is MessageContent.Location -> MapCardBubble(message.content, message.timestamp, message.isOutgoing)
-                        is MessageContent.Snap -> SnapMediaBubble(message.content, message.timestamp, message.isOutgoing)
-                        is MessageContent.Call -> CallBubble(
-                            content = message.content,
-                            timestamp = message.timestamp,
-                            isOutgoing = message.isOutgoing,
-                            targetUserName = userName,
-                            onJoinCall = {
-                                val intent = Intent(context, CallActivity::class.java).apply {
-                                    putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
-                                    putExtra("isVideo", message.content.isVideo)
-                                    putExtra("targetUserId", effectiveTargetId)
-                                    putExtra("targetUserName", userName)
-                                    putExtra("targetUserAvatar", resolvedAvatar)
+        // 2. SCROLLABLE MESSAGES (Native Arabic RTL Messenger Layout: incoming on Right with avatar, outgoing #006AFF on Left)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .background(Color.White)
+                .padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            contentPadding = PaddingValues(top = 10.dp, bottom = 10.dp)
+        ) {
+            items(
+                items = messages.indices.toList(),
+                key = { idx ->
+                    val m = messages[idx]
+                    m.clientMessageId.ifEmpty { m.id }
+                }
+            ) { idx ->
+                val message = messages[idx]
+                val prevMsg = messages.getOrNull(idx - 1)
+                val nextMsg = messages.getOrNull(idx + 1)
+
+                val showDateHeader = prevMsg == null ||
+                    (message.timestampMs - prevMsg.timestampMs) > 15 * 60 * 1000L ||
+                    !isSameCalendarDay(prevMsg.timestampMs, message.timestampMs)
+
+                val isFirstInGroup = prevMsg == null ||
+                    prevMsg.isOutgoing != message.isOutgoing ||
+                    showDateHeader ||
+                    (message.timestampMs - prevMsg.timestampMs) > 3 * 60 * 1000L
+
+                val isLastInGroup = nextMsg == null ||
+                    nextMsg.isOutgoing != message.isOutgoing ||
+                    (nextMsg.timestampMs - message.timestampMs) > 3 * 60 * 1000L ||
+                    !isSameCalendarDay(message.timestampMs, nextMsg.timestampMs)
+
+                if (showDateHeader) {
+                    MessengerDateSeparator(timestampMs = message.timestampMs)
+                } else if (isFirstInGroup) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+
+                when (message.content) {
+                    is MessageContent.Text -> TextBubble(
+                        text = message.content.text,
+                        timestamp = message.timestamp,
+                        isOutgoing = message.isOutgoing,
+                        status = message.status,
+                        isFirstInGroup = isFirstInGroup,
+                        isLastInGroup = isLastInGroup,
+                        avatarUrl = resolvedAvatar,
+                        targetUserId = effectiveTargetId,
+                        userName = userName,
+                        isTargetOnline = isTargetOnline,
+                        onRetry = if (message.isOutgoing && message.status == MessageStatus.FAILED) {
+                            { sendOrRetryText(message.content.text, message.clientMessageId.ifEmpty { message.id }) }
+                        } else null
+                    )
+                    is MessageContent.Photo -> {
+                        if (message.content.urls.size == 1) {
+                            SinglePhotoBubble(
+                                url = message.content.urls.first(),
+                                timestamp = message.timestamp,
+                                isOutgoing = message.isOutgoing,
+                                status = message.status,
+                                showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                                avatarUrl = resolvedAvatar,
+                                targetUserId = effectiveTargetId,
+                                userName = userName,
+                                isTargetOnline = isTargetOnline,
+                                onPhotoClick = { clickedUrl ->
+                                    activePhotoViewer = FullscreenPhotoViewerData(
+                                        url = clickedUrl,
+                                        messageId = message.id,
+                                        timestamp = message.timestamp,
+                                        isOutgoing = message.isOutgoing,
+                                        senderName = if (message.isOutgoing) "أنت" else userName
+                                    )
                                 }
-                                context.startActivity(intent)
-                            }
-                        )
+                            )
+                        } else {
+                            MultiPhotoBubble(
+                                urls = message.content.urls,
+                                timestamp = message.timestamp,
+                                isOutgoing = message.isOutgoing,
+                                status = message.status,
+                                showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                                avatarUrl = resolvedAvatar,
+                                targetUserId = effectiveTargetId,
+                                userName = userName,
+                                isTargetOnline = isTargetOnline,
+                                onPhotoClick = { clickedUrl ->
+                                    activePhotoViewer = FullscreenPhotoViewerData(
+                                        url = clickedUrl,
+                                        messageId = message.id,
+                                        timestamp = message.timestamp,
+                                        isOutgoing = message.isOutgoing,
+                                        senderName = if (message.isOutgoing) "أنت" else userName
+                                    )
+                                }
+                            )
+                        }
                     }
+                    is MessageContent.Document -> DocumentBubble(
+                        content = message.content,
+                        timestamp = message.timestamp,
+                        isOutgoing = message.isOutgoing,
+                        status = message.status,
+                        showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                        avatarUrl = resolvedAvatar,
+                        targetUserId = effectiveTargetId,
+                        userName = userName,
+                        isTargetOnline = isTargetOnline
+                    )
+                    is MessageContent.Location -> MapCardBubble(message.content, message.timestamp, message.isOutgoing)
+                    is MessageContent.Snap -> SnapMediaBubble(message.content, message.timestamp, message.isOutgoing)
+                    is MessageContent.Call -> CallBubble(
+                        content = message.content,
+                        timestamp = message.timestamp,
+                        isOutgoing = message.isOutgoing,
+                        targetUserName = userName,
+                        showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                        avatarUrl = resolvedAvatar,
+                        targetUserId = effectiveTargetId,
+                        isTargetOnline = isTargetOnline,
+                        onJoinCall = {
+                            val intent = Intent(context, CallActivity::class.java).apply {
+                                putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
+                                putExtra("isVideo", message.content.isVideo)
+                                putExtra("targetUserId", effectiveTargetId)
+                                putExtra("targetUserName", userName)
+                                putExtra("targetUserAvatar", resolvedAvatar)
+                            }
+                            context.startActivity(intent)
+                        }
+                    )
                 }
             }
         }
@@ -1232,9 +1376,14 @@ fun ChatDetailScreen(
                                             mediaUrl = r2Url,
                                             fileName = displayName,
                                             messageId = msgId
-                                        ) { sendSuccess, _ ->
+                                        ) { sendSuccess, confirmedItem ->
+                                            val nextStatus = when {
+                                                !sendSuccess -> MessageStatus.FAILED
+                                                confirmedItem?.msgStatus == "delivered" || isTargetOnline -> MessageStatus.DELIVERED
+                                                else -> MessageStatus.SENT
+                                            }
                                             messages = messages.map { m ->
-                                                if (m.id == msgId) m.copy(status = if (sendSuccess) MessageStatus.DELIVERED else MessageStatus.FAILED) else m
+                                                if (m.id == msgId) m.copy(status = nextStatus) else m
                                             }
                                             if (!sendSuccess) {
                                                 Toast.makeText(context, "تعذر إرسال المرفق: خطأ في الاتصال", Toast.LENGTH_SHORT).show()
@@ -1322,9 +1471,14 @@ fun ChatDetailScreen(
                                                 mediaUrl = r2Url,
                                                 fileName = displayName,
                                                 messageId = msgId
-                                            ) { sendSuccess, _ ->
+                                            ) { sendSuccess, confirmedItem ->
+                                                val nextStatus = when {
+                                                    !sendSuccess -> MessageStatus.FAILED
+                                                    confirmedItem?.msgStatus == "delivered" || isTargetOnline -> MessageStatus.DELIVERED
+                                                    else -> MessageStatus.SENT
+                                                }
                                                 messages = messages.map { m ->
-                                                    if (m.id == msgId) m.copy(status = if (sendSuccess) MessageStatus.DELIVERED else MessageStatus.FAILED) else m
+                                                    if (m.id == msgId) m.copy(status = nextStatus) else m
                                                 }
                                                 if (!sendSuccess) {
                                                     Toast.makeText(context, "تعذر إرسال الصورة: خطأ في الاتصال", Toast.LENGTH_SHORT).show()
@@ -1445,9 +1599,14 @@ fun ChatDetailScreen(
                                                 fileName = displayName,
                                                 messageId = msgId,
                                                 duration = durationSec
-                                            ) { sendOk, _ ->
+                                            ) { sendOk, confirmedItem ->
+                                                val nextStatus = when {
+                                                    !sendOk -> MessageStatus.FAILED
+                                                    confirmedItem?.msgStatus == "delivered" || isTargetOnline -> MessageStatus.DELIVERED
+                                                    else -> MessageStatus.SENT
+                                                }
                                                 messages = messages.map { m ->
-                                                    if (m.id == msgId) m.copy(status = if (sendOk) MessageStatus.DELIVERED else MessageStatus.FAILED) else m
+                                                    if (m.id == msgId) m.copy(status = nextStatus) else m
                                                 }
                                                 if (!sendOk) {
                                                     Toast.makeText(context, "تعذر إرسال الرسالة الصوتية", Toast.LENGTH_SHORT).show()
@@ -1495,11 +1654,73 @@ fun ChatDetailScreen(
  * - Clicking avatar checks story/status
  * - Clean white background with subtle border
  */
+private fun isSameCalendarDay(t1: Long, t2: Long): Boolean {
+    if (t1 <= 0L || t2 <= 0L) return false
+    val c1 = Calendar.getInstance().apply { timeInMillis = t1 }
+    val c2 = Calendar.getInstance().apply { timeInMillis = t2 }
+    return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
+        c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
+}
+
+private fun formatMessengerLastSeenArabic(lastSeenMs: Long): String {
+    if (lastSeenMs <= 0L) return "غير متصل"
+    val diffMs = (CloudflareClient.estimatedServerNowMs() - lastSeenMs).coerceAtLeast(0L)
+    val mins = diffMs / 60_000L
+    val hours = mins / 60L
+    val days = hours / 24L
+    return when {
+        mins < 2L -> "نشط منذ دقيقة"
+        mins < 60L -> "نشط منذ $mins دقيقة"
+        hours == 1L -> "نشط منذ ساعة"
+        hours == 2L -> "نشط منذ ساعتين"
+        hours <= 10L -> "نشط منذ $hours ساعات"
+        hours < 24L -> "نشط منذ $hours ساعة"
+        days == 1L -> "نشط منذ يوم"
+        else -> "نشط منذ $days أيام"
+    }
+}
+
+@Composable
+fun MessengerDateSeparator(timestampMs: Long) {
+    val label = remember(timestampMs) {
+        val arabicLocale = Locale("ar")
+        val timePart = SimpleDateFormat("h:mm a", arabicLocale).format(Date(timestampMs))
+            .replace("AM", "ص").replace("PM", "م")
+        if (isSameCalendarDay(timestampMs, System.currentTimeMillis())) {
+            "اليوم الساعة $timePart"
+        } else {
+            val datePart = SimpleDateFormat("d MMMM", arabicLocale).format(Date(timestampMs))
+            "$datePart الساعة $timePart"
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = Color(0xFF8A8D91),
+            fontSize = 11.5.sp,
+            fontFamily = TajawalFontFamily,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+/**
+ * Pure Messenger Top Bar matching user screenshots:
+ * - White seamless bar
+ * - Back arrow (#5C4DFF), Avatar (+ green dot ONLY when online), Name + Status/Last seen
+ * - 3 vibrant purple-blue borderless icons: Audio Call, Video Call, Info
+ */
 @Composable
 fun ChatTopBar(
     targetUserId: String = "",
-    userName: String = "سامر الأتروني",
+    userName: String = "محادثة",
     isOnline: Boolean = true,
+    lastSeenMs: Long = 0L,
     isTyping: Boolean = false,
     avatarUrl: String = "",
     onAvatarClick: () -> Unit = {},
@@ -1511,6 +1732,7 @@ fun ChatTopBar(
         StoryManager.hasActiveStory(context, targetUserId, userName)
     }
     val initialChar = remember(userName) { userName.take(1).uppercase().ifEmpty { "ص" } }
+    val messengerPurple = Color(0xFF5C4DFF)
 
     Column(
         modifier = Modifier
@@ -1521,7 +1743,7 @@ fun ChatTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Back Button
@@ -1530,20 +1752,17 @@ fun ChatTopBar(
                 modifier = Modifier.size(38.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.ArrowBack,
+                    imageVector = Icons.Default.ArrowForward,
                     contentDescription = "رجوع",
-                    tint = Color(0xFF0F172A),
-                    modifier = Modifier.size(20.dp)
+                    tint = messengerPurple,
+                    modifier = Modifier.size(22.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
-
-            // Avatar (With Blue story ring if story exists, and initial fallback if no avatar)
-            // Note: outer Box is NOT clipped to CircleShape so the bottom-end online/offline dot renders cleanly unclipped!
+            // Avatar (green dot shown ONLY when online, matching Messenger screenshots)
             Box(
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(40.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -1555,14 +1774,13 @@ fun ChatTopBar(
                         .fillMaxSize()
                         .padding(if (hasStory) 2.dp else 0.dp)
                         .background(
-                            if (hasStory) Brush.sweepGradient(listOf(Color(0xFF2563EB), Color(0xFF3B82F6), Color(0xFF60A5FA), Color(0xFF2563EB)))
+                            if (hasStory) Brush.sweepGradient(listOf(Color(0xFF006AFF), Color(0xFF5C4DFF), Color(0xFF006AFF)))
                             else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)),
                             CircleShape
                         )
                         .padding(if (hasStory) 2.dp else 0.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFFEEF4FB))
-                        .border(1.dp, Color(0xFFE2EAFD), CircleShape),
+                        .background(Color(0xFFE4E6EB)),
                     contentAlignment = Alignment.Center
                 ) {
                     val avatarModel = remember(avatarUrl, targetUserId, userName) {
@@ -1589,9 +1807,9 @@ fun ChatTopBar(
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     Text(
                                         text = initialChar,
-                                        color = Color(0xFF2563EB),
+                                        color = Color(0xFF006AFF),
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 16.sp,
+                                        fontSize = 15.sp,
                                         fontFamily = TajawalFontFamily
                                     )
                                 }
@@ -1600,9 +1818,9 @@ fun ChatTopBar(
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     Text(
                                         text = initialChar,
-                                        color = Color(0xFF2563EB),
+                                        color = Color(0xFF006AFF),
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 16.sp,
+                                        fontSize = 15.sp,
                                         fontFamily = TajawalFontFamily
                                     )
                                 }
@@ -1611,26 +1829,27 @@ fun ChatTopBar(
                     } else {
                         Text(
                             text = initialChar,
-                            color = Color(0xFF2563EB),
+                            color = Color(0xFF006AFF),
                             fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
+                            fontSize = 15.sp,
                             fontFamily = TajawalFontFamily
                         )
                     }
                 }
-                // Online/Offline presence indicator dot (outside inner clip so it is never cut off)
-                Box(
-                    modifier = Modifier
-                        .size(12.dp)
-                        .align(Alignment.BottomEnd)
-                        .background(if (isOnline) Color(0xFF10B981) else Color(0xFFEF4444), CircleShape)
-                        .border(2.dp, Color.White, CircleShape)
-                )
+                if (isOnline) {
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .align(Alignment.BottomEnd)
+                            .background(Color(0xFF31A24C), CircleShape)
+                            .border(2.dp, Color.White, CircleShape)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(10.dp))
 
-            // Clickable User Name & Status Column -> Opens Personal Profile
+            // User Name & Status Column -> Opens Profile
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -1641,113 +1860,100 @@ fun ChatTopBar(
             ) {
                 Text(
                     text = userName,
-                    color = Color(0xFF0F172A),
+                    color = Color(0xFF050505),
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.5.sp,
                     fontFamily = TajawalFontFamily,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (isTyping) {
-                    Text(
-                        text = "يكتب الآن...",
-                        color = Color(0xFF2563EB),
-                        fontSize = 11.5.sp,
-                        fontFamily = TajawalFontFamily,
-                        maxLines = 1
-                    )
-                } else if (isOnline) {
-                    Text(
-                        text = "متصل الآن",
-                        color = Color(0xFF10B981),
-                        fontSize = 11.5.sp,
-                        fontFamily = TajawalFontFamily,
-                        maxLines = 1
-                    )
-                } else {
-                    Text(
-                        text = "غير متصل",
-                        color = Color(0xFF64748B),
-                        fontSize = 11.5.sp,
-                        fontFamily = TajawalFontFamily,
-                        maxLines = 1
-                    )
+                val statusText = when {
+                    isTyping -> "يكتب الآن..."
+                    isOnline -> "نشط الآن"
+                    else -> formatMessengerLastSeenArabic(lastSeenMs)
                 }
+                Text(
+                    text = statusText,
+                    color = if (isTyping) Color(0xFF006AFF) else Color(0xFF65676B),
+                    fontSize = 12.sp,
+                    fontFamily = TajawalFontFamily,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
-            // 1. Audio Call Button
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFF1F5F9))
-                    .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                    .clickable {
-                        if (targetUserId.isBlank()) {
-                            Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
-                            return@clickable
-                        }
-                        val myUserId = CloudflareClient.getCurrentUserId(context)
-                        val callRoomId = "call_" + listOf(myUserId, targetUserId).sorted().joinToString("_") + "_" + System.currentTimeMillis()
-
-                        val intent = Intent(context, CallActivity::class.java).apply {
-                            putExtra("callID", callRoomId)
-                            putExtra("isVideo", false)
-                            putExtra("isIncoming", false)
-                            putExtra("targetUserId", targetUserId)
-                            putExtra("targetUserName", userName)
-                            putExtra("targetUserAvatar", avatarUrl)
-                        }
-                        context.startActivity(intent)
-                    },
-                contentAlignment = Alignment.Center
+            // 1. Voice Call pure icon
+            IconButton(
+                onClick = {
+                    if (targetUserId.isBlank()) {
+                        Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
+                    val myUserId = CloudflareClient.getCurrentUserId(context)
+                    val callRoomId = "call_" + listOf(myUserId, targetUserId).sorted().joinToString("_") + "_" + System.currentTimeMillis()
+                    val intent = Intent(context, CallActivity::class.java).apply {
+                        putExtra("callID", callRoomId)
+                        putExtra("isVideo", false)
+                        putExtra("isIncoming", false)
+                        putExtra("targetUserId", targetUserId)
+                        putExtra("targetUserName", userName)
+                        putExtra("targetUserAvatar", avatarUrl)
+                    }
+                    context.startActivity(intent)
+                },
+                modifier = Modifier.size(38.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Call,
                     contentDescription = "اتصال صوتي",
-                    tint = Color(0xFF2563EB),
-                    modifier = Modifier.size(19.dp)
+                    tint = messengerPurple,
+                    modifier = Modifier.size(22.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            // 2. Video Call Button
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFF1F5F9))
-                    .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                    .clickable {
-                        if (targetUserId.isBlank()) {
-                            Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
-                            return@clickable
-                        }
-                        val myUserId = CloudflareClient.getCurrentUserId(context)
-                        val callRoomId = "call_" + listOf(myUserId, targetUserId).sorted().joinToString("_") + "_" + System.currentTimeMillis()
-
-                        val intent = Intent(context, CallActivity::class.java).apply {
-                            putExtra("callID", callRoomId)
-                            putExtra("isVideo", true)
-                            putExtra("isIncoming", false)
-                            putExtra("targetUserId", targetUserId)
-                            putExtra("targetUserName", userName)
-                            putExtra("targetUserAvatar", avatarUrl)
-                        }
-                        context.startActivity(intent)
-                    },
-                contentAlignment = Alignment.Center
+            // 2. Video Call pure icon
+            IconButton(
+                onClick = {
+                    if (targetUserId.isBlank()) {
+                        Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
+                    val myUserId = CloudflareClient.getCurrentUserId(context)
+                    val callRoomId = "call_" + listOf(myUserId, targetUserId).sorted().joinToString("_") + "_" + System.currentTimeMillis()
+                    val intent = Intent(context, CallActivity::class.java).apply {
+                        putExtra("callID", callRoomId)
+                        putExtra("isVideo", true)
+                        putExtra("isIncoming", false)
+                        putExtra("targetUserId", targetUserId)
+                        putExtra("targetUserName", userName)
+                        putExtra("targetUserAvatar", avatarUrl)
+                    }
+                    context.startActivity(intent)
+                },
+                modifier = Modifier.size(38.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Videocam,
                     contentDescription = "اتصال فيديو",
-                    tint = Color(0xFF2563EB),
-                    modifier = Modifier.size(21.dp)
+                    tint = messengerPurple,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+
+            // 3. Info pure icon -> Opens User Profile
+            IconButton(
+                onClick = onNameClick,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Info,
+                    contentDescription = "معلومات المحادثة",
+                    tint = messengerPurple,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
-        HorizontalDivider(thickness = 1.dp, color = Color(0xFFE2E8F0))
+        HorizontalDivider(thickness = 0.5.dp, color = Color(0xFFEEEEEE))
     }
 }
 
@@ -1998,117 +2204,217 @@ fun StoryViewerDialog(
     }
 }
 
-// ----------------- Unified Clean Bubbles Matching App Design -----------------
+// ----------------- Messenger-Matched Bubbles & Receipt Checkmarks -----------------
+
+@Composable
+private fun IncomingMiniAvatarSlot(
+    showAvatar: Boolean,
+    avatarUrl: String,
+    targetUserId: String,
+    userName: String,
+    isOnline: Boolean
+) {
+    val context = LocalContext.current
+    if (!showAvatar) {
+        Spacer(modifier = Modifier.width(34.dp))
+        return
+    }
+    val initialChar = remember(userName) { userName.take(1).uppercase().ifEmpty { "ص" } }
+    Box(
+        modifier = Modifier
+            .width(34.dp)
+            .padding(end = 6.dp),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Box(modifier = Modifier.size(28.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(Color(0xFFE4E6EB)),
+                contentAlignment = Alignment.Center
+            ) {
+                val model = remember(avatarUrl, targetUserId, userName) {
+                    CloudflareClient.resolveAvatarModel(context, avatarUrl, targetUserId, userName)
+                }
+                if (model.toString().isNotBlank()) {
+                    SubcomposeAsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(model)
+                            .crossfade(true)
+                            .diskCachePolicy(CachePolicy.ENABLED)
+                            .memoryCachePolicy(CachePolicy.ENABLED)
+                            .build(),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize().clip(CircleShape),
+                        contentScale = ContentScale.Crop,
+                        error = {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(initialChar, color = Color(0xFF65676B), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    )
+                } else {
+                    Text(initialChar, color = Color(0xFF65676B), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            if (isOnline) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .align(Alignment.BottomEnd)
+                        .background(Color(0xFF31A24C), CircleShape)
+                        .border(1.5.dp, Color.White, CircleShape)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MessageReceiptIndicator(
+    status: MessageStatus,
+    onRetry: (() -> Unit)? = null
+) {
+    val brownColor = Color(0xFF8B5A2B)
+    val blueColor = Color(0xFF0084FF)
+
+    Row(
+        modifier = Modifier.padding(top = 2.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        when (status) {
+            MessageStatus.SENDING -> {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    color = Color(0xFF006AFF),
+                    strokeWidth = 1.5.dp
+                )
+            }
+            MessageStatus.SENT -> {
+                // علامة واحدة بنية عند الإرسال
+                Icon(
+                    imageVector = Icons.Default.Done,
+                    contentDescription = "تم الإرسال",
+                    tint = brownColor,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            MessageStatus.DELIVERED -> {
+                // علامتان بنيتان عند الوصول للطرف الآخر
+                Icon(
+                    imageVector = Icons.Default.DoneAll,
+                    contentDescription = "تم التوصيل",
+                    tint = brownColor,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            MessageStatus.READ -> {
+                // علامتان زرقاوان عند مشاهدة الرسالة
+                Icon(
+                    imageVector = Icons.Default.DoneAll,
+                    contentDescription = "تمت المشاهدة",
+                    tint = blueColor,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            MessageStatus.FAILED -> {
+                Icon(
+                    imageVector = Icons.Default.ErrorOutline,
+                    contentDescription = "تعذر الإرسال",
+                    tint = Color(0xFFDC2626),
+                    modifier = Modifier
+                        .size(13.dp)
+                        .let { mod -> if (onRetry != null) mod.clickable { onRetry() } else mod }
+                )
+                Text(
+                    text = if (onRetry != null) "تعذر الإرسال • اضغط للمحاولة" else "تعذر الإرسال",
+                    color = Color(0xFFDC2626),
+                    fontFamily = TajawalFontFamily,
+                    fontSize = 10.sp,
+                    modifier = Modifier.let { mod -> if (onRetry != null) mod.clickable { onRetry() } else mod }
+                )
+            }
+        }
+    }
+}
 
 @Composable
 fun TextBubble(
     text: String,
     timestamp: String,
     isOutgoing: Boolean,
-    status: MessageStatus = MessageStatus.DELIVERED,
+    status: MessageStatus = MessageStatus.SENT,
+    isFirstInGroup: Boolean = true,
+    isLastInGroup: Boolean = true,
+    avatarUrl: String = "",
+    targetUserId: String = "",
+    userName: String = "",
+    isTargetOnline: Boolean = false,
     onRetry: (() -> Unit)? = null
 ) {
-    val outgoingBrush = remember(status) {
-        if (status == MessageStatus.FAILED) {
-            Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFFEF4444)))
-        } else {
-            Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF1D4ED8)))
-        }
+    val outgoingBg = if (status == MessageStatus.FAILED) Color(0xFFDC2626) else Color(0xFF006AFF)
+    val incomingBg = Color(0xFFF0F0F0)
+
+    // In RTL: Arrangement.End is LEFT side (outgoing blue), Arrangement.Start is RIGHT side (incoming gray)
+    val bubbleShape = if (isOutgoing) {
+        RoundedCornerShape(
+            topStart = if (isFirstInGroup) 20.dp else 6.dp,
+            bottomStart = if (isLastInGroup) 20.dp else 6.dp,
+            topEnd = 20.dp,
+            bottomEnd = 20.dp
+        )
+    } else {
+        RoundedCornerShape(
+            topStart = 20.dp,
+            bottomStart = 20.dp,
+            topEnd = if (isFirstInGroup) 20.dp else 6.dp,
+            bottomEnd = if (isLastInGroup) 20.dp else 6.dp
+        )
     }
-    val incomingBrush = remember {
-        Brush.linearGradient(listOf(Color.White, Color.White))
-    }
-    val bubbleShape = RoundedCornerShape(
-        topStart = 18.dp,
-        topEnd = 18.dp,
-        bottomStart = if (isOutgoing) 18.dp else 4.dp,
-        bottomEnd = if (isOutgoing) 4.dp else 18.dp
-    )
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
     ) {
+        if (!isOutgoing) {
+            IncomingMiniAvatarSlot(
+                showAvatar = isLastInGroup,
+                avatarUrl = avatarUrl,
+                targetUserId = targetUserId,
+                userName = userName,
+                isOnline = isTargetOnline
+            )
+        }
+
         Column(
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
-            Column(
+            Box(
                 modifier = Modifier
-                    .widthIn(max = 285.dp)
+                    .widthIn(max = 268.dp)
                     .clip(bubbleShape)
-                    .background(if (isOutgoing) outgoingBrush else incomingBrush)
-                    .border(
-                        width = 1.dp,
-                        color = if (isOutgoing) Color.Transparent else Color(0xFFE2E8F0),
-                        shape = bubbleShape
-                    )
+                    .background(if (isOutgoing) outgoingBg else incomingBg)
                     .let { base ->
                         if (isOutgoing && status == MessageStatus.FAILED && onRetry != null) {
                             base.clickable { onRetry() }
                         } else base
                     }
-                    .padding(horizontal = 14.dp, vertical = 9.dp)
+                    .padding(horizontal = 15.dp, vertical = 9.dp)
             ) {
                 Text(
                     text = text,
-                    color = if (isOutgoing) Color.White else Color(0xFF0F172A),
+                    color = if (isOutgoing) Color.White else Color(0xFF050505),
                     fontFamily = TajawalFontFamily,
-                    fontSize = 14.5.sp,
-                    lineHeight = 20.sp
+                    fontSize = 15.sp,
+                    lineHeight = 21.sp
                 )
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.End)
-                        .padding(top = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (isOutgoing) {
-                        when (status) {
-                            MessageStatus.SENDING -> {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(11.dp),
-                                    color = Color.White,
-                                    strokeWidth = 1.5.dp
-                                )
-                            }
-                            MessageStatus.FAILED -> {
-                                Icon(
-                                    imageVector = Icons.Default.ErrorOutline,
-                                    contentDescription = "تعذر الإرسال",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                            }
-                            else -> {
-                                Text(
-                                    text = "✓✓",
-                                    color = Color(0xFFDBEAFE),
-                                    fontFamily = TajawalFontFamily,
-                                    fontSize = 10.sp
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = timestamp,
-                        color = if (isOutgoing) Color(0xFFDBEAFE) else Color(0xFF64748B),
-                        fontFamily = TajawalFontFamily,
-                        fontSize = 10.sp
-                    )
-                }
             }
 
-            if (isOutgoing && status == MessageStatus.FAILED) {
-                Text(
-                    text = if (onRetry != null) "تعذر الإرسال • اضغط لإعادة المحاولة" else "تعذر الإرسال (تحقق من الإنترنت)",
-                    color = Color(0xFFDC2626),
-                    fontFamily = TajawalFontFamily,
-                    fontSize = 10.5.sp,
-                    modifier = Modifier
-                        .padding(top = 3.dp, end = 4.dp)
-                        .let { mod -> if (onRetry != null) mod.clickable { onRetry() } else mod }
-                )
+            if (isOutgoing) {
+                MessageReceiptIndicator(status = status, onRetry = onRetry)
             }
         }
     }
@@ -2119,7 +2425,12 @@ fun SinglePhotoBubble(
     url: String,
     timestamp: String,
     isOutgoing: Boolean,
-    status: MessageStatus = MessageStatus.DELIVERED,
+    status: MessageStatus = MessageStatus.SENT,
+    showIncomingAvatar: Boolean = false,
+    avatarUrl: String = "",
+    targetUserId: String = "",
+    userName: String = "",
+    isTargetOnline: Boolean = false,
     onPhotoClick: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -2140,108 +2451,69 @@ fun SinglePhotoBubble(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
     ) {
-        Column(
-            horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start,
-            modifier = Modifier.fillMaxWidth(0.78f)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(220.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.White)
-                    .border(
-                        1.5.dp,
-                        if (isOutgoing && status == MessageStatus.FAILED) Color(0xFFEF4444) else Color(0xFFE2E8F0),
-                        RoundedCornerShape(18.dp)
-                    )
-                    .clickable { onPhotoClick(url) }
-            ) {
-                AsyncImage(
-                    model = coilRequest,
-                    contentDescription = "صورة",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
+        if (!isOutgoing) {
+            IncomingMiniAvatarSlot(
+                showAvatar = showIncomingAvatar,
+                avatarUrl = avatarUrl,
+                targetUserId = targetUserId,
+                userName = userName,
+                isOnline = isTargetOnline
+            )
+        }
 
-                // Bottom gradient for timestamp & status
+        Column(
+            horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
-                            )
-                        )
-                )
-
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (isOutgoing) {
-                        when (status) {
-                            MessageStatus.SENDING -> {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(11.dp),
-                                    color = Color.White,
-                                    strokeWidth = 1.5.dp
-                                )
-                            }
-                            MessageStatus.FAILED -> {
-                                Icon(
-                                    imageVector = Icons.Default.ErrorOutline,
-                                    contentDescription = "تعذر الإرسال",
-                                    tint = Color(0xFFFCA5A5),
-                                    modifier = Modifier.size(13.dp)
-                                )
-                            }
-                            else -> {
-                                Text(
-                                    text = "✓✓",
-                                    color = Color.White,
-                                    fontFamily = TajawalFontFamily,
-                                    fontSize = 10.sp
-                                )
-                            }
+                        .widthIn(min = 180.dp, max = 235.dp)
+                        .height(250.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFFF0F2F5))
+                        .let { mod ->
+                            if (isOutgoing && status == MessageStatus.FAILED) {
+                                mod.border(1.5.dp, Color(0xFFDC2626), RoundedCornerShape(18.dp))
+                            } else mod
                         }
-                    }
-                    Text(
-                        text = timestamp,
-                        color = Color.White,
-                        fontFamily = TajawalFontFamily,
-                        fontSize = 10.sp
+                        .clickable { onPhotoClick(url) }
+                ) {
+                    AsyncImage(
+                        model = coilRequest,
+                        contentDescription = "صورة",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
                     )
+                }
+
+                // Incoming photo quick share/forward circular icon matching Messenger screenshot
+                if (!isOutgoing) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFF0F2F5))
+                            .clickable { shareImageContent(context, imageModel) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Reply,
+                            contentDescription = "إعادة توجيه",
+                            tint = Color(0xFF050505),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 
-            if (isOutgoing && status == MessageStatus.FAILED) {
-                Row(
-                    modifier = Modifier.padding(top = 3.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ErrorOutline,
-                        contentDescription = null,
-                        tint = Color(0xFFFCA5A5),
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = "تعذر إرسال الصورة (لا يوجد اتصال بالإنترنت)",
-                        color = Color(0xFFFCA5A5),
-                        fontFamily = TajawalFontFamily,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+            if (isOutgoing) {
+                MessageReceiptIndicator(status = status)
             }
         }
     }
@@ -2252,7 +2524,12 @@ fun MultiPhotoBubble(
     urls: List<String>,
     timestamp: String,
     isOutgoing: Boolean,
-    status: MessageStatus = MessageStatus.DELIVERED,
+    status: MessageStatus = MessageStatus.SENT,
+    showIncomingAvatar: Boolean = false,
+    avatarUrl: String = "",
+    targetUserId: String = "",
+    userName: String = "",
+    isTargetOnline: Boolean = false,
     onPhotoClick: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -2262,63 +2539,61 @@ fun MultiPhotoBubble(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
     ) {
+        if (!isOutgoing) {
+            IncomingMiniAvatarSlot(
+                showAvatar = showIncomingAvatar,
+                avatarUrl = avatarUrl,
+                targetUserId = targetUserId,
+                userName = userName,
+                isOnline = isTargetOnline
+            )
+        }
+
         Column(
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start,
-            modifier = Modifier.fillMaxWidth(0.78f)
+            modifier = Modifier.fillMaxWidth(0.75f)
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.White)
-                    .border(
-                        1.5.dp,
-                        if (isOutgoing && status == MessageStatus.FAILED) Color(0xFFEF4444) else Color(0xFFE2E8F0),
-                        RoundedCornerShape(16.dp)
-                    )
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFFF0F2F5))
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.height(110.dp)) {
-                        urls.take(2).forEach { itemUrl ->
-                            val model = remember(itemUrl) { resolveMediaUrl(context, itemUrl) }
-                            val coilReq = remember(model) {
-                                ImageRequest.Builder(context)
-                                    .data(model)
-                                    .crossfade(true)
-                                    .diskCachePolicy(CachePolicy.ENABLED)
-                                    .memoryCachePolicy(CachePolicy.ENABLED)
-                                    .networkCachePolicy(CachePolicy.ENABLED)
-                                    .build()
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .background(Color(0xFFF1F5F9))
-                                    .clickable { onPhotoClick(itemUrl) }
-                            ) {
-                                AsyncImage(
-                                    model = coilReq,
-                                    contentDescription = "صورة",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
-                            }
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.height(120.dp)) {
+                    urls.take(2).forEach { itemUrl ->
+                        val model = remember(itemUrl) { resolveMediaUrl(context, itemUrl) }
+                        val coilReq = remember(model) {
+                            ImageRequest.Builder(context)
+                                .data(model)
+                                .crossfade(true)
+                                .diskCachePolicy(CachePolicy.ENABLED)
+                                .memoryCachePolicy(CachePolicy.ENABLED)
+                                .networkCachePolicy(CachePolicy.ENABLED)
+                                .build()
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .background(Color(0xFFE4E6EB))
+                                .clickable { onPhotoClick(itemUrl) }
+                        ) {
+                            AsyncImage(
+                                model = coilReq,
+                                contentDescription = "صورة",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
                         }
                     }
                 }
             }
 
-            if (isOutgoing && status == MessageStatus.FAILED) {
-                Text(
-                    text = "تعذر إرسال الصور (لا يوجد اتصال بالإنترنت)",
-                    color = Color(0xFFDC2626),
-                    fontFamily = TajawalFontFamily,
-                    fontSize = 10.5.sp,
-                    modifier = Modifier.padding(top = 3.dp, end = 4.dp)
-                )
+            if (isOutgoing) {
+                MessageReceiptIndicator(status = status)
             }
         }
     }
@@ -2653,10 +2928,15 @@ fun FullscreenPhotoViewerDialog(
 
 @Composable
 fun DocumentBubble(
-    content: MessageContent.Document, 
-    timestamp: String, 
+    content: MessageContent.Document,
+    timestamp: String,
     isOutgoing: Boolean,
-    status: MessageStatus = MessageStatus.DELIVERED
+    status: MessageStatus = MessageStatus.SENT,
+    showIncomingAvatar: Boolean = false,
+    avatarUrl: String = "",
+    targetUserId: String = "",
+    userName: String = "",
+    isTargetOnline: Boolean = false
 ) {
     val context = LocalContext.current
     val isAudio = content.type == "audio"
@@ -2725,29 +3005,32 @@ fun DocumentBubble(
         }
     }
 
-    val docOutgoingBrush = remember(status) {
-        if (status == MessageStatus.FAILED) {
-            Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFFEF4444)))
-        } else {
-            Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF1D4ED8)))
-        }
-    }
-    val docIncomingBrush = remember {
-        Brush.linearGradient(listOf(Color.White, Color.White))
-    }
+    val outgoingBg = if (status == MessageStatus.FAILED) Color(0xFFDC2626) else Color(0xFF006AFF)
+    val incomingBg = Color(0xFFF0F0F0)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
     ) {
+        if (!isOutgoing) {
+            IncomingMiniAvatarSlot(
+                showAvatar = showIncomingAvatar,
+                avatarUrl = avatarUrl,
+                targetUserId = targetUserId,
+                userName = userName,
+                isOnline = isTargetOnline
+            )
+        }
+
         Column(
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start,
-            modifier = Modifier.fillMaxWidth(0.82f)
+            modifier = Modifier.fillMaxWidth(0.78f)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .clickable {
                         if (isAudio) {
                             toggleAudioPlayback()
@@ -2755,27 +3038,22 @@ fun DocumentBubble(
                             Toast.makeText(context, "الملف: ${content.name}", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    .background(if (isOutgoing) docOutgoingBrush else docIncomingBrush, RoundedCornerShape(16.dp))
-                    .border(
-                        1.dp,
-                        if (isOutgoing) Color.Transparent else Color(0xFFE2E8F0),
-                        RoundedCornerShape(16.dp)
-                    )
-                    .padding(12.dp),
+                    .background(if (isOutgoing) outgoingBg else incomingBg, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(38.dp)
                         .background(
-                            if (isOutgoing) Color.White.copy(alpha = 0.2f) else Color(0xFFEFF6FF),
-                            RoundedCornerShape(12.dp)
+                            if (isOutgoing) Color.White.copy(alpha = 0.2f) else Color.White,
+                            CircleShape
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     if (isOutgoing && status == MessageStatus.SENDING) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                             color = Color.White,
                             strokeWidth = 2.dp
                         )
@@ -2784,21 +3062,21 @@ fun DocumentBubble(
                             imageVector = Icons.Default.ErrorOutline,
                             contentDescription = "تعذر الإرسال",
                             tint = Color.White,
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     } else if (isAudio) {
                         Icon(
                             imageVector = if (isAudioPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                             contentDescription = if (isAudioPlaying) "إيقاف مؤقت" else "تشغيل",
-                            tint = if (isOutgoing) Color.White else Color(0xFF2563EB),
-                            modifier = Modifier.size(24.dp)
+                            tint = if (isOutgoing) Color.White else Color(0xFF006AFF),
+                            modifier = Modifier.size(22.dp)
                         )
                     } else {
                         Icon(
                             imageVector = Icons.Default.InsertDriveFile,
                             contentDescription = null,
-                            tint = if (isOutgoing) Color.White else Color(0xFF2563EB),
-                            modifier = Modifier.size(22.dp)
+                            tint = if (isOutgoing) Color.White else Color(0xFF006AFF),
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -2806,30 +3084,24 @@ fun DocumentBubble(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (isAudio) "رسالة صوتية" else content.name,
-                        color = if (isOutgoing) Color.White else Color(0xFF0F172A),
+                        color = if (isOutgoing) Color.White else Color(0xFF050505),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.5.sp,
+                        fontSize = 14.sp,
                         fontFamily = TajawalFontFamily,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isAudio) "${if (isAudioPlaying) "جاري التشغيل • " else ""}${content.size} • $timestamp" else "${content.size} • $timestamp",
-                        color = if (isOutgoing) Color(0xFFDBEAFE) else Color(0xFF64748B),
-                        fontSize = 11.sp,
+                        text = if (isAudio) "${if (isAudioPlaying) "جاري التشغيل • " else ""}${content.size}" else content.size,
+                        color = if (isOutgoing) Color.White.copy(alpha = 0.85f) else Color(0xFF65676B),
+                        fontSize = 11.5.sp,
                         fontFamily = TajawalFontFamily
                     )
                 }
             }
 
-            if (isOutgoing && status == MessageStatus.FAILED) {
-                Text(
-                    text = "تعذر إرسال الملف • تحقق من الاتصال بالإنترنت",
-                    color = Color(0xFFDC2626),
-                    fontFamily = TajawalFontFamily,
-                    fontSize = 10.5.sp,
-                    modifier = Modifier.padding(top = 3.dp, end = 4.dp)
-                )
+            if (isOutgoing) {
+                MessageReceiptIndicator(status = status)
             }
         }
     }
@@ -2843,16 +3115,15 @@ fun MapCardBubble(content: MessageContent.Location, timestamp: String, isOutgoin
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth(0.82f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color.White)
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
+                .fillMaxWidth(0.78f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFFF0F2F5))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(130.dp)
-                    .background(Color(0xFFF1F5F9))
+                    .background(Color(0xFFE4E6EB))
             ) {
                 AsyncImage(
                     model = "https://images.unsplash.com/photo-1524661135-423995f22d0b?q=80&w=400&h=300&fit=crop",
@@ -2865,15 +3136,15 @@ fun MapCardBubble(content: MessageContent.Location, timestamp: String, isOutgoin
                 Text(
                     text = content.address,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
+                    fontSize = 13.5.sp,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF0F172A)
+                    color = Color(0xFF050505)
                 )
                 Text(
                     text = "${content.city} • $timestamp",
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF64748B)
+                    color = Color(0xFF65676B)
                 )
             }
         }
@@ -2886,42 +3157,66 @@ fun CallBubble(
     timestamp: String,
     isOutgoing: Boolean,
     targetUserName: String,
+    showIncomingAvatar: Boolean = false,
+    avatarUrl: String = "",
+    targetUserId: String = "",
+    isTargetOnline: Boolean = false,
     onJoinCall: () -> Unit
 ) {
     val isVideo = content.isVideo
-    val accentColor = if (isVideo) Color(0xFF2563EB) else Color(0xFF10B981)
-    val bgTint = if (isVideo) Color(0xFFEFF6FF) else Color(0xFFECFDF5)
-    val callTitle = if (isVideo) "مكالمة فيديو" else "مكالمة صوتية"
-    val callIcon = if (isVideo) Icons.Default.Videocam else Icons.Default.Call
+    val isMissed = !isOutgoing || content.statusText.contains("فائتة") || content.statusText.contains("لم يتم الرد")
+    val badgeBg = if (isMissed) Color(0xFFFA3E3E) else Color(0xFF006AFF)
+    val badgeIcon = when {
+        isMissed -> Icons.Default.PhoneMissed
+        isVideo -> Icons.Default.Videocam
+        else -> Icons.Default.Call
+    }
+    val callTitle = when {
+        content.statusText.isNotBlank() && content.statusText != "مكالمة صوتية" && content.statusText != "مكالمة فيديو" -> content.statusText
+        isMissed && isVideo -> "مكالمة فيديو لم يتم الرد عليها"
+        isMissed -> "مكالمة صوتية لم يتم الرد عليها"
+        isVideo -> "مكالمة فيديو"
+        else -> "مكالمة صوتية"
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
     ) {
+        if (!isOutgoing) {
+            IncomingMiniAvatarSlot(
+                showAvatar = showIncomingAvatar,
+                avatarUrl = avatarUrl,
+                targetUserId = targetUserId,
+                userName = targetUserName,
+                isOnline = isTargetOnline
+            )
+        }
+
         Column(
             modifier = Modifier
-                .widthIn(min = 230.dp, max = 290.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color.White)
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
-                .padding(12.dp)
+                .widthIn(min = 235.dp, max = 275.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xFFF0F2F5))
+                .padding(14.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(38.dp)
                         .clip(CircleShape)
-                        .background(bgTint),
+                        .background(badgeBg),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = callIcon,
+                        imageVector = badgeIcon,
                         contentDescription = callTitle,
-                        tint = if (isVideo) Color(0xFF2563EB) else Color(0xFF10B981),
-                        modifier = Modifier.size(24.dp)
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
@@ -2929,44 +3224,40 @@ fun CallBubble(
                     Text(
                         text = callTitle,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
+                        fontSize = 14.5.sp,
                         fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
+                        color = Color(0xFF050505),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isOutgoing) "مكالمة صادرة • $timestamp" else "مكالمة واردة • $timestamp",
-                        fontSize = 11.5.sp,
+                        text = timestamp,
+                        fontSize = 12.sp,
                         fontFamily = TajawalFontFamily,
-                        color = Color(0xFF64748B)
+                        color = Color(0xFF65676B)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            Button(
+            Surface(
                 onClick = onJoinCall,
-                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(vertical = 6.dp, horizontal = 12.dp),
+                color = Color.White,
+                shape = RoundedCornerShape(20.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(38.dp)
             ) {
-                Icon(
-                    imageVector = callIcon,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = if (isOutgoing) "الانضمام للمكالمة" else "الرد والانضمام",
-                    color = Color.White,
-                    fontSize = 12.5.sp,
-                    fontFamily = TajawalFontFamily,
-                    fontWeight = FontWeight.Bold
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "إعادة الاتصال",
+                        color = Color(0xFF050505),
+                        fontSize = 14.sp,
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }

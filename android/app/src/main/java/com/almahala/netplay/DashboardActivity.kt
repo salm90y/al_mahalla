@@ -1,19 +1,24 @@
-
 package com.almahala.netplay
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.almahala.netplay.network.AppTaskMonitorService
+import com.almahala.netplay.network.BackgroundSyncScheduler
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.HeartbeatManager
-import com.almahala.netplay.network.IncomingCallMonitorService
+import com.almahala.netplay.network.MessageNotificationHelper
 import com.almahala.netplay.ui.compose.NetPlayTheme
 import com.almahala.netplay.ui.compose.RootAppShell
 
@@ -22,6 +27,8 @@ class DashboardActivity : AppCompatActivity() {
     companion object {
         @Volatile
         var isInForeground: Boolean = false
+
+        var pendingOpenChat by mutableStateOf<Pair<String, String>?>(null)
     }
 
     private val requestAllPermissionsLauncher = registerForActivityResult(
@@ -30,17 +37,32 @@ class DashboardActivity : AppCompatActivity() {
         // All permissions processed
     }
 
+    private fun consumeNotificationIntent(intent: Intent?) {
+        val chatId = intent?.getStringExtra("open_chat_id")?.trim().orEmpty()
+        if (chatId.isNotEmpty()) {
+            val chatName = intent?.getStringExtra("open_chat_name")?.trim().orEmpty().ifBlank { chatId }
+            pendingOpenChat = Pair(chatId, chatName)
+            intent?.removeExtra("open_chat_id")
+            intent?.removeExtra("open_chat_name")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 1. Initialize notification channels & sticky incoming-call monitor immediately
+        // 1. Ensure channels & cancel any legacy persistent banner notification
+        MessageNotificationHelper.cancelLegacyMonitorNotification(this)
+        MessageNotificationHelper.ensureMessageChannel(this)
         CallSignalingManager.createCallNotificationChannel(this)
-        IncomingCallMonitorService.start(this)
+        AppTaskMonitorService.startIfForeground(this)
+        BackgroundSyncScheduler.ensureScheduled(this)
 
-        // 2. Request all required app permissions & notifications on install/launch
+        consumeNotificationIntent(intent)
+
+        // 2. Request notification permission on launch (Android 13+)
         checkAndRequestAllPermissions()
 
-        // 3. Start real-time presence heartbeat
+        // 3. Keep real-time presence heartbeat running while app is open or minimized
         HeartbeatManager.startHeartbeat(this)
 
         // Ensure status bar and navigation bar seamlessly blend with the light theme
@@ -59,17 +81,21 @@ class DashboardActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeNotificationIntent(intent)
+    }
+
     private fun checkAndRequestAllPermissions() {
         val permissionsToRequest = mutableListOf<String>()
 
-        // Only request notifications on launch (Android 13+) so user receives incoming calls & messages
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
 
-        // Camera, Microphone, and Location are strictly requested on-demand when user initiates calls or media
         if (permissionsToRequest.isNotEmpty()) {
             requestAllPermissionsLauncher.launch(permissionsToRequest.toTypedArray())
         }
@@ -77,8 +103,10 @@ class DashboardActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        MessageNotificationHelper.cancelLegacyMonitorNotification(this)
         HeartbeatManager.startHeartbeat(this)
-        IncomingCallMonitorService.start(this)
+        AppTaskMonitorService.startIfForeground(this)
+        BackgroundSyncScheduler.ensureScheduled(this)
     }
 
     override fun onResume() {
@@ -95,16 +123,12 @@ class DashboardActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         isInForeground = false
-        if (!CallActivity.isCallActive) {
-            HeartbeatManager.stopHeartbeat(this)
-        }
+        // Do NOT stop HeartbeatManager or mark offline here:
+        // User remains ONLINE while browsing other apps until app is actually closed.
     }
 
     override fun onDestroy() {
         super.onDestroy()
         isInForeground = false
-        if (!CallActivity.isCallActive) {
-            HeartbeatManager.stopHeartbeat(this)
-        }
     }
 }

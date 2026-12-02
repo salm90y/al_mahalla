@@ -20,6 +20,12 @@ object HeartbeatManager {
         override fun run() {
             val context = mContext
             if (context != null) {
+                val hasSession = com.almahala.netplay.UserManager.getCurrentUser(context) != null ||
+                    !CloudflareClient.getAuthToken(context).isNullOrEmpty()
+                if (!hasSession) {
+                    isRunning = false
+                    return
+                }
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         CloudflareClient.sendHeartbeat(context)
@@ -29,7 +35,9 @@ object HeartbeatManager {
                     }
                 }
             }
-            handler.postDelayed(this, 15000)
+            if (isRunning) {
+                handler.postDelayed(this, 15000)
+            }
         }
     }
 
@@ -41,11 +49,11 @@ object HeartbeatManager {
         handler.post(heartbeatRunnable)
     }
 
-    fun stopHeartbeat(context: Context? = null) {
+    fun stopHeartbeat(context: Context? = null, sendOfflineSignal: Boolean = true) {
         isRunning = false
         handler.removeCallbacks(heartbeatRunnable)
         val ctx = context ?: mContext
-        if (ctx != null) {
+        if (sendOfflineSignal && ctx != null) {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     CloudflareClient.sendOffline(ctx)
