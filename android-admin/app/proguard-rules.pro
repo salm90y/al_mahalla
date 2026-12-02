@@ -1,0 +1,14 @@
+-keep public class * extends android.app.Activity
+-keep public class * extends android.app.Application
+-keep class com.almahala.admin.** { *; }
+-keepclassmembers class com.almahala.admin.** { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-keep class okhttp3.** { *; }
+-keep interface okhttp3.** { *; }
+-dontwarn kotlinx.coroutines.**
+-keep class coil.** { *; }
+-dontwarn coil.**
+-dontwarn androidx.compose.**
+-keep class androidx.compose.** { *; }

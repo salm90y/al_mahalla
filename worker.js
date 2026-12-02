@@ -128,9 +128,26 @@ function isD1QuotaOrLockError(err) {
   const msg = String(err?.message || err || "").toLowerCase();
   return msg.includes("d1_error") || msg.includes("exceeded") || msg.includes("daily row") || msg.includes("limit") || msg.includes("quota");
 }
+var ADMIN_MANAGER_EMAIL = "ahmed1986y5@gmail.com";
+function normalizeUserRole(rawRole, email, username) {
+  const e = String(email || "").trim().toLowerCase();
+  const u = String(username || "").trim().toLowerCase();
+  if (e === ADMIN_MANAGER_EMAIL || u === "ahmed") return "admin";
+  const r = String(rawRole || "").trim().toLowerCase();
+  if (r === "admin" || r === "\u0623\u062F\u0645\u0646" || r === "\u0645\u062F\u064A\u0631" || r === "manager" || r === "superadmin") return "admin";
+  if (r === "moderator" || r === "\u0645\u0634\u0631\u0641" || r === "mod") return "moderator";
+  return "member";
+}
+function getArabicRoleLabel(role) {
+  if (role === "admin") return "\u0623\u062F\u0645\u0646";
+  if (role === "moderator") return "\u0645\u0634\u0631\u0641";
+  return "\u0639\u0636\u0648";
+}
 async function cacheUserProfileKv(env, user, provider, sub) {
   if (!env?.SESSIONS || !user?.id) return;
   try {
+    const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
+    const isBanned = Number(user.is_banned || 0) === 1 ? 1 : 0;
     const cleanUser = {
       id: user.id,
       username: user.username,
@@ -139,6 +156,11 @@ async function cacheUserProfileKv(env, user, provider, sub) {
       phone: user.phone || "",
       avatar_url: user.avatar_url || "",
       status: user.status || "online",
+      role: resolvedRole,
+      role_label: getArabicRoleLabel(resolvedRole),
+      is_admin: resolvedRole === "admin",
+      is_banned: isBanned,
+      ban_reason: user.ban_reason || "",
       auth_provider: user.auth_provider || provider || "local",
       oauth_sub: user.oauth_sub || sub || "",
       created_at: user.created_at || Date.now(),
@@ -157,6 +179,12 @@ async function cacheUserProfileKv(env, user, provider, sub) {
     }
     if (cleanUser.email) {
       await env.SESSIONS.put(`email_user:${String(cleanUser.email).trim().toLowerCase()}`, JSON.stringify(cleanUser));
+    }
+    if (isBanned === 1) {
+      await env.SESSIONS.put(`banned_user:${String(cleanUser.id).toLowerCase()}`, cleanUser.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0627\u0644\u0625\u062F\u0627\u0631\u0629");
+    } else {
+      await env.SESSIONS.delete(`banned_user:${String(cleanUser.id).toLowerCase()}`).catch(() => {
+      });
     }
   } catch (_) {
   }
@@ -239,8 +267,12 @@ function redirectToApp(deepLinkUrl) {
     }
   });
 }
-function renderOAuthConfigErrorPage(providerLabel, callbackUrl, missingVars) {
+function getOAuthDeepLinkBase(appTarget) {
+  return appTarget === "admin" ? "almahala-admin://auth/callback" : "almahala://auth/callback";
+}
+function renderOAuthConfigErrorPage(providerLabel, callbackUrl, missingVars, appTarget = "main") {
   const varsHtml = missingVars.map((v) => `<code>${escapeHtml(v)}</code>`).join(" \u060C ");
+  const deepBase = getOAuthDeepLinkBase(appTarget);
   return htmlResponse(`<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -262,22 +294,23 @@ function renderOAuthConfigErrorPage(providerLabel, callbackUrl, missingVars) {
     <p>\u064A\u0644\u0632\u0645 \u0625\u0636\u0627\u0641\u0629 \u0645\u062A\u063A\u064A\u0631\u0627\u062A \u0627\u0644\u0631\u0628\u0637 \u0627\u0644\u0631\u0633\u0645\u064A\u0629 \u0641\u064A Cloudflare Worker Secrets \u0644\u0647\u0630\u0627 \u0627\u0644\u0645\u0634\u0631\u0648\u0639:</p>
     <p>${varsHtml}</p>
     <p>\u0631\u0627\u0628\u0637 \u0627\u0644\u0639\u0648\u062F\u0629 \u0627\u0644\u0645\u0637\u0644\u0648\u0628 (Redirect URI):<br /><code>${escapeHtml(callbackUrl)}</code></p>
-    <a class="btn" href="almahala://auth/callback?error=${encodeURIComponent(`\u064A\u0631\u062C\u0649 \u0636\u0628\u0637 \u0625\u0639\u062F\u0627\u062F\u0627\u062A ${providerLabel} \u0639\u0644\u0649 \u062E\u0627\u062F\u0645 Cloudflare \u0623\u0648\u0644\u0627\u064B`)}">\u0627\u0644\u0639\u0648\u062F\u0629 \u0625\u0644\u0649 \u0627\u0644\u062A\u0637\u0628\u064A\u0642</a>
+    <a class="btn" href="${deepBase}?error=${encodeURIComponent(`\u064A\u0631\u062C\u0649 \u0636\u0628\u0637 \u0625\u0639\u062F\u0627\u062F\u0627\u062A ${providerLabel} \u0639\u0644\u0649 \u062E\u0627\u062F\u0645 Cloudflare \u0623\u0648\u0644\u0627\u064B`)}">\u0627\u0644\u0639\u0648\u062F\u0629 \u0625\u0644\u0649 \u0627\u0644\u062A\u0637\u0628\u064A\u0642</a>
   </div>
 </body>
 </html>`, 503);
 }
-async function createOAuthState(provider, redirectUri, env, jwtSecret) {
+async function createOAuthState(provider, redirectUri, env, jwtSecret, appTarget = "main") {
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const ts = Date.now().toString();
-  const payload = `${nonce}.${provider}.${ts}`;
+  const safeTarget = appTarget === "admin" ? "admin" : "main";
+  const payload = `${nonce}.${provider}.${ts}.${safeTarget}`;
   const sig = await signHmacText(payload, jwtSecret);
   const state = `${payload}.${sig}`;
   if (env.SESSIONS) {
     try {
       await env.SESSIONS.put(
         `oauth_state:${state}`,
-        JSON.stringify({ provider, redirectUri, createdAt: Date.now() }),
+        JSON.stringify({ provider, redirectUri, appTarget: safeTarget, createdAt: Date.now() }),
         { expirationTtl: 600 }
       );
     } catch (_) {
@@ -286,27 +319,43 @@ async function createOAuthState(provider, redirectUri, env, jwtSecret) {
   return state;
 }
 async function verifyOAuthState(state, expectedProvider, env, jwtSecret) {
-  if (!state) return false;
+  if (!state) return { valid: false, appTarget: "main" };
   const parts = state.split(".");
-  if (parts.length !== 4) return false;
-  const [nonce, provider, tsStr, sig] = parts;
-  if (!nonce || provider !== expectedProvider) return false;
+  let nonce = "";
+  let provider = "";
+  let tsStr = "";
+  let appTarget = "main";
+  let sig = "";
+  let signedPayload = "";
+  if (parts.length === 5) {
+    [nonce, provider, tsStr, appTarget, sig] = parts;
+    appTarget = appTarget === "admin" ? "admin" : "main";
+    signedPayload = `${nonce}.${provider}.${tsStr}.${appTarget}`;
+  } else if (parts.length === 4) {
+    [nonce, provider, tsStr, sig] = parts;
+    signedPayload = `${nonce}.${provider}.${tsStr}`;
+  } else {
+    return { valid: false, appTarget: "main" };
+  }
+  if (!nonce || provider !== expectedProvider) return { valid: false, appTarget };
   const ts = Number(tsStr);
-  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 15 * 60 * 1e3) return false;
-  const expectedSig = await signHmacText(`${nonce}.${provider}.${tsStr}`, jwtSecret);
-  if (sig !== expectedSig) return false;
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 15 * 60 * 1e3) return { valid: false, appTarget };
+  const expectedSig = await signHmacText(signedPayload, jwtSecret);
+  if (sig !== expectedSig) return { valid: false, appTarget };
   if (env.SESSIONS) {
     try {
       const kvKey = `oauth_state:${state}`;
       const stored = await env.SESSIONS.get(kvKey);
       if (stored) {
+        const parsed = JSON.parse(stored);
+        if (parsed?.appTarget === "admin") appTarget = "admin";
         await env.SESSIONS.delete(kvKey);
-        return true;
+        return { valid: true, appTarget };
       }
     } catch (_) {
     }
   }
-  return true;
+  return { valid: true, appTarget };
 }
 async function buildUniqueUsername(db, env, rawBase, seedSource) {
   const cleaned = rawBase.toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "").slice(0, 14) || "user";
@@ -349,14 +398,14 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
   if (env.DB) {
     try {
       existingUser = await env.DB.prepare(
-        `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, password_hash, created_at, last_seen
+        `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, password_hash, created_at, last_seen
          FROM users
          WHERE auth_provider = ? AND oauth_sub = ?
          LIMIT 1`
       ).bind(params.provider, params.sub).first();
       if (!existingUser && cleanEmail) {
         existingUser = await env.DB.prepare(
-          `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, password_hash, created_at, last_seen
+          `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, password_hash, created_at, last_seen
            FROM users
            WHERE email = ? COLLATE NOCASE
            LIMIT 1`
@@ -384,10 +433,14 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
     } catch (_) {
     }
   }
+  if (existingUser && Number(existingUser.is_banned || 0) === 1 && String(existingUser.email || cleanEmail || "").toLowerCase() !== ADMIN_MANAGER_EMAIL) {
+    throw new Error(`BANNED:${existingUser.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0642\u0628\u0644 \u0627\u0644\u0625\u062F\u0627\u0631\u0629"}`);
+  }
   if (existingUser) {
     const nextDisplayName = cleanDisplayName || existingUser.display_name || existingUser.username;
     const nextAvatar = existingUser.avatar_url && existingUser.avatar_url.includes("/media/avatars/") ? existingUser.avatar_url : cleanAvatar || existingUser.avatar_url || "";
     const nextEmail = existingUser.email || cleanEmail;
+    const resolvedRole = normalizeUserRole(existingUser.role, nextEmail, existingUser.username);
     if (d1Available && env.DB) {
       try {
         await env.DB.prepare(
@@ -397,11 +450,12 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
                display_name = ?,
                avatar_url = ?,
                email = COALESCE(email, ?),
+               role = ?,
                auth_provider = ?,
                oauth_sub = ?,
                email_verified = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_verified, 0) END
            WHERE id = ?`
-        ).bind(now, nextDisplayName, nextAvatar, nextEmail, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
+        ).bind(now, nextDisplayName, nextAvatar, nextEmail, resolvedRole, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
       } catch (e) {
         if (!isD1QuotaOrLockError(e)) throw e;
         d1Available = false;
@@ -412,6 +466,10 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
       display_name: nextDisplayName,
       avatar_url: nextAvatar,
       email: nextEmail || "",
+      role: resolvedRole,
+      role_label: getArabicRoleLabel(resolvedRole),
+      is_admin: resolvedRole === "admin",
+      is_banned: 0,
       auth_provider: params.provider,
       oauth_sub: params.sub,
       status: "online",
@@ -421,14 +479,15 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
   } else {
     const rawBase = cleanEmail ? cleanEmail.split("@")[0] : cleanDisplayName || `${params.provider === "facebook" ? "fb" : "g"}_${params.sub.slice(-6)}`;
     const finalUsername = await buildUniqueUsername(d1Available ? env.DB : null, env, rawBase, `${params.provider}:${params.sub}:${cleanEmail || ""}`);
-    const userId = crypto.randomUUID();
+    const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : crypto.randomUUID();
     const passHash = await hashPassword(`AlMahallaOAuth:${params.provider}:${params.sub}:${userId}`);
     const resolvedDisplayName = cleanDisplayName || finalUsername;
+    const resolvedRole = normalizeUserRole("member", cleanEmail, finalUsername);
     if (d1Available && env.DB) {
       try {
         await env.DB.prepare(
-          `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-           VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, ?, ?, ?, ?)`
         ).bind(
           userId,
           finalUsername,
@@ -436,6 +495,7 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
           cleanEmail,
           passHash,
           cleanAvatar,
+          resolvedRole,
           params.provider,
           params.sub,
           params.emailVerified ? 1 : 0,
@@ -455,6 +515,11 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
       email: cleanEmail || "",
       avatar_url: cleanAvatar,
       status: "online",
+      role: resolvedRole,
+      role_label: getArabicRoleLabel(resolvedRole),
+      is_admin: resolvedRole === "admin",
+      is_banned: 0,
+      ban_reason: "",
       auth_provider: params.provider,
       oauth_sub: params.sub,
       created_at: now,
@@ -462,7 +527,15 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
       needs_d1_sync: !d1Available
     };
   }
-  const token = await signJwt({ id: existingUser.id, username: existingUser.username }, jwtSecret);
+  const token = await signJwt(
+    {
+      id: existingUser.id,
+      username: existingUser.username,
+      email: existingUser.email || "",
+      role: existingUser.role || "member"
+    },
+    jwtSecret
+  );
   const expiry = now + 30 * 24 * 3600 * 1e3;
   if (d1Available && env.DB) {
     try {
@@ -477,7 +550,12 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
     try {
       await env.SESSIONS.put(
         `session:${token}`,
-        JSON.stringify({ id: existingUser.id, username: existingUser.username }),
+        JSON.stringify({
+          id: existingUser.id,
+          username: existingUser.username,
+          email: existingUser.email || "",
+          role: existingUser.role || "member"
+        }),
         { expirationTtl: 30 * 86400 }
       );
     } catch (_) {
@@ -489,7 +567,7 @@ async function ensureAllTables(db, env) {
   if (!db || isolateSchemaReady) return;
   if (env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v5");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v6");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         return;
@@ -507,6 +585,9 @@ async function ensureAllTables(db, env) {
       password_hash TEXT NOT NULL,
       avatar_url TEXT DEFAULT '',
       status TEXT DEFAULT 'offline',
+      role TEXT DEFAULT 'member',
+      is_banned INTEGER DEFAULT 0,
+      ban_reason TEXT DEFAULT '',
       auth_provider TEXT DEFAULT 'local',
       oauth_sub TEXT DEFAULT '',
       email_verified INTEGER DEFAULT 0,
@@ -515,6 +596,9 @@ async function ensureAllTables(db, env) {
       livekit_identity TEXT
     )`,
     `ALTER TABLE users ADD COLUMN display_name TEXT DEFAULT ''`,
+    `ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'member'`,
+    `ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0`,
+    `ALTER TABLE users ADD COLUMN ban_reason TEXT DEFAULT ''`,
     `ALTER TABLE users ADD COLUMN auth_provider TEXT DEFAULT 'local'`,
     `ALTER TABLE users ADD COLUMN oauth_sub TEXT DEFAULT ''`,
     `ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0`,
@@ -528,6 +612,16 @@ async function ensureAllTables(db, env) {
     `CREATE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)`,
     `CREATE INDEX IF NOT EXISTS idx_users_email_nocase ON users(email COLLATE NOCASE)`,
     `CREATE INDEX IF NOT EXISTS idx_users_oauth ON users(auth_provider, oauth_sub)`,
+    `CREATE TABLE IF NOT EXISTS admin_broadcasts (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      author TEXT DEFAULT '\u0627\u0644\u0625\u062F\u0627\u0631\u0629 \u0627\u0644\u0639\u0644\u064A\u0627',
+      priority TEXT DEFAULT 'high',
+      target_type TEXT DEFAULT 'all',
+      created_at INTEGER NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_admin_broadcasts_created ON admin_broadcasts(created_at DESC)`,
     `CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
@@ -679,7 +773,7 @@ async function ensureAllTables(db, env) {
   isolateSchemaReady = true;
   if (env?.SESSIONS) {
     try {
-      await env.SESSIONS.put("schema_ready_v5", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v6", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {
     }
   }
@@ -759,7 +853,12 @@ var index_default = {
         const token = authHeader.substring(7).trim();
         const verified = await verifyJwt(token, jwtSecret);
         if (verified && verified.id) {
-          return { id: verified.id, username: verified.username || "" };
+          return {
+            id: verified.id,
+            username: verified.username || "",
+            email: verified.email || "",
+            role: verified.role || ""
+          };
         }
         if (env.SESSIONS) {
           try {
@@ -781,6 +880,42 @@ var index_default = {
         return { id: cleanHeaderId, username: headerUserName };
       }
       return null;
+    }
+    async function checkAdminAuthorized(auth) {
+      if (!auth) return { allowed: false, isManager: false, resolvedEmail: "", resolvedRole: "member" };
+      const requireManagerOnly = request.headers.get("X-Admin-App") === "true" || request.headers.get("x-admin-app") === "true";
+      let email = String(auth.email || "").trim().toLowerCase();
+      let role = String(auth.role || "").trim().toLowerCase();
+      if (!email || !role) {
+        if (env.SESSIONS) {
+          try {
+            const kvProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
+            if (kvProf) {
+              const parsed = JSON.parse(kvProf);
+              if (!email && parsed.email) email = String(parsed.email).trim().toLowerCase();
+              if (!role && parsed.role) role = String(parsed.role).trim().toLowerCase();
+            }
+          } catch (_) {
+          }
+        }
+        if ((!email || !role) && env.DB) {
+          try {
+            const row = await env.DB.prepare("SELECT email, role, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1").bind(auth.id).first();
+            if (row) {
+              if (!email && row.email) email = String(row.email).trim().toLowerCase();
+              if (!role && row.role) role = String(row.role).trim().toLowerCase();
+            }
+          } catch (_) {
+          }
+        }
+      }
+      const isManager = email === ADMIN_MANAGER_EMAIL || auth.id === "u_ahmed_1986" || String(auth.username || "").trim().toLowerCase() === "ahmed";
+      const resolvedRole = normalizeUserRole(role, email, auth.username);
+      if (requireManagerOnly) {
+        return { allowed: isManager, isManager, resolvedEmail: email, resolvedRole };
+      }
+      const allowed = isManager || resolvedRole === "admin";
+      return { allowed, isManager, resolvedEmail: email, resolvedRole };
     }
     try {
       if (env.DB && !isolateSchemaReady) {
@@ -863,9 +998,14 @@ var index_default = {
         const adminUserObj = {
           id: "u_ahmed_1986",
           username: "ahmed",
+          display_name: "\u0623\u062D\u0645\u062F \u0627\u0644\u062D\u0644\u0641\u064A",
           email: "ahmed1986y5@gmail.com",
           avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
           status: "online",
+          role: "admin",
+          role_label: "\u0623\u062F\u0645\u0646",
+          is_admin: true,
+          is_banned: 0,
           created_at: 1786312402310,
           last_seen: Date.now()
         };
@@ -876,13 +1016,13 @@ var index_default = {
           if (env.DB) {
             try {
               await env.DB.prepare(`
-                INSERT OR REPLACE INTO users (id, username, email, password_hash, avatar_url, status, created_at, last_seen, livekit_identity)
-                VALUES (?, 'ahmed', 'ahmed1986y5@gmail.com', ?, 'https://api.ahmed1986y.com/media/avatars/ahmed.jpg', 'online', ?, ?, ?)
+                INSERT OR REPLACE INTO users (id, username, display_name, email, password_hash, avatar_url, status, role, is_banned, created_at, last_seen, livekit_identity)
+                VALUES (?, 'ahmed', '\u0623\u062D\u0645\u062F \u0627\u0644\u062D\u0644\u0641\u064A', 'ahmed1986y5@gmail.com', ?, 'https://api.ahmed1986y.com/media/avatars/ahmed.jpg', 'online', 'admin', 0, ?, ?, ?)
               `).bind(adminId, passHash2, now2, now2, adminId).run();
             } catch (_) {
             }
           }
-          const token2 = await signJwt({ id: adminId, username: "ahmed" }, jwtSecret);
+          const token2 = await signJwt({ id: adminId, username: "ahmed", email: ADMIN_MANAGER_EMAIL, role: "admin" }, jwtSecret);
           const expiry2 = now2 + 30 * 24 * 3600 * 1e3;
           try {
             if (env.DB) {
@@ -895,7 +1035,7 @@ var index_default = {
           await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now2 });
           if (env.SESSIONS) {
             try {
-              await env.SESSIONS.put(`session:${token2}`, JSON.stringify({ id: adminId, username: "ahmed" }), { expirationTtl: 30 * 86400 });
+              await env.SESSIONS.put(`session:${token2}`, JSON.stringify({ id: adminId, username: "ahmed", email: ADMIN_MANAGER_EMAIL, role: "admin" }), { expirationTtl: 30 * 86400 });
             } catch (_) {
             }
           }
@@ -908,7 +1048,7 @@ var index_default = {
         let user = null;
         try {
           user = await env.DB.prepare(
-            "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? LIMIT 1"
+            "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? LIMIT 1"
           ).bind(lookupKey).first();
         } catch (e) {
           if (!isD1QuotaOrLockError(e)) throw e;
@@ -920,12 +1060,16 @@ var index_default = {
         if (user.password_hash !== passHash) {
           return json({ error: "\u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u062F\u062E\u0648\u0644 \u063A\u064A\u0631 \u0635\u062D\u064A\u062D\u0629" }, 401);
         }
+        if (Number(user.is_banned || 0) === 1 && String(user.email || "").toLowerCase() !== ADMIN_MANAGER_EMAIL) {
+          return json({ error: user.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0642\u0628\u0644 \u0627\u0644\u0625\u062F\u0627\u0631\u0629" }, 403);
+        }
         const now = Date.now();
         try {
           await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ?").bind(now, user.id).run();
         } catch (_) {
         }
-        const token = await signJwt({ id: user.id, username: user.username }, jwtSecret);
+        const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
+        const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }, jwtSecret);
         const expiry = now + 30 * 24 * 3600 * 1e3;
         try {
           await env.DB.prepare(
@@ -938,8 +1082,13 @@ var index_default = {
           username: user.username,
           display_name: user.display_name || user.username,
           email: user.email || "",
+          phone: user.phone || "",
           avatar_url: user.avatar_url || "",
           status: "online",
+          role: resolvedRole,
+          role_label: getArabicRoleLabel(resolvedRole),
+          is_admin: resolvedRole === "admin",
+          is_banned: 0,
           auth_provider: user.auth_provider || "local",
           created_at: user.created_at,
           last_seen: now
@@ -947,7 +1096,7 @@ var index_default = {
         await cacheUserProfileKv(env, finalUser);
         if (env.SESSIONS) {
           try {
-            await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username }), { expirationTtl: 30 * 86400 });
+            await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }), { expirationTtl: 30 * 86400 });
           } catch (_) {
           }
         }
@@ -960,11 +1109,20 @@ var index_default = {
       if ((url.pathname === "/auth/me" || url.pathname === "/api/auth/me") && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D - \u0627\u0644\u062C\u0644\u0633\u0629 \u0645\u0646\u062A\u0647\u064A\u0629" }, 401);
+        if (env.SESSIONS && String(auth.email || "").toLowerCase() !== ADMIN_MANAGER_EMAIL && auth.id !== "u_ahmed_1986") {
+          try {
+            const banReason = await env.SESSIONS.get(`banned_user:${String(auth.id).toLowerCase()}`);
+            if (banReason) {
+              return json({ error: banReason || "\u062A\u0645 \u062D\u0638\u0631 \u062D\u0633\u0627\u0628\u0643 \u0645\u0646 \u0642\u0628\u0644 \u0627\u0644\u0625\u062F\u0627\u0631\u0629" }, 403);
+            }
+          } catch (_) {
+          }
+        }
         let user = null;
         if (env.DB) {
           try {
             user = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, last_seen, created_at FROM users WHERE id = ? LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, last_seen, created_at FROM users WHERE id = ? LIMIT 1"
             ).bind(auth.id).first();
           } catch (e) {
             if (!isD1QuotaOrLockError(e)) {
@@ -980,9 +1138,10 @@ var index_default = {
               if (user?.needs_d1_sync && env.DB) {
                 try {
                   const passHash = await hashPassword(`AlMahallaOAuth:${user.auth_provider || "google"}:${user.oauth_sub || user.id}:${user.id}`);
+                  const rRole = normalizeUserRole(user.role, user.email, user.username);
                   await env.DB.prepare(
-                    `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-                     VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, ?, 1, ?, ?, ?)`
+                    `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+                     VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, 1, ?, ?, ?)`
                   ).bind(
                     user.id,
                     user.username,
@@ -990,6 +1149,7 @@ var index_default = {
                     user.email || null,
                     passHash,
                     user.avatar_url || "",
+                    rRole,
                     user.auth_provider || "google",
                     user.oauth_sub || "",
                     user.created_at || Date.now(),
@@ -1006,31 +1166,50 @@ var index_default = {
           }
         }
         if (!user) {
+          const fallbackRole = normalizeUserRole(auth.role, auth.email, auth.username);
           user = {
             id: auth.id,
             username: auth.username || "user",
             display_name: auth.username || "\u0645\u0633\u062A\u062E\u062F\u0645",
-            email: "",
+            email: auth.email || "",
             phone: "",
             avatar_url: "",
             status: "online",
+            role: fallbackRole,
+            role_label: getArabicRoleLabel(fallbackRole),
+            is_admin: fallbackRole === "admin",
+            is_banned: 0,
+            ban_reason: "",
             auth_provider: "local",
             last_seen: Date.now(),
             created_at: Date.now()
           };
         } else {
+          if (Number(user.is_banned || 0) === 1 && String(user.email || "").toLowerCase() !== ADMIN_MANAGER_EMAIL) {
+            return json({ error: user.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u062D\u0633\u0627\u0628\u0643 \u0645\u0646 \u0642\u0628\u0644 \u0627\u0644\u0625\u062F\u0627\u0631\u0629" }, 403);
+          }
+          const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
+          user = {
+            ...user,
+            role: resolvedRole,
+            role_label: getArabicRoleLabel(resolvedRole),
+            is_admin: resolvedRole === "admin",
+            is_banned: Number(user.is_banned || 0) === 1 ? 1 : 0,
+            ban_reason: user.ban_reason || ""
+          };
           await cacheUserProfileKv(env, user);
         }
         return json({ success: true, user });
       }
       if ((url.pathname === "/auth/google/start" || url.pathname === "/api/auth/google/start") && method === "GET") {
+        const appTarget = url.searchParams.get("app") === "admin" ? "admin" : "main";
         const googleClientId = (env.GOOGLE_CLIENT_ID || "").trim();
         const googleClientSecret = (env.GOOGLE_CLIENT_SECRET || "").trim();
         const redirectUri = `${url.origin}/auth/google/callback`;
         if (!googleClientId || !googleClientSecret) {
-          return renderOAuthConfigErrorPage("Google", redirectUri, ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]);
+          return renderOAuthConfigErrorPage("Google", redirectUri, ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"], appTarget);
         }
-        const state = await createOAuthState("google", redirectUri, env, jwtSecret);
+        const state = await createOAuthState("google", redirectUri, env, jwtSecret, appTarget);
         const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
         authUrl.searchParams.set("client_id", googleClientId);
         authUrl.searchParams.set("redirect_uri", redirectUri);
@@ -1042,23 +1221,25 @@ var index_default = {
         return Response.redirect(authUrl.toString(), 302);
       }
       if ((url.pathname === "/auth/google/callback" || url.pathname === "/api/auth/google/callback") && method === "GET") {
+        const state = (url.searchParams.get("state") || "").trim();
+        const stateCheck = await verifyOAuthState(state, "google", env, jwtSecret);
+        const deepBase = getOAuthDeepLinkBase(stateCheck.appTarget);
         const oauthError = url.searchParams.get("error");
         if (oauthError) {
           const msg = oauthError === "access_denied" ? "\u062A\u0645 \u0625\u0644\u063A\u0627\u0621 \u0645\u0646\u062D \u0623\u0630\u0648\u0646\u0627\u062A Google" : `\u0641\u0634\u0644 \u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062F\u062E\u0648\u0644 \u0639\u0628\u0631 Google: ${oauthError}`;
-          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent(msg)}`);
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent(msg)}`);
         }
         const code = (url.searchParams.get("code") || "").trim();
-        const state = (url.searchParams.get("state") || "").trim();
-        if (!code || !await verifyOAuthState(state, "google", env, jwtSecret)) {
-          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0627\u0646\u062A\u0647\u062A \u0635\u0644\u0627\u062D\u064A\u0629 \u062C\u0644\u0633\u0629 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0639 Google\u060C \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0645\u0631\u0629 \u0623\u062E\u0631\u0649")}`);
+        if (!code || !stateCheck.valid) {
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("\u0627\u0646\u062A\u0647\u062A \u0635\u0644\u0627\u062D\u064A\u0629 \u062C\u0644\u0633\u0629 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0639 Google\u060C \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0645\u0631\u0629 \u0623\u062E\u0631\u0649")}`);
         }
         const googleClientId = (env.GOOGLE_CLIENT_ID || "").trim();
         const googleClientSecret = (env.GOOGLE_CLIENT_SECRET || "").trim();
         if (!googleClientId || !googleClientSecret) {
-          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0625\u0639\u062F\u0627\u062F\u0627\u062A Google OAuth \u063A\u064A\u0631 \u0645\u0643\u062A\u0645\u0644\u0629 \u0639\u0644\u0649 \u0627\u0644\u062E\u0627\u062F\u0645")}`);
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("\u0625\u0639\u062F\u0627\u062F\u0627\u062A Google OAuth \u063A\u064A\u0631 \u0645\u0643\u062A\u0645\u0644\u0629 \u0639\u0644\u0649 \u0627\u0644\u062E\u0627\u062F\u0645")}`);
         }
         if (!env.DB && !env.SESSIONS) {
-          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u063A\u064A\u0631 \u0645\u062A\u0635\u0644\u0629")}`);
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("\u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u063A\u064A\u0631 \u0645\u062A\u0635\u0644\u0629")}`);
         }
         const redirectUri = `${url.origin}${url.pathname}`;
         const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
@@ -1074,24 +1255,34 @@ var index_default = {
         });
         const tokenJson = await tokenResp.json().catch(() => ({}));
         if (!tokenResp.ok || !tokenJson.access_token) {
-          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u062A\u0639\u0630\u0631 \u062A\u0628\u0627\u062F\u0644 \u0631\u0645\u0632 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0639 Google")}`);
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("\u062A\u0639\u0630\u0631 \u062A\u0628\u0627\u062F\u0644 \u0631\u0645\u0632 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0639 Google")}`);
         }
         const userInfoResp = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
           headers: { Authorization: `Bearer ${tokenJson.access_token}` }
         });
         const userInfo = await userInfoResp.json().catch(() => ({}));
         if (!userInfoResp.ok || !userInfo.sub || !userInfo.email) {
-          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0644\u0645 \u064A\u062A\u0645 \u0627\u0633\u062A\u0644\u0627\u0645 \u0628\u064A\u0627\u0646\u0627\u062A \u062D\u0633\u0627\u0628 Google \u0627\u0644\u0645\u0648\u062B\u0642\u0629")}`);
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("\u0644\u0645 \u064A\u062A\u0645 \u0627\u0633\u062A\u0644\u0627\u0645 \u0628\u064A\u0627\u0646\u0627\u062A \u062D\u0633\u0627\u0628 Google \u0627\u0644\u0645\u0648\u062B\u0642\u0629")}`);
         }
-        const { token } = await upsertVerifiedOAuthUser(env, jwtSecret, {
-          provider: "google",
-          sub: String(userInfo.sub),
-          email: String(userInfo.email),
-          emailVerified: userInfo.email_verified === true || userInfo.email_verified === "true",
-          displayName: String(userInfo.name || userInfo.given_name || String(userInfo.email).split("@")[0]),
-          avatarUrl: String(userInfo.picture || "")
-        });
-        return redirectToApp(`almahala://auth/callback?token=${encodeURIComponent(token)}`);
+        const verifiedEmail = String(userInfo.email).trim().toLowerCase();
+        if (stateCheck.appTarget === "admin" && verifiedEmail !== ADMIN_MANAGER_EMAIL) {
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("\u0639\u0630\u0631\u0627\u064B\u060C \u0647\u0630\u0627 \u0627\u0644\u062A\u0637\u0628\u064A\u0642 \u0645\u062E\u0635\u0635 \u0644\u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 ahmed1986y5@gmail.com \u0641\u0642\u0637")}`);
+        }
+        try {
+          const { token } = await upsertVerifiedOAuthUser(env, jwtSecret, {
+            provider: "google",
+            sub: String(userInfo.sub),
+            email: verifiedEmail,
+            emailVerified: userInfo.email_verified === true || userInfo.email_verified === "true",
+            displayName: String(userInfo.name || userInfo.given_name || verifiedEmail.split("@")[0]),
+            avatarUrl: String(userInfo.picture || "")
+          });
+          return redirectToApp(`${deepBase}?token=${encodeURIComponent(token)}`);
+        } catch (oauthErr) {
+          const rawMsg = String(oauthErr?.message || "");
+          const msg = rawMsg.startsWith("BANNED:") ? rawMsg.slice(7) : "\u062A\u0639\u0630\u0631 \u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062F\u062E\u0648\u0644 \u0639\u0628\u0631 Google";
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent(msg)}`);
+        }
       }
       if ((url.pathname === "/auth/facebook/start" || url.pathname === "/api/auth/facebook/start") && method === "GET") {
         const fbAppId = (env.FACEBOOK_APP_ID || "").trim();
@@ -1118,7 +1309,8 @@ var index_default = {
         }
         const code = (url.searchParams.get("code") || "").trim();
         const state = (url.searchParams.get("state") || "").trim();
-        if (!code || !await verifyOAuthState(state, "facebook", env, jwtSecret)) {
+        const fbStateCheck = await verifyOAuthState(state, "facebook", env, jwtSecret);
+        if (!code || !fbStateCheck.valid) {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("\u0627\u0646\u062A\u0647\u062A \u0635\u0644\u0627\u062D\u064A\u0629 \u062C\u0644\u0633\u0629 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0639 \u0641\u064A\u0633\u0628\u0648\u0643\u060C \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0645\u0631\u0629 \u0623\u062E\u0631\u0649")}`);
         }
         const fbAppId = (env.FACEBOOK_APP_ID || "").trim();
@@ -1171,12 +1363,16 @@ var index_default = {
         if (!verifyResp.ok || !claims.sub || !claims.email || expectedClientId && claims.aud !== expectedClientId) {
           return json({ error: "\u0631\u0645\u0632 Google \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0623\u0648 \u063A\u064A\u0631 \u0645\u0648\u062B\u0642" }, 401);
         }
+        const verifiedEmail = String(claims.email).trim().toLowerCase();
+        if (body.app === "admin" && verifiedEmail !== ADMIN_MANAGER_EMAIL) {
+          return json({ error: "\u0639\u0630\u0631\u0627\u064B\u060C \u0647\u0630\u0627 \u0627\u0644\u062A\u0637\u0628\u064A\u0642 \u0645\u062E\u0635\u0635 \u0644\u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 ahmed1986y5@gmail.com \u0641\u0642\u0637" }, 403);
+        }
         const { token, user } = await upsertVerifiedOAuthUser(env, jwtSecret, {
           provider: "google",
           sub: String(claims.sub),
-          email: String(claims.email),
+          email: verifiedEmail,
           emailVerified: claims.email_verified === true || claims.email_verified === "true",
-          displayName: String(claims.name || String(claims.email).split("@")[0]),
+          displayName: String(claims.name || verifiedEmail.split("@")[0]),
           avatarUrl: String(claims.picture || "")
         });
         return json({ success: true, token, user });
@@ -1524,73 +1720,655 @@ var index_default = {
           }
         });
       }
+      if (url.pathname === "/api/admin/stats" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D - \u0645\u062E\u0635\u0635 \u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0646\u0638\u0627\u0645 \u0641\u0642\u0637" }, 403);
+        const now = Date.now();
+        const onlineThreshold = now - 3 * 60 * 1e3;
+        let usersTotal = 0;
+        let usersOnline = 0;
+        let usersBanned = 0;
+        let usersAdmins = 0;
+        let usersModerators = 0;
+        let totalMessages = 0;
+        let totalConversations = 0;
+        let totalFriendships = 0;
+        let activeCalls = 0;
+        let totalTvChannels = 0;
+        let totalBroadcasts = 0;
+        let recentUsers = [];
+        let d1Healthy = true;
+        if (env.DB) {
+          try {
+            const userAgg = await env.DB.prepare(
+              `SELECT
+                 COUNT(*) AS total,
+                 SUM(CASE WHEN status = 'online' OR last_seen > ? THEN 1 ELSE 0 END) AS online_cnt,
+                 SUM(CASE WHEN COALESCE(is_banned, 0) = 1 THEN 1 ELSE 0 END) AS banned_cnt,
+                 SUM(CASE WHEN LOWER(COALESCE(role, 'member')) = 'admin' OR LOWER(COALESCE(email, '')) = ? OR LOWER(username) = 'ahmed' THEN 1 ELSE 0 END) AS admins_cnt,
+                 SUM(CASE WHEN LOWER(COALESCE(role, 'member')) = 'moderator' THEN 1 ELSE 0 END) AS mods_cnt
+               FROM users
+               WHERE COALESCE(password_hash, '') != 'auto_gen'`
+            ).bind(onlineThreshold, ADMIN_MANAGER_EMAIL).first();
+            if (userAgg) {
+              usersTotal = Number(userAgg.total || 0);
+              usersOnline = Number(userAgg.online_cnt || 0);
+              usersBanned = Number(userAgg.banned_cnt || 0);
+              usersAdmins = Number(userAgg.admins_cnt || 0);
+              usersModerators = Number(userAgg.mods_cnt || 0);
+            }
+            const [msgRow, convRow, friendRow, callRow, tvRow, bcastRow, recentRows] = await Promise.all([
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM private_messages").first().catch(() => ({ cnt: 0 })),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM conversations").first().catch(() => ({ cnt: 0 })),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM friendships").first().catch(() => ({ cnt: 0 })),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM active_calls WHERE status IN ('calling', 'ringing', 'connected') AND created_at > ?").bind(now - 6e5).first().catch(() => ({ cnt: 0 })),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM tv_channels").first().catch(() => ({ cnt: 0 })),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first().catch(() => ({ cnt: 0 })),
+              env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, role, is_banned, created_at, last_seen
+                 FROM users WHERE COALESCE(password_hash, '') != 'auto_gen'
+                 ORDER BY created_at DESC LIMIT 6`
+              ).all().catch(() => ({ results: [] }))
+            ]);
+            totalMessages = Number(msgRow?.cnt || 0);
+            totalConversations = Number(convRow?.cnt || 0);
+            totalFriendships = Number(friendRow?.cnt || 0);
+            activeCalls = Number(callRow?.cnt || 0);
+            totalTvChannels = Number(tvRow?.cnt || 0);
+            totalBroadcasts = Number(bcastRow?.cnt || 0);
+            recentUsers = (recentRows?.results || []).map((u) => {
+              const r = normalizeUserRole(u.role, u.email, u.username);
+              return { ...u, role: r, role_label: getArabicRoleLabel(r) };
+            });
+          } catch (e) {
+            if (isD1QuotaOrLockError(e)) d1Healthy = false;
+          }
+        } else {
+          d1Healthy = false;
+        }
+        if (!d1Healthy && env.SESSIONS) {
+          try {
+            const cachedUsersRaw = await env.SESSIONS.get("admin_users_cache");
+            if (cachedUsersRaw) {
+              const cachedUsers = JSON.parse(cachedUsersRaw);
+              if (Array.isArray(cachedUsers)) {
+                usersTotal = cachedUsers.length;
+                usersOnline = cachedUsers.filter((u) => u.status === "online" || Number(u.last_seen || 0) > onlineThreshold).length;
+                usersBanned = cachedUsers.filter((u) => Number(u.is_banned || 0) === 1).length;
+                usersAdmins = cachedUsers.filter((u) => u.role === "admin").length;
+                usersModerators = cachedUsers.filter((u) => u.role === "moderator").length;
+                recentUsers = cachedUsers.slice(0, 6);
+              }
+            }
+            const cachedBcastRaw = await env.SESSIONS.get("admin_broadcasts_cache");
+            if (cachedBcastRaw) {
+              const parsed = JSON.parse(cachedBcastRaw);
+              if (Array.isArray(parsed)) totalBroadcasts = parsed.length;
+            }
+          } catch (_) {
+          }
+        }
+        let activeYtRooms = 0;
+        let activeMovieRooms = 0;
+        let activeTvRooms = 0;
+        let totalRoomViewers = 0;
+        if (env.SESSIONS) {
+          try {
+            const [ytRaw, movRaw, tvRaw] = await Promise.all([
+              env.SESSIONS.get("yt_public_rooms"),
+              env.SESSIONS.get("mov_public_rooms"),
+              env.SESSIONS.get("tv_public_rooms")
+            ]);
+            const parseRoomCnt = (raw) => {
+              if (!raw) return { cnt: 0, viewers: 0 };
+              const arr = JSON.parse(raw);
+              if (!Array.isArray(arr)) return { cnt: 0, viewers: 0 };
+              const active = arr.filter((r) => !r.expires_at || Number(r.expires_at) > now);
+              const viewers = active.reduce((acc, r) => acc + Number(r.viewers || 1), 0);
+              return { cnt: active.length, viewers };
+            };
+            const yt = parseRoomCnt(ytRaw);
+            const mov = parseRoomCnt(movRaw);
+            const tv = parseRoomCnt(tvRaw);
+            activeYtRooms = yt.cnt;
+            activeMovieRooms = mov.cnt;
+            activeTvRooms = tv.cnt;
+            totalRoomViewers = yt.viewers + mov.viewers + tv.viewers;
+          } catch (_) {
+          }
+        }
+        let totalFiles = 0;
+        let totalBytes = 0;
+        let avatarsCount = 0;
+        let avatarsBytes = 0;
+        let chatMediaCount = 0;
+        let chatMediaBytes = 0;
+        let otherFilesCount = 0;
+        let otherBytes = 0;
+        if (env.MEDIA_BUCKET) {
+          try {
+            let cursor = void 0;
+            for (let page = 0; page < 5; page++) {
+              const listed = await env.MEDIA_BUCKET.list({ limit: 1e3, cursor });
+              for (const obj of listed.objects) {
+                const sz = Number(obj.size || 0);
+                totalFiles += 1;
+                totalBytes += sz;
+                if (obj.key.startsWith("avatars/")) {
+                  avatarsCount += 1;
+                  avatarsBytes += sz;
+                } else if (obj.key.startsWith("chat_media/") || obj.key.startsWith("messages/") || obj.key.startsWith("voice/")) {
+                  chatMediaCount += 1;
+                  chatMediaBytes += sz;
+                } else {
+                  otherFilesCount += 1;
+                  otherBytes += sz;
+                }
+              }
+              if (!listed.truncated || !listed.cursor) break;
+              cursor = listed.cursor;
+            }
+          } catch (_) {
+          }
+        }
+        return json({
+          success: true,
+          stats: {
+            users_total: usersTotal,
+            users_online: usersOnline,
+            users_banned: usersBanned,
+            users_admins: usersAdmins,
+            users_moderators: usersModerators,
+            users_members: Math.max(0, usersTotal - usersAdmins - usersModerators),
+            total_messages: totalMessages,
+            total_conversations: totalConversations,
+            total_friendships: totalFriendships,
+            active_calls: activeCalls,
+            total_tv_channels: totalTvChannels,
+            total_broadcasts: totalBroadcasts,
+            active_rooms_total: activeYtRooms + activeMovieRooms + activeTvRooms,
+            active_yt_rooms: activeYtRooms,
+            active_movie_rooms: activeMovieRooms,
+            active_tv_rooms: activeTvRooms,
+            total_room_viewers: totalRoomViewers,
+            r2_total_files: totalFiles,
+            r2_total_bytes: totalBytes,
+            r2_avatars_count: avatarsCount,
+            r2_avatars_bytes: avatarsBytes,
+            r2_chat_media_count: chatMediaCount,
+            r2_chat_media_bytes: chatMediaBytes,
+            r2_other_count: otherFilesCount,
+            r2_other_bytes: otherBytes,
+            d1_healthy: d1Healthy,
+            r2_healthy: !!env.MEDIA_BUCKET,
+            kv_healthy: !!env.SESSIONS,
+            server_time: now
+          },
+          recent_users: recentUsers
+        });
+      }
       if (url.pathname === "/api/admin/users" && method === "POST") {
         const auth = await getAuthUser();
-        if (!auth || auth.username !== "ahmed") return json({ error: "Unauthorized" }, 403);
-        const body = await request.json();
-        const { username, password, email, phone, avatar_url, role } = body;
-        if (!username || !password) return json({ error: "Missing fields" }, 400);
-        const cleanUsername = String(username).trim().toLowerCase();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D - \u0645\u062E\u0635\u0635 \u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0646\u0638\u0627\u0645 \u0641\u0642\u0637" }, 403);
+        const body = await request.json().catch(() => ({}));
+        const { username, display_name, password, email, phone, avatar_url, role } = body;
+        if (!username || !password) return json({ error: "\u0627\u0633\u0645 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645 \u0648\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631 \u0645\u0637\u0644\u0648\u0628\u0627\u0646" }, 400);
+        const cleanUsername = String(username).trim().toLowerCase().replace(/\s+/g, "_");
+        if (cleanUsername.length < 3) return json({ error: "\u0627\u0633\u0645 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645 \u064A\u062C\u0628 \u0623\u0646 \u064A\u0643\u0648\u0646 3 \u0623\u062D\u0631\u0641 \u0639\u0644\u0649 \u0627\u0644\u0623\u0642\u0644" }, 400);
+        const cleanEmail = email ? String(email).trim().toLowerCase() : null;
+        const resolvedRole = normalizeUserRole(role, cleanEmail, cleanUsername);
+        const cleanDisplayName = String(display_name || cleanUsername).trim().slice(0, 60);
         const userId = "u_" + cleanUsername + "_" + Date.now();
-        const passHash = await hashPassword(password);
+        const passHash = await hashPassword(String(password));
         const now = Date.now();
         try {
           await env.DB.prepare(
-            "INSERT INTO users (id, username, email, phone, password_hash, avatar_url, status, created_at, last_seen, livekit_identity) VALUES (?, ?, ?, ?, ?, ?, 'offline', ?, ?, ?)"
-          ).bind(userId, cleanUsername, email || null, phone || null, passHash, avatar_url || null, now, now, userId).run();
+            `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen, livekit_identity)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'offline', ?, 0, '', 'local', ?, ?, ?)`
+          ).bind(
+            userId,
+            cleanUsername,
+            cleanDisplayName,
+            cleanEmail,
+            phone ? String(phone).trim() : null,
+            passHash,
+            avatar_url ? String(avatar_url).trim() : "",
+            resolvedRole,
+            now,
+            now,
+            userId
+          ).run();
         } catch (e) {
-          return json({ error: "Username might already exist" }, 400);
+          return json({ error: "\u0627\u0633\u0645 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645 \u0623\u0648 \u0627\u0644\u0628\u0631\u064A\u062F \u0627\u0644\u0625\u0644\u0643\u062A\u0631\u0648\u0646\u064A \u0645\u0633\u062C\u0644 \u0645\u0633\u0628\u0642\u0627\u064B" }, 409);
         }
-        return json({ success: true, user: { id: userId, username: cleanUsername, email, avatar_url } });
+        const createdUser = {
+          id: userId,
+          username: cleanUsername,
+          display_name: cleanDisplayName,
+          email: cleanEmail || "",
+          phone: phone ? String(phone).trim() : "",
+          avatar_url: avatar_url ? String(avatar_url).trim() : "",
+          status: "offline",
+          role: resolvedRole,
+          role_label: getArabicRoleLabel(resolvedRole),
+          is_admin: resolvedRole === "admin",
+          is_banned: 0,
+          ban_reason: "",
+          auth_provider: "local",
+          created_at: now,
+          last_seen: now
+        };
+        await cacheUserProfileKv(env, createdUser);
+        return json({ success: true, user: createdUser });
       }
       if (url.pathname === "/api/admin/users" && method === "GET") {
         const auth = await getAuthUser();
-        if (!auth || auth.username !== "ahmed") return json({ error: "Unauthorized" }, 403);
-        await ensureAllTables(env.DB);
-        const users = await env.DB.prepare(
-          `SELECT id, username, display_name, email, phone, avatar_url, status, auth_provider, oauth_sub, email_verified, created_at, last_seen
-           FROM users
-           WHERE COALESCE(password_hash, '') != 'auto_gen'
-           ORDER BY created_at DESC`
-        ).all();
-        return json({ success: true, users: users.results });
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D - \u0645\u062E\u0635\u0635 \u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0646\u0638\u0627\u0645 \u0641\u0642\u0637" }, 403);
+        let usersList = [];
+        let fromD1 = false;
+        if (env.DB) {
+          try {
+            const rows = await env.DB.prepare(
+              `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen
+               FROM users
+               WHERE COALESCE(password_hash, '') != 'auto_gen'
+               ORDER BY created_at DESC`
+            ).all();
+            usersList = (rows.results || []).map((u) => {
+              const resolvedRole = normalizeUserRole(u.role, u.email, u.username);
+              return {
+                ...u,
+                display_name: u.display_name || u.username,
+                email: u.email || "",
+                phone: u.phone || "",
+                avatar_url: u.avatar_url || "",
+                role: resolvedRole,
+                role_label: getArabicRoleLabel(resolvedRole),
+                is_admin: resolvedRole === "admin",
+                is_banned: Number(u.is_banned || 0) === 1 ? 1 : 0,
+                ban_reason: u.ban_reason || ""
+              };
+            });
+            fromD1 = true;
+            if (env.SESSIONS) {
+              await env.SESSIONS.put("admin_users_cache", JSON.stringify(usersList), { expirationTtl: 86400 }).catch(() => {
+              });
+            }
+          } catch (e) {
+            if (!isD1QuotaOrLockError(e)) throw e;
+          }
+        }
+        if (!fromD1 && env.SESSIONS) {
+          try {
+            const cachedRaw = await env.SESSIONS.get("admin_users_cache");
+            if (cachedRaw) usersList = JSON.parse(cachedRaw);
+          } catch (_) {
+          }
+        }
+        return json({ success: true, users: usersList });
+      }
+      const resolveAdminTargetUser = async (rawTarget) => {
+        const clean = decodeURIComponent(rawTarget).trim();
+        if (!clean || !env.DB) return null;
+        return await env.DB.prepare(
+          "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE LIMIT 1"
+        ).bind(clean, clean).first();
+      };
+      if (url.pathname.startsWith("/api/admin/users/") && url.pathname.endsWith("/ban") && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const targetKey = url.pathname.slice("/api/admin/users/".length, -"/ban".length);
+        const target = await resolveAdminTargetUser(targetKey);
+        if (!target) return json({ error: "\u0627\u0644\u062D\u0633\u0627\u0628 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+        if (String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed") {
+          return json({ error: "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062D\u0638\u0631 \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0639\u0627\u0645" }, 400);
+        }
+        const body = await request.json().catch(() => ({}));
+        const reason = String(body.reason || body.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0627\u0644\u062D\u0633\u0627\u0628 \u0644\u0645\u062E\u0627\u0644\u0641\u0629 \u0627\u0644\u0642\u0648\u0627\u0646\u064A\u0646").trim().slice(0, 200);
+        await env.DB.prepare("UPDATE users SET is_banned = 1, ban_reason = ?, status = 'offline' WHERE id = ?").bind(reason, target.id).run();
+        await cacheUserProfileKv(env, { ...target, is_banned: 1, ban_reason: reason, status: "offline" });
+        return json({ success: true, is_banned: 1, ban_reason: reason });
+      }
+      if (url.pathname.startsWith("/api/admin/users/") && url.pathname.endsWith("/unban") && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const targetKey = url.pathname.slice("/api/admin/users/".length, -"/unban".length);
+        const target = await resolveAdminTargetUser(targetKey);
+        if (!target) return json({ error: "\u0627\u0644\u062D\u0633\u0627\u0628 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+        await env.DB.prepare("UPDATE users SET is_banned = 0, ban_reason = '' WHERE id = ?").bind(target.id).run();
+        await cacheUserProfileKv(env, { ...target, is_banned: 0, ban_reason: "" });
+        return json({ success: true, is_banned: 0 });
+      }
+      if (url.pathname.startsWith("/api/admin/users/") && url.pathname.endsWith("/role") && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const targetKey = url.pathname.slice("/api/admin/users/".length, -"/role".length);
+        const target = await resolveAdminTargetUser(targetKey);
+        if (!target) return json({ error: "\u0627\u0644\u062D\u0633\u0627\u0628 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+        const body = await request.json().catch(() => ({}));
+        const nextRole = normalizeUserRole(body.role, target.email, target.username);
+        if ((String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed") && nextRole !== "admin") {
+          return json({ error: "\u0644\u0627 \u064A\u0645\u0643\u0646 \u0625\u0632\u0627\u0644\u0629 \u0635\u0644\u0627\u062D\u064A\u0629 \u0627\u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0639\u0627\u0645" }, 400);
+        }
+        await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(nextRole, target.id).run();
+        await cacheUserProfileKv(env, { ...target, role: nextRole });
+        return json({ success: true, role: nextRole, role_label: getArabicRoleLabel(nextRole) });
       }
       if (url.pathname.startsWith("/api/admin/users/") && method === "DELETE") {
         const auth = await getAuthUser();
-        if (!auth || auth.username !== "ahmed") return json({ error: "Unauthorized" }, 403);
-        const targetUser = url.pathname.replace("/api/admin/users/", "");
-        if (targetUser === "ahmed") return json({ error: "Cannot delete admin" }, 400);
-        await env.DB.prepare("DELETE FROM users WHERE username = ?").bind(targetUser).run();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const rawTarget = decodeURIComponent(url.pathname.replace("/api/admin/users/", "")).trim();
+        const target = await resolveAdminTargetUser(rawTarget);
+        if (target && (String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed" || target.id === "u_ahmed_1986")) {
+          return json({ error: "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062D\u0630\u0641 \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0639\u0627\u0645" }, 400);
+        }
+        if (rawTarget.toLowerCase() === "ahmed" || rawTarget === "u_ahmed_1986") {
+          return json({ error: "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062D\u0630\u0641 \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0639\u0627\u0645" }, 400);
+        }
+        if (target) {
+          await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(target.id).run().catch(() => {
+          });
+          await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(target.id).run();
+          if (env.SESSIONS) {
+            await env.SESSIONS.delete(`user_profile:${target.id}`).catch(() => {
+            });
+            await env.SESSIONS.delete(`username_map:${String(target.username).toLowerCase()}`).catch(() => {
+            });
+            await env.SESSIONS.delete(`banned_user:${String(target.id).toLowerCase()}`).catch(() => {
+            });
+            if (target.email) await env.SESSIONS.delete(`email_user:${String(target.email).toLowerCase()}`).catch(() => {
+            });
+          }
+        } else {
+          await env.DB.prepare("DELETE FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE").bind(rawTarget, rawTarget).run();
+        }
         return json({ success: true });
       }
       if (url.pathname.startsWith("/api/admin/users/") && method === "PUT") {
         const auth = await getAuthUser();
-        if (!auth || auth.username !== "ahmed") return json({ error: "Unauthorized" }, 403);
-        const targetUser = url.pathname.replace("/api/admin/users/", "");
-        const body = await request.json();
-        let updates = [];
-        let params = [];
-        if (body.password) {
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const rawTarget = decodeURIComponent(url.pathname.replace("/api/admin/users/", "")).trim();
+        const target = await resolveAdminTargetUser(rawTarget);
+        if (!target) return json({ error: "\u0627\u0644\u062D\u0633\u0627\u0628 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+        const body = await request.json().catch(() => ({}));
+        const isSuperManager = String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed";
+        const updates = [];
+        const params = [];
+        const updatedSnapshot = { ...target };
+        if (body.password && String(body.password).trim().length >= 4) {
           updates.push("password_hash = ?");
-          params.push(await hashPassword(body.password));
+          params.push(await hashPassword(String(body.password).trim()));
+        }
+        if (body.display_name !== void 0) {
+          const dn = String(body.display_name || "").trim().slice(0, 60);
+          updates.push("display_name = ?");
+          params.push(dn || target.username);
+          updatedSnapshot.display_name = dn || target.username;
         }
         if (body.phone !== void 0) {
+          const ph = body.phone ? String(body.phone).trim() : null;
           updates.push("phone = ?");
-          params.push(body.phone || null);
+          params.push(ph);
+          updatedSnapshot.phone = ph || "";
         }
-        if (body.email !== void 0) {
+        if (body.email !== void 0 && !isSuperManager) {
+          const em = body.email ? String(body.email).trim().toLowerCase() : null;
           updates.push("email = ?");
-          params.push(body.email || null);
+          params.push(em);
+          updatedSnapshot.email = em || "";
         }
         if (body.avatar_url !== void 0) {
+          const av = body.avatar_url ? String(body.avatar_url).trim() : "";
           updates.push("avatar_url = ?");
-          params.push(body.avatar_url || null);
+          params.push(av);
+          updatedSnapshot.avatar_url = av;
+        }
+        if (body.role !== void 0) {
+          const nextRole = normalizeUserRole(body.role, updatedSnapshot.email, target.username);
+          updates.push("role = ?");
+          params.push(nextRole);
+          updatedSnapshot.role = nextRole;
+          updatedSnapshot.role_label = getArabicRoleLabel(nextRole);
+          updatedSnapshot.is_admin = nextRole === "admin";
+        }
+        if (body.is_banned !== void 0 && !isSuperManager) {
+          const nextBanned = body.is_banned === true || Number(body.is_banned) === 1 ? 1 : 0;
+          const nextReason = nextBanned === 1 ? String(body.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0627\u0644\u0625\u062F\u0627\u0631\u0629").trim().slice(0, 200) : "";
+          updates.push("is_banned = ?");
+          params.push(nextBanned);
+          updates.push("ban_reason = ?");
+          params.push(nextReason);
+          updatedSnapshot.is_banned = nextBanned;
+          updatedSnapshot.ban_reason = nextReason;
+          if (nextBanned === 1) {
+            updates.push("status = 'offline'");
+            updatedSnapshot.status = "offline";
+          }
         }
         if (updates.length > 0) {
-          params.push(targetUser);
-          await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE username = ?`).bind(...params).run();
+          params.push(target.id);
+          await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
+          await cacheUserProfileKv(env, updatedSnapshot);
+        }
+        return json({ success: true, user: updatedSnapshot });
+      }
+      if (url.pathname === "/api/admin/broadcasts" && method === "GET") {
+        let broadcasts = [];
+        let loadedFromD1 = false;
+        if (env.DB) {
+          try {
+            const rows = await env.DB.prepare(
+              "SELECT id, title, content, author, priority, target_type, created_at FROM admin_broadcasts ORDER BY created_at DESC LIMIT 50"
+            ).all();
+            broadcasts = rows.results || [];
+            loadedFromD1 = true;
+            if (env.SESSIONS) {
+              await env.SESSIONS.put("admin_broadcasts_cache", JSON.stringify(broadcasts), { expirationTtl: 7 * 86400 }).catch(() => {
+              });
+            }
+          } catch (e) {
+            if (!isD1QuotaOrLockError(e)) console.error("broadcasts fetch error:", e);
+          }
+        }
+        if (!loadedFromD1 && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("admin_broadcasts_cache");
+            if (raw) broadcasts = JSON.parse(raw);
+          } catch (_) {
+          }
+        }
+        return json({ success: true, broadcasts });
+      }
+      if ((url.pathname === "/api/admin/broadcast" || url.pathname === "/api/admin/broadcasts") && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const body = await request.json().catch(() => ({}));
+        const title = String(body.title || "").trim().slice(0, 120);
+        const content = String(body.content || "").trim().slice(0, 2e3);
+        if (!title || !content) return json({ error: "\u0639\u0646\u0648\u0627\u0646 \u0627\u0644\u0625\u0634\u0639\u0627\u0631 \u0648\u0627\u0644\u0645\u062D\u062A\u0648\u0649 \u0645\u0637\u0644\u0648\u0628\u0627\u0646" }, 400);
+        const id = String(body.id || `notif_admin_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`);
+        const author = String(body.author || "\u0627\u0644\u0625\u062F\u0627\u0631\u0629 \u0627\u0644\u0639\u0644\u064A\u0627").trim().slice(0, 80);
+        const priority = ["high", "medium", "low"].includes(String(body.priority)) ? String(body.priority) : "high";
+        const targetType = String(body.target_type || "all").trim();
+        const createdAt = Number(body.created_at || Date.now());
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              "INSERT OR REPLACE INTO admin_broadcasts (id, title, content, author, priority, target_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            ).bind(id, title, content, author, priority, targetType, createdAt).run();
+          } catch (_) {
+          }
+        }
+        const item = { id, title, content, author, priority, target_type: targetType, created_at: createdAt };
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("admin_broadcasts_cache");
+            const arr = raw ? JSON.parse(raw) : [];
+            const next = [item, ...Array.isArray(arr) ? arr.filter((x) => x.id !== id) : []].slice(0, 50);
+            await env.SESSIONS.put("admin_broadcasts_cache", JSON.stringify(next), { expirationTtl: 7 * 86400 });
+          } catch (_) {
+          }
+        }
+        return json({ success: true, broadcast: item });
+      }
+      if (url.pathname.startsWith("/api/admin/broadcasts/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const targetId = decodeURIComponent(url.pathname.replace("/api/admin/broadcasts/", "")).trim();
+        if (env.DB && targetId) {
+          await env.DB.prepare("DELETE FROM admin_broadcasts WHERE id = ?").bind(targetId).run().catch(() => {
+          });
+        }
+        if (env.SESSIONS && targetId) {
+          try {
+            const raw = await env.SESSIONS.get("admin_broadcasts_cache");
+            if (raw) {
+              const arr = JSON.parse(raw);
+              if (Array.isArray(arr)) {
+                await env.SESSIONS.put("admin_broadcasts_cache", JSON.stringify(arr.filter((x) => x.id !== targetId)), { expirationTtl: 7 * 86400 });
+              }
+            }
+          } catch (_) {
+          }
         }
         return json({ success: true });
+      }
+      if (url.pathname === "/api/admin/media" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ success: true, files: [], total_bytes: 0, total_files: 0 });
+        const cursor = url.searchParams.get("cursor") || void 0;
+        const limit = Math.min(200, Math.max(20, Number(url.searchParams.get("limit") || 100)));
+        const listed = await env.MEDIA_BUCKET.list({ limit, cursor });
+        let pageBytes = 0;
+        const files = listed.objects.map((obj) => {
+          const sz = Number(obj.size || 0);
+          pageBytes += sz;
+          const category = obj.key.startsWith("avatars/") ? "avatar" : obj.key.startsWith("chat_media/") || obj.key.startsWith("messages/") || obj.key.startsWith("voice/") ? "chat" : "other";
+          return {
+            key: obj.key,
+            size: sz,
+            uploaded: obj.uploaded ? obj.uploaded.getTime() : 0,
+            category,
+            url: `https://api.ahmed1986y.com/media/${obj.key}`
+          };
+        }).sort((a, b) => b.uploaded - a.uploaded);
+        return json({
+          success: true,
+          files,
+          total_files: files.length,
+          total_bytes: pageBytes,
+          truncated: listed.truncated,
+          cursor: listed.truncated ? listed.cursor : null
+        });
+      }
+      if (url.pathname === "/api/admin/media" && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        let key = (url.searchParams.get("key") || "").trim();
+        if (!key) {
+          const body = await request.json().catch(() => ({}));
+          key = String(body.key || "").trim();
+        }
+        if (!key) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0645\u0644\u0641 \u0645\u0641\u0642\u0648\u062F" }, 400);
+        await env.MEDIA_BUCKET.delete(key);
+        return json({ success: true, deleted_key: key });
+      }
+      if (url.pathname === "/api/admin/rooms" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const now = Date.now();
+        const rooms = [];
+        if (env.SESSIONS) {
+          const buckets = [
+            { kvKey: "yt_public_rooms", type: "youtube", label: "\u064A\u0648\u062A\u064A\u0648\u0628" },
+            { kvKey: "mov_public_rooms", type: "movies", label: "\u0623\u0641\u0644\u0627\u0645" },
+            { kvKey: "tv_public_rooms", type: "tv", label: "\u062A\u0644\u0641\u0632\u064A\u0648\u0646" }
+          ];
+          for (const b of buckets) {
+            try {
+              const raw = await env.SESSIONS.get(b.kvKey);
+              if (raw) {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr)) {
+                  for (const r of arr) {
+                    if (!r.expires_at || Number(r.expires_at) > now) {
+                      rooms.push({
+                        id: r.id || r.room_id || "",
+                        title: r.title || r.video_title || r.room_name || "\u063A\u0631\u0641\u0629 \u0646\u0634\u0637\u0629",
+                        host: r.host || r.host_name || r.creator || "\u0645\u0636\u064A\u0641",
+                        type: b.type,
+                        type_label: b.label,
+                        viewers: Number(r.viewers || 1),
+                        created_at: Number(r.created_at || now),
+                        is_private: !!r.is_private
+                      });
+                    }
+                  }
+                }
+              }
+            } catch (_) {
+            }
+          }
+        }
+        rooms.sort((a, b) => b.created_at - a.created_at);
+        return json({ success: true, rooms });
+      }
+      if (url.pathname === "/api/admin/rooms/close" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const body = await request.json().catch(() => ({}));
+        const roomId = String(body.room_id || body.id || "").trim();
+        const roomType = String(body.type || "").trim().toLowerCase();
+        if (!roomId) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u063A\u0631\u0641\u0629 \u0645\u0637\u0644\u0648\u0628" }, 400);
+        const kvKeys = roomType === "youtube" ? ["yt_public_rooms"] : roomType === "movies" ? ["mov_public_rooms"] : roomType === "tv" ? ["tv_public_rooms"] : ["yt_public_rooms", "mov_public_rooms", "tv_public_rooms"];
+        if (env.SESSIONS) {
+          for (const kvKey of kvKeys) {
+            try {
+              const raw = await env.SESSIONS.get(kvKey);
+              if (raw) {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr)) {
+                  const filtered = arr.filter((r) => String(r.id || r.room_id || "") !== roomId);
+                  await env.SESSIONS.put(kvKey, JSON.stringify(filtered), { expirationTtl: 86400 });
+                }
+              }
+            } catch (_) {
+            }
+          }
+        }
+        return json({ success: true, closed_room_id: roomId });
+      }
+      if (url.pathname === "/api/admin/activity" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        let calls = [];
+        if (env.DB) {
+          try {
+            const rows = await env.DB.prepare(
+              "SELECT room_id, caller_id, caller_name, receiver_id, is_video, status, duration, created_at FROM active_calls ORDER BY created_at DESC LIMIT 25"
+            ).all();
+            calls = rows.results || [];
+          } catch (_) {
+          }
+        }
+        return json({ success: true, calls });
       }
       if ((url.pathname === "/upload/avatar" || url.pathname === "/api/upload/avatar") && method === "POST") {
         const auth = await getAuthUser();
@@ -1862,6 +2640,10 @@ var index_default = {
         const body = await request.json();
         const rawSender = auth?.id || body.sender_id || request.headers.get("x-user-id");
         if (!rawSender) return json({ error: "Unauthorized" }, 401);
+        if (env.SESSIONS && String(rawSender).toLowerCase() !== "u_ahmed_1986") {
+          const banReason = await env.SESSIONS.get(`banned_user:${String(rawSender).toLowerCase()}`).catch(() => null);
+          if (banReason) return json({ error: banReason }, 403);
+        }
         const {
           receiver_id,
           type = "text",
@@ -2095,6 +2877,10 @@ var index_default = {
         const auth = await getAuthUser();
         const body = await request.json();
         const senderId = auth?.id || body.caller_id || request.headers.get("x-user-id") || "user_me";
+        if (env.SESSIONS && String(senderId).toLowerCase() !== "u_ahmed_1986") {
+          const banReason = await env.SESSIONS.get(`banned_user:${String(senderId).toLowerCase()}`).catch(() => null);
+          if (banReason) return json({ error: banReason }, 403);
+        }
         const senderName = auth?.username || body.caller_name || senderId;
         let receiverId = String(body.receiver_id || "").trim().toLowerCase();
         const roomId = String(body.room_id || `call_${Date.now()}`).trim();

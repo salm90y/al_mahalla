@@ -1,0 +1,631 @@
+package com.almahala.admin.network
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import com.almahala.admin.model.AdminBroadcast
+import com.almahala.admin.model.AdminCallActivity
+import com.almahala.admin.model.AdminStats
+import com.almahala.admin.model.AdminUser
+import com.almahala.admin.model.LiveRoomItem
+import com.almahala.admin.model.R2MediaFile
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+object AdminApiClient {
+
+    const val ALLOWED_MANAGER_EMAIL = "ahmed1986y5@gmail.com"
+    private const val PREFS_NAME = "almahala_admin_prefs"
+    private const val KEY_AUTH_TOKEN = "admin_auth_token"
+    private const val KEY_BASE_URL = "admin_base_url"
+    private const val KEY_USER_JSON = "admin_user_json"
+
+    const val DEFAULT_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
+    const val FALLBACK_BASE_URL = "https://al-mahalla.ahmed1986y.com"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    private fun getPrefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getBaseUrl(context: Context): String {
+        val saved = getPrefs(context).getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
+        return saved.trimEnd('/').ifBlank { DEFAULT_BASE_URL }
+    }
+
+    fun setBaseUrl(context: Context, url: String) {
+        getPrefs(context).edit().putString(KEY_BASE_URL, url.trimEnd('/')).apply()
+    }
+
+    fun getAuthToken(context: Context): String? =
+        getPrefs(context).getString(KEY_AUTH_TOKEN, null)?.takeIf { it.isNotBlank() }
+
+    fun saveSession(context: Context, token: String, user: AdminUser) {
+        val obj = JSONObject().apply {
+            put("id", user.id)
+            put("username", user.username)
+            put("display_name", user.displayName)
+            put("email", user.email)
+            put("phone", user.phone)
+            put("avatar_url", user.avatarUrl)
+            put("status", user.status)
+            put("role", user.role)
+            put("is_banned", if (user.isBanned) 1 else 0)
+            put("ban_reason", user.banReason)
+            put("auth_provider", user.authProvider)
+            put("email_verified", user.emailVerified)
+            put("created_at", user.createdAt)
+            put("last_seen", user.lastSeen)
+        }
+        getPrefs(context).edit()
+            .putString(KEY_AUTH_TOKEN, token)
+            .putString(KEY_USER_JSON, obj.toString())
+            .apply()
+    }
+
+    fun getCachedAdminUser(context: Context): AdminUser? {
+        val raw = getPrefs(context).getString(KEY_USER_JSON, null) ?: return null
+        return try {
+            val u = parseUser(JSONObject(raw))
+            if (u.email.equals(ALLOWED_MANAGER_EMAIL, ignoreCase = true)) u else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun logout(context: Context) {
+        getPrefs(context).edit()
+            .remove(KEY_AUTH_TOKEN)
+            .remove(KEY_USER_JSON)
+            .apply()
+    }
+
+    fun getGoogleOAuthStartUrl(context: Context): String =
+        "${getBaseUrl(context)}/auth/google/start?platform=android&app=admin"
+
+    fun completeOAuthTokenLogin(
+        context: Context,
+        token: String,
+        callback: (Boolean, String?, AdminUser?) -> Unit
+    ) {
+        val cleanToken = token.trim()
+        if (cleanToken.isEmpty()) {
+            mainHandler.post { callback(false, "رمز التحقق غير موجود", null) }
+            return
+        }
+
+        executeWithFallback(
+            context = context,
+            path = "/auth/me",
+            method = "GET",
+            tokenOverride = cleanToken
+        ) { ok, respStr, err ->
+            if (!ok) {
+                callback(false, err ?: "تعذر التحقق من حساب Google", null)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(respStr)
+                val userObj = json.optJSONObject("user")
+                if (userObj == null) {
+                    callback(false, "لم يتم العثور على بيانات الحساب", null)
+                    return@executeWithFallback
+                }
+                val user = parseUser(userObj)
+                if (!user.email.equals(ALLOWED_MANAGER_EMAIL, ignoreCase = true)) {
+                    logout(context)
+                    callback(
+                        false,
+                        "مرفوض: هذا التطبيق مخصص لحساب المدير $ALLOWED_MANAGER_EMAIL فقط",
+                        null
+                    )
+                    return@executeWithFallback
+                }
+                saveSession(context, cleanToken, user)
+                callback(true, null, user)
+            } catch (_: Exception) {
+                callback(false, "خطأ في قراءة استجابة السيرفر", null)
+            }
+        }
+    }
+
+    fun verifyStoredSession(context: Context, callback: (Boolean, AdminUser?) -> Unit) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, null) }
+            return
+        }
+        completeOAuthTokenLogin(context, token) { ok, _, user ->
+            if (!ok) logout(context)
+            callback(ok, user)
+        }
+    }
+
+    fun fetchStats(
+        context: Context,
+        callback: (Boolean, AdminStats?, List<AdminUser>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/stats", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, null, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(body)
+                val s = json.optJSONObject("stats") ?: JSONObject()
+                val stats = AdminStats(
+                    usersTotal = s.optInt("users_total", 0),
+                    usersOnline = s.optInt("users_online", 0),
+                    usersBanned = s.optInt("users_banned", 0),
+                    usersAdmins = s.optInt("users_admins", 0),
+                    usersModerators = s.optInt("users_moderators", 0),
+                    usersMembers = s.optInt("users_members", 0),
+                    totalMessages = s.optInt("total_messages", 0),
+                    totalConversations = s.optInt("total_conversations", 0),
+                    totalFriendships = s.optInt("total_friendships", 0),
+                    activeCalls = s.optInt("active_calls", 0),
+                    totalTvChannels = s.optInt("total_tv_channels", 0),
+                    totalBroadcasts = s.optInt("total_broadcasts", 0),
+                    activeRoomsTotal = s.optInt("active_rooms_total", 0),
+                    activeYtRooms = s.optInt("active_yt_rooms", 0),
+                    activeMovieRooms = s.optInt("active_movie_rooms", 0),
+                    activeTvRooms = s.optInt("active_tv_rooms", 0),
+                    totalRoomViewers = s.optInt("total_room_viewers", 0),
+                    r2TotalFiles = s.optInt("r2_total_files", 0),
+                    r2TotalBytes = s.optLong("r2_total_bytes", 0L),
+                    r2AvatarsCount = s.optInt("r2_avatars_count", 0),
+                    r2AvatarsBytes = s.optLong("r2_avatars_bytes", 0L),
+                    r2ChatMediaCount = s.optInt("r2_chat_media_count", 0),
+                    r2ChatMediaBytes = s.optLong("r2_chat_media_bytes", 0L),
+                    r2OtherCount = s.optInt("r2_other_count", 0),
+                    r2OtherBytes = s.optLong("r2_other_bytes", 0L),
+                    d1Healthy = s.optBoolean("d1_healthy", true),
+                    r2Healthy = s.optBoolean("r2_healthy", true),
+                    kvHealthy = s.optBoolean("kv_healthy", true),
+                    serverTime = s.optLong("server_time", System.currentTimeMillis())
+                )
+                val recentArr = json.optJSONArray("recent_users") ?: JSONArray()
+                val recent = mutableListOf<AdminUser>()
+                for (i in 0 until recentArr.length()) {
+                    recent.add(parseUser(recentArr.getJSONObject(i)))
+                }
+                callback(true, stats, recent, null)
+            } catch (_: Exception) {
+                callback(false, null, emptyList(), "تعذر تحليل الإحصائيات")
+            }
+        }
+    }
+
+    fun fetchUsers(
+        context: Context,
+        callback: (Boolean, List<AdminUser>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/users", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(body)
+                val arr = json.optJSONArray("users") ?: JSONArray()
+                val list = mutableListOf<AdminUser>()
+                for (i in 0 until arr.length()) {
+                    list.add(parseUser(arr.getJSONObject(i)))
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر قراءة قائمة الحسابات")
+            }
+        }
+    }
+
+    fun createUser(
+        context: Context,
+        username: String,
+        displayName: String,
+        password: String,
+        email: String,
+        phone: String,
+        role: String,
+        callback: (Boolean, AdminUser?, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("username", username.trim())
+            put("display_name", displayName.trim().ifBlank { username.trim() })
+            put("password", password.trim())
+            if (email.isNotBlank()) put("email", email.trim())
+            if (phone.isNotBlank()) put("phone", phone.trim())
+            put("role", role)
+        }
+        executeWithFallback(context, "/api/admin/users", "POST", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, null, err ?: "فشل إنشاء الحساب")
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(resp)
+                val uObj = json.optJSONObject("user")
+                callback(true, if (uObj != null) parseUser(uObj) else null, null)
+            } catch (_: Exception) {
+                callback(true, null, null)
+            }
+        }
+    }
+
+    fun updateUser(
+        context: Context,
+        targetIdOrUsername: String,
+        displayName: String?,
+        email: String?,
+        phone: String?,
+        newPassword: String?,
+        role: String?,
+        isBanned: Boolean?,
+        banReason: String?,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            if (displayName != null) put("display_name", displayName.trim())
+            if (email != null) put("email", email.trim())
+            if (phone != null) put("phone", phone.trim())
+            if (!newPassword.isNullOrBlank()) put("password", newPassword.trim())
+            if (role != null) put("role", role)
+            if (isBanned != null) {
+                put("is_banned", if (isBanned) 1 else 0)
+                if (isBanned) put("ban_reason", banReason?.trim().orEmpty())
+            }
+        }
+        val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
+        executeWithFallback(context, "/api/admin/users/$encoded", "PUT", body.toString()) { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun banUser(
+        context: Context,
+        targetIdOrUsername: String,
+        reason: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
+        val body = JSONObject().apply {
+            put("reason", reason.ifBlank { "تم حظر الحساب من قبل الإدارة" })
+        }
+        executeWithFallback(context, "/api/admin/users/$encoded/ban", "POST", body.toString()) { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun unbanUser(
+        context: Context,
+        targetIdOrUsername: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
+        executeWithFallback(context, "/api/admin/users/$encoded/unban", "POST", "{}") { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun deleteUser(
+        context: Context,
+        targetIdOrUsername: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
+        executeWithFallback(context, "/api/admin/users/$encoded", "DELETE") { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun fetchBroadcasts(
+        context: Context,
+        callback: (Boolean, List<AdminBroadcast>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/broadcasts", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("broadcasts") ?: JSONArray()
+                val list = mutableListOf<AdminBroadcast>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        AdminBroadcast(
+                            id = o.optString("id"),
+                            title = o.optString("title"),
+                            content = o.optString("content"),
+                            author = o.optString("author", "الإدارة العليا"),
+                            priority = o.optString("priority", "high"),
+                            targetType = o.optString("target_type", "all"),
+                            createdAt = o.optLong("created_at", System.currentTimeMillis())
+                        )
+                    )
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر قراءة الإشعارات")
+            }
+        }
+    }
+
+    fun sendBroadcast(
+        context: Context,
+        title: String,
+        content: String,
+        priority: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("title", title.trim())
+            put("content", content.trim())
+            put("priority", priority)
+            put("author", "إدارة المحلة")
+            put("created_at", System.currentTimeMillis())
+        }
+        executeWithFallback(context, "/api/admin/broadcast", "POST", body.toString()) { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun deleteBroadcast(
+        context: Context,
+        id: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        executeWithFallback(context, "/api/admin/broadcasts/$encoded", "DELETE") { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun fetchMediaFiles(
+        context: Context,
+        callback: (Boolean, List<R2MediaFile>, Long, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/media?limit=150", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), 0L, err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(body)
+                val arr = json.optJSONArray("files") ?: JSONArray()
+                val list = mutableListOf<R2MediaFile>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        R2MediaFile(
+                            key = o.optString("key"),
+                            size = o.optLong("size", 0L),
+                            uploaded = o.optLong("uploaded", 0L),
+                            category = o.optString("category", "other"),
+                            url = o.optString("url")
+                        )
+                    )
+                }
+                callback(true, list, json.optLong("total_bytes", 0L), null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), 0L, "تعذر جلب ملفات R2")
+            }
+        }
+    }
+
+    fun deleteMediaFile(
+        context: Context,
+        key: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(key, "UTF-8")
+        executeWithFallback(context, "/api/admin/media?key=$encoded", "DELETE") { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun fetchLiveRooms(
+        context: Context,
+        callback: (Boolean, List<LiveRoomItem>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/rooms", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("rooms") ?: JSONArray()
+                val list = mutableListOf<LiveRoomItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        LiveRoomItem(
+                            id = o.optString("id"),
+                            title = o.optString("title"),
+                            host = o.optString("host"),
+                            type = o.optString("type"),
+                            typeLabel = o.optString("type_label"),
+                            viewers = o.optInt("viewers", 1),
+                            createdAt = o.optLong("created_at", 0L),
+                            isPrivate = o.optBoolean("is_private", false)
+                        )
+                    )
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر جلب الغرف النشطة")
+            }
+        }
+    }
+
+    fun closeLiveRoom(
+        context: Context,
+        roomId: String,
+        type: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("room_id", roomId)
+            put("type", type)
+        }
+        executeWithFallback(context, "/api/admin/rooms/close", "POST", body.toString()) { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun fetchRecentCalls(
+        context: Context,
+        callback: (Boolean, List<AdminCallActivity>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/activity", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("calls") ?: JSONArray()
+                val list = mutableListOf<AdminCallActivity>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        AdminCallActivity(
+                            roomId = o.optString("room_id"),
+                            callerId = o.optString("caller_id"),
+                            callerName = o.optString("caller_name"),
+                            receiverId = o.optString("receiver_id"),
+                            isVideo = o.optInt("is_video", 0) == 1,
+                            status = o.optString("status"),
+                            duration = o.optString("duration"),
+                            createdAt = o.optLong("created_at", 0L)
+                        )
+                    )
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر جلب سجل المكالمات")
+            }
+        }
+    }
+
+    private fun executeWithFallback(
+        context: Context,
+        path: String,
+        method: String,
+        jsonBody: String? = null,
+        tokenOverride: String? = null,
+        callback: (Boolean, String, String?) -> Unit
+    ) {
+        val primary = getBaseUrl(context)
+        executeSingle(context, primary, path, method, jsonBody, tokenOverride) { ok, resp, err, networkFailed ->
+            if (!ok && networkFailed && primary != FALLBACK_BASE_URL) {
+                executeSingle(context, FALLBACK_BASE_URL, path, method, jsonBody, tokenOverride) { fOk, fResp, fErr, _ ->
+                    if (fOk) setBaseUrl(context, FALLBACK_BASE_URL)
+                    mainHandler.post { callback(fOk, fResp, fErr) }
+                }
+            } else {
+                mainHandler.post { callback(ok, resp, err) }
+            }
+        }
+    }
+
+    private fun executeSingle(
+        context: Context,
+        baseUrl: String,
+        path: String,
+        method: String,
+        jsonBody: String?,
+        tokenOverride: String?,
+        callback: (Boolean, String, String?, Boolean) -> Unit
+    ) {
+        val token = tokenOverride ?: getAuthToken(context)
+        val reqBuilder = Request.Builder()
+            .url("$baseUrl$path")
+            .addHeader("X-Admin-App", "true")
+        if (!token.isNullOrBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+
+        val requestBody = jsonBody?.toRequestBody(jsonMediaType)
+        when (method.uppercase()) {
+            "POST" -> reqBuilder.post(requestBody ?: "{}".toRequestBody(jsonMediaType))
+            "PUT" -> reqBuilder.put(requestBody ?: "{}".toRequestBody(jsonMediaType))
+            "DELETE" -> if (requestBody != null) reqBuilder.delete(requestBody) else reqBuilder.delete()
+            else -> reqBuilder.get()
+        }
+
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                callback(false, "", "تعذر الاتصال بالسيرفر، تأكد من الإنترنت", true)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (resp.isSuccessful) {
+                        callback(true, raw, null, false)
+                    } else {
+                        var msg = "خطأ من السيرفر (${resp.code})"
+                        try {
+                            val errObj = JSONObject(raw)
+                            val eMsg = errObj.optString("error", "")
+                            if (eMsg.isNotBlank()) msg = eMsg
+                        } catch (_: Exception) {}
+                        callback(false, raw, msg, false)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun parseUser(u: JSONObject): AdminUser {
+        val uname = u.optString("username", "")
+        val email = u.optString("email", "")
+        val rawRole = u.optString("role", "")
+        val normalizedRole = when {
+            email.equals(ALLOWED_MANAGER_EMAIL, ignoreCase = true) || uname.equals("ahmed", ignoreCase = true) -> "admin"
+            rawRole.equals("admin", ignoreCase = true) || rawRole == "أدمن" || rawRole == "مدير" -> "admin"
+            rawRole.equals("moderator", ignoreCase = true) || rawRole == "مشرف" -> "moderator"
+            else -> "member"
+        }
+        return AdminUser(
+            id = u.optString("id", ""),
+            username = uname,
+            displayName = u.optString("display_name", "").ifBlank { uname },
+            email = email,
+            phone = u.optString("phone", ""),
+            avatarUrl = normalizeAvatar(u.optString("avatar_url", "")),
+            status = u.optString("status", "offline"),
+            role = normalizedRole,
+            isBanned = u.optInt("is_banned", 0) == 1 || u.optBoolean("is_banned", false),
+            banReason = u.optString("ban_reason", ""),
+            authProvider = u.optString("auth_provider", "local"),
+            emailVerified = u.optInt("email_verified", 0) == 1 || u.optBoolean("email_verified", false),
+            createdAt = u.optLong("created_at", 0L),
+            lastSeen = u.optLong("last_seen", 0L)
+        )
+    }
+
+    private fun normalizeAvatar(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        return if (trimmed.startsWith("/")) "$DEFAULT_BASE_URL$trimmed" else trimmed
+    }
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="admin_primary">#FF2563EB</color>
+    <color name="admin_navy">#FF0F172A</color>
+    <color name="admin_bg">#FFF0F6FF</color>
+</resources>
