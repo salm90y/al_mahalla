@@ -147,7 +147,7 @@ fun AdminDashboardRoot(
     LaunchedEffect(Unit) {
         syncAllData(showSpinner = true, forceDeepSync = true)
         while (true) {
-            delay(15_000L)
+            delay(30_000L)
             syncAllData(showSpinner = false, forceDeepSync = false)
         }
     }
