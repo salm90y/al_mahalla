@@ -855,8 +855,16 @@ fun ChatDetailScreen(
                     CloudflareClient.fetchCloudflareMessages(context, effectiveTargetId) { loaded ->
                         if (loaded.isEmpty()) {
                             lastServerSignature = "empty"
+                            val nowPreserveMs = System.currentTimeMillis()
+                            val deletedIds = CloudflareClient.getDeletedMessageIdsSet(context)
                             val localUnsent = messages.filter { curr ->
-                                curr.isOutgoing && (curr.status == MessageStatus.SENDING || curr.status == MessageStatus.FAILED)
+                                curr.isOutgoing &&
+                                    !deletedIds.contains(curr.id) &&
+                                    !deletedIds.contains(curr.clientMessageId) &&
+                                    (curr.status == MessageStatus.SENDING ||
+                                        curr.status == MessageStatus.FAILED ||
+                                        ((curr.status == MessageStatus.SENT || curr.status == MessageStatus.DELIVERED) &&
+                                            (nowPreserveMs - curr.timestampMs < 12_000L)))
                             }
                             if (messages != localUnsent) {
                                 messages = localUnsent
@@ -971,11 +979,18 @@ fun ChatDetailScreen(
 
                                     val loadedIds = mapped.map { it.id }.toSet()
                                     val loadedClientIds = mapped.map { it.clientMessageId }.toSet()
+                                    val nowPreserveMs = System.currentTimeMillis()
+                                    val deletedIds = CloudflareClient.getDeletedMessageIdsSet(context)
                                     val pending = messages.filter { curr ->
                                         curr.isOutgoing &&
-                                            (curr.status == MessageStatus.SENDING || curr.status == MessageStatus.FAILED) &&
                                             !loadedIds.contains(curr.id) &&
-                                            !loadedClientIds.contains(curr.clientMessageId)
+                                            !loadedClientIds.contains(curr.clientMessageId) &&
+                                            !deletedIds.contains(curr.id) &&
+                                            !deletedIds.contains(curr.clientMessageId) &&
+                                            (curr.status == MessageStatus.SENDING ||
+                                                curr.status == MessageStatus.FAILED ||
+                                                ((curr.status == MessageStatus.SENT || curr.status == MessageStatus.DELIVERED) &&
+                                                    (nowPreserveMs - curr.timestampMs < 12_000L)))
                                     }
                                     val existingById = messages.associateBy { it.clientMessageId.ifEmpty { it.id } }
                                     val newMerged = (mapped + pending)

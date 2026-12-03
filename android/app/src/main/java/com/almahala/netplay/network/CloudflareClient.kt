@@ -65,6 +65,29 @@ private val mediaHttpClient = OkHttpClient.Builder()
     private var runtimePreferredBaseUrl: String? = null
 
     private val rawPresenceCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val recentlySentConfirmed = java.util.concurrent.ConcurrentHashMap<String, ChatMessageItem>()
+
+    fun updateServerClockFromServerNow(serverNowMs: Long) {
+        if (serverNowMs > 1_600_000_000_000L) {
+            serverClockOffsetMs = serverNowMs - System.currentTimeMillis()
+        }
+    }
+
+    private fun isManagerIdentity(idOrNameOrEmail: String?): Boolean {
+        val s = idOrNameOrEmail?.trim()?.lowercase().orEmpty()
+        return s == "u_ahmed_1986" || s == "ahmed" || s == "ahmed1986y5@gmail.com"
+    }
+
+    private fun isSenderMatchingMe(senderId: String, myId: String, myUsername: String, myEmail: String): Boolean {
+        val s = senderId.trim()
+        if (s.isEmpty()) return false
+        if (s.equals(myId, ignoreCase = true) || s.equals(myUsername, ignoreCase = true)) return true
+        if (myEmail.isNotBlank() && s.equals(myEmail, ignoreCase = true)) return true
+        if (s.startsWith("user_me") && myId.startsWith("user_me")) return true
+        val meIsManager = isManagerIdentity(myId) || isManagerIdentity(myUsername) || isManagerIdentity(myEmail)
+        if (meIsManager && isManagerIdentity(s)) return true
+        return false
+    }
 
     fun updateServerClockFromResponse(response: Response) {
         try {
@@ -929,8 +952,12 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                                 saveAuthToken(context, cleanToken)
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatar)
+                                cacheUserDisplayName(context, profile.id, profile.username, profile.fullName)
                                 UserManager.saveAuthenticatedSession(context, profile, cleanToken)
+                                UserManager.addUser(context, profile)
                                 com.almahala.netplay.AppSettingsManager.setUserName(context, profile.fullName)
+                                HeartbeatManager.startHeartbeat(context)
+                                HeartbeatManager.forceImmediateHeartbeat(context)
                                 mainHandler.post { callback(true, null, profile) }
                                 return
                             }
@@ -3161,20 +3188,51 @@ override fun onResponse(call: Call, response: Response) {
     ) {
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
+        val myEmail = UserManager.getCurrentUser(context)?.email.orEmpty()
         val convId = getConversationId(myId, targetUserId)
         val token = getAuthToken(context)
         val primaryBase = effectiveApiBaseUrl(context)
 
+        fun getFreshRecentlySentForConv(
+            deletedSet: Set<String>,
+            clearedTs: Long,
+            excludeIds: Set<String>
+        ): List<ChatMessageItem> {
+            val nowMs = System.currentTimeMillis()
+            val cleanTarget = targetUserId.trim()
+            val list = mutableListOf<ChatMessageItem>()
+            for ((k, item) in recentlySentConfirmed) {
+                if (nowMs - item.createdAt > 30_000L) {
+                    recentlySentConfirmed.remove(k)
+                    continue
+                }
+                if (nowMs - item.createdAt > 15_000L) continue
+                if (excludeIds.contains(item.id) || deletedSet.contains(item.id)) continue
+                if (clearedTs > 0L && item.createdAt <= clearedTs) continue
+                val matchesTarget = item.conversationId.equals(convId, ignoreCase = true) ||
+                    item.receiverId.equals(cleanTarget, ignoreCase = true) ||
+                    (isManagerIdentity(cleanTarget) && isManagerIdentity(item.receiverId))
+                if (matchesTarget) {
+                    list.add(item)
+                }
+            }
+            return list
+        }
+
         fun filterDeletedLocal(list: List<ChatMessageItem>): List<ChatMessageItem> {
             val deletedSet = getDeletedMessageIdsSet(context)
             val clearedTs = getClearedConvTimestamp(context, convId)
-            return list.filter { m ->
+            val filtered = list.filter { m ->
                 !deletedSet.contains(m.id) && (clearedTs == 0L || m.createdAt > clearedTs)
             }
+            val existingIds = filtered.map { it.id }.toSet()
+            val fresh = getFreshRecentlySentForConv(deletedSet, clearedTs, existingIds)
+            return if (fresh.isEmpty()) filtered else (filtered + fresh).sortedBy { it.createdAt }
         }
 
         fun executeFetch(baseUrl: String, attempt: Int) {
-            val url = "$baseUrl/messages/$convId"
+            val encodedOther = Uri.encode(targetUserId.trim())
+            val url = "$baseUrl/messages/$convId?other_user_id=$encodedOther&limit=200"
             val reqBuilder = Request.Builder()
                 .url(url)
                 .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
@@ -3199,6 +3257,7 @@ override fun onResponse(call: Call, response: Response) {
                             try {
                                 runtimePreferredBaseUrl = baseUrl
                                 val json = JSONObject(resp.body?.string() ?: "{}")
+                                updateServerClockFromServerNow(json.optLong("server_now", 0L))
                                 val msgsArray = json.optJSONArray("messages") ?: JSONArray()
                                 val deletedSet = getDeletedMessageIdsSet(context)
                                 val clearedTs = getClearedConvTimestamp(context, convId)
@@ -3224,11 +3283,9 @@ override fun onResponse(call: Call, response: Response) {
                                             getConversationId(myUsername, targetUserId)
                                         )
                                     )
-                                    val isOut = if (senderId.equals(myId, ignoreCase = true) ||
-                                                    senderId.equals(myUsername, ignoreCase = true) ||
-                                                    (senderId.startsWith("user_me") && myId.startsWith("user_me"))) {
+                                    val isOut = if (isSenderMatchingMe(senderId, myId, myUsername, myEmail)) {
                                         true
-                                    } else if (receiverId.equals(myId, ignoreCase = true) || receiverId.equals(myUsername, ignoreCase = true)) {
+                                    } else if (isSenderMatchingMe(receiverId, myId, myUsername, myEmail)) {
                                         false
                                     } else {
                                         !senderId.equals(targetUserId, ignoreCase = true)
@@ -3265,15 +3322,22 @@ override fun onResponse(call: Call, response: Response) {
                                         )
                                     )
                                 }
+                                val nowMs = System.currentTimeMillis()
                                 val serverIds = loaded.map { it.id }.toSet()
+                                serverIds.forEach { recentlySentConfirmed.remove(it) }
                                 val localUnsent = getLocalChatMessages(context, convId).filter {
                                     it.isOutgoing &&
-                                        (it.msgStatus == "failed" || it.msgStatus == "sending") &&
                                         !serverIds.contains(it.id) &&
                                         !deletedSet.contains(it.id) &&
-                                        (clearedTs == 0L || it.createdAt > clearedTs)
+                                        (clearedTs == 0L || it.createdAt > clearedTs) &&
+                                        (it.msgStatus == "failed" || it.msgStatus == "sending" ||
+                                            ((it.msgStatus == "sent" || it.msgStatus == "delivered") && (nowMs - it.createdAt < 15_000L)))
                                 }
-                                val merged = (loaded + localUnsent).sortedBy { it.createdAt }
+                                val excludeForRecent = serverIds + localUnsent.map { it.id }.toSet()
+                                val freshConfirmed = getFreshRecentlySentForConv(deletedSet, clearedTs, excludeForRecent)
+                                val merged = (loaded + localUnsent + freshConfirmed)
+                                    .distinctBy { it.id }
+                                    .sortedBy { it.createdAt }
                                 saveLocalChatMessages(context, convId, merged)
                                 if (loaded.isNotEmpty()) {
                                     val lastMsg = loaded.last()
@@ -3348,6 +3412,7 @@ override fun onResponse(call: Call, response: Response) {
             mainHandler.post { callback(false, failedMsg) }
             return
         }
+        recentlySentConfirmed[msgId] = localMsg
         updateLocalConversation(context, cleanReceiverId, "", "", text.ifEmpty { "[$type]" }, now, status = null)
 
         val bodyObj = JSONObject().apply {
@@ -3417,10 +3482,54 @@ override fun onResponse(call: Call, response: Response) {
                         updateServerClockFromResponse(resp)
                         if (resp.isSuccessful) {
                             runtimePreferredBaseUrl = baseUrl
+                            var serverMsgId = msgId
+                            var serverConvId = convId
+                            var serverCreatedAt = now
+                            try {
+                                val respJson = JSONObject(resp.body?.string() ?: "{}")
+                                updateServerClockFromServerNow(respJson.optLong("server_now", 0L))
+                                val srvMsg = respJson.optJSONObject("message")
+                                if (srvMsg != null) {
+                                    val sId = srvMsg.optString("id", "").trim()
+                                    if (sId.isNotEmpty()) serverMsgId = sId
+                                    val sConv = srvMsg.optString("conversation_id", "").trim()
+                                    if (sConv.isNotEmpty()) serverConvId = sConv
+                                    val sCreated = srvMsg.optLong("created_at", 0L)
+                                    if (sCreated > 0L) serverCreatedAt = sCreated
+                                }
+                            } catch (_: Exception) {}
                             val recipientOnline = isTargetCurrentlyOnlineCached(receiverId)
                             val deliveredStatus = if (recipientOnline) "delivered" else "sent"
-                            val confirmedMsg = localMsg.copy(msgStatus = deliveredStatus, isDelivered = true, isRead = false)
-                            saveLocalChatMessage(context, convId, confirmedMsg)
+                            val confirmedMsg = localMsg.copy(
+                                id = serverMsgId,
+                                conversationId = serverConvId,
+                                createdAt = serverCreatedAt,
+                                msgStatus = deliveredStatus,
+                                isDelivered = true,
+                                isRead = false
+                            )
+                            recentlySentConfirmed[serverMsgId] = confirmedMsg
+                            if (serverMsgId != msgId) {
+                                recentlySentConfirmed.remove(msgId)
+                                val currentList = getLocalChatMessages(context, convId).toMutableList()
+                                currentList.removeAll { it.id == msgId || it.id == serverMsgId }
+                                currentList.add(confirmedMsg)
+                                saveLocalChatMessages(context, convId, currentList.sortedBy { it.createdAt })
+                            } else {
+                                saveLocalChatMessage(context, convId, confirmedMsg)
+                            }
+                            if (!serverConvId.equals(convId, ignoreCase = true)) {
+                                saveLocalChatMessage(context, serverConvId, confirmedMsg)
+                            }
+                            updateLocalConversation(
+                                context,
+                                cleanReceiverId,
+                                "",
+                                "",
+                                text.ifEmpty { "[$type]" },
+                                serverCreatedAt,
+                                status = null
+                            )
                             mainHandler.post { callback(true, confirmedMsg) }
                         } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
                             Log.w(TAG, "sendCloudflareMessage HTTP ${resp.code}, switching base")
@@ -3429,6 +3538,7 @@ override fun onResponse(call: Call, response: Response) {
                             mainHandler.postDelayed({ enqueueAttempt(baseUrl, 2) }, 800L)
                         } else {
                             Log.e(TAG, "sendCloudflareMessage rejected HTTP ${resp.code}")
+                            recentlySentConfirmed.remove(msgId)
                             val failedMsg = localMsg.copy(msgStatus = "failed")
                             saveLocalChatMessage(context, convId, failedMsg)
                             mainHandler.post { callback(false, failedMsg) }
@@ -3506,6 +3616,7 @@ override fun onResponse(call: Call, response: Response) {
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
+                            updateServerClockFromServerNow(json.optLong("server_now", 0L))
                             val respId = json.optString("user_id", userIdOrName).ifBlank { userIdOrName }
                             val rawUname = json.optString("username", "")
                             val rawDname = json.optString("display_name", "")
@@ -3586,6 +3697,7 @@ override fun onResponse(call: Call, response: Response) {
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
+                            updateServerClockFromServerNow(json.optLong("server_now", 0L))
                             val respId = json.optString("user_id", queryKey)
                             val uname = json.optString("username", "")
                             val dName = json.optString("display_name", "").ifBlank { uname }
@@ -3635,6 +3747,7 @@ override fun onResponse(call: Call, response: Response) {
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
+                            updateServerClockFromServerNow(json.optLong("server_now", 0L))
                             val respId = json.optString("user_id", userId)
                             val respName = json.optString("username", "")
                             val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))

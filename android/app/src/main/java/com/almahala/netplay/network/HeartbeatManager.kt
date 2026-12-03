@@ -18,6 +18,8 @@ object HeartbeatManager {
     private var mContext: Context? = null
 
     private var isRunning = false
+    @Volatile
+    private var lastImmediateBeatAtMs: Long = 0L
 
     fun setAppTaskAlive(context: Context, alive: Boolean) {
         try {
@@ -68,12 +70,38 @@ object HeartbeatManager {
         }
     }
 
+    fun forceImmediateHeartbeat(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        mContext = appCtx
+        val hasSession = com.almahala.netplay.UserManager.getCurrentUser(appCtx) != null ||
+            !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
+        if (!hasSession) return
+        val now = System.currentTimeMillis()
+        if (now - lastImmediateBeatAtMs < 2500L) return
+        lastImmediateBeatAtMs = now
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                if (AppSettingsManager.isHideOnline(appCtx)) {
+                    CloudflareClient.sendOffline(appCtx)
+                } else {
+                    CloudflareClient.sendHeartbeat(appCtx)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
+
     fun startHeartbeat(context: Context) {
         val appCtx = context.applicationContext ?: context
         mContext = appCtx
         setAppTaskAlive(appCtx, true)
-        if (isRunning) return
+        if (isRunning) {
+            forceImmediateHeartbeat(appCtx)
+            return
+        }
         isRunning = true
+        lastImmediateBeatAtMs = System.currentTimeMillis()
         handler.removeCallbacks(heartbeatRunnable)
         handler.post(heartbeatRunnable)
     }

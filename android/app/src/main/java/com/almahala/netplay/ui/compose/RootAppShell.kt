@@ -544,6 +544,8 @@ fun RootAppShell() {
                     LoginScreen(
                         onLoginSuccess = {
                             AccountSyncManager.startSyncIfNeeded(context)
+                            com.almahala.netplay.network.HeartbeatManager.startHeartbeat(context)
+                            com.almahala.netplay.network.HeartbeatManager.forceImmediateHeartbeat(context)
                             navController.navigate(BottomTab.Rooms.route) {
                                 popUpTo(0)
                             }

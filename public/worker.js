@@ -172,9 +172,30 @@ function getPresenceAliases(id, username, email) {
   const emL = String(email || "").trim().toLowerCase();
   if (idL && idL !== "user_me" && idL !== "null" && idL !== "undefined") set.add(idL);
   if (unL && unL !== "user_me" && unL !== "null" && unL !== "undefined" && unL !== "\u0623\u0646\u0627") set.add(unL);
+  if (emL && emL.includes("@") && emL !== "null" && emL !== "undefined") set.add(emL);
   if (idL === "u_ahmed_1986" || unL === "ahmed" || emL === ADMIN_MANAGER_EMAIL) {
     set.add("u_ahmed_1986");
     set.add("ahmed");
+    set.add(ADMIN_MANAGER_EMAIL);
+  }
+  return Array.from(set);
+}
+async function getExpandedPresenceAliases(env, id, username, email) {
+  const set = new Set(getPresenceAliases(id, username, email));
+  if (env?.SESSIONS && (set.has("u_ahmed_1986") || set.has("ahmed") || set.has(ADMIN_MANAGER_EMAIL))) {
+    try {
+      const legacyRaw = await env.SESSIONS.get("manager_legacy_aliases");
+      if (legacyRaw) {
+        const arr = JSON.parse(legacyRaw);
+        if (Array.isArray(arr)) {
+          for (const a of arr) {
+            const clean = String(a || "").trim().toLowerCase();
+            if (clean) set.add(clean);
+          }
+        }
+      }
+    } catch (_) {
+    }
   }
   return Array.from(set);
 }
@@ -186,16 +207,13 @@ async function overlayLivePresenceKv(env, list, idKey = "id", unameKey = "userna
       try {
         const uid = String(item[idKey] || "").trim().toLowerCase();
         const uname = String(item[unameKey] || "").trim().toLowerCase();
-        const candidates = [];
-        if (uid) candidates.push(uid);
-        if (uname && uname !== uid) candidates.push(uname);
-        if (uid === "u_ahmed_1986" || uname === "ahmed") {
-          if (!candidates.includes("u_ahmed_1986")) candidates.push("u_ahmed_1986");
-          if (!candidates.includes("ahmed")) candidates.push("ahmed");
-        }
+        const uemail = String(item.email || item.other_email || "").trim().toLowerCase();
+        const candidates = getPresenceAliases(uid, uname, uemail);
         let bestKv = null;
-        for (const c of candidates) {
-          const raw = await env.SESSIONS.get(`presence:${c}`).catch(() => null);
+        const kvValues = await Promise.all(
+          candidates.map((c) => env.SESSIONS.get(`presence:${c}`).catch(() => null))
+        );
+        for (const raw of kvValues) {
           if (raw) {
             const parsed = JSON.parse(raw);
             if (!bestKv || Number(parsed?.last_seen || 0) >= Number(bestKv?.last_seen || 0)) {
@@ -286,25 +304,49 @@ async function cacheUserProfileKv(env, user, provider, sub, passwordHash) {
   try {
     const cleanUser = buildCompactUserSnapshot(user, provider, sub);
     const fullProfile = passwordHash ? { ...cleanUser, password_hash: passwordHash } : user.password_hash ? { ...cleanUser, password_hash: user.password_hash } : cleanUser;
-    await env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(fullProfile));
+    const lowerId = String(cleanUser.id).trim().toLowerCase();
+    const writes = [
+      env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(fullProfile)),
+      env.SESSIONS.put(`id_map:${lowerId}`, JSON.stringify({ id: cleanUser.id, username: cleanUser.username }))
+    ];
+    if (lowerId && lowerId !== cleanUser.id) {
+      writes.push(env.SESSIONS.put(`user_profile:${lowerId}`, JSON.stringify(fullProfile)));
+    }
     if (cleanUser.username) {
-      await env.SESSIONS.put(
-        `username_map:${String(cleanUser.username).toLowerCase()}`,
-        JSON.stringify({ id: cleanUser.id, username: cleanUser.username })
+      writes.push(
+        env.SESSIONS.put(
+          `username_map:${String(cleanUser.username).toLowerCase()}`,
+          JSON.stringify({ id: cleanUser.id, username: cleanUser.username })
+        )
       );
     }
     if (provider && sub) {
-      await env.SESSIONS.put(`oauth_user:${provider}:${sub}`, JSON.stringify(cleanUser));
+      writes.push(env.SESSIONS.put(`oauth_user:${provider}:${sub}`, JSON.stringify(cleanUser)));
     }
     if (cleanUser.email) {
-      await env.SESSIONS.put(`email_user:${String(cleanUser.email).trim().toLowerCase()}`, JSON.stringify(cleanUser));
+      writes.push(env.SESSIONS.put(`email_user:${String(cleanUser.email).trim().toLowerCase()}`, JSON.stringify(cleanUser)));
     }
     if (cleanUser.is_banned === 1) {
-      await env.SESSIONS.put(`banned_user:${String(cleanUser.id).toLowerCase()}`, cleanUser.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0627\u0644\u0625\u062F\u0627\u0631\u0629");
+      writes.push(env.SESSIONS.put(`banned_user:${lowerId}`, cleanUser.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0627\u0644\u0625\u062F\u0627\u0631\u0629"));
     } else {
-      await env.SESSIONS.delete(`banned_user:${String(cleanUser.id).toLowerCase()}`).catch(() => {
-      });
+      writes.push(env.SESSIONS.delete(`banned_user:${lowerId}`).catch(() => {
+      }));
     }
+    if (String(cleanUser.status || "").toLowerCase() === "online") {
+      const presPayload = JSON.stringify({
+        user_id: cleanUser.id,
+        username: cleanUser.username,
+        display_name: cleanUser.display_name,
+        avatar_url: cleanUser.avatar_url,
+        status: "online",
+        last_seen: Number(cleanUser.last_seen || Date.now())
+      });
+      for (const a of getPresenceAliases(cleanUser.id, cleanUser.username, cleanUser.email)) {
+        writes.push(env.SESSIONS.put(`presence:${a}`, presPayload, { expirationTtl: 1800 }).catch(() => {
+        }));
+      }
+    }
+    await Promise.all(writes);
     await upsertDirectoryEntryKv(env, cleanUser);
   } catch (_) {
   }
@@ -709,26 +751,107 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
   if (existingUser && Number(existingUser.is_banned || 0) === 1 && !isManagerEmail) {
     throw new Error(`BANNED:${existingUser.ban_reason || "\u062A\u0645 \u062D\u0638\u0631 \u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0642\u0628\u0644 \u0627\u0644\u0625\u062F\u0627\u0631\u0629"}`);
   }
+  if (existingUser && isManagerEmail && existingUser.id !== "u_ahmed_1986") {
+    const legacyId = String(existingUser.id || "").trim();
+    const legacyIdLower = legacyId.toLowerCase();
+    if (env.SESSIONS && legacyIdLower) {
+      try {
+        await env.SESSIONS.put(`alias_map:${legacyIdLower}`, JSON.stringify({ id: "u_ahmed_1986", username: "ahmed" }));
+        const prevLegRaw = await env.SESSIONS.get("manager_legacy_aliases").catch(() => null);
+        const prevLeg = prevLegRaw ? JSON.parse(prevLegRaw) || [] : [];
+        if (!prevLeg.includes(legacyIdLower)) {
+          prevLeg.push(legacyIdLower);
+          await env.SESSIONS.put("manager_legacy_aliases", JSON.stringify(prevLeg.slice(-20)));
+        }
+        await removeDirectoryEntryKv(env, legacyId, existingUser.username);
+      } catch (_) {
+      }
+    }
+    if (d1Available && env.DB && legacyId) {
+      try {
+        await env.DB.prepare("UPDATE private_messages SET sender_id = 'u_ahmed_1986' WHERE sender_id = ?").bind(legacyId).run().catch(() => {
+        });
+        await env.DB.prepare("UPDATE private_messages SET receiver_id = 'u_ahmed_1986' WHERE receiver_id = ?").bind(legacyId).run().catch(() => {
+        });
+        await env.DB.prepare("UPDATE users SET email = NULL, oauth_sub = '' WHERE id = ?").bind(legacyId).run().catch(() => {
+        });
+      } catch (_) {
+      }
+    }
+    let primaryMgr = null;
+    if (d1Available && env.DB) {
+      try {
+        primaryMgr = await env.DB.prepare(
+          `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, password_hash, created_at, last_seen
+           FROM users WHERE id = 'u_ahmed_1986' LIMIT 1`
+        ).first();
+      } catch (_) {
+      }
+    }
+    if (!primaryMgr && env.SESSIONS) {
+      try {
+        const mgrRaw = await env.SESSIONS.get("user_profile:u_ahmed_1986");
+        if (mgrRaw) primaryMgr = JSON.parse(mgrRaw);
+      } catch (_) {
+      }
+    }
+    if (primaryMgr) {
+      existingUser = {
+        ...existingUser,
+        ...primaryMgr,
+        id: "u_ahmed_1986",
+        username: "ahmed",
+        email: ADMIN_MANAGER_EMAIL,
+        role: "admin"
+      };
+    } else {
+      existingUser.id = "u_ahmed_1986";
+      existingUser.username = "ahmed";
+      existingUser.email = ADMIN_MANAGER_EMAIL;
+      existingUser.role = "admin";
+    }
+  }
   if (existingUser) {
+    if (isManagerEmail) {
+      existingUser.id = "u_ahmed_1986";
+      existingUser.username = "ahmed";
+    }
     const nextDisplayName = cleanDisplayName || existingUser.display_name || existingUser.username;
     const nextAvatar = existingUser.avatar_url && existingUser.avatar_url.includes("/media/avatars/") ? existingUser.avatar_url : cleanAvatar || existingUser.avatar_url || "";
     const nextEmail = cleanEmail || existingUser.email || "";
     const resolvedRole = normalizeUserRole(existingUser.role, nextEmail, existingUser.username);
     if (d1Available && env.DB) {
       try {
+        const passHash = await hashPassword(`AlMahallaOAuth:${params.provider}:${params.sub}:${existingUser.id}`);
         await env.DB.prepare(
-          `UPDATE users
-           SET status = 'online',
-               last_seen = ?,
-               display_name = ?,
-               avatar_url = ?,
-               email = COALESCE(NULLIF(email, ''), ?),
-               role = ?,
-               auth_provider = ?,
-               oauth_sub = ?,
-               email_verified = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_verified, 0) END
-           WHERE id = ?`
-        ).bind(now, nextDisplayName, nextAvatar, nextEmail || null, resolvedRole, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
+          `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             status = 'online',
+             last_seen = excluded.last_seen,
+             display_name = excluded.display_name,
+             avatar_url = excluded.avatar_url,
+             email = COALESCE(NULLIF(users.email, ''), excluded.email),
+             role = excluded.role,
+             is_banned = 0,
+             auth_provider = excluded.auth_provider,
+             oauth_sub = excluded.oauth_sub,
+             email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE COALESCE(users.email_verified, 0) END`
+        ).bind(
+          existingUser.id,
+          existingUser.username,
+          nextDisplayName,
+          nextEmail || null,
+          passHash,
+          nextAvatar,
+          resolvedRole,
+          params.provider,
+          params.sub,
+          params.emailVerified ? 1 : 0,
+          Number(existingUser.created_at || now),
+          now,
+          existingUser.id
+        ).run();
       } catch (e) {
         if (!isD1QuotaOrLockError(e)) throw e;
         d1Available = false;
@@ -1071,30 +1194,60 @@ var index_default = {
       headers: { "Content-Type": "application/json; charset=utf-8", ...corsHeaders }
     });
     async function resolveUserFast(rawKey) {
-      const cleanKey = String(rawKey || "").trim();
-      if (!cleanKey || cleanKey === "null" || cleanKey === "undefined") return null;
+      const cleanKey = String(rawKey || "").trim().replace(/^@+/, "");
+      if (!cleanKey || cleanKey === "null" || cleanKey === "undefined" || cleanKey === "user_me" || cleanKey === "\u0623\u0646\u0627") return null;
       const lower = cleanKey.toLowerCase();
+      if (lower === "u_ahmed_1986" || lower === "ahmed" || lower === ADMIN_MANAGER_EMAIL) {
+        if (env.SESSIONS) {
+          const mgrRaw = await env.SESSIONS.get("user_profile:u_ahmed_1986").catch(() => null);
+          if (mgrRaw) {
+            try {
+              const p = JSON.parse(mgrRaw);
+              return { id: "u_ahmed_1986", username: "ahmed", email: ADMIN_MANAGER_EMAIL, display_name: p.display_name, avatar_url: p.avatar_url };
+            } catch (_) {
+            }
+          }
+        }
+        return { id: "u_ahmed_1986", username: "ahmed", email: ADMIN_MANAGER_EMAIL };
+      }
       const now = Date.now();
       const cached = isolateUserCache.get(lower);
-      if (cached && now - cached.ts < 3e5) {
+      if (cached && now - cached.ts < 12e4) {
         return { id: cached.id, username: cached.username };
       }
       if (env.SESSIONS) {
         try {
-          const kvMap = await env.SESSIONS.get(`username_map:${lower}`);
-          if (kvMap) {
-            const parsed = JSON.parse(kvMap);
-            if (parsed?.id) {
-              isolateUserCache.set(lower, { id: parsed.id, username: parsed.username, ts: now });
-              return { id: parsed.id, username: parsed.username };
-            }
-          }
-          const kvProf = await env.SESSIONS.get(`user_profile:${cleanKey}`);
-          if (kvProf) {
-            const parsed = JSON.parse(kvProf);
-            if (parsed?.id) {
-              isolateUserCache.set(lower, { id: parsed.id, username: parsed.username, ts: now });
-              return { id: parsed.id, username: parsed.username };
+          const kvKeys = [
+            `alias_map:${lower}`,
+            `username_map:${lower}`,
+            `id_map:${lower}`,
+            `user_profile:${lower}`,
+            ...cleanKey !== lower ? [`user_profile:${cleanKey}`] : [],
+            ...lower.includes("@") ? [`email_user:${lower}`] : []
+          ];
+          const kvReads = await Promise.all(kvKeys.map((k) => env.SESSIONS.get(k).catch(() => null)));
+          for (const raw of kvReads) {
+            if (!raw) continue;
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed?.id) {
+                const entry = {
+                  id: String(parsed.id),
+                  username: String(parsed.username || parsed.id),
+                  ts: now
+                };
+                isolateUserCache.set(lower, entry);
+                isolateUserCache.set(entry.id.toLowerCase(), entry);
+                isolateUserCache.set(entry.username.toLowerCase(), entry);
+                return {
+                  id: entry.id,
+                  username: entry.username,
+                  email: parsed.email || "",
+                  display_name: parsed.display_name || "",
+                  avatar_url: parsed.avatar_url || ""
+                };
+              }
+            } catch (_) {
             }
           }
         } catch (_) {
@@ -1103,19 +1256,48 @@ var index_default = {
       if (env.DB) {
         try {
           let user = await env.DB.prepare(
-            "SELECT id, username FROM users WHERE id COLLATE NOCASE = ? LIMIT 1"
-          ).bind(cleanKey).first();
-          if (!user) {
-            user = await env.DB.prepare(
-              "SELECT id, username FROM users WHERE username COLLATE NOCASE = ? LIMIT 1"
-            ).bind(cleanKey).first();
-          }
-          if (user) {
+            "SELECT id, username, email, display_name, avatar_url FROM users WHERE (id COLLATE NOCASE = ? OR username COLLATE NOCASE = ? OR email COLLATE NOCASE = ?) AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1"
+          ).bind(cleanKey, cleanKey, cleanKey).first();
+          if (user?.id) {
+            if (String(user.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL) {
+              return { id: "u_ahmed_1986", username: "ahmed", email: ADMIN_MANAGER_EMAIL, display_name: user.display_name, avatar_url: user.avatar_url };
+            }
             const entry = { id: user.id, username: user.username, ts: now };
             isolateUserCache.set(lower, entry);
             isolateUserCache.set(String(user.id).toLowerCase(), entry);
             isolateUserCache.set(String(user.username).toLowerCase(), entry);
-            return { id: user.id, username: user.username };
+            return {
+              id: user.id,
+              username: user.username,
+              email: user.email || "",
+              display_name: user.display_name || "",
+              avatar_url: user.avatar_url || ""
+            };
+          }
+        } catch (_) {
+        }
+      }
+      if (env.SESSIONS) {
+        try {
+          const dirRaw = await env.SESSIONS.get("users_directory_v1");
+          if (dirRaw) {
+            const arr = JSON.parse(dirRaw);
+            if (Array.isArray(arr)) {
+              const hit = arr.find(
+                (u) => String(u?.id || "").toLowerCase() === lower || String(u?.username || "").toLowerCase() === lower || String(u?.email || "").toLowerCase() === lower
+              );
+              if (hit?.id) {
+                const entry = { id: String(hit.id), username: String(hit.username || hit.id), ts: now };
+                isolateUserCache.set(lower, entry);
+                return {
+                  id: entry.id,
+                  username: entry.username,
+                  email: hit.email || "",
+                  display_name: hit.display_name || "",
+                  avatar_url: hit.avatar_url || ""
+                };
+              }
+            }
           }
         } catch (_) {
         }
@@ -1123,24 +1305,42 @@ var index_default = {
       return null;
     }
     async function getAuthUser() {
+      const normalizeAuthIdentity = (raw) => {
+        const em = String(raw.email || "").trim().toLowerCase();
+        const un = String(raw.username || "").trim().toLowerCase();
+        if (em === ADMIN_MANAGER_EMAIL || un === "ahmed" || raw.id === "u_ahmed_1986") {
+          return {
+            id: "u_ahmed_1986",
+            username: "ahmed",
+            email: ADMIN_MANAGER_EMAIL,
+            role: "admin"
+          };
+        }
+        return {
+          id: raw.id,
+          username: raw.username || "",
+          email: em,
+          role: raw.role || ""
+        };
+      };
       const authHeader = request.headers.get("Authorization") || request.headers.get("authorization");
       if (authHeader && authHeader.startsWith("Bearer ")) {
         const token = authHeader.substring(7).trim();
         const verified = await verifyJwt(token, jwtSecret);
         if (verified && verified.id) {
-          return {
+          return normalizeAuthIdentity({
             id: verified.id,
             username: verified.username || "",
             email: verified.email || "",
             role: verified.role || ""
-          };
+          });
         }
         if (env.SESSIONS) {
           try {
             const sessionData = await env.SESSIONS.get(`session:${token}`);
             if (sessionData) {
               const s = JSON.parse(sessionData);
-              if (s && s.id) return s;
+              if (s && s.id) return normalizeAuthIdentity(s);
             }
           } catch {
           }
@@ -1150,9 +1350,9 @@ var index_default = {
       if (headerUserId && headerUserId !== "null" && headerUserId !== "undefined" && headerUserId.trim() !== "") {
         const cleanHeaderId = headerUserId.trim();
         const resolved = await resolveUserFast(cleanHeaderId);
-        if (resolved) return resolved;
+        if (resolved) return normalizeAuthIdentity(resolved);
         const headerUserName = request.headers.get("x-user-name") || request.headers.get("X-User-Name") || cleanHeaderId;
-        return { id: cleanHeaderId, username: headerUserName };
+        return normalizeAuthIdentity({ id: cleanHeaderId, username: headerUserName });
       }
       return null;
     }
@@ -2785,35 +2985,35 @@ var index_default = {
         const lowerTarget = targetUserId.toLowerCase();
         const now = Date.now();
         const cachedStatus = isolatePresenceCache.get(lowerTarget);
-        if (cachedStatus && now - cachedStatus.ts < 3500) {
-          return json(cachedStatus.data);
+        if (cachedStatus && now - cachedStatus.ts < 1e3) {
+          return json({ ...cachedStatus.data, server_now: now });
         }
         let uDb = null;
         if (env.DB) {
           try {
             uDb = await env.DB.prepare(
-              "SELECT id, username, display_name, email, avatar_url, status, last_seen FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
-            ).bind(targetUserId).first();
-            if (!uDb) {
-              uDb = await env.DB.prepare(
-                "SELECT id, username, display_name, email, avatar_url, status, last_seen FROM users WHERE username = ? COLLATE NOCASE LIMIT 1"
-              ).bind(targetUserId).first();
-            }
+              `SELECT id, username, display_name, email, avatar_url, status, last_seen
+               FROM users
+               WHERE (id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE)
+                 AND COALESCE(password_hash, '') != 'auto_gen'
+               LIMIT 1`
+            ).bind(targetUserId, targetUserId, targetUserId).first();
           } catch (_) {
           }
         }
-        let kvProfile = null;
         const resolved = await resolveUserFast(targetUserId).catch(() => null);
-        const aliases = getPresenceAliases(
+        const aliases = await getExpandedPresenceAliases(
+          env,
           uDb?.id || resolved?.id || targetUserId,
           uDb?.username || resolved?.username || targetUserId,
-          uDb?.email || ""
+          uDb?.email || resolved?.email || ""
         );
         if (!aliases.includes(lowerTarget)) aliases.unshift(lowerTarget);
+        let kvProfile = null;
         if (env.SESSIONS) {
           try {
-            const profId = uDb?.id || resolved?.id || targetUserId;
-            const rawProf = await env.SESSIONS.get(`user_profile:${profId}`).catch(() => null);
+            const profId = String(uDb?.id || resolved?.id || targetUserId).trim();
+            const rawProf = await env.SESSIONS.get(`user_profile:${profId}`).catch(() => null) || await env.SESSIONS.get(`user_profile:${profId.toLowerCase()}`).catch(() => null) || await env.SESSIONS.get(`user_profile:${lowerTarget}`).catch(() => null);
             if (rawProf) kvProfile = JSON.parse(rawProf);
             if (!kvProfile) {
               const dirRaw = await env.SESSIONS.get("users_directory_v1").catch(() => null);
@@ -2821,7 +3021,7 @@ var index_default = {
                 const dirArr = JSON.parse(dirRaw);
                 if (Array.isArray(dirArr)) {
                   kvProfile = dirArr.find(
-                    (u) => aliases.includes(String(u?.id || "").toLowerCase()) || aliases.includes(String(u?.username || "").toLowerCase())
+                    (u) => aliases.includes(String(u?.id || "").toLowerCase()) || aliases.includes(String(u?.username || "").toLowerCase()) || aliases.includes(String(u?.email || "").toLowerCase())
                   ) || null;
                 }
               }
@@ -2829,10 +3029,19 @@ var index_default = {
           } catch (_) {
           }
         }
+        const fullAliases = await getExpandedPresenceAliases(
+          env,
+          uDb?.id || kvProfile?.id || resolved?.id || targetUserId,
+          uDb?.username || kvProfile?.username || resolved?.username || targetUserId,
+          uDb?.email || kvProfile?.email || resolved?.email || ""
+        );
+        for (const a of aliases) {
+          if (!fullAliases.includes(a)) fullAliases.push(a);
+        }
         let bestKvPres = null;
         if (env.SESSIONS) {
           const kvReads = await Promise.all(
-            aliases.map((a) => env.SESSIONS.get(`presence:${a}`).catch(() => null))
+            fullAliases.map((a) => env.SESSIONS.get(`presence:${a}`).catch(() => null))
           );
           for (const raw of kvReads) {
             if (!raw) continue;
@@ -2876,7 +3085,7 @@ var index_default = {
           bestKvPres?.username,
           resolvedUsername
         );
-        const resolvedAvatar = String(uDb?.avatar_url || kvProfile?.avatar_url || bestKvPres?.avatar_url || "").trim();
+        const resolvedAvatar = String(uDb?.avatar_url || kvProfile?.avatar_url || resolved?.avatar_url || bestKvPres?.avatar_url || "").trim();
         const payload = {
           success: true,
           user_id: resolvedId,
@@ -2885,9 +3094,10 @@ var index_default = {
           avatar_url: resolvedAvatar,
           is_online: isOnline,
           status: isOnline ? "online" : "offline",
-          last_seen: effectiveLastSeen
+          last_seen: effectiveLastSeen,
+          server_now: now
         };
-        for (const a of aliases) {
+        for (const a of fullAliases) {
           isolatePresenceCache.set(a, { data: payload, ts: now });
         }
         return json(payload);
@@ -2996,11 +3206,12 @@ var index_default = {
         const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
         const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
         const now = Date.now();
-        if (rawUserId || rawUsername) {
-          const resolved = await resolveUserFast(rawUserId || rawUsername).catch(() => null);
+        if (rawUserId && rawUserId !== "user_me" || rawUsername && rawUsername !== "\u0623\u0646\u0627") {
+          const resolved = await resolveUserFast(rawUserId && rawUserId !== "user_me" ? rawUserId : rawUsername).catch(() => null);
           const finalId = resolved?.id || rawUserId || rawUsername;
           const finalUsername = resolved?.username || rawUsername || finalId;
-          const aliases = getPresenceAliases(finalId, finalUsername, auth?.email || "");
+          const finalEmail = auth?.email || resolved?.email || "";
+          const aliases = await getExpandedPresenceAliases(env, finalId, finalUsername, finalEmail);
           if (rawUserId && !aliases.includes(rawUserId.toLowerCase()) && rawUserId.toLowerCase() !== "user_me") {
             aliases.push(rawUserId.toLowerCase());
           }
@@ -3012,11 +3223,13 @@ var index_default = {
             isolatePresenceCache.delete(a);
           }
           const lastKvWrite = isolateHeartbeatWrite.get(`kv:${primaryKey}`) || 0;
-          if (now - lastKvWrite > 7e3 && env.SESSIONS) {
+          if (now - lastKvWrite > 1500 && env.SESSIONS) {
             isolateHeartbeatWrite.set(`kv:${primaryKey}`, now);
             const presPayload = JSON.stringify({
               user_id: finalId,
               username: finalUsername,
+              display_name: resolved?.display_name || finalUsername,
+              avatar_url: resolved?.avatar_url || "",
               status: "online",
               last_seen: now
             });
@@ -3036,19 +3249,22 @@ var index_default = {
             }
             if (env.SESSIONS) {
               try {
-                const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`);
+                const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`) || await env.SESSIONS.get(`user_profile:${finalId.toLowerCase()}`);
                 if (rawProf) {
                   const prof = JSON.parse(rawProf);
                   prof.status = "online";
                   prof.last_seen = now;
                   await env.SESSIONS.put(`user_profile:${finalId}`, JSON.stringify(prof));
+                  if (finalId.toLowerCase() !== finalId) {
+                    await env.SESSIONS.put(`user_profile:${finalId.toLowerCase()}`, JSON.stringify(prof));
+                  }
                 }
               } catch (_) {
               }
             }
           }
         }
-        return json({ success: true, status: "online", last_seen: now });
+        return json({ success: true, status: "online", last_seen: now, server_now: now });
       }
       if ((url.pathname === "/users/offline" || url.pathname === "/api/users/offline") && method === "POST") {
         const auth = await getAuthUser();
@@ -3059,7 +3275,7 @@ var index_default = {
           const resolved = await resolveUserFast(rawUserId || rawUsername).catch(() => null);
           const finalId = resolved?.id || rawUserId || rawUsername;
           const finalUsername = resolved?.username || rawUsername || finalId;
-          const aliases = getPresenceAliases(finalId, finalUsername, auth?.email || "");
+          const aliases = await getExpandedPresenceAliases(env, finalId, finalUsername, auth?.email || resolved?.email || "");
           const primaryKey = aliases[0] || finalId.toLowerCase();
           isolateHeartbeatWrite.delete(`kv:${primaryKey}`);
           isolateHeartbeatWrite.delete(`d1:${primaryKey}`);
@@ -3078,7 +3294,7 @@ var index_default = {
               }))
             );
             try {
-              const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`);
+              const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`) || await env.SESSIONS.get(`user_profile:${finalId.toLowerCase()}`);
               if (rawProf) {
                 const prof = JSON.parse(rawProf);
                 prof.status = "offline";
@@ -3138,6 +3354,57 @@ var index_default = {
         headers.set("Access-Control-Allow-Origin", "*");
         return new Response(object.body, { headers });
       }
+      const kvAppendConvMessages = async (convKeys, msgObjs) => {
+        if (!env.SESSIONS || convKeys.length === 0 || msgObjs.length === 0) return;
+        const uniqueKeys = Array.from(new Set(convKeys.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean)));
+        await Promise.all(
+          uniqueKeys.map(async (cKey) => {
+            try {
+              const kvKey = `conv_msgs:${cKey}`;
+              const raw = await env.SESSIONS.get(kvKey).catch(() => null);
+              const existing = raw ? JSON.parse(raw) || [] : [];
+              const byId = /* @__PURE__ */ new Map();
+              if (Array.isArray(existing)) {
+                for (const m of existing) {
+                  if (m?.id) byId.set(String(m.id), m);
+                }
+              }
+              for (const m of msgObjs) {
+                if (m?.id) byId.set(String(m.id), m);
+              }
+              const sorted = Array.from(byId.values()).sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0)).slice(-150);
+              await env.SESSIONS.put(kvKey, JSON.stringify(sorted)).catch(() => {
+              });
+            } catch (_) {
+            }
+          })
+        );
+      };
+      const kvRemoveConvMessages = async (convKeys, idsToRemove) => {
+        if (!env.SESSIONS || convKeys.length === 0) return;
+        const uniqueKeys = Array.from(new Set(convKeys.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean)));
+        await Promise.all(
+          uniqueKeys.map(async (cKey) => {
+            const kvKey = `conv_msgs:${cKey}`;
+            try {
+              if (!idsToRemove) {
+                await env.SESSIONS.delete(kvKey).catch(() => {
+                });
+                return;
+              }
+              const raw = await env.SESSIONS.get(kvKey).catch(() => null);
+              if (!raw) return;
+              const arr = JSON.parse(raw);
+              if (Array.isArray(arr)) {
+                const next = arr.filter((m) => !idsToRemove.has(String(m?.id || "")));
+                await env.SESSIONS.put(kvKey, JSON.stringify(next)).catch(() => {
+                });
+              }
+            } catch (_) {
+            }
+          })
+        );
+      };
       if (url.pathname === "/messages/send" && method === "POST") {
         const auth = await getAuthUser();
         const body = await request.json();
@@ -3170,11 +3437,33 @@ var index_default = {
         const clientConvId = body.conversation_id && String(body.conversation_id).trim() ? String(body.conversation_id).trim().toLowerCase() : canonicalConvId;
         const messageId = body.id || crypto.randomUUID();
         const now = body.created_at || Date.now();
+        const msgRecord = {
+          id: messageId,
+          conversation_id: canonicalConvId,
+          sender_id: senderId,
+          receiver_id: receiverId,
+          type,
+          content,
+          media_url,
+          file_name,
+          file_size,
+          duration,
+          location_lat,
+          location_lng,
+          created_at: now,
+          is_read: 0,
+          is_delivered: 1
+        };
         if (env.DB) {
           try {
+            const receiverIsUser1 = receiverId.toLowerCase() === sortedIds[0];
+            const u1Init = receiverIsUser1 ? 1 : 0;
+            const u2Init = receiverIsUser1 ? 0 : 1;
+            const u1Update = receiverIsUser1 ? "conversations.unread_count_user1 + 1" : "conversations.unread_count_user1";
+            const u2Update = receiverIsUser1 ? "conversations.unread_count_user2" : "conversations.unread_count_user2 + 1";
             await env.DB.batch([
               env.DB.prepare(
-                `INSERT INTO private_messages 
+                `INSERT OR REPLACE INTO private_messages 
                  (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, file_size, duration, location_lat, location_lng, created_at, is_read, is_delivered)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)`
               ).bind(
@@ -3194,19 +3483,22 @@ var index_default = {
               ),
               env.DB.prepare(
                 `INSERT INTO conversations (id, user1_id, user2_id, last_message_id, last_message_text, last_message_at, unread_count_user1, unread_count_user2)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 1)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO UPDATE SET
                    last_message_id = excluded.last_message_id,
                    last_message_text = excluded.last_message_text,
                    last_message_at = excluded.last_message_at,
-                   unread_count_user2 = unread_count_user2 + 1`
+                   unread_count_user1 = ${u1Update},
+                   unread_count_user2 = ${u2Update}`
               ).bind(
                 canonicalConvId,
                 sortedIds[0],
                 sortedIds[1],
                 messageId,
                 content || `[${type}]`,
-                now
+                now,
+                u1Init,
+                u2Init
               )
             ]);
           } catch (d1Err) {
@@ -3215,23 +3507,7 @@ var index_default = {
         }
         if (env.MEDIA_BUCKET) {
           try {
-            const r2Payload = JSON.stringify({
-              id: messageId,
-              conversation_id: canonicalConvId,
-              sender_id: senderId,
-              receiver_id: receiverId,
-              type,
-              content,
-              media_url,
-              file_name,
-              file_size,
-              duration,
-              location_lat,
-              location_lng,
-              created_at: now,
-              is_read: 0,
-              is_delivered: 1
-            });
+            const r2Payload = JSON.stringify(msgRecord);
             await env.MEDIA_BUCKET.put(
               `messages/${canonicalConvId}/${now}_${messageId}.json`,
               r2Payload,
@@ -3250,14 +3526,24 @@ var index_default = {
         }
         if (env.SESSIONS) {
           try {
+            const senderAliases = await getExpandedPresenceAliases(env, senderId, auth?.username || resolvedSender?.username || "", auth?.email || resolvedSender?.email || "");
+            const receiverAliases = await getExpandedPresenceAliases(env, receiverId, resolvedReceiver?.username || "", resolvedReceiver?.email || "");
+            const kvConvKeys = [canonicalConvId, clientConvId];
+            if (senderAliases[0] && receiverAliases[0]) {
+              const p = [senderAliases[0], receiverAliases[0]].sort();
+              kvConvKeys.push(`${p[0]}_${p[1]}`);
+            }
             const previewText = content || `[${type}]`;
-            const senderAliases = getPresenceAliases(senderId, auth?.username || "", auth?.email || "");
-            const receiverAliases = getPresenceAliases(receiverId, resolvedReceiver?.username || "", "");
+            const senderDisplay = pickHumanName(resolvedSender?.display_name, resolvedSender?.username, auth?.username, senderId);
+            const receiverDisplay = pickHumanName(resolvedReceiver?.display_name, resolvedReceiver?.username, receiverId);
             const senderObj = {
               id: canonicalConvId,
               user1_id: sortedIds[0],
               user2_id: sortedIds[1],
               other_user_id: receiverId,
+              other_username: resolvedReceiver?.username || receiverDisplay,
+              other_display_name: receiverDisplay,
+              other_avatar: resolvedReceiver?.avatar_url || "",
               last_message_id: messageId,
               last_message_text: previewText,
               last_message_at: now,
@@ -3268,24 +3554,35 @@ var index_default = {
               user1_id: sortedIds[0],
               user2_id: sortedIds[1],
               other_user_id: senderId,
+              other_username: resolvedSender?.username || auth?.username || senderDisplay,
+              other_display_name: senderDisplay,
+              other_avatar: resolvedSender?.avatar_url || "",
               last_message_id: messageId,
               last_message_text: previewText,
               last_message_at: now,
               unread_count: 1
             };
-            const upsertConvKv = async (key, entry) => {
+            const upsertConvKv = async (key, entry, incrementUnread) => {
               const raw = await env.SESSIONS.get(key).catch(() => null);
               const arr = raw ? JSON.parse(raw) || [] : [];
+              const prev = arr.find(
+                (c) => String(c?.other_user_id || "").toLowerCase() === String(entry.other_user_id).toLowerCase() || String(c?.id || "").toLowerCase() === String(entry.id).toLowerCase()
+              );
+              const nextEntry = {
+                ...entry,
+                unread_count: incrementUnread ? Number(prev?.unread_count || 0) + 1 : 0
+              };
               const next = arr.filter(
                 (c) => String(c?.other_user_id || "").toLowerCase() !== String(entry.other_user_id).toLowerCase() && String(c?.id || "").toLowerCase() !== String(entry.id).toLowerCase()
               );
-              next.unshift(entry);
+              next.unshift(nextEntry);
               await env.SESSIONS.put(key, JSON.stringify(next.slice(0, 60))).catch(() => {
               });
             };
             await Promise.all([
-              ...senderAliases.map((a) => upsertConvKv(`conv_store:${a}`, senderObj)),
-              ...receiverAliases.map((a) => upsertConvKv(`conv_store:${a}`, receiverObj)),
+              kvAppendConvMessages(kvConvKeys, [msgRecord]),
+              ...senderAliases.map((a) => upsertConvKv(`conv_store:${a}`, senderObj, false)),
+              ...receiverAliases.map((a) => upsertConvKv(`conv_store:${a}`, receiverObj, true)),
               ...senderAliases.map((a) => env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
               })),
               ...receiverAliases.map((a) => env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
@@ -3324,11 +3621,11 @@ var index_default = {
         if (singleId && !rawIds.includes(singleId)) rawIds.push(singleId);
         if (rawIds.length === 0) return json({ error: "message_id is required" }, 400);
         const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
-        const myAliases = getPresenceAliases(currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
         const otherRaw = String(body.other_user_id || url.searchParams.get("other_user_id") || "").trim();
         const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
         const otherId = resolvedOther?.id || otherRaw;
-        const otherAliases = otherId ? getPresenceAliases(otherId, resolvedOther?.username || "", "") : [];
+        const otherAliases = otherId ? await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "") : [];
         const convCandidates = /* @__PURE__ */ new Set();
         const clientConvId = String(body.conversation_id || url.searchParams.get("conversation_id") || "").trim().toLowerCase();
         if (clientConvId) convCandidates.add(clientConvId);
@@ -3359,7 +3656,8 @@ var index_default = {
             await Promise.all([
               ...convList.map((cid) => appendTombstone(`deleted_msgs_global:${cid}`, rawIds)),
               ...rawIds.map((mid) => env.SESSIONS.put(`deleted_msg_global:${mid}`, "1").catch(() => {
-              }))
+              })),
+              kvRemoveConvMessages(convList, new Set(rawIds))
             ]);
           } else {
             await Promise.all(
@@ -3436,10 +3734,10 @@ var index_default = {
         const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
         const deleteConversation = body.delete_conversation !== false && url.pathname.indexOf("clear") === -1;
         const now = Date.now();
-        const myAliases = getPresenceAliases(currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
         const resolvedOther = rawOther ? await resolveUserFast(rawOther).catch(() => null) : null;
         const otherId = resolvedOther?.id || rawOther;
-        const otherAliases = getPresenceAliases(otherId, resolvedOther?.username || rawOther, "");
+        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || rawOther, resolvedOther?.email || "");
         const convCandidates = /* @__PURE__ */ new Set();
         const reqConvId = String(body.conversation_id || "").trim().toLowerCase();
         if (reqConvId) convCandidates.add(reqConvId);
@@ -3458,10 +3756,11 @@ var index_default = {
             )
           );
           if (scope === "everyone") {
-            await Promise.all(
-              convList.map((cid) => env.SESSIONS.put(`conv_cleared_global:${cid}`, String(now)).catch(() => {
-              }))
-            );
+            await Promise.all([
+              ...convList.map((cid) => env.SESSIONS.put(`conv_cleared_global:${cid}`, String(now)).catch(() => {
+              })),
+              kvRemoveConvMessages(convList, null)
+            ]);
           }
           if (deleteConversation) {
             const updateDeletedConvs = async (alias, keysToHide) => {
@@ -3545,29 +3844,53 @@ var index_default = {
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
         const reqConvParam = url.pathname.replace("/messages/", "").trim();
         const limit = Math.min(200, Number(url.searchParams.get("limit")) || 200);
-        const myIdentifiers = getPresenceAliases(String(currentUserId), auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const explicitOther = String(url.searchParams.get("other_user_id") || "").trim();
+        const myIdentifiers = await getExpandedPresenceAliases(
+          env,
+          String(currentUserId),
+          auth?.username || request.headers.get("x-user-name") || "",
+          auth?.email || ""
+        );
         if (myIdentifiers.length === 0) myIdentifiers.push(String(currentUserId).trim().toLowerCase());
         if (!auth?.username) {
           const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
           if (resolvedMe) {
-            if (!myIdentifiers.includes(resolvedMe.id.toLowerCase())) myIdentifiers.push(resolvedMe.id.toLowerCase());
-            if (!myIdentifiers.includes(resolvedMe.username.toLowerCase())) myIdentifiers.push(resolvedMe.username.toLowerCase());
+            const extra = await getExpandedPresenceAliases(env, resolvedMe.id, resolvedMe.username, resolvedMe.email || "");
+            for (const e of extra) {
+              if (!myIdentifiers.includes(e)) myIdentifiers.push(e);
+            }
           }
         }
         const lowerParam = reqConvParam.toLowerCase();
-        let candidateOther = lowerParam;
-        for (const myId of myIdentifiers) {
-          if (lowerParam.startsWith(`${myId}_`)) {
-            candidateOther = lowerParam.slice(myId.length + 1);
-            break;
-          }
-          if (lowerParam.endsWith(`_${myId}`)) {
-            candidateOther = lowerParam.slice(0, lowerParam.length - myId.length - 1);
-            break;
+        let otherUser = null;
+        let candidateOther = explicitOther;
+        if (candidateOther) {
+          otherUser = await resolveUserFast(candidateOther).catch(() => null);
+        }
+        if (!otherUser) {
+          for (const myId of myIdentifiers) {
+            if (lowerParam.startsWith(`${myId}_`)) {
+              const splitPart = lowerParam.slice(myId.length + 1);
+              if (splitPart) {
+                candidateOther = splitPart;
+                otherUser = await resolveUserFast(splitPart).catch(() => null);
+                if (otherUser) break;
+              }
+            }
+            if (lowerParam.endsWith(`_${myId}`)) {
+              const splitPart = lowerParam.slice(0, lowerParam.length - myId.length - 1);
+              if (splitPart) {
+                candidateOther = splitPart;
+                otherUser = await resolveUserFast(splitPart).catch(() => null);
+                if (otherUser) break;
+              }
+            }
           }
         }
-        const otherUser = candidateOther ? await resolveUserFast(candidateOther).catch(() => null) : null;
-        const otherAliases = otherUser ? getPresenceAliases(otherUser.id, otherUser.username, "") : candidateOther ? [candidateOther] : [];
+        const otherAliases = otherUser ? await getExpandedPresenceAliases(env, otherUser.id, otherUser.username, otherUser.email || "") : candidateOther ? [candidateOther.toLowerCase()] : [];
+        if (explicitOther && !otherAliases.includes(explicitOther.toLowerCase())) {
+          otherAliases.push(explicitOther.toLowerCase());
+        }
         const convKeySet = /* @__PURE__ */ new Set([lowerParam]);
         for (const ma of myIdentifiers) {
           for (const oa of otherAliases) {
@@ -3577,65 +3900,109 @@ var index_default = {
         }
         const convKeys = Array.from(convKeySet);
         let d1Messages = [];
+        let d1Errored = false;
         if (env.DB) {
           try {
-            const direct = await env.DB.prepare(
-              `SELECT * FROM private_messages 
-               WHERE conversation_id = ? COLLATE NOCASE 
-               ORDER BY created_at ASC LIMIT ?`
-            ).bind(lowerParam, limit).all();
-            d1Messages = direct.results || [];
-            if (d1Messages.length === 0 && otherUser) {
-              const otherIds = [otherUser.id.toLowerCase(), otherUser.username.toLowerCase()];
-              const sortedPair = [myIdentifiers[0], otherIds[0]].sort();
-              const canonicalKey = `${sortedPair[0]}_${sortedPair[1]}`;
+            const convOr = convKeys.map(() => "conversation_id = ? COLLATE NOCASE").join(" OR ");
+            if (otherAliases.length > 0) {
               const senderMine = myIdentifiers.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
-              const recvOther = otherIds.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
-              const senderOther = otherIds.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+              const recvOther = otherAliases.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+              const senderOther = otherAliases.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
               const recvMine = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
               const paired = await env.DB.prepare(
-                `SELECT * FROM private_messages 
-                 WHERE conversation_id = ? COLLATE NOCASE 
-                    OR conversation_id = ? COLLATE NOCASE
+                `SELECT * FROM private_messages
+                 WHERE (${convOr})
                     OR ((${senderMine}) AND (${recvOther}))
                     OR ((${senderOther}) AND (${recvMine}))
-                 ORDER BY created_at ASC LIMIT ?`
+                 ORDER BY created_at DESC LIMIT ?`
               ).bind(
-                canonicalKey,
-                lowerParam,
+                ...convKeys,
                 ...myIdentifiers,
-                ...otherIds,
-                ...otherIds,
+                ...otherAliases,
+                ...otherAliases,
                 ...myIdentifiers,
                 limit
               ).all();
-              d1Messages = paired.results || [];
+              d1Messages = (paired.results || []).reverse();
+            } else {
+              const direct = await env.DB.prepare(
+                `SELECT * FROM private_messages
+                 WHERE ${convOr}
+                 ORDER BY created_at DESC LIMIT ?`
+              ).bind(...convKeys, limit).all();
+              d1Messages = (direct.results || []).reverse();
             }
           } catch (e) {
+            d1Errored = true;
             console.error("D1 read messages error:", e);
           }
+        } else {
+          d1Errored = true;
         }
         const combined = /* @__PURE__ */ new Map();
         for (const m of d1Messages) {
-          combined.set(m.id, m);
+          if (m?.id) combined.set(String(m.id), m);
         }
-        if (env.MEDIA_BUCKET && combined.size === 0) {
+        let kvMsgsCount = 0;
+        if (env.SESSIONS) {
           try {
-            for (const cKey of convKeys) {
-              const list = await env.MEDIA_BUCKET.list({
-                prefix: `messages/${cKey}/`,
-                limit
-              });
-              for (const obj of list.objects) {
-                const file = await env.MEDIA_BUCKET.get(obj.key);
-                if (file) {
-                  const text = await file.text();
-                  const parsed = JSON.parse(text);
-                  if (parsed.id && !combined.has(parsed.id)) {
-                    combined.set(parsed.id, parsed);
+            const kvMsgReads = await Promise.all(
+              convKeys.map((cKey) => env.SESSIONS.get(`conv_msgs:${cKey}`).catch(() => null))
+            );
+            for (const raw of kvMsgReads) {
+              if (!raw) continue;
+              const arr = JSON.parse(raw);
+              if (Array.isArray(arr)) {
+                for (const m of arr) {
+                  if (m?.id) {
+                    kvMsgsCount++;
+                    if (!combined.has(String(m.id))) {
+                      combined.set(String(m.id), m);
+                    }
                   }
                 }
               }
+            }
+          } catch (_) {
+          }
+        }
+        if (env.MEDIA_BUCKET && (d1Errored || kvMsgsCount === 0 || combined.size === 0)) {
+          try {
+            const r2Recovered = [];
+            for (const cKey of convKeys) {
+              let allObjs = [];
+              let cursor = void 0;
+              for (let page = 0; page < 4; page++) {
+                const listed = await env.MEDIA_BUCKET.list({
+                  prefix: `messages/${cKey}/`,
+                  limit: 250,
+                  cursor
+                });
+                allObjs.push(...listed.objects);
+                if (!listed.truncated || !listed.cursor) break;
+                cursor = listed.cursor;
+              }
+              const recentObjs = allObjs.slice(-limit);
+              const fetchedFiles = await Promise.all(
+                recentObjs.map((obj) => env.MEDIA_BUCKET.get(obj.key).catch(() => null))
+              );
+              for (const file of fetchedFiles) {
+                if (!file) continue;
+                try {
+                  const parsed = JSON.parse(await file.text());
+                  if (parsed?.id) {
+                    r2Recovered.push(parsed);
+                    if (!combined.has(String(parsed.id))) {
+                      combined.set(String(parsed.id), parsed);
+                    }
+                  }
+                } catch (_) {
+                }
+              }
+            }
+            if (r2Recovered.length > 0 && env.SESSIONS) {
+              await kvAppendConvMessages(convKeys.slice(0, 2), r2Recovered).catch(() => {
+              });
             }
           } catch (r2FetchErr) {
             console.error("R2 fetch messages error:", r2FetchErr);
@@ -3679,15 +4046,17 @@ var index_default = {
           const mTs = Number(m?.created_at || 0);
           if (clearedBeforeMs > 0 && mTs <= clearedBeforeMs) return false;
           return true;
-        }).sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+        }).sort((a, b) => (a.created_at || 0) - (b.created_at || 0)).slice(-limit);
         const hasUnread = finalMessages.some(
           (m) => Number(m.is_read || 0) === 0 && myIdentifiers.includes(String(m.receiver_id || "").toLowerCase())
         );
         if (hasUnread && env.DB) {
           try {
+            const convOr = convKeys.map(() => "conversation_id = ? COLLATE NOCASE").join(" OR ");
+            const recvOr = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
             await env.DB.prepare(
-              "UPDATE private_messages SET is_read = 1 WHERE conversation_id = ? COLLATE NOCASE AND receiver_id = ? COLLATE NOCASE AND is_read = 0"
-            ).bind(lowerParam, String(currentUserId)).run();
+              `UPDATE private_messages SET is_read = 1 WHERE (${convOr}) AND (${recvOr}) AND is_read = 0`
+            ).bind(...convKeys, ...myIdentifiers).run();
           } catch (_) {
           }
         }
@@ -3895,13 +4264,20 @@ var index_default = {
         const auth = await getAuthUser();
         const currentUserId = auth?.id || request.headers.get("x-user-id");
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
-        const idSet = new Set(getPresenceAliases(String(currentUserId), auth?.username || request.headers.get("x-user-name") || "", auth?.email || ""));
+        const idSet = new Set(
+          await getExpandedPresenceAliases(
+            env,
+            String(currentUserId),
+            auth?.username || request.headers.get("x-user-name") || "",
+            auth?.email || ""
+          )
+        );
         if (idSet.size === 0) idSet.add(String(currentUserId).trim().toLowerCase());
         if (!auth?.username) {
           const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
           if (resolvedMe) {
-            idSet.add(resolvedMe.id.toLowerCase());
-            idSet.add(resolvedMe.username.toLowerCase());
+            const extra = await getExpandedPresenceAliases(env, resolvedMe.id, resolvedMe.username, resolvedMe.email || "");
+            for (const e of extra) idSet.add(e);
           }
         }
         const userIds = Array.from(idSet);
@@ -3921,6 +4297,7 @@ var index_default = {
                 for (const u of dirArr) {
                   if (u?.id) dirMap.set(String(u.id).toLowerCase(), u);
                   if (u?.username) dirMap.set(String(u.username).toLowerCase(), u);
+                  if (u?.email) dirMap.set(String(u.email).toLowerCase(), u);
                 }
               }
             }
@@ -3987,18 +4364,23 @@ var index_default = {
           } catch (_) {
           }
         }
-        const enrichedList = [];
+        const enrichedByCanonicalId = /* @__PURE__ */ new Map();
         for (const c of mergedConvsMap.values()) {
           let otherId = String(c.other_user_id || "").trim();
           let prof = dirMap.get(otherId.toLowerCase()) || dirMap.get(String(c.other_username || "").toLowerCase()) || null;
           if (!prof && env.SESSIONS && otherId) {
             try {
-              const pRaw = await env.SESSIONS.get(`user_profile:${otherId}`);
+              const pRaw = await env.SESSIONS.get(`user_profile:${otherId}`) || await env.SESSIONS.get(`user_profile:${otherId.toLowerCase()}`);
               if (pRaw) prof = JSON.parse(pRaw);
             } catch (_) {
             }
           }
+          if (!prof && otherId) {
+            const fast = await resolveUserFast(otherId).catch(() => null);
+            if (fast) prof = fast;
+          }
           if (prof?.id) otherId = String(prof.id);
+          if (!otherId || idSet.has(otherId.toLowerCase())) continue;
           const otherUsername = pickHumanName(c.other_username, prof?.username, c.other_display_name, prof?.display_name, otherId);
           const otherDisplayName = pickHumanName(c.other_display_name, prof?.display_name, c.other_username, prof?.username, otherUsername);
           const lastAt = Number(c.last_message_at || 0);
@@ -4009,7 +4391,9 @@ var index_default = {
           if (deletedAt > 0 && lastAt <= deletedAt) {
             continue;
           }
-          enrichedList.push({
+          const canonKey = otherId.toLowerCase();
+          const prev = enrichedByCanonicalId.get(canonKey);
+          const candidateItem = {
             ...c,
             other_user_id: otherId,
             other_username: otherUsername,
@@ -4017,8 +4401,12 @@ var index_default = {
             other_avatar: String(c.other_avatar || prof?.avatar_url || "").trim(),
             other_status: String(c.other_status || prof?.status || "offline"),
             other_last_seen: Number(c.other_last_seen || prof?.last_seen || 0)
-          });
+          };
+          if (!prev || Number(candidateItem.last_message_at || 0) >= Number(prev.last_message_at || 0)) {
+            enrichedByCanonicalId.set(canonKey, candidateItem);
+          }
         }
+        const enrichedList = Array.from(enrichedByCanonicalId.values());
         if (enrichedList.length === 0 && !d1Worked && env.SESSIONS) {
           try {
             const cachedRaw = await env.SESSIONS.get(`conv_cache:${userIds[0]}`);
@@ -4027,6 +4415,7 @@ var index_default = {
               if (Array.isArray(parsed)) {
                 for (const c of parsed) {
                   const oid = String(c?.other_user_id || "").toLowerCase();
+                  if (!oid || idSet.has(oid)) continue;
                   const delAt = deletedConvsMap[oid] || 0;
                   if (delAt > 0 && Number(c?.last_message_at || 0) <= delAt) continue;
                   enrichedList.push(c);
