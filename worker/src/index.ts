@@ -308,6 +308,7 @@ async function overlayLivePresenceKv(env: Env, list: any[], idKey = "id", unameK
 function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
   const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
   const isBanned = Number(user.is_banned || 0) === 1 ? 1 : 0;
+  const inferredProvider = user.auth_provider || provider || (user.oauth_sub || sub ? "google" : "local");
   return {
     id: String(user.id || "").trim(),
     username: String(user.username || "").trim(),
@@ -321,7 +322,7 @@ function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
     is_admin: resolvedRole === "admin",
     is_banned: isBanned,
     ban_reason: String(user.ban_reason || ""),
-    auth_provider: String(user.auth_provider || provider || "local"),
+    auth_provider: String(inferredProvider),
     oauth_sub: String(user.oauth_sub || sub || ""),
     email_verified: Number(user.email_verified || 0) === 1 || user.email_verified === true ? 1 : 0,
     created_at: Number(user.created_at || Date.now()),
@@ -330,15 +331,74 @@ function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
   };
 }
 
+function buildUserDirMetadata(cleanUser: any) {
+  const { password_hash: _ph, ...dirEntry } = cleanUser;
+  if (JSON.stringify(dirEntry).length <= 950) return dirEntry;
+  return {
+    id: cleanUser.id,
+    username: cleanUser.username,
+    display_name: String(cleanUser.display_name || "").slice(0, 60),
+    email: cleanUser.email || "",
+    phone: cleanUser.phone || "",
+    avatar_url: String(cleanUser.avatar_url || "").length <= 240 ? cleanUser.avatar_url : "",
+    status: cleanUser.status || "offline",
+    role: cleanUser.role || "member",
+    role_label: cleanUser.role_label || getArabicRoleLabel(cleanUser.role),
+    is_admin: !!cleanUser.is_admin,
+    is_banned: cleanUser.is_banned ? 1 : 0,
+    auth_provider: cleanUser.auth_provider || "local",
+    oauth_sub: cleanUser.oauth_sub || "",
+    email_verified: cleanUser.email_verified ? 1 : 0,
+    created_at: Number(cleanUser.created_at || Date.now()),
+    last_seen: Number(cleanUser.last_seen || Date.now()),
+  };
+}
+
+async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 25): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (!env?.SESSIONS || keys.length === 0) return result;
+  const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+  for (let i = 0; i < uniqueKeys.length; i += 100) {
+    const chunk = uniqueKeys.slice(i, i + 100);
+    if (chunk.length > 1) {
+      try {
+        const res = await (env.SESSIONS as any).get(chunk);
+        if (res && typeof res.get === "function") {
+          for (const k of chunk) {
+            const v = res.get(k);
+            if (typeof v === "string" && v) result.set(k, v);
+          }
+          continue;
+        }
+      } catch (_) {}
+    }
+    const remainingBudget = Math.max(0, maxSingleReads - result.size);
+    if (remainingBudget <= 0) break;
+    const bounded = chunk.slice(0, remainingBudget);
+    const vals = await Promise.all(bounded.map((k) => env.SESSIONS!.get(k).catch(() => null)));
+    bounded.forEach((k, idx) => {
+      const v = vals[idx];
+      if (typeof v === "string" && v) result.set(k, v);
+    });
+  }
+  return result;
+}
+
 async function upsertDirectoryEntryKv(env: Env, cleanUser: any) {
   if (!env?.SESSIONS || !cleanUser?.id) return;
   try {
+    const lowerId = String(cleanUser.id).trim().toLowerCase();
+    const cleanEmail = String(cleanUser.email || "").trim().toLowerCase();
+    const meta = buildUserDirMetadata(cleanUser);
+    await env.SESSIONS.put(`user_dir:${lowerId}`, "1", { metadata: meta }).catch(() => {});
+
     const dirRaw = await env.SESSIONS.get("users_directory_v1");
     const arr: any[] = dirRaw ? JSON.parse(dirRaw) : [];
     const safeArr = Array.isArray(arr) ? arr : [];
     const filtered = safeArr.filter((u: any) =>
-      String(u?.id || "").toLowerCase() !== String(cleanUser.id).toLowerCase() &&
-      String(u?.username || "").toLowerCase() !== String(cleanUser.username).toLowerCase()
+      String(u?.id || "").toLowerCase() !== lowerId &&
+      String(u?.username || "").toLowerCase() !== String(cleanUser.username).toLowerCase() &&
+      (!cleanEmail || String(u?.email || "").toLowerCase() !== cleanEmail)
     );
     const { password_hash: _ph, ...directoryEntry } = cleanUser;
     filtered.unshift(directoryEntry);
@@ -348,16 +408,23 @@ async function upsertDirectoryEntryKv(env: Env, cleanUser: any) {
   } catch (_) {}
 }
 
-async function removeDirectoryEntryKv(env: Env, userId: string, username?: string) {
+async function removeDirectoryEntryKv(env: Env, userId: string, username?: string, email?: string) {
   if (!env?.SESSIONS) return;
   try {
+    const lowerId = String(userId || "").trim().toLowerCase();
+    const lowerUser = String(username || "").trim().toLowerCase();
+    const lowerEmail = String(email || "").trim().toLowerCase();
+    if (lowerId) {
+      await env.SESSIONS.delete(`user_dir:${lowerId}`).catch(() => {});
+    }
     const dirRaw = await env.SESSIONS.get("users_directory_v1");
     if (dirRaw) {
       const arr = JSON.parse(dirRaw);
       if (Array.isArray(arr)) {
         const next = arr.filter((u: any) =>
-          String(u?.id || "").toLowerCase() !== String(userId).toLowerCase() &&
-          (!username || String(u?.username || "").toLowerCase() !== String(username).toLowerCase())
+          String(u?.id || "").toLowerCase() !== lowerId &&
+          (!lowerUser || String(u?.username || "").toLowerCase() !== lowerUser) &&
+          (!lowerEmail || String(u?.email || "").toLowerCase() !== lowerEmail)
         );
         await env.SESSIONS.put("users_directory_v1", JSON.stringify(next));
         await env.SESSIONS.put("admin_users_cache", JSON.stringify(next), { expirationTtl: 7 * 86400 }).catch(() => {});
@@ -377,7 +444,8 @@ async function cacheUserProfileKv(env: Env, user: any, provider?: string, sub?: 
     const lowerId = String(cleanUser.id).trim().toLowerCase();
     const writes: Promise<any>[] = [
       env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(fullProfile)),
-      env.SESSIONS.put(`id_map:${lowerId}`, JSON.stringify({ id: cleanUser.id, username: cleanUser.username }))
+      env.SESSIONS.put(`id_map:${lowerId}`, JSON.stringify({ id: cleanUser.id, username: cleanUser.username })),
+      env.SESSIONS.put(`user_dir:${lowerId}`, "1", { metadata: buildUserDirMetadata(cleanUser) }).catch(() => {})
     ];
     if (lowerId && lowerId !== cleanUser.id) {
       writes.push(env.SESSIONS.put(`user_profile:${lowerId}`, JSON.stringify(fullProfile)));
@@ -392,6 +460,8 @@ async function cacheUserProfileKv(env: Env, user: any, provider?: string, sub?: 
     }
     if (provider && sub) {
       writes.push(env.SESSIONS.put(`oauth_user:${provider}:${sub}`, JSON.stringify(cleanUser)));
+    } else if (cleanUser.auth_provider && cleanUser.oauth_sub && cleanUser.auth_provider !== "local") {
+      writes.push(env.SESSIONS.put(`oauth_user:${cleanUser.auth_provider}:${cleanUser.oauth_sub}`, JSON.stringify(cleanUser)));
     }
     if (cleanUser.email) {
       writes.push(env.SESSIONS.put(`email_user:${String(cleanUser.email).trim().toLowerCase()}`, JSON.stringify(cleanUser)));
@@ -421,18 +491,144 @@ async function cacheUserProfileKv(env: Env, user: any, provider?: string, sub?: 
 
 async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: boolean }> {
   const byKey = new Map<string, any>();
+  const emailToKey = new Map<string, string>();
+  const oauthToKey = new Map<string, string>();
+  const d1Ids = new Set<string>();
+  const kvDirIds = new Set<string>();
+  const kvProfileExistingIds = new Set<string>();
   let d1Healthy = true;
 
-  const mergeIntoMap = (rawList: any[], preferIncoming: boolean) => {
-    for (const raw of rawList) {
-      if (!raw || (!raw.id && !raw.username)) continue;
-      if (raw.password_hash === "auto_gen") continue;
-      const snap = buildCompactUserSnapshot(raw);
-      const idKey = snap.id.toLowerCase();
-      const existing = byKey.get(idKey);
-      if (!existing || preferIncoming) {
-        byKey.set(idKey, existing ? { ...existing, ...snap, needs_d1_sync: existing.needs_d1_sync && !preferIncoming } : snap);
+  let deletedMap: Record<string, number> = {};
+  let managerLegacySet = new Set<string>();
+
+  if (env.SESSIONS) {
+    try {
+      const [delRaw, legRaw] = await Promise.all([
+        env.SESSIONS.get("admin_deleted_users_v1").catch(() => null),
+        env.SESSIONS.get("manager_legacy_aliases").catch(() => null)
+      ]);
+      if (delRaw) {
+        const parsed = JSON.parse(delRaw);
+        if (parsed && typeof parsed === "object") deletedMap = parsed;
       }
+      if (legRaw) {
+        const arr = JSON.parse(legRaw);
+        if (Array.isArray(arr)) {
+          for (const a of arr) {
+            if (a) managerLegacySet.add(String(a).trim().toLowerCase());
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  const isDeletedUser = (u: any) => {
+    const uidL = String(u?.id || "").trim().toLowerCase();
+    const unameL = String(u?.username || "").trim().toLowerCase();
+    const emailL = String(u?.email || "").trim().toLowerCase();
+    if (uidL === "u_ahmed_1986" || unameL === "ahmed" || emailL === ADMIN_MANAGER_EMAIL) return false;
+    const createdAt = Number(u?.created_at || 0);
+    const delTs = Math.max(
+      uidL ? Number(deletedMap[uidL] || 0) : 0,
+      emailL ? Number(deletedMap[emailL] || 0) : 0
+    );
+    return delTs > 0 && (createdAt === 0 || createdAt <= delTs);
+  };
+
+  const mergeIntoMap = (rawList: any[], sourceKind: "d1" | "kv_dir" | "kv_oauth" | "kv_profile") => {
+    for (const raw of rawList) {
+      if (!raw || (!raw.id && !raw.username && !raw.email)) continue;
+      if (raw.password_hash === "auto_gen") continue;
+      if (isDeletedUser(raw)) continue;
+
+      let snap = buildCompactUserSnapshot(raw);
+      const rawIdL = snap.id.toLowerCase();
+      const rawUnameL = snap.username.toLowerCase();
+      const rawEmailL = snap.email.toLowerCase();
+
+      // Fold any legacy manager alias/email into the canonical manager record
+      if (
+        rawIdL === "u_ahmed_1986" ||
+        rawUnameL === "ahmed" ||
+        rawEmailL === ADMIN_MANAGER_EMAIL ||
+        managerLegacySet.has(rawIdL)
+      ) {
+        snap = buildCompactUserSnapshot({
+          ...snap,
+          id: "u_ahmed_1986",
+          username: "ahmed",
+          email: ADMIN_MANAGER_EMAIL,
+          role: "admin"
+        });
+      }
+
+      if (!snap.id && snap.username) snap.id = snap.username;
+      if (!snap.id) continue;
+
+      const emailKey = snap.email ? snap.email.toLowerCase() : "";
+      const oauthKey = snap.oauth_sub && snap.auth_provider !== "local"
+        ? `${snap.auth_provider.toLowerCase()}:${snap.oauth_sub}`
+        : "";
+
+      let targetKey = snap.id.toLowerCase();
+      if (!byKey.has(targetKey)) {
+        if (oauthKey && oauthToKey.has(oauthKey)) {
+          targetKey = oauthToKey.get(oauthKey)!;
+        } else if (emailKey && emailToKey.has(emailKey)) {
+          targetKey = emailToKey.get(emailKey)!;
+        }
+      }
+
+      const existing = byKey.get(targetKey);
+      if (!existing) {
+        byKey.set(targetKey, snap);
+      } else {
+        const snapSeen = Number(snap.last_seen || 0);
+        const exSeen = Number(existing.last_seen || 0);
+        const snapFresher = snapSeen >= exSeen;
+        const mergedProvider = (snap.auth_provider && snap.auth_provider !== "local")
+          ? snap.auth_provider
+          : (existing.auth_provider || snap.auth_provider || "local");
+        const mergedStatus = snapFresher
+          ? snap.status
+          : (exSeen - snapSeen <= 5000 && snap.status === "online" ? "online" : existing.status);
+
+        const merged = buildCompactUserSnapshot({
+          ...existing,
+          ...(sourceKind === "d1" ? snap : {}),
+          id: existing.id || snap.id,
+          username: pickHumanName(existing.username, snap.username, existing.id),
+          display_name: pickHumanName(
+            snapFresher ? snap.display_name : existing.display_name,
+            existing.display_name,
+            snap.display_name,
+            existing.username,
+            snap.username
+          ),
+          email: existing.email || snap.email || "",
+          phone: existing.phone || snap.phone || "",
+          avatar_url: (snapFresher && snap.avatar_url) ? snap.avatar_url : (existing.avatar_url || snap.avatar_url || ""),
+          auth_provider: mergedProvider,
+          oauth_sub: existing.oauth_sub || snap.oauth_sub || "",
+          email_verified: (existing.email_verified || snap.email_verified) ? 1 : 0,
+          role: (existing.role === "admin" || snap.role === "admin")
+            ? "admin"
+            : ((existing.role === "moderator" || snap.role === "moderator") ? "moderator" : (existing.role || snap.role)),
+          is_banned: sourceKind === "d1" ? snap.is_banned : ((existing.is_banned || snap.is_banned) ? 1 : 0),
+          ban_reason: existing.ban_reason || snap.ban_reason || "",
+          status: mergedStatus,
+          last_seen: Math.max(exSeen, snapSeen),
+          created_at: Math.min(
+            Number(existing.created_at || Date.now()),
+            Number(snap.created_at || Date.now())
+          ),
+          needs_d1_sync: sourceKind === "d1" ? false : !!existing.needs_d1_sync
+        });
+        byKey.set(targetKey, merged);
+      }
+
+      if (emailKey) emailToKey.set(emailKey, targetKey);
+      if (oauthKey) oauthToKey.set(oauthKey, targetKey);
     }
   };
 
@@ -445,7 +641,11 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
          ORDER BY created_at DESC
          LIMIT 5000`
       ).all();
-      mergeIntoMap(rows.results || [], true);
+      const d1Rows = rows.results || [];
+      for (const r of d1Rows as any[]) {
+        if (r?.id) d1Ids.add(String(r.id).toLowerCase());
+      }
+      mergeIntoMap(d1Rows, "d1");
     } catch (e: any) {
       if (isD1QuotaOrLockError(e)) d1Healthy = false;
     }
@@ -453,46 +653,93 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
     d1Healthy = false;
   }
 
-  const kvMissingForD1: any[] = [];
+  // Always check ALL KV user registries (user_dir:*, users_directory_v1, admin_users_cache, oauth_user:*, email_user:*, user_profile:*)
   if (env.SESSIONS) {
     try {
-      const dirRaw = await env.SESSIONS.get("users_directory_v1");
+      const [dirRaw, cacheRaw, userDirList, oauthList, emailList, profileList] = await Promise.all([
+        env.SESSIONS.get("users_directory_v1").catch(() => null),
+        env.SESSIONS.get("admin_users_cache").catch(() => null),
+        env.SESSIONS.list({ prefix: "user_dir:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
+        env.SESSIONS.list({ prefix: "oauth_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
+        env.SESSIONS.list({ prefix: "email_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
+        env.SESSIONS.list({ prefix: "user_profile:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true }))
+      ]);
+
       if (dirRaw) {
-        const dirArr = JSON.parse(dirRaw);
-        if (Array.isArray(dirArr)) {
-          for (const item of dirArr) {
-            const k = String(item?.id || "").toLowerCase();
-            if (k && !byKey.has(k)) {
-              const snap = buildCompactUserSnapshot(item);
-              byKey.set(k, snap);
-              kvMissingForD1.push(snap);
-            }
-          }
+        try {
+          const dirArr = JSON.parse(dirRaw);
+          if (Array.isArray(dirArr)) mergeIntoMap(dirArr, "kv_dir");
+        } catch (_) {}
+      }
+      if (cacheRaw) {
+        try {
+          const cacheArr = JSON.parse(cacheRaw);
+          if (Array.isArray(cacheArr)) mergeIntoMap(cacheArr, "kv_dir");
+        } catch (_) {}
+      }
+
+      // Read user_dir:* metadata with zero extra KV subrequests
+      const dirMetaUsers: any[] = [];
+      for (const k of (userDirList?.keys || []) as any[]) {
+        const keySuffix = String(k?.name || "").slice("user_dir:".length).toLowerCase();
+        if (keySuffix) kvDirIds.add(keySuffix);
+        if (k?.metadata && (k.metadata.id || k.metadata.username)) {
+          dirMetaUsers.push(k.metadata);
         }
       }
-      // Also scan user_profile:* KV keys if directory was empty or incomplete
-      if (byKey.size === 0 || !d1Healthy) {
-        let cursor: string | undefined = undefined;
-        for (let page = 0; page < 10; page++) {
-          const listed = await env.SESSIONS.list({ prefix: "user_profile:", limit: 1000, cursor });
-          const values = await Promise.all(
-            listed.keys.map((k) => env.SESSIONS.get(k.name).catch(() => null))
-          );
-          for (const rawProf of values) {
-            if (!rawProf) continue;
-            try {
-              const parsed = JSON.parse(rawProf);
-              const k = String(parsed?.id || "").toLowerCase();
-              if (k && !byKey.has(k)) {
-                const snap = buildCompactUserSnapshot(parsed);
-                byKey.set(k, snap);
-                kvMissingForD1.push(snap);
-              }
-            } catch (_) {}
-          }
-          if (listed.list_complete || !listed.cursor) break;
-          cursor = listed.cursor;
+      if (dirMetaUsers.length > 0) {
+        mergeIntoMap(dirMetaUsers, "kv_dir");
+      }
+
+      // Discover any Google / email / profile records missing from D1 or user_dir
+      const keysToFetch: string[] = [];
+      for (const k of (oauthList?.keys || []) as any[]) {
+        const name = String(k?.name || "");
+        const oauthPart = name.slice("oauth_user:".length);
+        if (oauthPart && !oauthToKey.has(oauthPart.toLowerCase())) {
+          keysToFetch.push(name);
         }
+      }
+      for (const k of (emailList?.keys || []) as any[]) {
+        const name = String(k?.name || "");
+        const emailPart = name.slice("email_user:".length).toLowerCase();
+        if (emailPart && !emailToKey.has(emailPart) && !deletedMap[emailPart]) {
+          keysToFetch.push(name);
+        }
+      }
+      const seenProfIds = new Set<string>();
+      for (const k of (profileList?.keys || []) as any[]) {
+        const name = String(k?.name || "");
+        const rawId = name.slice("user_profile:".length);
+        const lowId = rawId.toLowerCase();
+        if (!lowId || seenProfIds.has(lowId)) continue;
+        seenProfIds.add(lowId);
+        kvProfileExistingIds.add(lowId);
+        if (!byKey.has(lowId) && !managerLegacySet.has(lowId) && !deletedMap[lowId]) {
+          keysToFetch.push(name);
+        }
+      }
+
+      if (keysToFetch.length > 0) {
+        const fetchedMap = await kvBatchGetMap(env, keysToFetch, 25);
+        const oauthFound: any[] = [];
+        const otherFound: any[] = [];
+        for (const [kName, rawVal] of fetchedMap.entries()) {
+          try {
+            const parsed = JSON.parse(rawVal);
+            if (!parsed || typeof parsed !== "object") continue;
+            if (kName.startsWith("oauth_user:")) {
+              const parts = kName.split(":");
+              if (!parsed.auth_provider && parts[1]) parsed.auth_provider = parts[1];
+              if (!parsed.oauth_sub && parts[2]) parsed.oauth_sub = parts.slice(2).join(":");
+              oauthFound.push(parsed);
+            } else {
+              otherFound.push(parsed);
+            }
+          } catch (_) {}
+        }
+        if (oauthFound.length > 0) mergeIntoMap(oauthFound, "kv_oauth");
+        if (otherFound.length > 0) mergeIntoMap(otherFound, "kv_profile");
       }
     } catch (_) {}
   }
@@ -521,42 +768,153 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
           `INSERT OR IGNORE INTO users (id, username, display_name, email, password_hash, avatar_url, status, role, is_banned, auth_provider, email_verified, created_at, last_seen, livekit_identity)
            VALUES ('u_ahmed_1986', 'ahmed', 'أحمد الحلفي', ?, ?, ?, 'offline', 'admin', 0, 'local', 1, ?, ?, 'u_ahmed_1986')`
         ).bind(ADMIN_MANAGER_EMAIL, defaultPassHash, seededManager.avatar_url, seededManager.created_at, seededManager.last_seen).run();
+        d1Ids.add("u_ahmed_1986");
       } catch (_) {}
     }
   }
 
-  // Opportunistically backfill KV-only accounts into D1 when D1 is healthy
-  if (d1Healthy && env.DB && kvMissingForD1.length > 0) {
-    for (const u of kvMissingForD1.slice(0, 25)) {
+  const finalList = Array.from(byKey.values());
+
+  // Overlay live KV presence across all users (bulk-read presence:* keys to avoid subrequest limits)
+  if (env.SESSIONS && finalList.length > 0) {
+    try {
+      const presList = await env.SESSIONS.list({ prefix: "presence:", limit: 1000 }).catch(() => ({ keys: [] }));
+      const presKeyNames = ((presList?.keys || []) as any[]).map((k) => String(k?.name || "")).filter(Boolean);
+      if (presKeyNames.length > 0) {
+        const presValues = await kvBatchGetMap(env, presKeyNames, 25);
+        const presByAlias = new Map<string, any>();
+        for (const [kName, rawVal] of presValues.entries()) {
+          try {
+            const alias = kName.slice("presence:".length).toLowerCase();
+            const parsed = JSON.parse(rawVal);
+            if (alias && parsed) presByAlias.set(alias, parsed);
+          } catch (_) {}
+        }
+        const now = Date.now();
+        for (const item of finalList) {
+          const aliases = getPresenceAliases(item.id, item.username, item.email);
+          let bestKv: any = null;
+          for (const a of aliases) {
+            const p = presByAlias.get(a);
+            if (p && (!bestKv || Number(p.last_seen || 0) >= Number(bestKv.last_seen || 0))) {
+              bestKv = p;
+            }
+          }
+          const rowSeen = Number(item.last_seen || 0);
+          const rowStatus = String(item.status || "offline").toLowerCase();
+          const kvSeen = Number(bestKv?.last_seen || 0);
+          const kvStatus = String(bestKv?.status || "").toLowerCase();
+          if (bestKv && kvSeen >= rowSeen - 5000) {
+            const alive = kvStatus === "online" && (now - kvSeen) < 300_000;
+            item.status = alive ? "online" : "offline";
+            item.last_seen = Math.max(kvSeen, rowSeen);
+          } else if (rowStatus === "online" && rowSeen > 0 && (now - rowSeen) < 300_000) {
+            item.status = "online";
+          } else {
+            item.status = "offline";
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Bidirectional Real Sync: backfill KV-only (including Google OAuth) users into D1 when D1 is healthy
+  if (d1Healthy && env.DB) {
+    const kvMissingForD1 = finalList.filter((u) => u?.id && !d1Ids.has(String(u.id).toLowerCase()));
+    for (const u of kvMissingForD1.slice(0, 40)) {
       try {
         const passHash = await hashPassword(`AlMahallaSync:${u.id}:${u.username}`);
-        await env.DB.prepare(
-          `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          u.id,
-          u.username,
-          u.display_name || u.username,
-          u.email || null,
-          u.phone || null,
-          passHash,
-          u.avatar_url || "",
-          u.status || "offline",
-          u.role || "member",
-          u.is_banned ? 1 : 0,
-          u.ban_reason || "",
-          u.auth_provider || "google",
-          u.oauth_sub || "",
-          u.email_verified ? 1 : 0,
-          u.created_at || Date.now(),
-          u.last_seen || Date.now(),
-          u.id
-        ).run();
+        const upsertSql = `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             display_name = COALESCE(NULLIF(users.display_name, ''), excluded.display_name),
+             email = COALESCE(NULLIF(users.email, ''), excluded.email),
+             avatar_url = COALESCE(NULLIF(users.avatar_url, ''), excluded.avatar_url),
+             auth_provider = CASE WHEN excluded.auth_provider != 'local' THEN excluded.auth_provider ELSE users.auth_provider END,
+             oauth_sub = COALESCE(NULLIF(users.oauth_sub, ''), excluded.oauth_sub),
+             last_seen = MAX(users.last_seen, excluded.last_seen)`;
+        let synced = false;
+        let candUsername = u.username || `u_${String(u.id).slice(0, 8)}`;
+        try {
+          await env.DB.prepare(upsertSql).bind(
+            u.id,
+            candUsername,
+            u.display_name || candUsername,
+            u.email || null,
+            u.phone || null,
+            passHash,
+            u.avatar_url || "",
+            u.status || "offline",
+            u.role || "member",
+            u.is_banned ? 1 : 0,
+            u.ban_reason || "",
+            u.auth_provider || "google",
+            u.oauth_sub || "",
+            u.email_verified ? 1 : 0,
+            u.created_at || Date.now(),
+            u.last_seen || Date.now(),
+            u.id
+          ).run();
+          synced = true;
+        } catch (err: any) {
+          if (isD1QuotaOrLockError(err)) {
+            d1Healthy = false;
+            break;
+          }
+          // Username collision fallback
+          candUsername = `${candUsername.slice(0, 12)}_${String(u.id).replace(/[^a-zA-Z0-9]/g, "").slice(0, 4) || "g"}`;
+          try {
+            await env.DB.prepare(upsertSql).bind(
+              u.id,
+              candUsername,
+              u.display_name || candUsername,
+              u.email || null,
+              u.phone || null,
+              passHash,
+              u.avatar_url || "",
+              u.status || "offline",
+              u.role || "member",
+              u.is_banned ? 1 : 0,
+              u.ban_reason || "",
+              u.auth_provider || "google",
+              u.oauth_sub || "",
+              u.email_verified ? 1 : 0,
+              u.created_at || Date.now(),
+              u.last_seen || Date.now(),
+              u.id
+            ).run();
+            u.username = candUsername;
+            synced = true;
+          } catch (_) {}
+        }
+        if (synced) {
+          u.needs_d1_sync = false;
+          d1Ids.add(String(u.id).toLowerCase());
+          if (env.SESSIONS) {
+            await env.SESSIONS.put(`user_dir:${String(u.id).toLowerCase()}`, "1", { metadata: buildUserDirMetadata(u) }).catch(() => {});
+          }
+        }
       } catch (_) {}
     }
   }
 
-  const finalList = Array.from(byKey.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+  // Ensure every discovered user is indexed in KV user_dir:* & user_profile:* for instant future sync
+  if (env.SESSIONS) {
+    const missingDir = finalList.filter((u) => u?.id && !kvDirIds.has(String(u.id).toLowerCase())).slice(0, 20);
+    if (missingDir.length > 0) {
+      await Promise.all(
+        missingDir.map(async (u) => {
+          const lid = String(u.id).toLowerCase();
+          await env.SESSIONS!.put(`user_dir:${lid}`, "1", { metadata: buildUserDirMetadata(u) }).catch(() => {});
+          if (!kvProfileExistingIds.has(lid)) {
+            await env.SESSIONS!.put(`user_profile:${u.id}`, JSON.stringify(u)).catch(() => {});
+          }
+        })
+      );
+    }
+  }
+
+  finalList.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
   if (env.SESSIONS && finalList.length > 0) {
     try {
       await env.SESSIONS.put("users_directory_v1", JSON.stringify(finalList.slice(0, 5000)));
@@ -966,10 +1324,7 @@ async function upsertVerifiedOAuthUser(
     const resolvedRole = normalizeUserRole(existingUser.role, nextEmail, existingUser.username);
 
     if (d1Available && env.DB) {
-      try {
-        const passHash = await hashPassword(`AlMahallaOAuth:${params.provider}:${params.sub}:${existingUser.id}`);
-        await env.DB.prepare(
-          `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+      const insertOrUpdateSql = `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
            VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              status = 'online',
@@ -981,8 +1336,10 @@ async function upsertVerifiedOAuthUser(
              is_banned = 0,
              auth_provider = excluded.auth_provider,
              oauth_sub = excluded.oauth_sub,
-             email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE COALESCE(users.email_verified, 0) END`
-        ).bind(
+             email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE COALESCE(users.email_verified, 0) END`;
+      const passHash = await hashPassword(`AlMahallaOAuth:${params.provider}:${params.sub}:${existingUser.id}`);
+      try {
+        await env.DB.prepare(insertOrUpdateSql).bind(
           existingUser.id,
           existingUser.username,
           nextDisplayName,
@@ -998,8 +1355,32 @@ async function upsertVerifiedOAuthUser(
           existingUser.id
         ).run();
       } catch (e: any) {
-        if (!isD1QuotaOrLockError(e)) throw e;
-        d1Available = false;
+        if (isD1QuotaOrLockError(e)) {
+          d1Available = false;
+        } else {
+          // Handle potential username unique collision cleanly without dropping Google user
+          const fallbackUsername = await buildUniqueUsername(env.DB, env, existingUser.username || "user", `${params.provider}:${params.sub}:${existingUser.id}`);
+          try {
+            await env.DB.prepare(insertOrUpdateSql).bind(
+              existingUser.id,
+              fallbackUsername,
+              nextDisplayName,
+              nextEmail || null,
+              passHash,
+              nextAvatar,
+              resolvedRole,
+              params.provider,
+              params.sub,
+              params.emailVerified ? 1 : 0,
+              Number(existingUser.created_at || now),
+              now,
+              existingUser.id
+            ).run();
+            existingUser.username = fallbackUsername;
+          } catch (_) {
+            d1Available = false;
+          }
+        }
       }
     }
 
@@ -1017,7 +1398,7 @@ async function upsertVerifiedOAuthUser(
       email_verified: params.emailVerified ? 1 : 0,
       status: "online",
       last_seen: now,
-      needs_d1_sync: !d1Available || !!existingUser.needs_d1_sync
+      needs_d1_sync: !d1Available
     };
   } else {
     const rawBase = isManagerEmail
@@ -1025,7 +1406,7 @@ async function upsertVerifiedOAuthUser(
       : (cleanEmail
           ? cleanEmail.split("@")[0]
           : (cleanDisplayName || `${params.provider === "facebook" ? "fb" : "g"}_${params.sub.slice(-6)}`));
-    const finalUsername = isManagerEmail
+    let finalUsername = isManagerEmail
       ? "ahmed"
       : await buildUniqueUsername(d1Available ? env.DB : null, env, rawBase, `${params.provider}:${params.sub}:${cleanEmail || ""}`);
     const userId = isManagerEmail ? "u_ahmed_1986" : crypto.randomUUID();
@@ -1034,11 +1415,19 @@ async function upsertVerifiedOAuthUser(
     const resolvedRole = normalizeUserRole("member", cleanEmail, finalUsername);
 
     if (d1Available && env.DB) {
+      const insertNewSql = `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             status = 'online',
+             last_seen = excluded.last_seen,
+             display_name = excluded.display_name,
+             avatar_url = excluded.avatar_url,
+             email = COALESCE(NULLIF(users.email, ''), excluded.email),
+             auth_provider = excluded.auth_provider,
+             oauth_sub = excluded.oauth_sub,
+             email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE COALESCE(users.email_verified, 0) END`;
       try {
-        await env.DB.prepare(
-          `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-           VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, ?, ?, ?, ?)`
-        ).bind(
+        await env.DB.prepare(insertNewSql).bind(
           userId,
           finalUsername,
           resolvedDisplayName,
@@ -1054,8 +1443,30 @@ async function upsertVerifiedOAuthUser(
           userId
         ).run();
       } catch (e: any) {
-        if (!isD1QuotaOrLockError(e)) throw e;
-        d1Available = false;
+        if (isD1QuotaOrLockError(e)) {
+          d1Available = false;
+        } else {
+          finalUsername = `${finalUsername.slice(0, 10)}_${crypto.randomUUID().replace(/-/g, "").slice(0, 4)}`;
+          try {
+            await env.DB.prepare(insertNewSql).bind(
+              userId,
+              finalUsername,
+              resolvedDisplayName,
+              cleanEmail,
+              passHash,
+              cleanAvatar,
+              resolvedRole,
+              params.provider,
+              params.sub,
+              params.emailVerified ? 1 : 0,
+              now,
+              now,
+              userId
+            ).run();
+          } catch (_) {
+            d1Available = false;
+          }
+        }
       }
     }
 
@@ -2830,6 +3241,22 @@ export default {
         return json({ success: true, users: unified.users, d1_healthy: unified.d1Healthy });
       }
 
+      // Admin: POST /api/admin/sync - Force full bidirectional D1 <-> KV user & presence synchronization
+      if (url.pathname === "/api/admin/sync" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+
+        const unified = await getAllUnifiedUsers(env);
+        return json({
+          success: true,
+          total: unified.users.length,
+          users: unified.users,
+          d1_healthy: unified.d1Healthy,
+          server_time: Date.now()
+        });
+      }
+
       // Helper to resolve target user across D1 + KV in /api/admin/users/:target*
       const resolveAdminTargetUser = async (rawTarget: string) => {
         const clean = decodeURIComponent(rawTarget).trim();
@@ -2837,7 +3264,7 @@ export default {
         if (env.DB) {
           try {
             const row = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
             ).bind(clean, clean, clean).first<any>();
             if (row) return row;
           } catch (_) {}
@@ -2847,6 +3274,18 @@ export default {
             const lower = clean.toLowerCase();
             const directProf = await env.SESSIONS.get(`user_profile:${clean}`);
             if (directProf) return JSON.parse(directProf);
+            const lowerProf = await env.SESSIONS.get(`user_profile:${lower}`);
+            if (lowerProf) return JSON.parse(lowerProf);
+            const emailProf = await env.SESSIONS.get(`email_user:${lower}`);
+            if (emailProf) return JSON.parse(emailProf);
+            const idMapRaw = await env.SESSIONS.get(`id_map:${lower}`);
+            if (idMapRaw) {
+              const m = JSON.parse(idMapRaw);
+              if (m?.id) {
+                const prof = await env.SESSIONS.get(`user_profile:${m.id}`);
+                if (prof) return JSON.parse(prof);
+              }
+            }
             const mapRaw = await env.SESSIONS.get(`username_map:${lower}`);
             if (mapRaw) {
               const m = JSON.parse(mapRaw);
@@ -2867,6 +3306,44 @@ export default {
         return null;
       };
 
+      const ensureAdminTargetSyncedInD1 = async (snapshot: any, passwordHashOverride?: string) => {
+        if (!env.DB || !snapshot?.id) return;
+        try {
+          const passHash = passwordHashOverride || await hashPassword(`AlMahallaSync:${snapshot.id}:${snapshot.username}`);
+          const upsertSql = `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               display_name = excluded.display_name,
+               email = excluded.email,
+               phone = excluded.phone,
+               avatar_url = excluded.avatar_url,
+               role = excluded.role,
+               is_banned = excluded.is_banned,
+               ban_reason = excluded.ban_reason,
+               status = excluded.status,
+               last_seen = MAX(users.last_seen, excluded.last_seen)`;
+          await env.DB.prepare(upsertSql).bind(
+            snapshot.id,
+            snapshot.username || `u_${String(snapshot.id).slice(0, 8)}`,
+            snapshot.display_name || snapshot.username || "مستخدم",
+            snapshot.email ? String(snapshot.email).trim().toLowerCase() : null,
+            snapshot.phone ? String(snapshot.phone).trim() : null,
+            passHash,
+            snapshot.avatar_url || "",
+            snapshot.status || "offline",
+            snapshot.role || "member",
+            snapshot.is_banned ? 1 : 0,
+            snapshot.ban_reason || "",
+            snapshot.auth_provider || "local",
+            snapshot.oauth_sub || "",
+            snapshot.email_verified ? 1 : 0,
+            Number(snapshot.created_at || Date.now()),
+            Number(snapshot.last_seen || Date.now()),
+            snapshot.id
+          ).run();
+        } catch (_) {}
+      };
+
       // Admin: POST /api/admin/users/:target/ban
       if (url.pathname.startsWith("/api/admin/users/") && url.pathname.endsWith("/ban") && method === "POST") {
         const auth = await getAuthUser();
@@ -2882,13 +3359,17 @@ export default {
 
         const body = await request.json<any>().catch(() => ({}));
         const reason = String(body.reason || body.ban_reason || "تم حظر الحساب لمخالفة القوانين").trim().slice(0, 200);
+        const updatedTarget = { ...target, is_banned: 1, ban_reason: reason, status: "offline" };
         if (env.DB) {
           try {
-            await env.DB.prepare("UPDATE users SET is_banned = 1, ban_reason = ?, status = 'offline' WHERE id = ?")
+            const res = await env.DB.prepare("UPDATE users SET is_banned = 1, ban_reason = ?, status = 'offline' WHERE id = ?")
               .bind(reason, target.id).run();
+            if (!res?.meta?.changes) {
+              await ensureAdminTargetSyncedInD1(updatedTarget);
+            }
           } catch (_) {}
         }
-        await cacheUserProfileKv(env, { ...target, is_banned: 1, ban_reason: reason, status: "offline" }, target.auth_provider, target.oauth_sub);
+        await cacheUserProfileKv(env, updatedTarget, target.auth_provider, target.oauth_sub);
         return json({ success: true, is_banned: 1, ban_reason: reason });
       }
 
@@ -2902,13 +3383,17 @@ export default {
         const target = await resolveAdminTargetUser(targetKey);
         if (!target) return json({ error: "الحساب غير موجود" }, 404);
 
+        const updatedTarget = { ...target, is_banned: 0, ban_reason: "" };
         if (env.DB) {
           try {
-            await env.DB.prepare("UPDATE users SET is_banned = 0, ban_reason = '' WHERE id = ?")
+            const res = await env.DB.prepare("UPDATE users SET is_banned = 0, ban_reason = '' WHERE id = ?")
               .bind(target.id).run();
+            if (!res?.meta?.changes) {
+              await ensureAdminTargetSyncedInD1(updatedTarget);
+            }
           } catch (_) {}
         }
-        await cacheUserProfileKv(env, { ...target, is_banned: 0, ban_reason: "" }, target.auth_provider, target.oauth_sub);
+        await cacheUserProfileKv(env, updatedTarget, target.auth_provider, target.oauth_sub);
         return json({ success: true, is_banned: 0 });
       }
 
@@ -2928,12 +3413,16 @@ export default {
           return json({ error: "لا يمكن إزالة صلاحية المدير العام" }, 400);
         }
 
+        const updatedTarget = { ...target, role: nextRole };
         if (env.DB) {
           try {
-            await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(nextRole, target.id).run();
+            const res = await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(nextRole, target.id).run();
+            if (!res?.meta?.changes) {
+              await ensureAdminTargetSyncedInD1(updatedTarget);
+            }
           } catch (_) {}
         }
-        await cacheUserProfileKv(env, { ...target, role: nextRole }, target.auth_provider, target.oauth_sub);
+        await cacheUserProfileKv(env, updatedTarget, target.auth_provider, target.oauth_sub);
         return json({ success: true, role: nextRole, role_label: getArabicRoleLabel(nextRole) });
       }
 
@@ -2953,6 +3442,7 @@ export default {
         }
 
         if (target) {
+          const delTs = Date.now();
           if (env.DB) {
             try {
               await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(target.id).run().catch(() => {});
@@ -2960,15 +3450,31 @@ export default {
             } catch (_) {}
           }
           if (env.SESSIONS) {
+            const tidLower = String(target.id || "").toLowerCase();
+            const tunameLower = String(target.username || "").toLowerCase();
+            const temailLower = String(target.email || "").toLowerCase();
             await env.SESSIONS.delete(`user_profile:${target.id}`).catch(() => {});
-            await env.SESSIONS.delete(`username_map:${String(target.username).toLowerCase()}`).catch(() => {});
-            await env.SESSIONS.delete(`banned_user:${String(target.id).toLowerCase()}`).catch(() => {});
-            if (target.email) await env.SESSIONS.delete(`email_user:${String(target.email).toLowerCase()}`).catch(() => {});
+            await env.SESSIONS.delete(`user_profile:${tidLower}`).catch(() => {});
+            await env.SESSIONS.delete(`user_dir:${tidLower}`).catch(() => {});
+            await env.SESSIONS.delete(`id_map:${tidLower}`).catch(() => {});
+            await env.SESSIONS.delete(`username_map:${tunameLower}`).catch(() => {});
+            await env.SESSIONS.delete(`banned_user:${tidLower}`).catch(() => {});
+            for (const a of getPresenceAliases(target.id, target.username, target.email)) {
+              await env.SESSIONS.delete(`presence:${a}`).catch(() => {});
+            }
+            if (temailLower) await env.SESSIONS.delete(`email_user:${temailLower}`).catch(() => {});
             if (target.auth_provider && target.oauth_sub) {
               await env.SESSIONS.delete(`oauth_user:${target.auth_provider}:${target.oauth_sub}`).catch(() => {});
             }
+            try {
+              const delRaw = await env.SESSIONS.get("admin_deleted_users_v1").catch(() => null);
+              const delMap = delRaw ? JSON.parse(delRaw) : {};
+              if (tidLower) delMap[tidLower] = delTs;
+              if (temailLower) delMap[temailLower] = delTs;
+              await env.SESSIONS.put("admin_deleted_users_v1", JSON.stringify(delMap)).catch(() => {});
+            } catch (_) {}
           }
-          await removeDirectoryEntryKv(env, target.id, target.username);
+          await removeDirectoryEntryKv(env, target.id, target.username, target.email);
         } else if (env.DB) {
           await env.DB.prepare("DELETE FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE").bind(rawTarget, rawTarget).run().catch(() => {});
           await removeDirectoryEntryKv(env, rawTarget, rawTarget);
@@ -3050,7 +3556,10 @@ export default {
           params.push(target.id);
           if (env.DB) {
             try {
-              await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
+              const res = await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
+              if (!res?.meta?.changes) {
+                await ensureAdminTargetSyncedInD1(updatedSnapshot, newPasswordHash);
+              }
             } catch (_) {}
           }
           await cacheUserProfileKv(env, updatedSnapshot, updatedSnapshot.auth_provider, updatedSnapshot.oauth_sub, newPasswordHash);

@@ -226,15 +226,44 @@ object AdminApiClient {
             try {
                 val json = JSONObject(body)
                 val arr = json.optJSONArray("users") ?: JSONArray()
-                val list = mutableListOf<AdminUser>()
-                for (i in 0 until arr.length()) {
-                    list.add(parseUser(arr.getJSONObject(i)))
-                }
+                val list = parseDedupedUsers(arr)
                 callback(true, list, null)
             } catch (_: Exception) {
                 callback(false, emptyList(), "تعذر قراءة قائمة الحسابات")
             }
         }
+    }
+
+    fun forceSyncUsers(
+        context: Context,
+        callback: (Boolean, List<AdminUser>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/sync", "POST", "{}") { ok, body, err ->
+            if (!ok) {
+                fetchUsers(context, callback)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(body)
+                val arr = json.optJSONArray("users") ?: JSONArray()
+                val list = parseDedupedUsers(arr)
+                callback(true, list, null)
+            } catch (_: Exception) {
+                fetchUsers(context, callback)
+            }
+        }
+    }
+
+    private fun parseDedupedUsers(arr: JSONArray): List<AdminUser> {
+        val seen = LinkedHashMap<String, AdminUser>()
+        for (i in 0 until arr.length()) {
+            val u = parseUser(arr.getJSONObject(i))
+            val key = u.id.ifBlank { u.email.ifBlank { u.username } }.lowercase()
+            if (key.isNotBlank() && !seen.containsKey(key)) {
+                seen[key] = u
+            }
+        }
+        return seen.values.toList()
     }
 
     fun createUser(
@@ -534,10 +563,11 @@ object AdminApiClient {
         callback: (Boolean, String, String?) -> Unit
     ) {
         val primary = getBaseUrl(context)
+        val altBase = if (primary.equals(DEFAULT_BASE_URL, ignoreCase = true)) FALLBACK_BASE_URL else DEFAULT_BASE_URL
         executeSingle(context, primary, path, method, jsonBody, tokenOverride) { ok, resp, err, shouldRetryFallback ->
-            if (!ok && shouldRetryFallback && primary != FALLBACK_BASE_URL) {
-                executeSingle(context, FALLBACK_BASE_URL, path, method, jsonBody, tokenOverride) { fOk, fResp, fErr, _ ->
-                    if (fOk) setBaseUrl(context, FALLBACK_BASE_URL)
+            if (!ok && shouldRetryFallback && !primary.equals(altBase, ignoreCase = true)) {
+                executeSingle(context, altBase, path, method, jsonBody, tokenOverride) { fOk, fResp, fErr, _ ->
+                    if (fOk) setBaseUrl(context, altBase)
                     mainHandler.post { callback(fOk, fResp, fErr) }
                 }
             } else {
@@ -606,6 +636,14 @@ object AdminApiClient {
             rawRole.equals("moderator", ignoreCase = true) || rawRole == "مشرف" -> "moderator"
             else -> "member"
         }
+        val rawProvider = u.optString("auth_provider", "").trim()
+        val oauthSub = u.optString("oauth_sub", "").trim()
+        val resolvedProvider = when {
+            rawProvider.isNotBlank() && !rawProvider.equals("local", ignoreCase = true) -> rawProvider.lowercase()
+            oauthSub.isNotBlank() -> "google"
+            rawProvider.isNotBlank() -> rawProvider.lowercase()
+            else -> "local"
+        }
         return AdminUser(
             id = u.optString("id", ""),
             username = uname,
@@ -617,7 +655,7 @@ object AdminApiClient {
             role = normalizedRole,
             isBanned = u.optInt("is_banned", 0) == 1 || u.optBoolean("is_banned", false),
             banReason = u.optString("ban_reason", ""),
-            authProvider = u.optString("auth_provider", "local"),
+            authProvider = resolvedProvider,
             emailVerified = u.optInt("email_verified", 0) == 1 || u.optBoolean("email_verified", false),
             createdAt = u.optLong("created_at", 0L),
             lastSeen = u.optLong("last_seen", 0L)

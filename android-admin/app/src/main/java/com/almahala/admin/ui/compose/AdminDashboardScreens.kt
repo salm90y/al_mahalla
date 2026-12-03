@@ -9,6 +9,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -73,6 +74,7 @@ import com.almahala.admin.model.R2MediaFile
 import com.almahala.admin.model.formatByteSize
 import com.almahala.admin.model.formatTimestampArabic
 import com.almahala.admin.network.AdminApiClient
+import kotlinx.coroutines.delay
 
 @Composable
 fun AdminDashboardRoot(
@@ -95,8 +97,8 @@ fun AdminDashboardRoot(
     var liveRooms by remember { mutableStateOf<List<LiveRoomItem>>(emptyList()) }
     var recentCalls by remember { mutableStateOf<List<AdminCallActivity>>(emptyList()) }
 
-    fun refreshAllData() {
-        isRefreshing = true
+    fun syncAllData(showSpinner: Boolean = true, forceDeepSync: Boolean = false) {
+        if (showSpinner) isRefreshing = true
         AdminApiClient.fetchStats(context) { ok, s, rec, err ->
             if (ok && s != null) {
                 stats = s
@@ -104,17 +106,22 @@ fun AdminDashboardRoot(
                 if (allUsers.isEmpty() && rec.isNotEmpty()) {
                     allUsers = rec
                 }
-            } else if (!err.isNullOrBlank()) {
+            } else if (showSpinner && !err.isNullOrBlank()) {
                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
             }
-            isRefreshing = false
+            if (showSpinner) isRefreshing = false
         }
-        AdminApiClient.fetchUsers(context) { ok, list, err ->
+        val onUsersLoaded: (Boolean, List<AdminUser>, String?) -> Unit = { ok, list, err ->
             if (ok) {
                 allUsers = list
-            } else if (!err.isNullOrBlank()) {
+            } else if (showSpinner && !err.isNullOrBlank()) {
                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
             }
+        }
+        if (forceDeepSync) {
+            AdminApiClient.forceSyncUsers(context, onUsersLoaded)
+        } else {
+            AdminApiClient.fetchUsers(context, onUsersLoaded)
         }
         AdminApiClient.fetchBroadcasts(context) { ok, list, _ ->
             if (ok) broadcasts = list
@@ -133,8 +140,16 @@ fun AdminDashboardRoot(
         }
     }
 
+    fun refreshAllData() {
+        syncAllData(showSpinner = true, forceDeepSync = true)
+    }
+
     LaunchedEffect(Unit) {
-        refreshAllData()
+        syncAllData(showSpinner = true, forceDeepSync = true)
+        while (true) {
+            delay(15_000L)
+            syncAllData(showSpinner = false, forceDeepSync = false)
+        }
     }
 
     val bg = if (isDark) ConsoleBgDark else ConsoleBgLight
@@ -597,7 +612,7 @@ private fun ConsoleCommandTab(
                     color = textPrimary
                 )
             }
-            items(recentUsers) { user ->
+            itemsIndexed(recentUsers, key = { idx, u -> "recent_${idx}_${u.id.ifBlank { u.username }}" }) { _, user ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = panel,
@@ -613,15 +628,35 @@ private fun ConsoleCommandTab(
                     ) {
                         ConsoleUserAvatar(user, sizeDp = 38, isDark = isDark)
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = user.displayName,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = user.displayName,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (user.authProvider.equals("google", ignoreCase = true)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(4.dp),
+                                        color = CommandCyan.copy(alpha = 0.16f)
+                                    ) {
+                                        Text(
+                                            text = "Google",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = CommandCyan,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = "@${user.username} • ${user.email.ifBlank { "حساب محلي" }}",
                                 fontSize = 11.sp,
@@ -665,6 +700,7 @@ private fun AccountsConsoleTab(
         users.filter { u ->
             val matchesFilter = when (filterMode) {
                 "online" -> u.isOnline
+                "google" -> u.authProvider.equals("google", ignoreCase = true)
                 "staff" -> u.role == "admin" || u.role == "moderator"
                 "banned" -> u.isBanned
                 else -> true
@@ -673,7 +709,9 @@ private fun AccountsConsoleTab(
                 u.username.lowercase().contains(q) ||
                 u.displayName.lowercase().contains(q) ||
                 u.email.lowercase().contains(q) ||
-                u.phone.lowercase().contains(q)
+                u.phone.lowercase().contains(q) ||
+                u.id.lowercase().contains(q) ||
+                u.authProvider.lowercase().contains(q)
             matchesFilter && matchesQuery
         }
     }
@@ -717,6 +755,7 @@ private fun AccountsConsoleTab(
                 ) {
                     val filters = listOf(
                         "all" to "الكل (${users.size})",
+                        "google" to "كوكل (${users.count { it.authProvider.equals("google", ignoreCase = true) }})",
                         "online" to "متصل (${users.count { it.isOnline }})",
                         "staff" to "إدارة (${users.count { it.role == "admin" || it.role == "moderator" }})",
                         "banned" to "محظور (${users.count { it.isBanned }})"
@@ -766,7 +805,7 @@ private fun AccountsConsoleTab(
                         }
                     }
                 } else {
-                    items(filtered, key = { it.id.ifBlank { it.username } }) { user ->
+                    itemsIndexed(filtered, key = { idx, u -> "${idx}_${u.id.ifBlank { u.username }}" }) { _, user ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = panel,
@@ -814,6 +853,21 @@ private fun AccountsConsoleTab(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                                if (user.authProvider.equals("google", ignoreCase = true)) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(4.dp),
+                                                        color = CommandCyan.copy(alpha = 0.16f)
+                                                    ) {
+                                                        Text(
+                                                            text = "Google",
+                                                            fontSize = 9.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = CommandCyan,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
                                                 if (user.isBanned) {
                                                     Surface(
                                                         shape = RoundedCornerShape(4.dp),
