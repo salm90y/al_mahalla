@@ -13,9 +13,10 @@ data class FriendItem(
     val blockedBy: String = "",
     val muteUntil: Long = 0L,
     val muteType: String = "none",
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val displayName: String = ""
 ) {
-    val name: String get() = username
+    val name: String get() = displayName.ifBlank { username }
     val isOnline: Boolean get() = CloudflareClient.isUserStrictlyOnline(status, lastSeen)
 }
 

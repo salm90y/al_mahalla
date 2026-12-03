@@ -81,10 +81,17 @@ private val mediaHttpClient = OkHttpClient.Builder()
         val cleanStatus = status?.trim()?.lowercase().orEmpty()
         if (cleanStatus.isEmpty() || lastSeen <= 0L) return
         val entry = Pair(cleanStatus, lastSeen)
-        val uid = userId?.trim()?.lowercase().orEmpty()
-        val uname = username?.trim()?.lowercase().orEmpty()
-        if (uid.isNotEmpty()) rawPresenceCache[uid] = entry
-        if (uname.isNotEmpty()) rawPresenceCache[uname] = entry
+        val keys = listOfNotNull(
+            userId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+            username?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        )
+        for (k in keys) {
+            val prev = rawPresenceCache[k]
+            // Never overwrite a newer 'online' entry with a stale 'offline' entry
+            if (prev == null || lastSeen >= prev.second || (cleanStatus == "online" && prev.first != "online" && lastSeen >= prev.second - 5_000L)) {
+                rawPresenceCache[k] = entry
+            }
+        }
     }
 
     fun isUserStrictlyOnline(status: String?, lastSeen: Long): Boolean {
@@ -117,7 +124,10 @@ private val mediaHttpClient = OkHttpClient.Builder()
         if (lastSeen <= 0L) return false
         if ((estimatedServerNowMs() - lastSeen) > 900_000L) return false
         val st = serverStatus?.trim()?.lowercase().orEmpty()
-        if (st == "offline") return false
+        if (st == "offline" || !serverIsOnline) {
+            cacheRawPresence(userId, username, "offline", lastSeen)
+            return false
+        }
 
         val keys = listOfNotNull(
             userId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
@@ -125,11 +135,14 @@ private val mediaHttpClient = OkHttpClient.Builder()
         )
         for (k in keys) {
             val cached = rawPresenceCache[k]
-            if (cached != null && cached.first == "offline" && cached.second >= lastSeen - 5_000L) {
+            // Only veto a server 'online' if a strictly newer explicit offline was recorded
+            if (cached != null && cached.first == "offline" && cached.second > lastSeen + 15_000L) {
                 return false
             }
         }
-        return serverIsOnline && (st.isEmpty() || st == "online")
+        val isOn = serverIsOnline && (st.isEmpty() || st == "online")
+        cacheRawPresence(userId, username, if (isOn) "online" else "offline", lastSeen)
+        return isOn
     }
 
     fun decryptWithCandidates(rawContent: String, candidateConvIds: List<String>): String {
@@ -276,6 +289,150 @@ fun clearAuthToken(context: Context) {
     }
     private val avatarCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val avatarCacheLock = Any()
+    private val displayNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val displayNameCacheLock = Any()
+
+    fun isCrypticIdentifier(value: String?): Boolean {
+        val s = value?.trim().orEmpty()
+        if (s.isEmpty()) return true
+        val low = s.lowercase()
+        if (low == "user_me" || low == "user_other" || low == "null" || low == "undefined" || s == "مستخدم" || s == "محادثة") return true
+        if (Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$").matches(s)) return true
+        if (Regex("^u_[0-9]{6,}$", RegexOption.IGNORE_CASE).matches(s)) return true
+        if (Regex("^[0-9]{8,}$").matches(s)) return true
+        return false
+    }
+
+    fun pickBestHumanName(vararg candidates: String?): String {
+        for (c in candidates) {
+            val s = c?.trim().orEmpty()
+            if (s.isNotEmpty() && !isCrypticIdentifier(s)) return s
+        }
+        for (c in candidates) {
+            val s = c?.trim().orEmpty()
+            if (s.isNotEmpty() && !s.equals("null", ignoreCase = true) && !s.equals("undefined", ignoreCase = true) && !isCrypticIdentifier(s)) {
+                return s
+            }
+        }
+        return "مستخدم"
+    }
+
+    private fun loadDisplayNameCacheIfNeeded(context: Context) {
+        if (displayNameCache.isNotEmpty()) return
+        synchronized(displayNameCacheLock) {
+            if (displayNameCache.isNotEmpty()) return
+            try {
+                val raw = getPrefs(context).getString("user_display_name_registry_json", null)
+                if (!raw.isNullOrBlank()) {
+                    val obj = JSONObject(raw)
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k, "")
+                        if (k.isNotBlank() && !isCrypticIdentifier(v)) {
+                            displayNameCache[k] = v
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun cacheUserDisplayName(context: Context, userId: String?, username: String?, rawName: String?) {
+        val clean = rawName?.trim().orEmpty()
+        if (isCrypticIdentifier(clean)) return
+        loadDisplayNameCacheIfNeeded(context)
+        var changed = false
+        val idKey = userId?.trim()?.lowercase().orEmpty()
+        val nameKey = username?.trim()?.lowercase().orEmpty()
+        if (idKey.isNotEmpty() && displayNameCache[idKey] != clean) {
+            displayNameCache[idKey] = clean
+            changed = true
+        }
+        if (nameKey.isNotEmpty() && !isCrypticIdentifier(nameKey) && displayNameCache[nameKey] != clean) {
+            displayNameCache[nameKey] = clean
+            changed = true
+        }
+        if (changed) {
+            try {
+                val json = JSONObject()
+                displayNameCache.forEach { (k, v) -> json.put(k, v) }
+                getPrefs(context).edit().putString("user_display_name_registry_json", json.toString()).apply()
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun getCachedUserDisplayName(context: Context, userId: String? = null, username: String? = null): String {
+        loadDisplayNameCacheIfNeeded(context)
+        val idKey = userId?.trim()?.lowercase().orEmpty()
+        val nameKey = username?.trim()?.lowercase().orEmpty()
+        if (idKey.isNotEmpty()) {
+            displayNameCache[idKey]?.let { if (!isCrypticIdentifier(it)) return it }
+        }
+        if (nameKey.isNotEmpty()) {
+            displayNameCache[nameKey]?.let { if (!isCrypticIdentifier(it)) return it }
+        }
+        val localFriends = getLocalFriends(context)
+        val fMatch = localFriends.firstOrNull { f ->
+            (idKey.isNotEmpty() && f.id.trim().lowercase() == idKey) ||
+                (nameKey.isNotEmpty() && (f.username.trim().lowercase() == nameKey || f.name.trim().lowercase() == nameKey))
+        }
+        if (fMatch != null && !isCrypticIdentifier(fMatch.name)) {
+            cacheUserDisplayName(context, fMatch.id, fMatch.username, fMatch.name)
+            return fMatch.name
+        }
+        val cMatch = getLocalConversationsRaw(context).firstOrNull { c ->
+            (idKey.isNotEmpty() && c.otherUserId.trim().lowercase() == idKey) ||
+                (nameKey.isNotEmpty() && c.otherUsername.trim().lowercase() == nameKey)
+        }
+        if (cMatch != null && !isCrypticIdentifier(cMatch.otherUsername)) {
+            return cMatch.otherUsername
+        }
+        return if (nameKey.isNotEmpty() && !isCrypticIdentifier(username)) username!!.trim() else ""
+    }
+
+    private fun getDeletedMessageIdsSet(context: Context): Set<String> {
+        val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
+        return try {
+            getPrefs(context).getStringSet("deleted_msg_ids_$myKey", emptySet())?.toSet() ?: emptySet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun addDeletedMessageIdsLocally(context: Context, ids: List<String>) {
+        if (ids.isEmpty()) return
+        val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
+        val prefs = getPrefs(context)
+        val current = (prefs.getStringSet("deleted_msg_ids_$myKey", emptySet()) ?: emptySet()).toMutableSet()
+        current.addAll(ids.map { it.trim() }.filter { it.isNotEmpty() })
+        val trimmed = if (current.size > 1500) current.toList().takeLast(1500).toSet() else current
+        prefs.edit().putStringSet("deleted_msg_ids_$myKey", trimmed).apply()
+    }
+
+    private fun getClearedConvTimestamp(context: Context, convId: String): Long {
+        if (convId.isBlank()) return 0L
+        val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
+        return getPrefs(context).getLong("cleared_conv_ts_${myKey}_${convId.trim().lowercase()}", 0L)
+    }
+
+    private fun setClearedConvTimestamp(context: Context, convId: String, ts: Long) {
+        if (convId.isBlank()) return
+        val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
+        getPrefs(context).edit().putLong("cleared_conv_ts_${myKey}_${convId.trim().lowercase()}", ts).apply()
+    }
+
+    private fun getDeletedConvTimestamp(context: Context, otherUserId: String): Long {
+        if (otherUserId.isBlank()) return 0L
+        val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
+        return getPrefs(context).getLong("deleted_conv_ts_${myKey}_${otherUserId.trim().lowercase()}", 0L)
+    }
+
+    private fun setDeletedConvTimestamp(context: Context, otherUserId: String, ts: Long) {
+        if (otherUserId.isBlank()) return
+        val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
+        getPrefs(context).edit().putLong("deleted_conv_ts_${myKey}_${otherUserId.trim().lowercase()}", ts).apply()
+    }
 
     private fun safeHeaderValue(raw: String, fallback: String = "user"): String {
         if (raw.isEmpty()) return fallback
@@ -1405,6 +1562,7 @@ clearAuthToken(context)
                                     val cleanAvatar = normalizeAvatarUrl(context, parsed.avatarUrl)
                                     val fixed = if (cleanAvatar != parsed.avatarUrl) parsed.copy(avatarUrl = cleanAvatar) else parsed
                                     cacheUserAvatar(context, fixed.id, fixed.username, fixed.avatarUrl)
+                                    cacheUserDisplayName(context, fixed.id, fixed.username, fixed.name)
                                     cacheRawPresence(fixed.id, fixed.username, fixed.status, fixed.lastSeen)
                                     list.add(fixed)
                                 }
@@ -2012,10 +2170,15 @@ val request = Request.Builder().url(url).post(body).apply {
     }
     // ----------------- Helpers & Local Mock Persistence -----------------
     private fun parseFriend(obj: JSONObject): FriendItem {
+        val id = obj.optString("id")
+        val rawUname = obj.optString("username")
+        val rawDisplay = obj.optString("display_name", "")
+        val resolvedHuman = pickBestHumanName(rawDisplay, rawUname)
+        val cleanUname = if (isCrypticIdentifier(rawUname) && resolvedHuman != "مستخدم") resolvedHuman else rawUname.ifBlank { resolvedHuman }
         return FriendItem(
-            id = obj.optString("id"),
+            id = id,
             friendshipId = obj.optString("friendship_id"),
-            username = obj.optString("username"),
+            username = cleanUname,
             avatarUrl = obj.optString("avatar_url"),
             status = obj.optString("status", "offline"),
             lastSeen = obj.optLong("last_seen", 0L),
@@ -2023,7 +2186,8 @@ val request = Request.Builder().url(url).post(body).apply {
             blockedBy = obj.optString("blocked_by"),
             muteUntil = obj.optLong("mute_until", 0L),
             muteType = obj.optString("mute_type", "none"),
-            createdAt = obj.optLong("friendship_date", 0L)
+            createdAt = obj.optLong("friendship_date", 0L),
+            displayName = if (!isCrypticIdentifier(rawDisplay)) rawDisplay else ""
         )
     }
     fun getLocalFriends(context: Context): List<FriendItem> {
@@ -2052,6 +2216,7 @@ val list = mutableListOf<FriendItem>()
                 put("id", item.id)
                 put("friendship_id", item.friendshipId)
                 put("username", item.username)
+                put("display_name", item.displayName)
                 put("avatar_url", item.avatarUrl)
                 put("status", item.status)
                 put("last_seen", item.lastSeen)
@@ -2498,12 +2663,38 @@ override fun onResponse(call: Call, response: Response) {
     fun getLocalConversations(context: Context): List<StoredConversation> {
         val rawList = getLocalConversationsRaw(context)
         if (rawList.isEmpty()) return emptyList()
-        return rawList.map { conv ->
+        return rawList.mapNotNull { conv ->
+            val deletedAt = getDeletedConvTimestamp(context, conv.otherUserId)
+            if (deletedAt > 0L && conv.lastMessageAt <= deletedAt) return@mapNotNull null
+            val resolvedName = pickBestHumanName(
+                conv.otherUsername,
+                getCachedUserDisplayName(context, conv.otherUserId, conv.otherUsername)
+            )
             val resolvedAvatar = conv.otherAvatar.ifBlank {
-                getCachedUserAvatar(context, conv.otherUserId, conv.otherUsername)
+                getCachedUserAvatar(context, conv.otherUserId, resolvedName)
             }
-            if (resolvedAvatar != conv.otherAvatar) conv.copy(otherAvatar = resolvedAvatar) else conv
+            conv.copy(
+                otherUsername = resolvedName,
+                otherAvatar = resolvedAvatar
+            )
         }
+    }
+
+    private fun saveLocalConversationsList(context: Context, list: List<StoredConversation>) {
+        val arr = JSONArray()
+        list.forEach { c ->
+            arr.put(JSONObject().apply {
+                put("other_user_id", c.otherUserId)
+                put("other_username", c.otherUsername)
+                put("other_avatar", c.otherAvatar)
+                put("last_message_text", c.lastMessageText)
+                put("last_message_at", c.lastMessageAt)
+                put("unread_count", c.unreadCount)
+                put("other_status", c.otherStatus)
+                put("other_last_seen", c.otherLastSeen)
+            })
+        }
+        getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
     }
 
     fun updateLocalConversation(
@@ -2519,25 +2710,30 @@ override fun onResponse(call: Call, response: Response) {
         if (otherUserId.isBlank()) return
         val current = getLocalConversationsRaw(context).toMutableList()
         val existingIndex = current.indexOfFirst { it.otherUserId.equals(otherUserId, ignoreCase = true) }
-        val finalName = if (otherUsername.isNotBlank()) otherUsername else (current.getOrNull(existingIndex)?.otherUsername ?: otherUserId)
+        val existing = current.getOrNull(existingIndex)
+        val cachedName = getCachedUserDisplayName(context, otherUserId, otherUsername)
+        val finalName = pickBestHumanName(otherUsername, cachedName, existing?.otherUsername)
+        if (!isCrypticIdentifier(finalName)) {
+            cacheUserDisplayName(context, otherUserId, otherUsername.ifBlank { finalName }, finalName)
+        }
         val normalizedIncomingAvatar = normalizeAvatarUrl(context, otherAvatar)
         if (normalizedIncomingAvatar.isNotBlank()) {
             cacheUserAvatar(context, otherUserId, finalName, normalizedIncomingAvatar)
         }
-        val existingAvatar = normalizeAvatarUrl(context, current.getOrNull(existingIndex)?.otherAvatar)
+        val existingAvatar = normalizeAvatarUrl(context, existing?.otherAvatar)
         val finalAvatar = normalizedIncomingAvatar
             .ifBlank { existingAvatar }
             .ifBlank { getCachedUserAvatar(context, otherUserId, finalName) }
-        val finalStatus = if (!status.isNullOrBlank()) status else (current.getOrNull(existingIndex)?.otherStatus ?: "offline")
-        val finalLastSeen = if (lastSeen > 0) lastSeen else (current.getOrNull(existingIndex)?.otherLastSeen ?: 0L)
-        
+        val finalStatus = if (!status.isNullOrBlank()) status else (existing?.otherStatus ?: "offline")
+        val finalLastSeen = if (lastSeen > 0) lastSeen else (existing?.otherLastSeen ?: 0L)
+
         val updated = StoredConversation(
             otherUserId = otherUserId,
             otherUsername = finalName,
             otherAvatar = finalAvatar,
             lastMessageText = lastText,
             lastMessageAt = if (timestamp > 0) timestamp else System.currentTimeMillis(),
-            unreadCount = 0,
+            unreadCount = existing?.unreadCount ?: 0,
             otherStatus = finalStatus,
             otherLastSeen = finalLastSeen
         )
@@ -2545,21 +2741,7 @@ override fun onResponse(call: Call, response: Response) {
             current.removeAt(existingIndex)
         }
         current.add(0, updated)
-
-        val arr = JSONArray()
-        current.forEach { c ->
-            arr.put(JSONObject().apply {
-                put("other_user_id", c.otherUserId)
-                put("other_username", c.otherUsername)
-                put("other_avatar", c.otherAvatar)
-                put("last_message_text", c.lastMessageText)
-                put("last_message_at", c.lastMessageAt)
-                put("unread_count", c.unreadCount)
-                put("other_status", c.otherStatus)
-                put("other_last_seen", c.otherLastSeen)
-            })
-        }
-        getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
+        saveLocalConversationsList(context, current)
     }
 
     fun setLocalConversationUnreadCount(context: Context, otherUserId: String, unreadCount: Int) {
@@ -2568,46 +2750,21 @@ override fun onResponse(call: Call, response: Response) {
         val idx = current.indexOfFirst { it.otherUserId.equals(otherUserId, ignoreCase = true) }
         if (idx < 0) return
         current[idx] = current[idx].copy(unreadCount = unreadCount.coerceAtLeast(0))
-        val arr = JSONArray()
-        current.forEach { c ->
-            arr.put(JSONObject().apply {
-                put("other_user_id", c.otherUserId)
-                put("other_username", c.otherUsername)
-                put("other_avatar", c.otherAvatar)
-                put("last_message_text", c.lastMessageText)
-                put("last_message_at", c.lastMessageAt)
-                put("unread_count", c.unreadCount)
-                put("other_status", c.otherStatus)
-                put("other_last_seen", c.otherLastSeen)
-            })
-        }
-        getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
+        saveLocalConversationsList(context, current)
     }
 
     fun removeLocalConversation(context: Context, otherUserId: String) {
         if (otherUserId.isBlank()) return
+        val now = System.currentTimeMillis()
+        val myId = getCurrentUserId(context)
+        val convId = getConversationId(myId, otherUserId)
+        setDeletedConvTimestamp(context, otherUserId, now)
+        setClearedConvTimestamp(context, convId, now)
         val current = getLocalConversationsRaw(context).filterNot {
             it.otherUserId.equals(otherUserId, ignoreCase = true)
         }
-        val arr = JSONArray()
-        current.forEach { c ->
-            arr.put(JSONObject().apply {
-                put("other_user_id", c.otherUserId)
-                put("other_username", c.otherUsername)
-                put("other_avatar", c.otherAvatar)
-                put("last_message_text", c.lastMessageText)
-                put("last_message_at", c.lastMessageAt)
-                put("unread_count", c.unreadCount)
-                put("other_status", c.otherStatus)
-                put("other_last_seen", c.otherLastSeen)
-            })
-        }
-        val myId = getCurrentUserId(context)
-        val convId = getConversationId(myId, otherUserId)
-        getPrefs(context).edit()
-            .putString("local_conversations_list", arr.toString())
-            .remove("local_chat_$convId")
-            .apply()
+        saveLocalConversationsList(context, current)
+        getPrefs(context).edit().remove("local_chat_$convId").apply()
     }
 
     fun fetchConversations(context: Context, callback: (List<StoredConversation>) -> Unit) {
@@ -2636,10 +2793,20 @@ override fun onResponse(call: Call, response: Response) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
                             val arr = json.optJSONArray("conversations") ?: JSONArray()
+                            val existingById = getLocalConversationsRaw(context).associateBy { it.otherUserId.trim().lowercase() }
+                            val serverList = mutableListOf<StoredConversation>()
                             for (i in 0 until arr.length()) {
                                 val obj = arr.getJSONObject(i)
-                                val otherId = obj.optString("other_user_id", obj.optString("id"))
-                                val otherName = obj.optString("other_username", obj.optString("name", otherId))
+                                val otherId = obj.optString("other_user_id", obj.optString("id")).trim()
+                                if (otherId.isBlank()) continue
+                                val rawDisplay = obj.optString("other_display_name", obj.optString("display_name", ""))
+                                val rawUsername = obj.optString("other_username", obj.optString("name", ""))
+                                val cachedName = getCachedUserDisplayName(context, otherId, rawUsername)
+                                val prevConv = existingById[otherId.lowercase()]
+                                val otherName = pickBestHumanName(rawDisplay, rawUsername, cachedName, prevConv?.otherUsername)
+                                if (!isCrypticIdentifier(otherName)) {
+                                    cacheUserDisplayName(context, otherId, rawUsername.ifBlank { otherName }, otherName)
+                                }
                                 val rawAvatar = obj.optString("other_avatar", "").ifBlank {
                                     obj.optString("avatar_url", "").ifBlank { obj.optString("avatar", "") }
                                 }
@@ -2650,7 +2817,7 @@ override fun onResponse(call: Call, response: Response) {
                                 val rawText = obj.optString("last_message_text", "")
                                 val otherStatus = obj.optString("other_status", "offline")
                                 val otherLastSeen = obj.optLong("other_last_seen", 0L)
-                                cacheRawPresence(otherId, otherName, otherStatus, otherLastSeen)
+                                cacheRawPresence(otherId, rawUsername.ifBlank { otherName }, otherStatus, otherLastSeen)
                                 val convId = getConversationId(myId, otherId)
                                 val serverConvId = obj.optString("id", "")
                                 val decryptedText = decryptWithCandidates(
@@ -2658,14 +2825,42 @@ override fun onResponse(call: Call, response: Response) {
                                     listOf(
                                         serverConvId,
                                         convId,
-                                        getConversationId(myId, otherName),
+                                        getConversationId(myId, rawUsername),
                                         getConversationId(myUsername, otherId),
-                                        getConversationId(myUsername, otherName)
+                                        getConversationId(myUsername, rawUsername)
                                     )
                                 )
                                 val lastAt = obj.optLong("last_message_at", System.currentTimeMillis())
-                                updateLocalConversation(context, otherId, otherName, avatar, decryptedText, lastAt, otherStatus, otherLastSeen)
+                                val delAt = getDeletedConvTimestamp(context, otherId)
+                                if (delAt > 0L && lastAt <= delAt) continue
+
+                                serverList.add(
+                                    StoredConversation(
+                                        otherUserId = otherId,
+                                        otherUsername = otherName,
+                                        otherAvatar = avatar,
+                                        lastMessageText = decryptedText,
+                                        lastMessageAt = lastAt,
+                                        unreadCount = obj.optInt("unread_count", prevConv?.unreadCount ?: 0),
+                                        otherStatus = otherStatus,
+                                        otherLastSeen = otherLastSeen
+                                    )
+                                )
                             }
+                            // Preserve brand-new locally sent conversations (<12s old) that might still be propagating
+                            val now = System.currentTimeMillis()
+                            val serverIds = serverList.map { it.otherUserId.trim().lowercase() }.toSet()
+                            val freshLocalOnly = existingById.values.filter { loc ->
+                                val lk = loc.otherUserId.trim().lowercase()
+                                val delAt = getDeletedConvTimestamp(context, loc.otherUserId)
+                                !serverIds.contains(lk) &&
+                                    (delAt == 0L || loc.lastMessageAt > delAt) &&
+                                    (now - loc.lastMessageAt < 12_000L)
+                            }
+                            val reconciled = (serverList + freshLocalOnly).sortedByDescending { it.lastMessageAt }
+                            saveLocalConversationsList(context, reconciled)
+                            mainHandler.post { callback(reconciled) }
+                            return
                         } catch (_: Exception) {}
                     }
                     mainHandler.post { callback(getLocalConversations(context)) }
@@ -2713,7 +2908,9 @@ override fun onResponse(call: Call, response: Response) {
                         for (i in 0 until arr.length()) {
                             val obj = arr.getJSONObject(i)
                             val otherId = obj.optString("other_user_id", obj.optString("id"))
-                            val otherName = obj.optString("other_username", obj.optString("name", otherId))
+                            val rawDisplay = obj.optString("other_display_name", obj.optString("display_name", ""))
+                            val rawUname = obj.optString("other_username", obj.optString("name", ""))
+                            val otherName = pickBestHumanName(rawDisplay, rawUname, getCachedUserDisplayName(appCtx, otherId, rawUname))
                             val lastMsgId = obj.optString("last_message_id", "")
                             val rawText = obj.optString("last_message_text", "")
                             val convId = getConversationId(myId, otherId)
@@ -2723,9 +2920,9 @@ override fun onResponse(call: Call, response: Response) {
                                 listOf(
                                     serverConvId,
                                     convId,
-                                    getConversationId(myId, otherName),
+                                    getConversationId(myId, rawUname),
                                     getConversationId(myUsername, otherId),
-                                    getConversationId(myUsername, otherName)
+                                    getConversationId(myUsername, rawUname)
                                 )
                             )
                             val lastAt = obj.optLong("last_message_at", 0L)
@@ -2817,9 +3014,144 @@ override fun onResponse(call: Call, response: Response) {
     }
 
     fun deleteLocalChatMessage(context: Context, convId: String, messageId: String) {
+        addDeletedMessageIdsLocally(context, listOf(messageId))
         val current = getLocalChatMessages(context, convId).toMutableList()
         current.removeAll { it.id == messageId }
         saveLocalChatMessages(context, convId, current)
+    }
+
+    fun deleteCloudflareMessages(
+        context: Context,
+        messageIds: List<String>,
+        convId: String,
+        targetUserId: String,
+        scope: String = "everyone",
+        callback: (Boolean) -> Unit = {}
+    ) {
+        val cleanIds = messageIds.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanIds.isEmpty()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        addDeletedMessageIdsLocally(context, cleanIds)
+        val remainingLocal = getLocalChatMessages(context, convId).filterNot { cleanIds.contains(it.id) }
+        saveLocalChatMessages(context, convId, remainingLocal)
+        if (remainingLocal.isEmpty() && targetUserId.isNotBlank()) {
+            updateLocalConversation(context, targetUserId, "", "", "", System.currentTimeMillis(), status = null)
+        } else if (remainingLocal.isNotEmpty() && targetUserId.isNotBlank()) {
+            val last = remainingLocal.last()
+            updateLocalConversation(context, targetUserId, "", "", last.content.ifEmpty { "[${last.type}]" }, last.createdAt, status = null)
+        }
+
+        val myId = getCurrentUserId(context)
+        val myUsername = getCurrentUsername(context)
+        val token = getAuthToken(context)
+        val bodyStr = JSONObject().apply {
+            put("message_ids", JSONArray(cleanIds))
+            put("message_id", cleanIds.first())
+            put("conversation_id", convId)
+            put("other_user_id", targetUserId)
+            put("scope", scope)
+        }.toString()
+
+        fun executeDelete(baseUrl: String, attempt: Int) {
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl/messages/delete")
+                .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
+                .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
+            if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        executeDelete(alternateApiBaseUrl(baseUrl), 1)
+                    } else {
+                        mainHandler.post { callback(false) }
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            mainHandler.post { callback(true) }
+                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeDelete(alternateApiBaseUrl(baseUrl), 1)
+                        } else {
+                            mainHandler.post { callback(false) }
+                        }
+                    }
+                }
+            })
+        }
+        executeDelete(effectiveApiBaseUrl(context), 0)
+    }
+
+    fun deleteCloudflareConversation(
+        context: Context,
+        otherUserId: String,
+        clearMessages: Boolean = true,
+        deleteConversation: Boolean = true,
+        scope: String = "everyone",
+        callback: (Boolean) -> Unit = {}
+    ) {
+        if (otherUserId.isBlank()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        val myId = getCurrentUserId(context)
+        val myUsername = getCurrentUsername(context)
+        val convId = getConversationId(myId, otherUserId)
+        val now = System.currentTimeMillis()
+        setClearedConvTimestamp(context, convId, now)
+        if (deleteConversation) {
+            removeLocalConversation(context, otherUserId)
+        } else {
+            getPrefs(context).edit().remove("local_chat_$convId").apply()
+            updateLocalConversation(context, otherUserId, "", "", "", now, status = null)
+        }
+
+        val token = getAuthToken(context)
+        val endpoint = if (deleteConversation) "/conversations/delete" else "/conversations/clear"
+        val bodyStr = JSONObject().apply {
+            put("other_user_id", otherUserId)
+            put("conversation_id", convId)
+            put("scope", scope)
+            put("delete_conversation", deleteConversation)
+            put("clear_messages", clearMessages)
+        }.toString()
+
+        fun executeDeleteConv(baseUrl: String, attempt: Int) {
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl$endpoint")
+                .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
+                .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
+            if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) {
+                        executeDeleteConv(alternateApiBaseUrl(baseUrl), 1)
+                    } else {
+                        mainHandler.post { callback(false) }
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) {
+                            mainHandler.post { callback(true) }
+                        } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeDeleteConv(alternateApiBaseUrl(baseUrl), 1)
+                        } else {
+                            mainHandler.post { callback(false) }
+                        }
+                    }
+                }
+            })
+        }
+        executeDeleteConv(effectiveApiBaseUrl(context), 0)
     }
 
     fun fetchCloudflareMessages(
@@ -2832,6 +3164,14 @@ override fun onResponse(call: Call, response: Response) {
         val convId = getConversationId(myId, targetUserId)
         val token = getAuthToken(context)
         val primaryBase = effectiveApiBaseUrl(context)
+
+        fun filterDeletedLocal(list: List<ChatMessageItem>): List<ChatMessageItem> {
+            val deletedSet = getDeletedMessageIdsSet(context)
+            val clearedTs = getClearedConvTimestamp(context, convId)
+            return list.filter { m ->
+                !deletedSet.contains(m.id) && (clearedTs == 0L || m.createdAt > clearedTs)
+            }
+        }
 
         fun executeFetch(baseUrl: String, attempt: Int) {
             val url = "$baseUrl/messages/$convId"
@@ -2848,7 +3188,7 @@ override fun onResponse(call: Call, response: Response) {
                     if (attempt == 0) {
                         executeFetch(alternateApiBaseUrl(baseUrl), 1)
                     } else {
-                        mainHandler.post { callback(getLocalChatMessages(context, convId)) }
+                        mainHandler.post { callback(filterDeletedLocal(getLocalChatMessages(context, convId))) }
                     }
                 }
 
@@ -2860,9 +3200,16 @@ override fun onResponse(call: Call, response: Response) {
                                 runtimePreferredBaseUrl = baseUrl
                                 val json = JSONObject(resp.body?.string() ?: "{}")
                                 val msgsArray = json.optJSONArray("messages") ?: JSONArray()
+                                val deletedSet = getDeletedMessageIdsSet(context)
+                                val clearedTs = getClearedConvTimestamp(context, convId)
                                 val loaded = mutableListOf<ChatMessageItem>()
                                 for (i in 0 until msgsArray.length()) {
                                     val m = msgsArray.getJSONObject(i)
+                                    val msgId = m.optString("id")
+                                    val msgCreatedAt = m.optLong("created_at", System.currentTimeMillis())
+                                    if (deletedSet.contains(msgId)) continue
+                                    if (clearedTs > 0L && msgCreatedAt <= clearedTs) continue
+
                                     val senderId = m.optString("sender_id")
                                     val receiverId = m.optString("receiver_id")
                                     val msgConvId = m.optString("conversation_id", convId)
@@ -2888,7 +3235,6 @@ override fun onResponse(call: Call, response: Response) {
                                     }
                                     val rawRead = m.optInt("is_read", 0) == 1 || m.optBoolean("is_read", false)
                                     val rawDelivered = m.optInt("is_delivered", 1) == 1 || m.optBoolean("is_delivered", true)
-                                    val msgCreatedAt = m.optLong("created_at", System.currentTimeMillis())
                                     val targetLastSeen = getCachedLastSeenMs(targetUserId)
                                         .coerceAtLeast(getCachedLastSeenMs(receiverId))
                                     val recipientReached = isTargetCurrentlyOnlineCached(targetUserId) ||
@@ -2902,7 +3248,7 @@ override fun onResponse(call: Call, response: Response) {
                                     }
                                     loaded.add(
                                         ChatMessageItem(
-                                            id = m.optString("id"),
+                                            id = msgId,
                                             conversationId = msgConvId,
                                             senderId = senderId,
                                             receiverId = receiverId,
@@ -2921,7 +3267,11 @@ override fun onResponse(call: Call, response: Response) {
                                 }
                                 val serverIds = loaded.map { it.id }.toSet()
                                 val localUnsent = getLocalChatMessages(context, convId).filter {
-                                    it.isOutgoing && (it.msgStatus == "failed" || it.msgStatus == "sending") && !serverIds.contains(it.id)
+                                    it.isOutgoing &&
+                                        (it.msgStatus == "failed" || it.msgStatus == "sending") &&
+                                        !serverIds.contains(it.id) &&
+                                        !deletedSet.contains(it.id) &&
+                                        (clearedTs == 0L || it.createdAt > clearedTs)
                                 }
                                 val merged = (loaded + localUnsent).sortedBy { it.createdAt }
                                 saveLocalChatMessages(context, convId, merged)
@@ -2944,7 +3294,7 @@ override fun onResponse(call: Call, response: Response) {
                         if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
                             executeFetch(alternateApiBaseUrl(baseUrl), 1)
                         } else {
-                            mainHandler.post { callback(getLocalChatMessages(context, convId)) }
+                            mainHandler.post { callback(filterDeletedLocal(getLocalChatMessages(context, convId))) }
                         }
                     }
                 }
@@ -3111,29 +3461,17 @@ override fun onResponse(call: Call, response: Response) {
             cacheUserAvatar(context, existing.otherUserId, existing.otherUsername, normAvatar)
         }
         val finalAvatar = normAvatar.ifBlank { existing.otherAvatar }
-        val finalName = if (existing.otherUsername.isBlank() || existing.otherUsername == existing.otherUserId) {
-            otherUsername.ifBlank { existing.otherUsername }
-        } else existing.otherUsername
+        val finalName = pickBestHumanName(otherUsername, existing.otherUsername, getCachedUserDisplayName(context, existing.otherUserId, otherUsername))
+        if (!isCrypticIdentifier(finalName)) {
+            cacheUserDisplayName(context, existing.otherUserId, otherUsername, finalName)
+        }
         current[idx] = existing.copy(
             otherUsername = finalName,
             otherAvatar = finalAvatar,
             otherStatus = status.ifBlank { existing.otherStatus },
             otherLastSeen = if (lastSeen > 0L) lastSeen else existing.otherLastSeen
         )
-        val arr = JSONArray()
-        current.forEach { c ->
-            arr.put(JSONObject().apply {
-                put("other_user_id", c.otherUserId)
-                put("other_username", c.otherUsername)
-                put("other_avatar", c.otherAvatar)
-                put("last_message_text", c.lastMessageText)
-                put("last_message_at", c.lastMessageAt)
-                put("unread_count", c.unreadCount)
-                put("other_status", c.otherStatus)
-                put("other_last_seen", c.otherLastSeen)
-            })
-        }
-        getPrefs(context).edit().putString("local_conversations_list", arr.toString()).apply()
+        saveLocalConversationsList(context, current)
     }
 
     fun resolveTargetUserIdentity(
@@ -3158,7 +3496,8 @@ override fun onResponse(call: Call, response: Response) {
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 val cached = getCachedUserAvatar(context, userIdOrName, usernameHint)
-                mainHandler.post { callback(userIdOrName, usernameHint, cached, false) }
+                val cachedName = pickBestHumanName(getCachedUserDisplayName(context, userIdOrName, usernameHint), usernameHint)
+                mainHandler.post { callback(userIdOrName, cachedName, cached, false) }
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -3168,15 +3507,21 @@ override fun onResponse(call: Call, response: Response) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
                             val respId = json.optString("user_id", userIdOrName).ifBlank { userIdOrName }
-                            val respName = json.optString("username", usernameHint).ifBlank { usernameHint }
+                            val rawUname = json.optString("username", "")
+                            val rawDname = json.optString("display_name", "")
+                            val respName = pickBestHumanName(rawDname, rawUname, getCachedUserDisplayName(context, respId, rawUname), usernameHint)
+                            if (!isCrypticIdentifier(respName)) {
+                                cacheUserDisplayName(context, respId, rawUname, respName)
+                                if (userIdOrName.isNotBlank()) cacheUserDisplayName(context, userIdOrName, rawUname, respName)
+                            }
                             val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))
                             val serverOnline = json.optBoolean("is_online", false)
                             val statusStr = json.optString("status", if (serverOnline) "online" else "offline")
                             val lastSeen = json.optLong("last_seen", 0L)
-                            val strictOnline = resolveStrictStatusFromServer(respId, respName, serverOnline, statusStr, lastSeen)
+                            val strictOnline = resolveStrictStatusFromServer(respId, rawUname.ifBlank { respName }, serverOnline, statusStr, lastSeen)
                             if (normAvatar.isNotBlank()) {
                                 cacheUserAvatar(context, respId, respName, normAvatar)
-                                if (userIdOrName.isNotBlank()) cacheUserAvatar(context, userIdOrName, usernameHint, normAvatar)
+                                if (userIdOrName.isNotBlank()) cacheUserAvatar(context, userIdOrName, respName, normAvatar)
                             }
                             updateLocalConversationAvatarAndStatus(
                                 context,
@@ -3192,7 +3537,8 @@ override fun onResponse(call: Call, response: Response) {
                         } catch (_: Exception) {}
                     }
                     val cached = getCachedUserAvatar(context, userIdOrName, usernameHint)
-                    mainHandler.post { callback(userIdOrName, usernameHint, cached, false) }
+                    val cachedName = pickBestHumanName(getCachedUserDisplayName(context, userIdOrName, usernameHint), usernameHint)
+                    mainHandler.post { callback(userIdOrName, cachedName, cached, false) }
                 }
             }
         })
@@ -3361,19 +3707,31 @@ override fun onResponse(call: Call, response: Response) {
         val token = getAuthToken(context)
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
-        val url = "${effectiveApiBaseUrl(context)}/users/heartbeat"
         val emptyBody = "{}".toRequestBody("application/json".toMediaType())
-        val reqBuilder = Request.Builder().url(url).post(emptyBody)
-        if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
-        if (myId.isNotEmpty()) reqBuilder.addHeader("x-user-id", safeHeaderValue(myId, "user_me"))
-        if (myUsername.isNotEmpty()) reqBuilder.addHeader("x-user-name", safeHeaderValue(myUsername, "user"))
 
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) {
-                response.use { updateServerClockFromResponse(it) }
-            }
-        })
+        fun executeHeartbeat(baseUrl: String, attempt: Int) {
+            val url = "$baseUrl/users/heartbeat"
+            val reqBuilder = Request.Builder().url(url).post(emptyBody)
+            if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+            if (myId.isNotEmpty()) reqBuilder.addHeader("x-user-id", safeHeaderValue(myId, "user_me"))
+            if (myUsername.isNotEmpty()) reqBuilder.addHeader("x-user-name", safeHeaderValue(myUsername, "user"))
+
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) executeHeartbeat(alternateApiBaseUrl(baseUrl), 1)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (!resp.isSuccessful && attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
+                            executeHeartbeat(alternateApiBaseUrl(baseUrl), 1)
+                        }
+                    }
+                }
+            })
+        }
+        executeHeartbeat(effectiveApiBaseUrl(context), 0)
     }
 
     /**

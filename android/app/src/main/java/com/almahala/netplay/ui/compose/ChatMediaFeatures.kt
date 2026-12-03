@@ -969,6 +969,7 @@ fun MessageContextMenuSheet(
     isOutgoing: Boolean,
     onDeleteForMe: () -> Unit,
     onDeleteForEveryone: () -> Unit,
+    onClearAllMessages: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -1017,6 +1018,26 @@ fun MessageContextMenuSheet(
                         Icon(Icons.Default.DeleteForever, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(12.dp))
                         Text("حذف للجميع", fontFamily = TajawalFontFamily, fontSize = 14.sp, color = Color(0xFFEF4444), fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Clear entire conversation
+                if (onClearAllMessages != null) {
+                    HorizontalDivider(color = Color(0xFFF1F5F9))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                onClearAllMessages()
+                                onDismiss()
+                            }
+                            .padding(vertical = 10.dp, horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text("مسح جميع الرسائل في المحادثة", fontFamily = TajawalFontFamily, fontSize = 14.sp, color = Color(0xFFDC2626), fontWeight = FontWeight.Medium)
                     }
                 }
             }

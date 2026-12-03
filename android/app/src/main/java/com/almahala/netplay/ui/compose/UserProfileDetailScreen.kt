@@ -85,11 +85,19 @@ fun UserProfileDetailScreen(
     var isUserOnline by remember { mutableStateOf(matchedFriend?.isOnline ?: false) }
     var resolvedUsername by remember {
         mutableStateOf(
-            matchedFriend?.username?.takeIf { it.isNotBlank() }
-                ?: userName.trim().replace(" ", "_").lowercase()
+            matchedFriend?.username?.takeIf { it.isNotBlank() && !CloudflareClient.isCrypticIdentifier(it) }
+                ?: CloudflareClient.pickBestHumanName(userName, CloudflareClient.getCachedUserDisplayName(context, userId, userName))
         )
     }
-    var resolvedDisplayName by remember { mutableStateOf(userName.ifBlank { "مستخدم" }) }
+    var resolvedDisplayName by remember {
+        mutableStateOf(
+            CloudflareClient.pickBestHumanName(
+                matchedFriend?.name,
+                userName,
+                CloudflareClient.getCachedUserDisplayName(context, userId, userName)
+            )
+        )
+    }
     var resolvedAvatar by remember(userId, userName, avatarUrl) {
         mutableStateOf(
             CloudflareClient.normalizeAvatarUrl(context, avatarUrl)
@@ -101,8 +109,10 @@ fun UserProfileDetailScreen(
         val targetQuery = userId.ifBlank { userName }
         if (targetQuery.isNotBlank()) {
             CloudflareClient.fetchUserPublicProfile(context, targetQuery) { uname, dName, fetchedAvatar, online ->
-                if (uname.isNotBlank()) resolvedUsername = uname
-                if (dName.isNotBlank()) resolvedDisplayName = dName
+                val bestUname = CloudflareClient.pickBestHumanName(uname, dName)
+                if (bestUname != "مستخدم" && !CloudflareClient.isCrypticIdentifier(bestUname)) resolvedUsername = bestUname
+                val bestDisplay = CloudflareClient.pickBestHumanName(dName, uname, resolvedDisplayName)
+                if (bestDisplay != "مستخدم" && !CloudflareClient.isCrypticIdentifier(bestDisplay)) resolvedDisplayName = bestDisplay
                 if (fetchedAvatar.isNotBlank()) {
                     resolvedAvatar = fetchedAvatar
                     CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, userId, uname.ifBlank { userName })

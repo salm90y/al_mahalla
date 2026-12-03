@@ -101,7 +101,7 @@ var ChatRoomDO = class {
         const session = this.sessions.get(server);
         this.sessions.delete(server);
         if (session && !session.isStealth) {
-          this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "offline" }), null);
+          this.broadcast(JSON.stringify({ type: "presence_room", userId, username, status: "left" }), null);
         }
       });
       return new Response(null, { status: 101, webSocket: client });
@@ -143,6 +143,83 @@ function getArabicRoleLabel(role) {
   if (role === "admin") return "\u0623\u062F\u0645\u0646";
   if (role === "moderator") return "\u0645\u0634\u0631\u0641";
   return "\u0639\u0636\u0648";
+}
+function isCrypticIdentifier(val) {
+  const s = String(val || "").trim();
+  if (!s) return true;
+  const low = s.toLowerCase();
+  if (low === "user_me" || low === "user_other" || low === "null" || low === "undefined") return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+  if (/^u_[0-9]{6,}$/i.test(s)) return true;
+  if (/^[0-9]{8,}$/.test(s)) return true;
+  return false;
+}
+function pickHumanName(...candidates) {
+  for (const c of candidates) {
+    const s = String(c || "").trim();
+    if (s && !isCrypticIdentifier(s)) return s;
+  }
+  for (const c of candidates) {
+    const s = String(c || "").trim();
+    if (s && s.toLowerCase() !== "null" && s.toLowerCase() !== "undefined") return s;
+  }
+  return "\u0645\u0633\u062A\u062E\u062F\u0645";
+}
+function getPresenceAliases(id, username, email) {
+  const set = /* @__PURE__ */ new Set();
+  const idL = String(id || "").trim().toLowerCase();
+  const unL = String(username || "").trim().toLowerCase();
+  const emL = String(email || "").trim().toLowerCase();
+  if (idL && idL !== "user_me" && idL !== "null" && idL !== "undefined") set.add(idL);
+  if (unL && unL !== "user_me" && unL !== "null" && unL !== "undefined" && unL !== "\u0623\u0646\u0627") set.add(unL);
+  if (idL === "u_ahmed_1986" || unL === "ahmed" || emL === ADMIN_MANAGER_EMAIL) {
+    set.add("u_ahmed_1986");
+    set.add("ahmed");
+  }
+  return Array.from(set);
+}
+async function overlayLivePresenceKv(env, list, idKey = "id", unameKey = "username", statusKey = "status", lastSeenKey = "last_seen") {
+  if (!env?.SESSIONS || !Array.isArray(list) || list.length === 0) return;
+  const now = Date.now();
+  await Promise.all(
+    list.slice(0, 60).map(async (item) => {
+      try {
+        const uid = String(item[idKey] || "").trim().toLowerCase();
+        const uname = String(item[unameKey] || "").trim().toLowerCase();
+        const candidates = [];
+        if (uid) candidates.push(uid);
+        if (uname && uname !== uid) candidates.push(uname);
+        if (uid === "u_ahmed_1986" || uname === "ahmed") {
+          if (!candidates.includes("u_ahmed_1986")) candidates.push("u_ahmed_1986");
+          if (!candidates.includes("ahmed")) candidates.push("ahmed");
+        }
+        let bestKv = null;
+        for (const c of candidates) {
+          const raw = await env.SESSIONS.get(`presence:${c}`).catch(() => null);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (!bestKv || Number(parsed?.last_seen || 0) >= Number(bestKv?.last_seen || 0)) {
+              bestKv = parsed;
+            }
+          }
+        }
+        const rowSeen = Number(item[lastSeenKey] || 0);
+        const rowStatus = String(item[statusKey] || "offline").toLowerCase();
+        const kvSeen = Number(bestKv?.last_seen || 0);
+        const kvStatus = String(bestKv?.status || "").toLowerCase();
+        if (bestKv && kvSeen >= rowSeen - 5e3) {
+          const alive = kvStatus === "online" && now - kvSeen < 3e5;
+          item[statusKey] = alive ? "online" : "offline";
+          item[lastSeenKey] = Math.max(kvSeen, rowSeen);
+        } else if (rowStatus === "online" && rowSeen > 0 && now - rowSeen < 3e5) {
+          item[statusKey] = "online";
+        } else {
+          item[statusKey] = "offline";
+        }
+      } catch (_) {
+      }
+    })
+  );
 }
 function buildCompactUserSnapshot(user, provider, sub) {
   const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
@@ -2708,59 +2785,112 @@ var index_default = {
         const lowerTarget = targetUserId.toLowerCase();
         const now = Date.now();
         const cachedStatus = isolatePresenceCache.get(lowerTarget);
-        if (cachedStatus && now - cachedStatus.ts < 12e3) {
+        if (cachedStatus && now - cachedStatus.ts < 3500) {
           return json(cachedStatus.data);
         }
+        let uDb = null;
         if (env.DB) {
           try {
-            let uDb = await env.DB.prepare(
-              "SELECT id, username, display_name, avatar_url, status, last_seen FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
+            uDb = await env.DB.prepare(
+              "SELECT id, username, display_name, email, avatar_url, status, last_seen FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
             ).bind(targetUserId).first();
             if (!uDb) {
               uDb = await env.DB.prepare(
-                "SELECT id, username, display_name, avatar_url, status, last_seen FROM users WHERE username = ? COLLATE NOCASE LIMIT 1"
+                "SELECT id, username, display_name, email, avatar_url, status, last_seen FROM users WHERE username = ? COLLATE NOCASE LIMIT 1"
               ).bind(targetUserId).first();
             }
-            if (uDb) {
-              const lastSeen = Number(uDb.last_seen || 0);
-              const isOnline = uDb.status === "online" || uDb.status !== "offline" && now - lastSeen < 12e4;
-              const payload = {
-                success: true,
-                user_id: uDb.id,
-                username: uDb.username,
-                display_name: uDb.display_name || uDb.username,
-                avatar_url: uDb.avatar_url || "",
-                is_online: isOnline,
-                status: isOnline ? "online" : "offline",
-                last_seen: lastSeen
-              };
-              isolatePresenceCache.set(lowerTarget, { data: payload, ts: now });
-              return json(payload);
-            }
           } catch (_) {
           }
         }
+        let kvProfile = null;
+        const resolved = await resolveUserFast(targetUserId).catch(() => null);
+        const aliases = getPresenceAliases(
+          uDb?.id || resolved?.id || targetUserId,
+          uDb?.username || resolved?.username || targetUserId,
+          uDb?.email || ""
+        );
+        if (!aliases.includes(lowerTarget)) aliases.unshift(lowerTarget);
         if (env.SESSIONS) {
           try {
-            const kvPres = await env.SESSIONS.get(`presence:${lowerTarget}`);
-            if (kvPres) {
-              const p = JSON.parse(kvPres);
-              const isOnline = p.status === "online" || p.status !== "offline" && now - Number(p.last_seen || 0) < 9e5;
-              return json({
-                success: true,
-                user_id: p.user_id || targetUserId,
-                username: p.username || targetUserId,
-                display_name: p.display_name || p.username || targetUserId,
-                avatar_url: p.avatar_url || "",
-                is_online: isOnline,
-                status: isOnline ? "online" : "offline",
-                last_seen: Number(p.last_seen || 0)
-              });
+            const profId = uDb?.id || resolved?.id || targetUserId;
+            const rawProf = await env.SESSIONS.get(`user_profile:${profId}`).catch(() => null);
+            if (rawProf) kvProfile = JSON.parse(rawProf);
+            if (!kvProfile) {
+              const dirRaw = await env.SESSIONS.get("users_directory_v1").catch(() => null);
+              if (dirRaw) {
+                const dirArr = JSON.parse(dirRaw);
+                if (Array.isArray(dirArr)) {
+                  kvProfile = dirArr.find(
+                    (u) => aliases.includes(String(u?.id || "").toLowerCase()) || aliases.includes(String(u?.username || "").toLowerCase())
+                  ) || null;
+                }
+              }
             }
           } catch (_) {
           }
         }
-        return json({ success: true, is_online: false, status: "offline", last_seen: 0 });
+        let bestKvPres = null;
+        if (env.SESSIONS) {
+          const kvReads = await Promise.all(
+            aliases.map((a) => env.SESSIONS.get(`presence:${a}`).catch(() => null))
+          );
+          for (const raw of kvReads) {
+            if (!raw) continue;
+            try {
+              const p = JSON.parse(raw);
+              if (!bestKvPres || Number(p?.last_seen || 0) >= Number(bestKvPres?.last_seen || 0)) {
+                bestKvPres = p;
+              }
+            } catch (_) {
+            }
+          }
+        }
+        const dbLastSeen = Number(uDb?.last_seen || kvProfile?.last_seen || 0);
+        const dbStatus = String(uDb?.status || kvProfile?.status || "offline").toLowerCase();
+        const kvLastSeen = Number(bestKvPres?.last_seen || 0);
+        const kvStatus = String(bestKvPres?.status || "").toLowerCase();
+        let effectiveStatus = dbStatus;
+        let effectiveLastSeen = dbLastSeen;
+        if (bestKvPres && kvLastSeen >= dbLastSeen - 5e3) {
+          effectiveStatus = kvStatus || "offline";
+          effectiveLastSeen = Math.max(kvLastSeen, dbLastSeen);
+        }
+        const isOnline = effectiveStatus === "online" && effectiveLastSeen > 0 && now - effectiveLastSeen < 3e5;
+        const resolvedId = uDb?.id || kvProfile?.id || resolved?.id || bestKvPres?.user_id || targetUserId;
+        const resolvedUsername = pickHumanName(
+          uDb?.username,
+          kvProfile?.username,
+          resolved?.username,
+          bestKvPres?.username,
+          uDb?.display_name,
+          kvProfile?.display_name,
+          targetUserId
+        );
+        const resolvedDisplayName = pickHumanName(
+          uDb?.display_name,
+          kvProfile?.display_name,
+          uDb?.username,
+          kvProfile?.username,
+          resolved?.username,
+          bestKvPres?.display_name,
+          bestKvPres?.username,
+          resolvedUsername
+        );
+        const resolvedAvatar = String(uDb?.avatar_url || kvProfile?.avatar_url || bestKvPres?.avatar_url || "").trim();
+        const payload = {
+          success: true,
+          user_id: resolvedId,
+          username: resolvedUsername,
+          display_name: resolvedDisplayName,
+          avatar_url: resolvedAvatar,
+          is_online: isOnline,
+          status: isOnline ? "online" : "offline",
+          last_seen: effectiveLastSeen
+        };
+        for (const a of aliases) {
+          isolatePresenceCache.set(a, { data: payload, ts: now });
+        }
+        return json(payload);
       }
       if ((url.pathname === "/users/search" || url.pathname === "/api/users/search") && method === "GET") {
         const auth = await getAuthUser();
@@ -2790,20 +2920,36 @@ var index_default = {
           if (aOnline !== bOnline) return bOnline - aOnline;
           return Number(b.last_seen || 0) - Number(a.last_seen || 0);
         });
-        const results = filtered.slice(0, 50).map((u) => ({
-          id: u.id,
-          username: u.username,
-          display_name: u.display_name || u.username,
-          email: u.email || "",
-          avatar_url: u.avatar_url || "",
-          auth_provider: u.auth_provider || "local",
-          status: u.status || "offline",
-          role: u.role || "member",
-          role_label: u.role_label || getArabicRoleLabel(u.role || "member"),
-          is_admin: !!u.is_admin,
-          last_seen: Number(u.last_seen || 0),
-          created_at: Number(u.created_at || 0)
-        }));
+        const results = filtered.slice(0, 50).map((u) => {
+          const cleanUname = pickHumanName(u.username, u.display_name, u.id);
+          const cleanDname = pickHumanName(u.display_name, u.username, cleanUname);
+          return {
+            id: u.id,
+            username: cleanUname,
+            display_name: cleanDname,
+            email: u.email || "",
+            avatar_url: u.avatar_url || "",
+            auth_provider: u.auth_provider || "local",
+            status: u.status || "offline",
+            role: u.role || "member",
+            role_label: u.role_label || getArabicRoleLabel(u.role || "member"),
+            is_admin: !!u.is_admin,
+            last_seen: Number(u.last_seen || 0),
+            created_at: Number(u.created_at || 0)
+          };
+        });
+        await overlayLivePresenceKv(env, results, "id", "username", "status", "last_seen");
+        results.sort((a, b) => {
+          if (rawQuery) {
+            const aExact = String(a.username || "").toLowerCase() === rawQuery ? 0 : String(a.username || "").toLowerCase().startsWith(rawQuery) ? 1 : 2;
+            const bExact = String(b.username || "").toLowerCase() === rawQuery ? 0 : String(b.username || "").toLowerCase().startsWith(rawQuery) ? 1 : 2;
+            if (aExact !== bExact) return aExact - bExact;
+          }
+          const aOnline = a.status === "online" ? 1 : 0;
+          const bOnline = b.status === "online" ? 1 : 0;
+          if (aOnline !== bOnline) return bOnline - aOnline;
+          return Number(b.last_seen || 0) - Number(a.last_seen || 0);
+        });
         return json({ success: true, users: results });
       }
       if ((url.pathname === "/users/profile" || url.pathname === "/api/users/profile") && (method === "POST" || method === "PUT")) {
@@ -2847,32 +2993,55 @@ var index_default = {
       }
       if ((url.pathname === "/users/heartbeat" || url.pathname === "/api/users/heartbeat") && method === "POST") {
         const auth = await getAuthUser();
-        const userId = auth?.id || request.headers.get("x-user-id");
-        const username = auth?.username || request.headers.get("x-user-name");
+        const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
+        const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
         const now = Date.now();
-        if (userId || username) {
-          const target = String(userId || username).trim();
-          const lowerTarget = target.toLowerCase();
-          const lastWrite = isolateHeartbeatWrite.get(lowerTarget) || 0;
-          if (now - lastWrite > 25e3) {
-            isolateHeartbeatWrite.set(lowerTarget, now);
-            isolatePresenceCache.delete(lowerTarget);
-            if (env.SESSIONS) {
+        if (rawUserId || rawUsername) {
+          const resolved = await resolveUserFast(rawUserId || rawUsername).catch(() => null);
+          const finalId = resolved?.id || rawUserId || rawUsername;
+          const finalUsername = resolved?.username || rawUsername || finalId;
+          const aliases = getPresenceAliases(finalId, finalUsername, auth?.email || "");
+          if (rawUserId && !aliases.includes(rawUserId.toLowerCase()) && rawUserId.toLowerCase() !== "user_me") {
+            aliases.push(rawUserId.toLowerCase());
+          }
+          if (rawUsername && !aliases.includes(rawUsername.toLowerCase()) && rawUsername !== "\u0623\u0646\u0627") {
+            aliases.push(rawUsername.toLowerCase());
+          }
+          const primaryKey = aliases[0] || finalId.toLowerCase();
+          for (const a of aliases) {
+            isolatePresenceCache.delete(a);
+          }
+          const lastKvWrite = isolateHeartbeatWrite.get(`kv:${primaryKey}`) || 0;
+          if (now - lastKvWrite > 7e3 && env.SESSIONS) {
+            isolateHeartbeatWrite.set(`kv:${primaryKey}`, now);
+            const presPayload = JSON.stringify({
+              user_id: finalId,
+              username: finalUsername,
+              status: "online",
+              last_seen: now
+            });
+            await Promise.all(
+              aliases.map((a) => env.SESSIONS.put(`presence:${a}`, presPayload, { expirationTtl: 1800 }).catch(() => {
+              }))
+            );
+          }
+          const lastD1Write = isolateHeartbeatWrite.get(`d1:${primaryKey}`) || 0;
+          if (now - lastD1Write > 25e3) {
+            isolateHeartbeatWrite.set(`d1:${primaryKey}`, now);
+            if (env.DB) {
               try {
-                await env.SESSIONS.put(
-                  `presence:${lowerTarget}`,
-                  JSON.stringify({ user_id: userId || target, username: username || target, status: "online", last_seen: now }),
-                  { expirationTtl: 3600 }
-                );
+                await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, finalId).run();
               } catch (_) {
               }
             }
-            if (env.DB) {
+            if (env.SESSIONS) {
               try {
-                if (userId) {
-                  await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, userId).run();
-                } else {
-                  await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE username = ? COLLATE NOCASE").bind(now, target).run();
+                const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`);
+                if (rawProf) {
+                  const prof = JSON.parse(rawProf);
+                  prof.status = "online";
+                  prof.last_seen = now;
+                  await env.SESSIONS.put(`user_profile:${finalId}`, JSON.stringify(prof));
                 }
               } catch (_) {
               }
@@ -2883,31 +3052,45 @@ var index_default = {
       }
       if ((url.pathname === "/users/offline" || url.pathname === "/api/users/offline") && method === "POST") {
         const auth = await getAuthUser();
-        const userId = auth?.id || request.headers.get("x-user-id");
-        const username = auth?.username || request.headers.get("x-user-name");
+        const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
+        const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
         const now = Date.now();
-        if (userId || username) {
-          const target = String(userId || username).trim();
-          const lowerTarget = target.toLowerCase();
-          isolateHeartbeatWrite.delete(lowerTarget);
-          isolatePresenceCache.delete(lowerTarget);
+        if (rawUserId || rawUsername) {
+          const resolved = await resolveUserFast(rawUserId || rawUsername).catch(() => null);
+          const finalId = resolved?.id || rawUserId || rawUsername;
+          const finalUsername = resolved?.username || rawUsername || finalId;
+          const aliases = getPresenceAliases(finalId, finalUsername, auth?.email || "");
+          const primaryKey = aliases[0] || finalId.toLowerCase();
+          isolateHeartbeatWrite.delete(`kv:${primaryKey}`);
+          isolateHeartbeatWrite.delete(`d1:${primaryKey}`);
+          for (const a of aliases) {
+            isolatePresenceCache.delete(a);
+          }
           if (env.SESSIONS) {
+            const offPayload = JSON.stringify({
+              user_id: finalId,
+              username: finalUsername,
+              status: "offline",
+              last_seen: now
+            });
+            await Promise.all(
+              aliases.map((a) => env.SESSIONS.put(`presence:${a}`, offPayload, { expirationTtl: 3600 }).catch(() => {
+              }))
+            );
             try {
-              await env.SESSIONS.put(
-                `presence:${lowerTarget}`,
-                JSON.stringify({ user_id: userId || target, username: username || target, status: "offline", last_seen: now }),
-                { expirationTtl: 3600 }
-              );
+              const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`);
+              if (rawProf) {
+                const prof = JSON.parse(rawProf);
+                prof.status = "offline";
+                prof.last_seen = now;
+                await env.SESSIONS.put(`user_profile:${finalId}`, JSON.stringify(prof));
+              }
             } catch (_) {
             }
           }
           if (env.DB) {
             try {
-              if (userId) {
-                await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, userId).run();
-              } else {
-                await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE username = ? COLLATE NOCASE").bind(now, target).run();
-              }
+              await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, finalId).run();
             } catch (_) {
             }
           }
@@ -3065,6 +3248,52 @@ var index_default = {
             console.error("R2 message storage error:", r2Err);
           }
         }
+        if (env.SESSIONS) {
+          try {
+            const previewText = content || `[${type}]`;
+            const senderAliases = getPresenceAliases(senderId, auth?.username || "", auth?.email || "");
+            const receiverAliases = getPresenceAliases(receiverId, resolvedReceiver?.username || "", "");
+            const senderObj = {
+              id: canonicalConvId,
+              user1_id: sortedIds[0],
+              user2_id: sortedIds[1],
+              other_user_id: receiverId,
+              last_message_id: messageId,
+              last_message_text: previewText,
+              last_message_at: now,
+              unread_count: 0
+            };
+            const receiverObj = {
+              id: canonicalConvId,
+              user1_id: sortedIds[0],
+              user2_id: sortedIds[1],
+              other_user_id: senderId,
+              last_message_id: messageId,
+              last_message_text: previewText,
+              last_message_at: now,
+              unread_count: 1
+            };
+            const upsertConvKv = async (key, entry) => {
+              const raw = await env.SESSIONS.get(key).catch(() => null);
+              const arr = raw ? JSON.parse(raw) || [] : [];
+              const next = arr.filter(
+                (c) => String(c?.other_user_id || "").toLowerCase() !== String(entry.other_user_id).toLowerCase() && String(c?.id || "").toLowerCase() !== String(entry.id).toLowerCase()
+              );
+              next.unshift(entry);
+              await env.SESSIONS.put(key, JSON.stringify(next.slice(0, 60))).catch(() => {
+              });
+            };
+            await Promise.all([
+              ...senderAliases.map((a) => upsertConvKv(`conv_store:${a}`, senderObj)),
+              ...receiverAliases.map((a) => upsertConvKv(`conv_store:${a}`, receiverObj)),
+              ...senderAliases.map((a) => env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
+              })),
+              ...receiverAliases.map((a) => env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
+              }))
+            ]);
+          } catch (_) {
+          }
+        }
         return json({
           success: true,
           message: {
@@ -3084,24 +3313,269 @@ var index_default = {
           }
         });
       }
+      if ((url.pathname === "/messages/delete" || url.pathname === "/api/messages/delete") && method === "POST" || url.pathname.startsWith("/messages/item/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
+        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        const body = method === "POST" ? await request.json().catch(() => ({})) : {};
+        const pathItemId = url.pathname.startsWith("/messages/item/") ? url.pathname.replace("/messages/item/", "").trim() : "";
+        const rawIds = Array.isArray(body.message_ids) ? body.message_ids.map((x) => String(x || "").trim()).filter(Boolean) : [];
+        const singleId = String(body.message_id || pathItemId || "").trim();
+        if (singleId && !rawIds.includes(singleId)) rawIds.push(singleId);
+        if (rawIds.length === 0) return json({ error: "message_id is required" }, 400);
+        const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
+        const myAliases = getPresenceAliases(currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const otherRaw = String(body.other_user_id || url.searchParams.get("other_user_id") || "").trim();
+        const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
+        const otherId = resolvedOther?.id || otherRaw;
+        const otherAliases = otherId ? getPresenceAliases(otherId, resolvedOther?.username || "", "") : [];
+        const convCandidates = /* @__PURE__ */ new Set();
+        const clientConvId = String(body.conversation_id || url.searchParams.get("conversation_id") || "").trim().toLowerCase();
+        if (clientConvId) convCandidates.add(clientConvId);
+        if (myAliases[0] && otherId) {
+          const sorted = [myAliases[0], otherId.toLowerCase()].sort();
+          convCandidates.add(`${sorted[0]}_${sorted[1]}`);
+          if (otherAliases.length > 0) {
+            for (const ma of myAliases) {
+              for (const oa of otherAliases) {
+                const pair = [ma, oa].sort();
+                convCandidates.add(`${pair[0]}_${pair[1]}`);
+              }
+            }
+          }
+        }
+        const convList = Array.from(convCandidates).filter(Boolean);
+        if (env.SESSIONS) {
+          const appendTombstone = async (kvKey, idsToAdd) => {
+            try {
+              const raw = await env.SESSIONS.get(kvKey).catch(() => null);
+              const existing = raw ? JSON.parse(raw) || [] : [];
+              const merged = Array.from(/* @__PURE__ */ new Set([...existing, ...idsToAdd])).slice(-2e3);
+              await env.SESSIONS.put(kvKey, JSON.stringify(merged));
+            } catch (_) {
+            }
+          };
+          if (scope === "everyone") {
+            await Promise.all([
+              ...convList.map((cid) => appendTombstone(`deleted_msgs_global:${cid}`, rawIds)),
+              ...rawIds.map((mid) => env.SESSIONS.put(`deleted_msg_global:${mid}`, "1").catch(() => {
+              }))
+            ]);
+          } else {
+            await Promise.all(
+              myAliases.flatMap(
+                (ma) => (convList.length > 0 ? convList : ["global"]).map(
+                  (cid) => appendTombstone(`deleted_msgs_user:${ma}:${cid}`, rawIds)
+                )
+              )
+            );
+          }
+        }
+        if (scope === "everyone") {
+          if (env.DB) {
+            try {
+              const placeholders = rawIds.map(() => "?").join(",");
+              await env.DB.prepare(`DELETE FROM private_messages WHERE id IN (${placeholders})`).bind(...rawIds).run();
+              for (const cid of convList) {
+                try {
+                  const latest = await env.DB.prepare(
+                    "SELECT id, content, type, created_at FROM private_messages WHERE conversation_id = ? COLLATE NOCASE ORDER BY created_at DESC LIMIT 1"
+                  ).bind(cid).first();
+                  if (latest) {
+                    await env.DB.prepare(
+                      "UPDATE conversations SET last_message_id = ?, last_message_text = ?, last_message_at = ? WHERE id = ? COLLATE NOCASE"
+                    ).bind(latest.id, latest.content || `[${latest.type}]`, latest.created_at, cid).run();
+                  } else {
+                    await env.DB.prepare("DELETE FROM conversations WHERE id = ? COLLATE NOCASE").bind(cid).run();
+                  }
+                } catch (_) {
+                }
+              }
+            } catch (_) {
+            }
+          }
+          if (env.MEDIA_BUCKET && convList.length > 0) {
+            try {
+              const idSet = new Set(rawIds);
+              for (const cid of convList) {
+                const listed = await env.MEDIA_BUCKET.list({ prefix: `messages/${cid}/`, limit: 500 });
+                const keysToDelete = [];
+                for (const obj of listed.objects) {
+                  for (const mid of idSet) {
+                    if (obj.key.includes(`_${mid}.json`) || obj.key.endsWith(`/${mid}.json`)) {
+                      keysToDelete.push(obj.key);
+                      break;
+                    }
+                  }
+                }
+                if (keysToDelete.length > 0) {
+                  await env.MEDIA_BUCKET.delete(keysToDelete);
+                }
+              }
+            } catch (_) {
+            }
+          }
+          if (env.SESSIONS) {
+            await Promise.all([
+              ...myAliases.map((a) => env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
+              })),
+              ...otherAliases.map((a) => env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
+              }))
+            ]);
+          }
+        }
+        return json({ success: true, deleted_ids: rawIds, scope });
+      }
+      if ((url.pathname === "/conversations/delete" || url.pathname === "/conversations/clear" || url.pathname === "/api/conversations/delete" || url.pathname === "/api/conversations/clear") && method === "POST" || url.pathname.startsWith("/conversations/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
+        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        const body = method === "POST" ? await request.json().catch(() => ({})) : {};
+        const pathOther = url.pathname.startsWith("/conversations/") ? url.pathname.replace("/conversations/", "").trim() : "";
+        const rawOther = String(body.other_user_id || pathOther || url.searchParams.get("other_user_id") || "").trim();
+        const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
+        const deleteConversation = body.delete_conversation !== false && url.pathname.indexOf("clear") === -1;
+        const now = Date.now();
+        const myAliases = getPresenceAliases(currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const resolvedOther = rawOther ? await resolveUserFast(rawOther).catch(() => null) : null;
+        const otherId = resolvedOther?.id || rawOther;
+        const otherAliases = getPresenceAliases(otherId, resolvedOther?.username || rawOther, "");
+        const convCandidates = /* @__PURE__ */ new Set();
+        const reqConvId = String(body.conversation_id || "").trim().toLowerCase();
+        if (reqConvId) convCandidates.add(reqConvId);
+        for (const ma of myAliases) {
+          for (const oa of otherAliases) {
+            const pair = [ma, oa].sort();
+            convCandidates.add(`${pair[0]}_${pair[1]}`);
+          }
+        }
+        const convList = Array.from(convCandidates).filter(Boolean);
+        if (env.SESSIONS) {
+          await Promise.all(
+            myAliases.flatMap(
+              (ma) => convList.map((cid) => env.SESSIONS.put(`conv_cleared_user:${ma}:${cid}`, String(now)).catch(() => {
+              }))
+            )
+          );
+          if (scope === "everyone") {
+            await Promise.all(
+              convList.map((cid) => env.SESSIONS.put(`conv_cleared_global:${cid}`, String(now)).catch(() => {
+              }))
+            );
+          }
+          if (deleteConversation) {
+            const updateDeletedConvs = async (alias, keysToHide) => {
+              try {
+                const kvKey = `deleted_convs:${alias}`;
+                const raw = await env.SESSIONS.get(kvKey).catch(() => null);
+                const mapObj = raw ? JSON.parse(raw) || {} : {};
+                for (const k of keysToHide) {
+                  if (k) mapObj[k.toLowerCase()] = now;
+                }
+                await env.SESSIONS.put(kvKey, JSON.stringify(mapObj));
+              } catch (_) {
+              }
+            };
+            const updateConvStore = async (alias, keysToRemove) => {
+              const lowerSet = new Set(keysToRemove.map((k) => k.toLowerCase()));
+              for (const prefix of [`conv_store:${alias}`, `conv_cache:${alias}`]) {
+                try {
+                  const raw = await env.SESSIONS.get(prefix).catch(() => null);
+                  if (!raw) continue;
+                  const arr = JSON.parse(raw);
+                  if (Array.isArray(arr)) {
+                    const next = arr.filter(
+                      (c) => !lowerSet.has(String(c?.other_user_id || "").toLowerCase()) && !lowerSet.has(String(c?.other_username || "").toLowerCase()) && !convList.includes(String(c?.id || "").toLowerCase())
+                    );
+                    await env.SESSIONS.put(prefix, JSON.stringify(next));
+                  }
+                } catch (_) {
+                }
+              }
+            };
+            const hideTargets = [...otherAliases, rawOther.toLowerCase()].filter(Boolean);
+            await Promise.all([
+              ...myAliases.map((ma) => updateDeletedConvs(ma, hideTargets)),
+              ...myAliases.map((ma) => updateConvStore(ma, hideTargets)),
+              ...scope === "everyone" ? otherAliases.map((oa) => updateDeletedConvs(oa, myAliases)) : [],
+              ...scope === "everyone" ? otherAliases.map((oa) => updateConvStore(oa, myAliases)) : []
+            ]);
+          }
+        }
+        if (scope === "everyone") {
+          if (env.DB) {
+            try {
+              for (const cid of convList) {
+                await env.DB.prepare("DELETE FROM private_messages WHERE conversation_id = ? COLLATE NOCASE").bind(cid).run();
+                if (deleteConversation) {
+                  await env.DB.prepare("DELETE FROM conversations WHERE id = ? COLLATE NOCASE").bind(cid).run();
+                } else {
+                  await env.DB.prepare("UPDATE conversations SET last_message_text = '', last_message_id = '' WHERE id = ? COLLATE NOCASE").bind(cid).run();
+                }
+              }
+              if (myAliases.length > 0 && otherAliases.length > 0) {
+                const m1 = myAliases.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+                const r1 = otherAliases.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+                const m2 = otherAliases.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+                const r2 = myAliases.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+                await env.DB.prepare(
+                  `DELETE FROM private_messages WHERE ((${m1}) AND (${r1})) OR ((${m2}) AND (${r2}))`
+                ).bind(...myAliases, ...otherAliases, ...otherAliases, ...myAliases).run();
+              }
+            } catch (_) {
+            }
+          }
+          if (env.MEDIA_BUCKET) {
+            try {
+              for (const cid of convList) {
+                const listed = await env.MEDIA_BUCKET.list({ prefix: `messages/${cid}/`, limit: 1e3 });
+                if (listed.objects.length > 0) {
+                  await env.MEDIA_BUCKET.delete(listed.objects.map((o) => o.key));
+                }
+              }
+            } catch (_) {
+            }
+          }
+        }
+        return json({ success: true, scope, cleared_at: now });
+      }
       if (url.pathname.startsWith("/messages/") && method === "GET") {
         const auth = await getAuthUser();
         const currentUserId = auth?.id || request.headers.get("x-user-id");
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
         const reqConvParam = url.pathname.replace("/messages/", "").trim();
         const limit = Math.min(200, Number(url.searchParams.get("limit")) || 200);
-        const myIdentifiers = [String(currentUserId).trim().toLowerCase()];
-        if (auth?.username) {
-          const uLower = auth.username.trim().toLowerCase();
-          if (!myIdentifiers.includes(uLower)) myIdentifiers.push(uLower);
-        } else {
-          const resolvedMe = await resolveUserFast(String(currentUserId));
+        const myIdentifiers = getPresenceAliases(String(currentUserId), auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        if (myIdentifiers.length === 0) myIdentifiers.push(String(currentUserId).trim().toLowerCase());
+        if (!auth?.username) {
+          const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
           if (resolvedMe) {
             if (!myIdentifiers.includes(resolvedMe.id.toLowerCase())) myIdentifiers.push(resolvedMe.id.toLowerCase());
             if (!myIdentifiers.includes(resolvedMe.username.toLowerCase())) myIdentifiers.push(resolvedMe.username.toLowerCase());
           }
         }
         const lowerParam = reqConvParam.toLowerCase();
+        let candidateOther = lowerParam;
+        for (const myId of myIdentifiers) {
+          if (lowerParam.startsWith(`${myId}_`)) {
+            candidateOther = lowerParam.slice(myId.length + 1);
+            break;
+          }
+          if (lowerParam.endsWith(`_${myId}`)) {
+            candidateOther = lowerParam.slice(0, lowerParam.length - myId.length - 1);
+            break;
+          }
+        }
+        const otherUser = candidateOther ? await resolveUserFast(candidateOther).catch(() => null) : null;
+        const otherAliases = otherUser ? getPresenceAliases(otherUser.id, otherUser.username, "") : candidateOther ? [candidateOther] : [];
+        const convKeySet = /* @__PURE__ */ new Set([lowerParam]);
+        for (const ma of myIdentifiers) {
+          for (const oa of otherAliases) {
+            const pair = [ma, oa].sort();
+            convKeySet.add(`${pair[0]}_${pair[1]}`);
+          }
+        }
+        const convKeys = Array.from(convKeySet);
         let d1Messages = [];
         if (env.DB) {
           try {
@@ -3111,45 +3585,31 @@ var index_default = {
                ORDER BY created_at ASC LIMIT ?`
             ).bind(lowerParam, limit).all();
             d1Messages = direct.results || [];
-            if (d1Messages.length === 0) {
-              let candidateOther = lowerParam;
-              for (const myId of myIdentifiers) {
-                if (lowerParam.startsWith(`${myId}_`)) {
-                  candidateOther = lowerParam.slice(myId.length + 1);
-                  break;
-                }
-                if (lowerParam.endsWith(`_${myId}`)) {
-                  candidateOther = lowerParam.slice(0, lowerParam.length - myId.length - 1);
-                  break;
-                }
-              }
-              const otherUser = candidateOther ? await resolveUserFast(candidateOther) : null;
-              if (otherUser) {
-                const otherIds = [otherUser.id.toLowerCase(), otherUser.username.toLowerCase()];
-                const sortedPair = [myIdentifiers[0], otherIds[0]].sort();
-                const canonicalKey = `${sortedPair[0]}_${sortedPair[1]}`;
-                const senderMine = myIdentifiers.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
-                const recvOther = otherIds.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
-                const senderOther = otherIds.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
-                const recvMine = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
-                const paired = await env.DB.prepare(
-                  `SELECT * FROM private_messages 
-                   WHERE conversation_id = ? COLLATE NOCASE 
-                      OR conversation_id = ? COLLATE NOCASE
-                      OR ((${senderMine}) AND (${recvOther}))
-                      OR ((${senderOther}) AND (${recvMine}))
-                   ORDER BY created_at ASC LIMIT ?`
-                ).bind(
-                  canonicalKey,
-                  lowerParam,
-                  ...myIdentifiers,
-                  ...otherIds,
-                  ...otherIds,
-                  ...myIdentifiers,
-                  limit
-                ).all();
-                d1Messages = paired.results || [];
-              }
+            if (d1Messages.length === 0 && otherUser) {
+              const otherIds = [otherUser.id.toLowerCase(), otherUser.username.toLowerCase()];
+              const sortedPair = [myIdentifiers[0], otherIds[0]].sort();
+              const canonicalKey = `${sortedPair[0]}_${sortedPair[1]}`;
+              const senderMine = myIdentifiers.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+              const recvOther = otherIds.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+              const senderOther = otherIds.map(() => "sender_id = ? COLLATE NOCASE").join(" OR ");
+              const recvMine = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
+              const paired = await env.DB.prepare(
+                `SELECT * FROM private_messages 
+                 WHERE conversation_id = ? COLLATE NOCASE 
+                    OR conversation_id = ? COLLATE NOCASE
+                    OR ((${senderMine}) AND (${recvOther}))
+                    OR ((${senderOther}) AND (${recvMine}))
+                 ORDER BY created_at ASC LIMIT ?`
+              ).bind(
+                canonicalKey,
+                lowerParam,
+                ...myIdentifiers,
+                ...otherIds,
+                ...otherIds,
+                ...myIdentifiers,
+                limit
+              ).all();
+              d1Messages = paired.results || [];
             }
           } catch (e) {
             console.error("D1 read messages error:", e);
@@ -3161,17 +3621,19 @@ var index_default = {
         }
         if (env.MEDIA_BUCKET && combined.size === 0) {
           try {
-            const list = await env.MEDIA_BUCKET.list({
-              prefix: `messages/${lowerParam}/`,
-              limit
-            });
-            for (const obj of list.objects) {
-              const file = await env.MEDIA_BUCKET.get(obj.key);
-              if (file) {
-                const text = await file.text();
-                const parsed = JSON.parse(text);
-                if (parsed.id && !combined.has(parsed.id)) {
-                  combined.set(parsed.id, parsed);
+            for (const cKey of convKeys) {
+              const list = await env.MEDIA_BUCKET.list({
+                prefix: `messages/${cKey}/`,
+                limit
+              });
+              for (const obj of list.objects) {
+                const file = await env.MEDIA_BUCKET.get(obj.key);
+                if (file) {
+                  const text = await file.text();
+                  const parsed = JSON.parse(text);
+                  if (parsed.id && !combined.has(parsed.id)) {
+                    combined.set(parsed.id, parsed);
+                  }
                 }
               }
             }
@@ -3179,7 +3641,45 @@ var index_default = {
             console.error("R2 fetch messages error:", r2FetchErr);
           }
         }
-        const finalMessages = Array.from(combined.values()).sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+        const deletedIds = /* @__PURE__ */ new Set();
+        let clearedBeforeMs = 0;
+        if (env.SESSIONS) {
+          try {
+            const globalReads = await Promise.all([
+              ...convKeys.map((cid) => env.SESSIONS.get(`deleted_msgs_global:${cid}`).catch(() => null)),
+              ...convKeys.map((cid) => env.SESSIONS.get(`conv_cleared_global:${cid}`).catch(() => null)),
+              ...myIdentifiers.flatMap(
+                (ma) => convKeys.map((cid) => env.SESSIONS.get(`deleted_msgs_user:${ma}:${cid}`).catch(() => null))
+              ),
+              ...myIdentifiers.flatMap(
+                (ma) => convKeys.map((cid) => env.SESSIONS.get(`conv_cleared_user:${ma}:${cid}`).catch(() => null))
+              )
+            ]);
+            const nConv = convKeys.length;
+            const globalDelSlice = globalReads.slice(0, nConv);
+            const globalClrSlice = globalReads.slice(nConv, nConv * 2);
+            const userDelSlice = globalReads.slice(nConv * 2, nConv * 2 + myIdentifiers.length * nConv);
+            const userClrSlice = globalReads.slice(nConv * 2 + myIdentifiers.length * nConv);
+            for (const raw of [...globalDelSlice, ...userDelSlice]) {
+              if (!raw) continue;
+              const arr = JSON.parse(raw);
+              if (Array.isArray(arr)) arr.forEach((id) => deletedIds.add(String(id)));
+            }
+            for (const raw of [...globalClrSlice, ...userClrSlice]) {
+              if (!raw) continue;
+              const ts = Number(raw || 0);
+              if (ts > clearedBeforeMs) clearedBeforeMs = ts;
+            }
+          } catch (_) {
+          }
+        }
+        const finalMessages = Array.from(combined.values()).filter((m) => {
+          const mid = String(m?.id || "");
+          if (!mid || deletedIds.has(mid)) return false;
+          const mTs = Number(m?.created_at || 0);
+          if (clearedBeforeMs > 0 && mTs <= clearedBeforeMs) return false;
+          return true;
+        }).sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
         const hasUnread = finalMessages.some(
           (m) => Number(m.is_read || 0) === 0 && myIdentifiers.includes(String(m.receiver_id || "").toLowerCase())
         );
@@ -3201,7 +3701,19 @@ var index_default = {
           const banReason = await env.SESSIONS.get(`banned_user:${String(senderId).toLowerCase()}`).catch(() => null);
           if (banReason) return json({ error: banReason }, 403);
         }
-        const senderName = auth?.username || body.caller_name || senderId;
+        const resolvedCaller = await resolveUserFast(String(senderId)).catch(() => null);
+        let callerDisplayName = pickHumanName(body.caller_name, auth?.username, resolvedCaller?.username, senderId);
+        if (env.SESSIONS && resolvedCaller?.id) {
+          try {
+            const pRaw = await env.SESSIONS.get(`user_profile:${resolvedCaller.id}`);
+            if (pRaw) {
+              const p = JSON.parse(pRaw);
+              callerDisplayName = pickHumanName(p?.display_name, p?.username, callerDisplayName);
+            }
+          } catch (_) {
+          }
+        }
+        const senderName = callerDisplayName;
         let receiverId = String(body.receiver_id || "").trim().toLowerCase();
         const roomId = String(body.room_id || `call_${Date.now()}`).trim();
         const isVideo = !!body.is_video;
@@ -3218,7 +3730,7 @@ var index_default = {
           room_id: roomId,
           caller_id: senderId,
           caller_name: senderName,
-          caller_avatar: body.caller_avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(senderName)}&background=random`,
+          caller_avatar: body.caller_avatar || "",
           receiver_id: receiverId,
           is_video: isVideo,
           status: signalType === "call_init" ? "calling" : signalType === "call_ringing" ? "ringing" : signalType === "call_accepted" ? "connected" : signalType === "call_declined" ? "declined" : "ended",
@@ -3383,59 +3895,156 @@ var index_default = {
         const auth = await getAuthUser();
         const currentUserId = auth?.id || request.headers.get("x-user-id");
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
-        const idSet = /* @__PURE__ */ new Set([String(currentUserId).trim().toLowerCase()]);
-        if (auth?.username) idSet.add(auth.username.trim().toLowerCase());
-        else {
-          const resolvedMe = await resolveUserFast(String(currentUserId));
+        const idSet = new Set(getPresenceAliases(String(currentUserId), auth?.username || request.headers.get("x-user-name") || "", auth?.email || ""));
+        if (idSet.size === 0) idSet.add(String(currentUserId).trim().toLowerCase());
+        if (!auth?.username) {
+          const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
           if (resolvedMe) {
             idSet.add(resolvedMe.id.toLowerCase());
             idSet.add(resolvedMe.username.toLowerCase());
           }
         }
-        if (idSet.has("u_ahmed_1986") || idSet.has("ahmed") || String(auth?.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL) {
-          idSet.add("u_ahmed_1986");
-          idSet.add("ahmed");
-        }
         const userIds = Array.from(idSet);
+        const dirMap = /* @__PURE__ */ new Map();
+        const deletedConvsMap = {};
+        const mergedConvsMap = /* @__PURE__ */ new Map();
+        if (env.SESSIONS) {
+          try {
+            const [dirRaw, ...kvOther] = await Promise.all([
+              env.SESSIONS.get("users_directory_v1").catch(() => null),
+              ...userIds.map((uid) => env.SESSIONS.get(`deleted_convs:${uid}`).catch(() => null)),
+              ...userIds.map((uid) => env.SESSIONS.get(`conv_store:${uid}`).catch(() => null))
+            ]);
+            if (dirRaw) {
+              const dirArr = JSON.parse(dirRaw);
+              if (Array.isArray(dirArr)) {
+                for (const u of dirArr) {
+                  if (u?.id) dirMap.set(String(u.id).toLowerCase(), u);
+                  if (u?.username) dirMap.set(String(u.username).toLowerCase(), u);
+                }
+              }
+            }
+            const delSlice = kvOther.slice(0, userIds.length);
+            const storeSlice = kvOther.slice(userIds.length);
+            for (const rawDel of delSlice) {
+              if (!rawDel) continue;
+              const obj = JSON.parse(rawDel);
+              if (obj && typeof obj === "object") {
+                for (const [k, v] of Object.entries(obj)) {
+                  const ts = Number(v || 0);
+                  if (ts > (deletedConvsMap[k.toLowerCase()] || 0)) deletedConvsMap[k.toLowerCase()] = ts;
+                }
+              }
+            }
+            for (const rawStore of storeSlice) {
+              if (!rawStore) continue;
+              const arr = JSON.parse(rawStore);
+              if (Array.isArray(arr)) {
+                for (const c of arr) {
+                  const oid = String(c?.other_user_id || "").trim();
+                  if (!oid || idSet.has(oid.toLowerCase())) continue;
+                  const existing = mergedConvsMap.get(oid.toLowerCase());
+                  if (!existing || Number(c.last_message_at || 0) > Number(existing.last_message_at || 0)) {
+                    mergedConvsMap.set(oid.toLowerCase(), c);
+                  }
+                }
+              }
+            }
+          } catch (_) {
+          }
+        }
         const placeholders = userIds.map(() => "?").join(",");
         const u1Or = userIds.map(() => "c.user1_id = ? COLLATE NOCASE").join(" OR ");
         const u2Or = userIds.map(() => "c.user2_id = ? COLLATE NOCASE").join(" OR ");
         const u1RawIn = `LOWER(c.user1_id) IN (${placeholders})`;
+        let d1Worked = false;
         if (env.DB) {
           try {
             const convs = await env.DB.prepare(
               `SELECT c.*, 
                       COALESCE(u.id, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_user_id,
-                      COALESCE(u.username, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_username,
-                      COALESCE(u.display_name, u.username, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_display_name,
+                      COALESCE(u.username, '') as other_username,
+                      COALESCE(u.display_name, '') as other_display_name,
                       COALESCE(u.avatar_url, '') as other_avatar,
                       COALESCE(u.status, 'offline') as other_status,
                       COALESCE(u.last_seen, 0) as other_last_seen
                FROM conversations c
-               LEFT JOIN users u ON u.id COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)
+               LEFT JOIN users u ON (u.id COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)
+                                  OR u.username COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END))
                WHERE (${u1Or}) OR (${u2Or})
                ORDER BY c.last_message_at DESC
                LIMIT 60`
             ).bind(...userIds, ...userIds, ...userIds, ...userIds, ...userIds, ...userIds).all();
-            const results = convs.results || [];
-            if (env.SESSIONS) {
-              try {
-                await env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(results));
-              } catch (_) {
+            d1Worked = true;
+            for (const row of convs.results || []) {
+              const oid = String(row.other_user_id || "").trim();
+              if (!oid || idSet.has(oid.toLowerCase())) continue;
+              const existing = mergedConvsMap.get(oid.toLowerCase());
+              if (!existing || Number(row.last_message_at || 0) >= Number(existing.last_message_at || 0)) {
+                mergedConvsMap.set(oid.toLowerCase(), row);
               }
             }
-            return json({ conversations: results });
           } catch (_) {
           }
         }
-        if (env.SESSIONS) {
+        const enrichedList = [];
+        for (const c of mergedConvsMap.values()) {
+          let otherId = String(c.other_user_id || "").trim();
+          let prof = dirMap.get(otherId.toLowerCase()) || dirMap.get(String(c.other_username || "").toLowerCase()) || null;
+          if (!prof && env.SESSIONS && otherId) {
+            try {
+              const pRaw = await env.SESSIONS.get(`user_profile:${otherId}`);
+              if (pRaw) prof = JSON.parse(pRaw);
+            } catch (_) {
+            }
+          }
+          if (prof?.id) otherId = String(prof.id);
+          const otherUsername = pickHumanName(c.other_username, prof?.username, c.other_display_name, prof?.display_name, otherId);
+          const otherDisplayName = pickHumanName(c.other_display_name, prof?.display_name, c.other_username, prof?.username, otherUsername);
+          const lastAt = Number(c.last_message_at || 0);
+          const deletedAt = Math.max(
+            deletedConvsMap[otherId.toLowerCase()] || 0,
+            deletedConvsMap[otherUsername.toLowerCase()] || 0
+          );
+          if (deletedAt > 0 && lastAt <= deletedAt) {
+            continue;
+          }
+          enrichedList.push({
+            ...c,
+            other_user_id: otherId,
+            other_username: otherUsername,
+            other_display_name: otherDisplayName,
+            other_avatar: String(c.other_avatar || prof?.avatar_url || "").trim(),
+            other_status: String(c.other_status || prof?.status || "offline"),
+            other_last_seen: Number(c.other_last_seen || prof?.last_seen || 0)
+          });
+        }
+        if (enrichedList.length === 0 && !d1Worked && env.SESSIONS) {
           try {
             const cachedRaw = await env.SESSIONS.get(`conv_cache:${userIds[0]}`);
-            if (cachedRaw) return json({ conversations: JSON.parse(cachedRaw) });
+            if (cachedRaw) {
+              const parsed = JSON.parse(cachedRaw);
+              if (Array.isArray(parsed)) {
+                for (const c of parsed) {
+                  const oid = String(c?.other_user_id || "").toLowerCase();
+                  const delAt = deletedConvsMap[oid] || 0;
+                  if (delAt > 0 && Number(c?.last_message_at || 0) <= delAt) continue;
+                  enrichedList.push(c);
+                }
+              }
+            }
           } catch (_) {
           }
         }
-        return json({ conversations: [] });
+        await overlayLivePresenceKv(env, enrichedList, "other_user_id", "other_username", "other_status", "other_last_seen");
+        enrichedList.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0));
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(enrichedList));
+          } catch (_) {
+          }
+        }
+        return json({ conversations: enrichedList });
       }
       const getIdentityAliases = (u) => {
         const set = /* @__PURE__ */ new Set();
@@ -3556,8 +4165,8 @@ var index_default = {
                 mute_until: Number(row.mute_until || 0),
                 mute_type: row.mute_type || "all",
                 id: resolvedId,
-                username: row.joined_username || prof?.username || rawOther,
-                display_name: row.joined_display_name || prof?.display_name || row.joined_username || prof?.username || rawOther,
+                username: pickHumanName(row.joined_username, prof?.username, row.joined_display_name, prof?.display_name, rawOther),
+                display_name: pickHumanName(row.joined_display_name, prof?.display_name, row.joined_username, prof?.username, rawOther),
                 avatar_url: row.joined_avatar_url || prof?.avatar_url || "",
                 status: row.joined_status || prof?.status || "offline",
                 last_seen: Number(row.joined_last_seen || prof?.last_seen || 0)
@@ -3566,7 +4175,9 @@ var index_default = {
           } catch (_) {
           }
         }
-        const finalFriends = Array.from(mergedByFriendId.values()).sort((a, b) => {
+        const finalFriends = Array.from(mergedByFriendId.values());
+        await overlayLivePresenceKv(env, finalFriends, "id", "username", "status", "last_seen");
+        finalFriends.sort((a, b) => {
           const aOn = a.status === "online" ? 1 : 0;
           const bOn = b.status === "online" ? 1 : 0;
           if (aOn !== bOn) return bOn - aOn;

@@ -19,9 +19,11 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -511,6 +513,7 @@ private fun readAndPrepareMediaBytes(context: Context, uri: Uri, isImage: Boolea
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatDetailScreen(
     targetUserId: String = "",
@@ -529,6 +532,15 @@ fun ChatDetailScreen(
     var effectiveTargetId by remember(targetUserId) { mutableStateOf(targetUserId) }
     val convId = remember(effectiveTargetId, myId) {
         CloudflareClient.getConversationId(myId, effectiveTargetId)
+    }
+
+    var resolvedDisplayName by remember(targetUserId, userName) {
+        mutableStateOf(
+            CloudflareClient.pickBestHumanName(
+                userName,
+                CloudflareClient.getCachedUserDisplayName(context, targetUserId, userName)
+            )
+        )
     }
 
     var resolvedAvatar by remember(targetUserId, userName, avatarUrl) {
@@ -580,8 +592,9 @@ fun ChatDetailScreen(
     var isFirstLoad by remember { mutableStateOf(true) }
     val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
 
-    // Full screen photo viewer state
+    // Full screen photo viewer & long-press context menu state
     var activePhotoViewer by remember { mutableStateOf<FullscreenPhotoViewerData?>(null) }
+    var activeContextMessage by remember { mutableStateOf<Message?>(null) }
 
     // Story viewing state
     var showStoryDialog by remember { mutableStateOf(false) }
@@ -640,7 +653,7 @@ fun ChatDetailScreen(
                                 context,
                                 IncomingCallData(
                                     callerId = effectiveTargetId,
-                                    callerName = userName,
+                                    callerName = resolvedDisplayName,
                                     callerAvatar = resolvedAvatar,
                                     callRoomId = callRoom,
                                     isVideo = isVid,
@@ -710,14 +723,21 @@ fun ChatDetailScreen(
                     }
 
                     override fun onPresenceReceived(userId: String, username: String, status: String) {
-                        if (userId == effectiveTargetId || userId == targetUserId || username.equals(userName, ignoreCase = true)) {
-                            isTargetOnline = status == "online"
+                        if (userId == effectiveTargetId || userId == targetUserId ||
+                            username.equals(resolvedDisplayName, ignoreCase = true) ||
+                            username.equals(userName, ignoreCase = true)
+                        ) {
                             if (status == "online") {
+                                isTargetOnline = true
                                 targetLastSeenMs = System.currentTimeMillis()
                                 messages = messages.map { m ->
                                     if (m.isOutgoing && m.status == MessageStatus.SENT) {
                                         m.copy(status = MessageStatus.DELIVERED)
                                     } else m
+                                }
+                            } else {
+                                CloudflareClient.checkUserOnline(context, effectiveTargetId.ifBlank { targetUserId }) { online ->
+                                    isTargetOnline = online
                                 }
                             }
                         }
@@ -770,7 +790,7 @@ fun ChatDetailScreen(
         }
     }
 
-    // Resolve canonical target user ID, avatar, and strict presence
+    // Resolve canonical target user ID, human display name, avatar, and strict presence
     LaunchedEffect(targetUserId, userName) {
         if (targetUserId.isNotBlank() || userName.isNotBlank()) {
             val localCached = CloudflareClient.getCachedUserAvatar(context, targetUserId, userName)
@@ -781,29 +801,38 @@ fun ChatDetailScreen(
                 if (rId.isNotBlank() && !rId.equals(effectiveTargetId, ignoreCase = true)) {
                     effectiveTargetId = rId
                 }
+                val cleanName = CloudflareClient.pickBestHumanName(rName, resolvedDisplayName)
+                if (cleanName != "مستخدم" && !CloudflareClient.isCrypticIdentifier(cleanName)) {
+                    resolvedDisplayName = cleanName
+                }
                 if (fetchedAvatar.isNotBlank()) {
                     resolvedAvatar = fetchedAvatar
-                    CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, rId.ifBlank { targetUserId }, rName.ifBlank { userName })
+                    CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, rId.ifBlank { targetUserId }, cleanName)
                 }
                 isTargetOnline = online
             }
         }
-        if (resolvedAvatar.isBlank() && (targetUserId.isNotBlank() || userName.isNotBlank())) {
+        val needsFriendFallback = resolvedAvatar.isBlank() || resolvedDisplayName == "مستخدم" || CloudflareClient.isCrypticIdentifier(resolvedDisplayName)
+        if (needsFriendFallback && (targetUserId.isNotBlank() || userName.isNotBlank())) {
             CloudflareClient.getFriendsList(context) { friends ->
                 val match = friends.firstOrNull {
                     (targetUserId.isNotBlank() && it.id.equals(targetUserId, ignoreCase = true)) ||
-                        (userName.isNotBlank() && it.username.equals(userName, ignoreCase = true))
+                        (userName.isNotBlank() && (it.username.equals(userName, ignoreCase = true) || it.name.equals(userName, ignoreCase = true)))
                 }
                 if (match != null) {
                     if (match.id.isNotBlank() && !match.id.equals(effectiveTargetId, ignoreCase = true)) {
                         effectiveTargetId = match.id
+                    }
+                    val friendName = CloudflareClient.pickBestHumanName(match.name, match.username)
+                    if (friendName != "مستخدم" && !CloudflareClient.isCrypticIdentifier(friendName)) {
+                        resolvedDisplayName = friendName
                     }
                     isTargetOnline = match.isOnline
                 }
                 val norm = CloudflareClient.normalizeAvatarUrl(context, match?.avatarUrl)
                 if (norm.isNotBlank()) {
                     resolvedAvatar = norm
-                    CloudflareClient.ensureAvatarCachedLocally(context, norm, effectiveTargetId.ifBlank { targetUserId }, userName)
+                    CloudflareClient.ensureAvatarCachedLocally(context, norm, effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName)
                 }
             }
         }
@@ -825,6 +854,13 @@ fun ChatDetailScreen(
                     lastFetchAttemptMs = nowMs
                     CloudflareClient.fetchCloudflareMessages(context, effectiveTargetId) { loaded ->
                         if (loaded.isEmpty()) {
+                            lastServerSignature = "empty"
+                            val localUnsent = messages.filter { curr ->
+                                curr.isOutgoing && (curr.status == MessageStatus.SENDING || curr.status == MessageStatus.FAILED)
+                            }
+                            if (messages != localUnsent) {
+                                messages = localUnsent
+                            }
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
                         }
@@ -923,7 +959,7 @@ fun ChatDetailScreen(
                                                 context,
                                                 IncomingCallData(
                                                     callerId = effectiveTargetId,
-                                                    callerName = userName,
+                                                    callerName = resolvedDisplayName,
                                                     callerAvatar = resolvedAvatar,
                                                     callRoomId = callRoom,
                                                     isVideo = isVid,
@@ -936,7 +972,10 @@ fun ChatDetailScreen(
                                     val loadedIds = mapped.map { it.id }.toSet()
                                     val loadedClientIds = mapped.map { it.clientMessageId }.toSet()
                                     val pending = messages.filter { curr ->
-                                        curr.isOutgoing && !loadedIds.contains(curr.id) && !loadedClientIds.contains(curr.clientMessageId)
+                                        curr.isOutgoing &&
+                                            (curr.status == MessageStatus.SENDING || curr.status == MessageStatus.FAILED) &&
+                                            !loadedIds.contains(curr.id) &&
+                                            !loadedClientIds.contains(curr.clientMessageId)
                                     }
                                     val existingById = messages.associateBy { it.clientMessageId.ifEmpty { it.id } }
                                     val newMerged = (mapped + pending)
@@ -1007,7 +1046,7 @@ fun ChatDetailScreen(
                 Button(
                     onClick = {
                         showNoStoryNotice = false
-                        onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, userName)
+                        onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                     shape = RoundedCornerShape(12.dp)
@@ -1030,7 +1069,7 @@ fun ChatDetailScreen(
             },
             text = {
                 Text(
-                    text = "المستخدم $userName لم يقم بنشر أي حالة جديدة خلال الـ 24 ساعة الماضية.",
+                    text = "المستخدم $resolvedDisplayName لم يقم بنشر أي حالة جديدة خلال الـ 24 ساعة الماضية.",
                     fontFamily = TajawalFontFamily,
                     color = Color(0xFF64748B),
                     fontSize = 14.sp
@@ -1069,7 +1108,7 @@ fun ChatDetailScreen(
         }
 
         if (receiverTarget.isNotEmpty()) {
-            CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, cleanText, nowMs)
+            CloudflareClient.updateLocalConversation(context, receiverTarget, resolvedDisplayName, resolvedAvatar, cleanText, nowMs)
             CloudflareClient.sendCloudflareMessage(
                 context = context,
                 receiverId = receiverTarget,
@@ -1115,14 +1154,72 @@ fun ChatDetailScreen(
             },
             onDelete = {
                 val msgIdToDelete = photoData.messageId
-                messages = messages.filter { it.id != msgIdToDelete }
-                CloudflareClient.deleteLocalChatMessage(context, convId, msgIdToDelete)
+                messages = messages.filterNot { it.id == msgIdToDelete || it.clientMessageId == msgIdToDelete }
+                CloudflareClient.deleteCloudflareMessages(
+                    context = context,
+                    messageIds = listOf(msgIdToDelete),
+                    convId = convId,
+                    targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                    scope = "everyone"
+                )
                 activePhotoViewer = null
-                Toast.makeText(context, "تم حذف الصورة من المحادثة", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "تم حذف الصورة نهائياً من المحادثة", Toast.LENGTH_SHORT).show()
             },
             onSendReply = { replyText ->
                 sendOrRetryText(replyText)
             }
+        )
+    }
+
+    // Long-press Message Context Menu (Delete for me / Delete for everyone / Clear entire conversation)
+    activeContextMessage?.let { ctxMsg ->
+        val previewTxt = when (val c = ctxMsg.content) {
+            is MessageContent.Text -> c.text
+            is MessageContent.Photo -> "صورة"
+            is MessageContent.Document -> c.name
+            is MessageContent.Location -> c.address
+            is MessageContent.Call -> c.statusText
+            is MessageContent.Snap -> "رسالة مؤقتة"
+        }
+        MessageContextMenuSheet(
+            messageText = previewTxt,
+            isOutgoing = ctxMsg.isOutgoing,
+            onDeleteForMe = {
+                val delId = ctxMsg.id.ifBlank { ctxMsg.clientMessageId }
+                messages = messages.filterNot { it.id == ctxMsg.id || it.clientMessageId == ctxMsg.clientMessageId }
+                CloudflareClient.deleteCloudflareMessages(
+                    context = context,
+                    messageIds = listOf(delId),
+                    convId = convId,
+                    targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                    scope = "me"
+                )
+                Toast.makeText(context, "تم حذف الرسالة لديك", Toast.LENGTH_SHORT).show()
+            },
+            onDeleteForEveryone = {
+                val delId = ctxMsg.id.ifBlank { ctxMsg.clientMessageId }
+                messages = messages.filterNot { it.id == ctxMsg.id || it.clientMessageId == ctxMsg.clientMessageId }
+                CloudflareClient.deleteCloudflareMessages(
+                    context = context,
+                    messageIds = listOf(delId),
+                    convId = convId,
+                    targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                    scope = "everyone"
+                )
+                Toast.makeText(context, "تم حذف الرسالة للجميع نهائياً", Toast.LENGTH_SHORT).show()
+            },
+            onClearAllMessages = {
+                messages = emptyList()
+                CloudflareClient.deleteCloudflareConversation(
+                    context = context,
+                    otherUserId = effectiveTargetId.ifBlank { targetUserId },
+                    clearMessages = true,
+                    deleteConversation = false,
+                    scope = "everyone"
+                )
+                Toast.makeText(context, "تم مسح جميع رسائل المحادثة نهائياً", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { activeContextMessage = null }
         )
     }
 
@@ -1134,13 +1231,13 @@ fun ChatDetailScreen(
         // 1. TOP BAR (Pure Messenger White Design Matching Screenshots)
         ChatTopBar(
             targetUserId = effectiveTargetId,
-            userName = userName,
+            userName = resolvedDisplayName,
             isOnline = isTargetOnline,
             lastSeenMs = targetLastSeenMs,
             isTyping = isTyping || isRemoteTyping,
             avatarUrl = resolvedAvatar,
             onAvatarClick = {
-                val story = StoryManager.getStoryForUser(context, effectiveTargetId, userName)
+                val story = StoryManager.getStoryForUser(context, effectiveTargetId, resolvedDisplayName)
                 if (story != null) {
                     activeStoryToView = story
                     showStoryDialog = true
@@ -1149,7 +1246,7 @@ fun ChatDetailScreen(
                 }
             },
             onNameClick = {
-                onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, userName)
+                onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName)
             },
             onBack = onNavigateBack
         )
@@ -1206,11 +1303,12 @@ fun ChatDetailScreen(
                         isLastInGroup = isLastInGroup,
                         avatarUrl = resolvedAvatar,
                         targetUserId = effectiveTargetId,
-                        userName = userName,
+                        userName = resolvedDisplayName,
                         isTargetOnline = isTargetOnline,
                         onRetry = if (message.isOutgoing && message.status == MessageStatus.FAILED) {
                             { sendOrRetryText(message.content.text, message.clientMessageId.ifEmpty { message.id }) }
-                        } else null
+                        } else null,
+                        onLongClick = { activeContextMessage = message }
                     )
                     is MessageContent.Photo -> {
                         if (message.content.urls.size == 1) {
@@ -1222,7 +1320,7 @@ fun ChatDetailScreen(
                                 showIncomingAvatar = !message.isOutgoing && isLastInGroup,
                                 avatarUrl = resolvedAvatar,
                                 targetUserId = effectiveTargetId,
-                                userName = userName,
+                                userName = resolvedDisplayName,
                                 isTargetOnline = isTargetOnline,
                                 onPhotoClick = { clickedUrl ->
                                     activePhotoViewer = FullscreenPhotoViewerData(
@@ -1230,9 +1328,10 @@ fun ChatDetailScreen(
                                         messageId = message.id,
                                         timestamp = message.timestamp,
                                         isOutgoing = message.isOutgoing,
-                                        senderName = if (message.isOutgoing) "أنت" else userName
+                                        senderName = if (message.isOutgoing) "أنت" else resolvedDisplayName
                                     )
-                                }
+                                },
+                                onLongClick = { activeContextMessage = message }
                             )
                         } else {
                             MultiPhotoBubble(
@@ -1243,7 +1342,7 @@ fun ChatDetailScreen(
                                 showIncomingAvatar = !message.isOutgoing && isLastInGroup,
                                 avatarUrl = resolvedAvatar,
                                 targetUserId = effectiveTargetId,
-                                userName = userName,
+                                userName = resolvedDisplayName,
                                 isTargetOnline = isTargetOnline,
                                 onPhotoClick = { clickedUrl ->
                                     activePhotoViewer = FullscreenPhotoViewerData(
@@ -1251,9 +1350,10 @@ fun ChatDetailScreen(
                                         messageId = message.id,
                                         timestamp = message.timestamp,
                                         isOutgoing = message.isOutgoing,
-                                        senderName = if (message.isOutgoing) "أنت" else userName
+                                        senderName = if (message.isOutgoing) "أنت" else resolvedDisplayName
                                     )
-                                }
+                                },
+                                onLongClick = { activeContextMessage = message }
                             )
                         }
                     }
@@ -1265,16 +1365,27 @@ fun ChatDetailScreen(
                         showIncomingAvatar = !message.isOutgoing && isLastInGroup,
                         avatarUrl = resolvedAvatar,
                         targetUserId = effectiveTargetId,
-                        userName = userName,
-                        isTargetOnline = isTargetOnline
+                        userName = resolvedDisplayName,
+                        isTargetOnline = isTargetOnline,
+                        onLongClick = { activeContextMessage = message }
                     )
-                    is MessageContent.Location -> MapCardBubble(message.content, message.timestamp, message.isOutgoing)
-                    is MessageContent.Snap -> SnapMediaBubble(message.content, message.timestamp, message.isOutgoing)
+                    is MessageContent.Location -> MapCardBubble(
+                        content = message.content,
+                        timestamp = message.timestamp,
+                        isOutgoing = message.isOutgoing,
+                        onLongClick = { activeContextMessage = message }
+                    )
+                    is MessageContent.Snap -> SnapMediaBubble(
+                        content = message.content,
+                        timestamp = message.timestamp,
+                        isOutgoing = message.isOutgoing,
+                        onLongClick = { activeContextMessage = message }
+                    )
                     is MessageContent.Call -> CallBubble(
                         content = message.content,
                         timestamp = message.timestamp,
                         isOutgoing = message.isOutgoing,
-                        targetUserName = userName,
+                        targetUserName = resolvedDisplayName,
                         showIncomingAvatar = !message.isOutgoing && isLastInGroup,
                         avatarUrl = resolvedAvatar,
                         targetUserId = effectiveTargetId,
@@ -1284,11 +1395,12 @@ fun ChatDetailScreen(
                                 putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
                                 putExtra("isVideo", message.content.isVideo)
                                 putExtra("targetUserId", effectiveTargetId)
-                                putExtra("targetUserName", userName)
+                                putExtra("targetUserName", resolvedDisplayName)
                                 putExtra("targetUserAvatar", resolvedAvatar)
                             }
                             context.startActivity(intent)
-                        }
+                        },
+                        onLongClick = { activeContextMessage = message }
                     )
                 }
             }
@@ -1399,7 +1511,7 @@ fun ChatDetailScreen(
                                     ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
 
                                     val convPreview = if (msgType == "image") "📷 صورة" else "📎 $displayName"
-                                    CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, convPreview, nowMs)
+                                    CloudflareClient.updateLocalConversation(context, receiverTarget, resolvedDisplayName, resolvedAvatar, convPreview, nowMs)
                                     CloudflareClient.sendCloudflareMessage(
                                         context = context,
                                         receiverId = receiverTarget,
@@ -1491,7 +1603,7 @@ fun ChatDetailScreen(
                                         ChatMediaCache.register(context, r2Url, localSavedPath)
                                         ChatMediaCache.register(context, r2Url.substringAfterLast("/"), localSavedPath)
 
-                                        CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, "📷 صورة", nowMs)
+                                        CloudflareClient.updateLocalConversation(context, receiverTarget, resolvedDisplayName, resolvedAvatar, "📷 صورة", nowMs)
                                         CloudflareClient.sendCloudflareMessage(
                                             context = context,
                                             receiverId = receiverTarget,
@@ -1616,7 +1728,7 @@ fun ChatDetailScreen(
                                     CloudflareClient.uploadMediaFile(context, bytes, displayName, "audio/mp4") { uploadOk, r2Url ->
                                         if (uploadOk && !r2Url.isNullOrEmpty()) {
                                             ChatMediaCache.register(context, r2Url, cachedAudio.absolutePath)
-                                            CloudflareClient.updateLocalConversation(context, receiverTarget, userName, resolvedAvatar, "🎤 رسالة صوتية ($durLabel)", nowMs)
+                                            CloudflareClient.updateLocalConversation(context, receiverTarget, resolvedDisplayName, resolvedAvatar, "🎤 رسالة صوتية ($durLabel)", nowMs)
                                             CloudflareClient.sendCloudflareMessage(
                                                 context = context,
                                                 receiverId = receiverTarget,
@@ -2368,6 +2480,7 @@ fun MessageReceiptIndicator(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TextBubble(
     text: String,
@@ -2380,7 +2493,8 @@ fun TextBubble(
     targetUserId: String = "",
     userName: String = "",
     isTargetOnline: Boolean = false,
-    onRetry: (() -> Unit)? = null
+    onRetry: (() -> Unit)? = null,
+    onLongClick: () -> Unit = {}
 ) {
     val outgoingBg = if (status == MessageStatus.FAILED) Color(0xFFDC2626) else Color(0xFF006AFF)
     val incomingBg = Color(0xFFF0F0F0)
@@ -2425,11 +2539,14 @@ fun TextBubble(
                     .widthIn(max = 268.dp)
                     .clip(bubbleShape)
                     .background(if (isOutgoing) outgoingBg else incomingBg)
-                    .let { base ->
-                        if (isOutgoing && status == MessageStatus.FAILED && onRetry != null) {
-                            base.clickable { onRetry() }
-                        } else base
-                    }
+                    .combinedClickable(
+                        onClick = {
+                            if (isOutgoing && status == MessageStatus.FAILED) {
+                                onRetry?.invoke()
+                            }
+                        },
+                        onLongClick = onLongClick
+                    )
                     .padding(horizontal = 15.dp, vertical = 9.dp)
             ) {
                 Text(
@@ -2448,6 +2565,7 @@ fun TextBubble(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SinglePhotoBubble(
     url: String,
@@ -2459,7 +2577,8 @@ fun SinglePhotoBubble(
     targetUserId: String = "",
     userName: String = "",
     isTargetOnline: Boolean = false,
-    onPhotoClick: (String) -> Unit = {}
+    onPhotoClick: (String) -> Unit = {},
+    onLongClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val imageModel = remember(url) { resolveMediaUrl(context, url) }
@@ -2510,7 +2629,10 @@ fun SinglePhotoBubble(
                                 mod.border(1.5.dp, Color(0xFFDC2626), RoundedCornerShape(18.dp))
                             } else mod
                         }
-                        .clickable { onPhotoClick(url) }
+                        .combinedClickable(
+                            onClick = { onPhotoClick(url) },
+                            onLongClick = onLongClick
+                        )
                 ) {
                     AsyncImage(
                         model = coilRequest,
@@ -2547,6 +2669,7 @@ fun SinglePhotoBubble(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MultiPhotoBubble(
     urls: List<String>,
@@ -2558,7 +2681,8 @@ fun MultiPhotoBubble(
     targetUserId: String = "",
     userName: String = "",
     isTargetOnline: Boolean = false,
-    onPhotoClick: (String) -> Unit = {}
+    onPhotoClick: (String) -> Unit = {},
+    onLongClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     LaunchedEffect(urls) {
@@ -2607,7 +2731,10 @@ fun MultiPhotoBubble(
                                 .weight(1f)
                                 .fillMaxHeight()
                                 .background(Color(0xFFE4E6EB))
-                                .clickable { onPhotoClick(itemUrl) }
+                                .combinedClickable(
+                                    onClick = { onPhotoClick(itemUrl) },
+                                    onLongClick = onLongClick
+                                )
                         ) {
                             AsyncImage(
                                 model = coilReq,
@@ -3011,6 +3138,7 @@ fun FullscreenPhotoViewerDialog(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DocumentBubble(
     content: MessageContent.Document,
@@ -3021,7 +3149,8 @@ fun DocumentBubble(
     avatarUrl: String = "",
     targetUserId: String = "",
     userName: String = "",
-    isTargetOnline: Boolean = false
+    isTargetOnline: Boolean = false,
+    onLongClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isAudio = content.type == "audio"
@@ -3116,13 +3245,16 @@ fun DocumentBubble(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(20.dp))
-                    .clickable {
-                        if (isAudio) {
-                            toggleAudioPlayback()
-                        } else {
-                            Toast.makeText(context, "الملف: ${content.name}", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    .combinedClickable(
+                        onClick = {
+                            if (isAudio) {
+                                toggleAudioPlayback()
+                            } else {
+                                Toast.makeText(context, "الملف: ${content.name}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onLongClick = onLongClick
+                    )
                     .background(if (isOutgoing) outgoingBg else incomingBg, RoundedCornerShape(20.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -3192,8 +3324,14 @@ fun DocumentBubble(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MapCardBubble(content: MessageContent.Location, timestamp: String, isOutgoing: Boolean) {
+fun MapCardBubble(
+    content: MessageContent.Location,
+    timestamp: String,
+    isOutgoing: Boolean,
+    onLongClick: () -> Unit = {}
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
@@ -3203,6 +3341,7 @@ fun MapCardBubble(content: MessageContent.Location, timestamp: String, isOutgoin
                 .fillMaxWidth(0.78f)
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color(0xFFF0F2F5))
+                .combinedClickable(onClick = {}, onLongClick = onLongClick)
         ) {
             Box(
                 modifier = Modifier
@@ -3236,6 +3375,7 @@ fun MapCardBubble(content: MessageContent.Location, timestamp: String, isOutgoin
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CallBubble(
     content: MessageContent.Call,
@@ -3246,7 +3386,8 @@ fun CallBubble(
     avatarUrl: String = "",
     targetUserId: String = "",
     isTargetOnline: Boolean = false,
-    onJoinCall: () -> Unit
+    onJoinCall: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     val isVideo = content.isVideo
     val isMissed = !isOutgoing || content.statusText.contains("فائتة") || content.statusText.contains("لم يتم الرد")
@@ -3284,6 +3425,7 @@ fun CallBubble(
                 .widthIn(min = 235.dp, max = 275.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(Color(0xFFF0F2F5))
+                .combinedClickable(onClick = {}, onLongClick = onLongClick)
                 .padding(14.dp)
         ) {
             Row(
@@ -3348,8 +3490,14 @@ fun CallBubble(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SnapMediaBubble(content: MessageContent.Snap, timestamp: String, isOutgoing: Boolean) {
+fun SnapMediaBubble(
+    content: MessageContent.Snap,
+    timestamp: String,
+    isOutgoing: Boolean,
+    onLongClick: () -> Unit = {}
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
@@ -3357,8 +3505,10 @@ fun SnapMediaBubble(content: MessageContent.Snap, timestamp: String, isOutgoing:
         Row(
             modifier = Modifier
                 .widthIn(min = 160.dp, max = 220.dp)
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color.White, RoundedCornerShape(16.dp))
                 .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
+                .combinedClickable(onClick = {}, onLongClick = onLongClick)
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

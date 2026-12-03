@@ -99,9 +99,13 @@ fun ChatListScreen(
             } else "الآن"
             val resolvedAvatar = CloudflareClient.normalizeAvatarUrl(context, c.otherAvatar)
                 .ifBlank { CloudflareClient.getCachedUserAvatar(context, c.otherUserId, c.otherUsername) }
+            val resolvedName = CloudflareClient.pickBestHumanName(
+                c.otherUsername,
+                CloudflareClient.getCachedUserDisplayName(context, c.otherUserId, c.otherUsername)
+            )
             ChatConversation(
                 id = c.otherUserId,
-                name = c.otherUsername.ifBlank { "مستخدم" },
+                name = resolvedName,
                 lastMsg = c.lastMessageText.ifBlank { "محادثة جديدة" },
                 time = timeStr,
                 avatar = resolvedAvatar,
@@ -148,25 +152,31 @@ fun ChatListScreen(
         u != null && (u.isAdmin || u.role == "مشرف" || u.role == "مدير" || u.username.equals("ahmed", ignoreCase = true))
     }
 
-    // Proactively resolve any missing contact avatars from /users/status so avatars show in the list immediately
+    // Proactively resolve any missing contact avatars or cryptic names from /users/status so names/avatars show immediately
     LaunchedEffect(conversations) {
         val nowMs = System.currentTimeMillis()
         conversations.forEach { conv ->
             val lookupKey = conv.id.ifBlank { conv.name }.trim().lowercase()
             val lastAttempt = attemptedAvatarLookups[lookupKey] ?: 0L
-            if (conv.avatar.isBlank() && lookupKey.isNotBlank() && (nowMs - lastAttempt > 6000L)) {
+            val needsAvatar = conv.avatar.isBlank()
+            val needsName = conv.name.isBlank() || conv.name == "مستخدم" || CloudflareClient.isCrypticIdentifier(conv.name)
+            if ((needsAvatar || needsName) && lookupKey.isNotBlank() && (nowMs - lastAttempt > 6000L)) {
                 attemptedAvatarLookups[lookupKey] = nowMs
-                CloudflareClient.fetchUserAvatarAndStatus(context, conv.id, conv.name) { fetchedAvatar, online ->
+                CloudflareClient.resolveTargetUserIdentity(context, conv.id, conv.name) { _, rName, fetchedAvatar, online ->
                     if (fetchedAvatar.isNotBlank()) {
                         friendAvatarMap = friendAvatarMap + buildMap {
                             if (conv.id.isNotBlank()) put(conv.id.trim().lowercase(), fetchedAvatar)
                             if (conv.name.isNotBlank()) put(conv.name.trim().lowercase(), fetchedAvatar)
+                            if (rName.isNotBlank()) put(rName.trim().lowercase(), fetchedAvatar)
                         }
                     }
-                    if ((fetchedAvatar.isNotBlank() && fetchedAvatar != conv.avatar) || online != conv.isOnline) {
+                    val betterName = CloudflareClient.pickBestHumanName(rName, conv.name)
+                    val shouldUpdateName = betterName.isNotBlank() && betterName != "مستخدم" && betterName != conv.name && !CloudflareClient.isCrypticIdentifier(betterName)
+                    if ((fetchedAvatar.isNotBlank() && fetchedAvatar != conv.avatar) || shouldUpdateName || online != conv.isOnline) {
                         conversations = conversations.map { item ->
                             if (item.id.equals(conv.id, ignoreCase = true) || item.name.equals(conv.name, ignoreCase = true)) {
                                 item.copy(
+                                    name = if (shouldUpdateName) betterName else item.name,
                                     avatar = fetchedAvatar.ifBlank { item.avatar },
                                     isOnline = online
                                 )
@@ -182,8 +192,19 @@ fun ChatListScreen(
         CloudflareClient.getFriendsList(context) { friends ->
             if (friends.isNotEmpty()) {
                 val map = mutableMapOf<String, String>()
+                val nameMap = mutableMapOf<String, String>()
+                val onlineMap = mutableMapOf<String, Boolean>()
                 friends.forEach { f ->
                     val norm = CloudflareClient.normalizeAvatarUrl(context, f.avatarUrl)
+                    val humanName = CloudflareClient.pickBestHumanName(f.name, f.username)
+                    if (f.id.isNotBlank()) {
+                        onlineMap[f.id.trim().lowercase()] = f.isOnline
+                        if (humanName != "مستخدم") nameMap[f.id.trim().lowercase()] = humanName
+                    }
+                    if (f.username.isNotBlank()) {
+                        onlineMap[f.username.trim().lowercase()] = f.isOnline
+                        if (humanName != "مستخدم") nameMap[f.username.trim().lowercase()] = humanName
+                    }
                     if (norm.isNotBlank()) {
                         if (f.id.isNotBlank()) map[f.id.trim().lowercase()] = norm
                         if (f.username.isNotBlank()) map[f.username.trim().lowercase()] = norm
@@ -191,12 +212,21 @@ fun ChatListScreen(
                 }
                 if (map.isNotEmpty()) {
                     friendAvatarMap = friendAvatarMap + map
-                    conversations = conversations.map { conv ->
-                        if (conv.avatar.isBlank()) {
-                            val fromFriend = map[conv.id.trim().lowercase()] ?: map[conv.name.trim().lowercase()] ?: ""
-                            if (fromFriend.isNotBlank()) conv.copy(avatar = fromFriend) else conv
-                        } else conv
-                    }
+                }
+                conversations = conversations.map { conv ->
+                    val kId = conv.id.trim().lowercase()
+                    val kName = conv.name.trim().lowercase()
+                    val fromFriendAvatar = map[kId] ?: map[kName] ?: ""
+                    val fromFriendName = nameMap[kId] ?: nameMap[kName] ?: ""
+                    val fromFriendOnline = onlineMap[kId] ?: onlineMap[kName] ?: conv.isOnline
+                    val betterName = if ((conv.name.isBlank() || conv.name == "مستخدم" || CloudflareClient.isCrypticIdentifier(conv.name)) && fromFriendName.isNotBlank()) {
+                        fromFriendName
+                    } else conv.name
+                    conv.copy(
+                        name = betterName,
+                        avatar = conv.avatar.ifBlank { fromFriendAvatar },
+                        isOnline = fromFriendOnline
+                    )
                 }
             }
         }
@@ -211,34 +241,36 @@ fun ChatListScreen(
                 lastAttemptMs = nowMs
                 CloudflareClient.fetchConversations(context) { list ->
                     inFlight = false
-                    if (list.isNotEmpty()) {
-                        val mapped = list.map { c ->
-                            val timeStr = if (c.lastMessageAt > 0) {
-                                try {
-                                    val diff = System.currentTimeMillis() - c.lastMessageAt
-                                    if (diff < 60_000) "الآن"
-                                    else if (diff < 3600_000) "${diff / 60_000} د"
-                                    else java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(c.lastMessageAt))
-                                } catch (_: Exception) { "الآن" }
-                            } else "الآن"
-                            val resolvedAvatar = CloudflareClient.normalizeAvatarUrl(context, c.otherAvatar)
-                                .ifBlank { friendAvatarMap[c.otherUserId.trim().lowercase()].orEmpty() }
-                                .ifBlank { friendAvatarMap[c.otherUsername.trim().lowercase()].orEmpty() }
-                                .ifBlank { CloudflareClient.getCachedUserAvatar(context, c.otherUserId, c.otherUsername) }
-                            ChatConversation(
-                                id = c.otherUserId,
-                                name = c.otherUsername.ifBlank { "مستخدم" },
-                                lastMsg = c.lastMessageText.ifBlank { "محادثة جديدة" },
-                                time = timeStr,
-                                avatar = resolvedAvatar,
-                                isOnline = c.isOnline,
-                                unreadCount = c.unreadCount,
-                                isRead = c.unreadCount == 0,
-                                category = "All"
-                            )
-                        }
-                        conversations = mapped
+                    val mapped = list.map { c ->
+                        val timeStr = if (c.lastMessageAt > 0) {
+                            try {
+                                val diff = System.currentTimeMillis() - c.lastMessageAt
+                                if (diff < 60_000) "الآن"
+                                else if (diff < 3600_000) "${diff / 60_000} د"
+                                else java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(c.lastMessageAt))
+                            } catch (_: Exception) { "الآن" }
+                        } else "الآن"
+                        val resolvedAvatar = CloudflareClient.normalizeAvatarUrl(context, c.otherAvatar)
+                            .ifBlank { friendAvatarMap[c.otherUserId.trim().lowercase()].orEmpty() }
+                            .ifBlank { friendAvatarMap[c.otherUsername.trim().lowercase()].orEmpty() }
+                            .ifBlank { CloudflareClient.getCachedUserAvatar(context, c.otherUserId, c.otherUsername) }
+                        val resolvedName = CloudflareClient.pickBestHumanName(
+                            c.otherUsername,
+                            CloudflareClient.getCachedUserDisplayName(context, c.otherUserId, c.otherUsername)
+                        )
+                        ChatConversation(
+                            id = c.otherUserId,
+                            name = resolvedName,
+                            lastMsg = c.lastMessageText.ifBlank { "محادثة جديدة" },
+                            time = timeStr,
+                            avatar = resolvedAvatar,
+                            isOnline = c.isOnline,
+                            unreadCount = c.unreadCount,
+                            isRead = c.unreadCount == 0,
+                            category = "All"
+                        )
                     }
+                    conversations = mapped
                 }
             }
             delay(2500)
@@ -459,7 +491,7 @@ fun ChatListScreen(
                         blockedIds = updatedBlocked
                         chatPrefs.edit().putStringSet("blocked_chat_ids", updatedBlocked).apply()
                         CloudflareClient.blockFriend(context, bConv.id) {}
-                        CloudflareClient.removeLocalConversation(context, bConv.id)
+                        CloudflareClient.deleteCloudflareConversation(context, bConv.id, clearMessages = true, deleteConversation = true, scope = "me")
                         conversations = conversations.filterNot { it.id == bConv.id }
                         blockTargetConv = null
                         Toast.makeText(context, "تم حظر ${bConv.name}", Toast.LENGTH_SHORT).show()
@@ -493,10 +525,16 @@ fun ChatListScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        CloudflareClient.removeLocalConversation(context, dConv.id)
+                        CloudflareClient.deleteCloudflareConversation(
+                            context = context,
+                            otherUserId = dConv.id,
+                            clearMessages = true,
+                            deleteConversation = true,
+                            scope = "everyone"
+                        )
                         conversations = conversations.filterNot { it.id == dConv.id }
                         deleteTargetConv = null
-                        Toast.makeText(context, "تم حذف الدردشة", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "تم حذف الدردشة نهائياً", Toast.LENGTH_SHORT).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE53935)),
                     shape = RoundedCornerShape(12.dp)

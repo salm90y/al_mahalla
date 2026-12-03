@@ -56,7 +56,6 @@ object HeartbeatManager {
                             CloudflareClient.sendOffline(context)
                         } else {
                             CloudflareClient.sendHeartbeat(context)
-                            ApiService.post(context, "/api/users/heartbeat", "{}")
                         }
                     } catch (e: Exception) {
                         e.printStackTrace()

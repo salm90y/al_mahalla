@@ -252,7 +252,10 @@ object MessageNotificationHelper {
                         showMessageNotification(
                             context = appCtx,
                             otherUserId = p.otherUserId,
-                            otherUsername = p.otherUsername.ifBlank { p.otherUserId },
+                            otherUsername = CloudflareClient.pickBestHumanName(
+                                p.otherUsername,
+                                CloudflareClient.getCachedUserDisplayName(appCtx, p.otherUserId, p.otherUsername)
+                            ),
                             messagePreview = formattedPreview
                         )
                     }
