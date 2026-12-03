@@ -536,6 +536,45 @@ fun clearAuthToken(context: Context) {
         })
     }
 
+    private fun buildUserProfileFromJson(
+        context: Context,
+        userObj: JSONObject,
+        fallbackName: String = "",
+        fallbackEmail: String = ""
+    ): com.almahala.netplay.UserProfile {
+        val uid = userObj.optString("id")
+        val uname = userObj.optString("username")
+        val email = userObj.optString("email", fallbackEmail).ifBlank { fallbackEmail }
+        val rawRole = userObj.optString("role", "").trim()
+        val roleLabel = userObj.optString("role_label", "").trim()
+        val isAdminServerFlag = userObj.optBoolean("is_admin", false)
+        val isSuperManager = email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+            uid == "u_ahmed_1986" ||
+            uname.equals("ahmed", ignoreCase = true)
+
+        val resolvedRole = when {
+            isSuperManager || rawRole.equals("admin", ignoreCase = true) || rawRole == "أدمن" || rawRole == "مدير" || roleLabel == "أدمن" || roleLabel == "مدير" -> "مدير"
+            rawRole.equals("moderator", ignoreCase = true) || rawRole == "مشرف" || roleLabel == "مشرف" -> "مشرف"
+            else -> "عضو"
+        }
+        val resolvedIsAdmin = isSuperManager || isAdminServerFlag || resolvedRole == "مدير" || resolvedRole == "مشرف"
+        val dName = userObj.optString("display_name", "")
+            .ifBlank { userObj.optString("full_name", "") }
+            .ifBlank { fallbackName }
+            .ifBlank { uname }
+
+        return com.almahala.netplay.UserProfile(
+            id = uid,
+            username = uname,
+            isAdmin = resolvedIsAdmin,
+            createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
+            fullName = dName,
+            role = resolvedRole,
+            avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
+            email = email
+        )
+    }
+
     // ----------------- Auth Endpoints (Cloudflare D1 & KV) -----------------
 /**
      * Strict Login with Cloudflare D1. Automatically falls back if custom domain is not ready.
@@ -583,18 +622,7 @@ val token = json.optString("token")
 val userObj = json.optJSONObject("user")
                             if (token.isNotEmpty() && userObj != null) {
                                 saveAuthToken(context, token)
-                                val uname = userObj.optString("username")
-                                val dName = userObj.optString("display_name", "").ifBlank { uname }
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = userObj.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
-                                    fullName = dName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
-                                    email = userObj.optString("email", "")
-                                )
+                                val profile = buildUserProfileFromJson(context, userObj)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatarUrl)
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
@@ -682,18 +710,7 @@ val token = json.optString("token")
 val userObj = json.optJSONObject("user")
                             if (token.isNotEmpty() && userObj != null) {
                                 saveAuthToken(context, token)
-                                val uname = userObj.optString("username")
-                                val dName = userObj.optString("display_name", "").ifBlank { uname }
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = userObj.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
-                                    fullName = dName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
-                                    email = userObj.optString("email", "")
-                                )
+                                val profile = buildUserProfileFromJson(context, userObj)
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 mainHandler.post { callback(true, null, profile) }
@@ -751,24 +768,12 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                             val json = JSONObject(respStr)
                             val userObj = json.optJSONObject("user")
                             if (userObj != null) {
-                                val uname = userObj.optString("username")
-                                val dName = userObj.optString("display_name", "").ifBlank { uname }
-                                val avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", ""))
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = userObj.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
-                                    fullName = dName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = avatar,
-                                    email = userObj.optString("email", "")
-                                )
+                                val profile = buildUserProfileFromJson(context, userObj)
                                 saveAuthToken(context, cleanToken)
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatar)
                                 UserManager.saveAuthenticatedSession(context, profile, cleanToken)
-                                com.almahala.netplay.AppSettingsManager.setUserName(context, dName)
+                                com.almahala.netplay.AppSettingsManager.setUserName(context, profile.fullName)
                                 mainHandler.post { callback(true, null, profile) }
                                 return
                             }
@@ -851,25 +856,14 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                             val token = json.optString("token")
                             val userObj = json.optJSONObject("user")
                             if (token.isNotEmpty() && userObj != null) {
-                                val uname = userObj.optString("username")
-                                val dName = userObj.optString("display_name", "").ifBlank { friendlyName }
                                 saveAuthToken(context, token)
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = userObj.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
-                                    fullName = dName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
-                                    email = userObj.optString("email", emailLower).ifBlank { emailLower }
-                                )
-                                getPrefs(context).edit().putString("google_user_$emailLower", uname).apply()
+                                val profile = buildUserProfileFromJson(context, userObj, friendlyName, emailLower)
+                                getPrefs(context).edit().putString("google_user_$emailLower", profile.username).apply()
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatarUrl)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 UserManager.addUser(context, profile)
-                                com.almahala.netplay.AppSettingsManager.setUserName(context, dName)
+                                com.almahala.netplay.AppSettingsManager.setUserName(context, profile.fullName)
                                 mainHandler.post { callback(true, null, profile) }
                                 return
                             }
@@ -1191,23 +1185,12 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                             if (token.isNotEmpty() && userObj != null) {
                                 WhatsAppOtpManager.clearPendingOtp(context)
                                 saveAuthToken(context, token)
-                                val uname = userObj.optString("username")
-                                val friendlyName = userObj.optString("full_name", "")
-                                    .ifBlank { displayName.trim() }
-                                    .ifBlank { "+$digits" }
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = userObj.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
-                                    fullName = friendlyName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
-                                    email = userObj.optString("email", "")
-                                )
+                                val friendlyFallback = displayName.trim().ifBlank { "+$digits" }
+                                val profile = buildUserProfileFromJson(context, userObj, friendlyFallback)
                                 cacheUserAvatar(context, profile.id, profile.username, profile.avatarUrl)
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
-                                com.almahala.netplay.AppSettingsManager.setUserName(context, friendlyName)
+                                com.almahala.netplay.AppSettingsManager.setUserName(context, profile.fullName)
                                 com.almahala.netplay.AppSettingsManager.setUserPhone(context, "+$digits")
                                 mainHandler.post { callback(true, null, profile) }
                                 return
@@ -1261,18 +1244,8 @@ override fun onResponse(call: Call, response: Response) {
                             val json = JSONObject(resp.body?.string() ?: "{}")
 val userObj = json.optJSONObject("user")
                             if (userObj != null) {
-                                val uname = userObj.optString("username")
-                                val dName = userObj.optString("display_name", "").ifBlank { uname }
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = userObj.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = userObj.optLong("created_at", System.currentTimeMillis()),
-                                    fullName = dName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
-                                    email = userObj.optString("email", "")
-                                )
+                                val profile = buildUserProfileFromJson(context, userObj)
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 mainHandler.post { callback(true, profile) }
                                 return
@@ -1406,41 +1379,51 @@ clearAuthToken(context)
     // ----------------- Friends Endpoints -----------------
     fun getFriendsList(context: Context, callback: (List<FriendItem>) -> Unit) {
         val token = getAuthToken(context)
-val url = "${getBaseUrl(context)}/friends/list"
-        val requestBuilder = Request.Builder().url(url)
-        if (token != null) requestBuilder.addHeader("Authorization", "Bearer $token")
-        httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(getLocalFriends(context)) }
-            }
-override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    updateServerClockFromResponse(it)
-                    if (it.isSuccessful) {
-                        try {
-                            val json = JSONObject(it.body?.string() ?: "{}")
-                            val array = json.optJSONArray("friends") ?: JSONArray()
-                            val list = mutableListOf<FriendItem>()
-                            for (i in 0 until array.length()) {
-                                val item = array.getJSONObject(i)
-                                val parsed = parseFriend(item)
-                                val cleanAvatar = normalizeAvatarUrl(context, parsed.avatarUrl)
-                                val fixed = if (cleanAvatar != parsed.avatarUrl) parsed.copy(avatarUrl = cleanAvatar) else parsed
-                                cacheUserAvatar(context, fixed.id, fixed.username, fixed.avatarUrl)
-                                cacheRawPresence(fixed.id, fixed.username, fixed.status, fixed.lastSeen)
-                                list.add(fixed)
-                            }
-                            if (list.isNotEmpty()) {
-                                saveLocalFriends(context, list)
-                            }
-                            mainHandler.post { callback(if (list.isNotEmpty()) list else getLocalFriends(context)) }
-                            return
-                        } catch (_: Exception) {}
+        fun executeFriends(baseUrl: String, allowRetry: Boolean) {
+            val url = "$baseUrl/friends/list"
+            val requestBuilder = Request.Builder().url(url)
+            if (token != null) requestBuilder.addHeader("Authorization", "Bearer $token")
+            httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (allowRetry && baseUrl != FALLBACK_BASE_URL) {
+                        executeFriends(FALLBACK_BASE_URL, false)
+                    } else {
+                        mainHandler.post { callback(getLocalFriends(context)) }
                     }
-                    mainHandler.post { callback(getLocalFriends(context)) }
                 }
-            }
-        })
+                override fun onResponse(call: Call, response: Response) {
+                    response.use {
+                        updateServerClockFromResponse(it)
+                        if (it.isSuccessful) {
+                            try {
+                                val json = JSONObject(it.body?.string() ?: "{}")
+                                val array = json.optJSONArray("friends") ?: JSONArray()
+                                val list = mutableListOf<FriendItem>()
+                                for (i in 0 until array.length()) {
+                                    val item = array.getJSONObject(i)
+                                    val parsed = parseFriend(item)
+                                    val cleanAvatar = normalizeAvatarUrl(context, parsed.avatarUrl)
+                                    val fixed = if (cleanAvatar != parsed.avatarUrl) parsed.copy(avatarUrl = cleanAvatar) else parsed
+                                    cacheUserAvatar(context, fixed.id, fixed.username, fixed.avatarUrl)
+                                    cacheRawPresence(fixed.id, fixed.username, fixed.status, fixed.lastSeen)
+                                    list.add(fixed)
+                                }
+                                if (list.isNotEmpty()) {
+                                    saveLocalFriends(context, list)
+                                }
+                                mainHandler.post { callback(if (list.isNotEmpty()) list else getLocalFriends(context)) }
+                                return
+                            } catch (_: Exception) {}
+                        } else if (allowRetry && baseUrl != FALLBACK_BASE_URL && (it.code == 404 || it.code >= 500)) {
+                            executeFriends(FALLBACK_BASE_URL, false)
+                            return
+                        }
+                        mainHandler.post { callback(getLocalFriends(context)) }
+                    }
+                }
+            })
+        }
+        executeFriends(getBaseUrl(context), true)
     }
 fun sendFriendRequest(context: Context, username: String, callback: (Boolean, String) -> Unit) {
         val token = getAuthToken(context)
@@ -2221,51 +2204,47 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
             return
         }
         val cleanQ = query.trim().removePrefix("@")
-        val url = "${getBaseUrl(context)}/users/search?q=${Uri.encode(cleanQ)}"
-        val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $token").get().build()
-        httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(false, null) }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (resp.isSuccessful) {
-                        try {
-                            val json = JSONObject(resp.body?.string() ?: "{}")
-                            val usersArray = json.optJSONArray("users")
-                            val list = mutableListOf<com.almahala.netplay.UserProfile>()
-                            if (usersArray != null) {
-                                for (i in 0 until usersArray.length()) {
-                                    val u = usersArray.getJSONObject(i)
-                                    val uname = u.optString("username")
-                                    val dName = u.optString("display_name", "").ifBlank { uname }
-                                    val normAvatar = normalizeAvatarUrl(context, u.optString("avatar_url"))
-                                    list.add(
-                                        com.almahala.netplay.UserProfile(
-                                            id = u.optString("id"),
-                                            username = uname,
-                                            isAdmin = uname.lowercase() == "ahmed",
-                                            createdAt = u.optLong("created_at"),
-                                            fullName = dName,
-                                            role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                            avatar = normAvatar,
-                                            email = u.optString("email", "")
-                                        )
-                                    )
-                                }
-                            }
-                            if (cleanQ.isBlank() && list.isNotEmpty()) {
-                                UserManager.saveAllUsers(context, list)
-                            }
-                            mainHandler.post { callback(true, list) }
-                            return
-                        } catch (_: Exception) {}
+        fun executeSearch(baseUrl: String, allowRetry: Boolean) {
+            val url = "$baseUrl/users/search?q=${Uri.encode(cleanQ)}"
+            val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $token").get().build()
+            httpClient.newCall(request).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (allowRetry && baseUrl != FALLBACK_BASE_URL) {
+                        executeSearch(FALLBACK_BASE_URL, false)
+                    } else {
+                        mainHandler.post { callback(false, null) }
                     }
-                    mainHandler.post { callback(false, null) }
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        if (resp.isSuccessful) {
+                            try {
+                                val json = JSONObject(resp.body?.string() ?: "{}")
+                                val usersArray = json.optJSONArray("users")
+                                val list = mutableListOf<com.almahala.netplay.UserProfile>()
+                                if (usersArray != null) {
+                                    for (i in 0 until usersArray.length()) {
+                                        val u = usersArray.getJSONObject(i)
+                                        list.add(buildUserProfileFromJson(context, u))
+                                    }
+                                }
+                                if (cleanQ.isBlank() && list.isNotEmpty()) {
+                                    UserManager.saveAllUsers(context, list)
+                                }
+                                mainHandler.post { callback(true, list) }
+                                return
+                            } catch (_: Exception) {}
+                        } else if (allowRetry && baseUrl != FALLBACK_BASE_URL && (resp.code == 404 || resp.code >= 500)) {
+                            executeSearch(FALLBACK_BASE_URL, false)
+                            return
+                        }
+                        mainHandler.post { callback(false, null) }
+                    }
+                }
+            })
+        }
+        executeSearch(getBaseUrl(context), true)
     }
 
     fun updateMyProfile(
@@ -2302,18 +2281,7 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
                             val json = JSONObject(resp.body?.string() ?: "{}")
                             val u = json.optJSONObject("user")
                             if (u != null) {
-                                val uname = u.optString("username")
-                                val dName = u.optString("display_name", "").ifBlank { displayName.ifBlank { uname } }
-                                val profile = com.almahala.netplay.UserProfile(
-                                    id = u.optString("id"),
-                                    username = uname,
-                                    isAdmin = uname.lowercase() == "ahmed",
-                                    createdAt = u.optLong("created_at"),
-                                    fullName = dName,
-                                    role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                    avatar = normalizeAvatarUrl(context, u.optString("avatar_url")),
-                                    email = u.optString("email", "")
-                                )
+                                val profile = buildUserProfileFromJson(context, u, displayName)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
                                 mainHandler.post { callback(true, profile) }
                                 return
@@ -2348,18 +2316,7 @@ val list = mutableListOf<com.almahala.netplay.UserProfile>()
                             if (usersArray != null) {
                                 for (i in 0 until usersArray.length()) {
                                     val u = usersArray.getJSONObject(i)
-                                    val uname = u.optString("username")
-                                    val dName = u.optString("display_name", "").ifBlank { uname }
-                                    list.add(com.almahala.netplay.UserProfile(
-                                        id = u.optString("id"),
-                                        username = uname,
-                                        isAdmin = uname.lowercase() == "ahmed",
-                                        createdAt = u.optLong("created_at"),
-                                        fullName = dName,
-                                        role = if (uname.lowercase() == "ahmed") "مشرف" else "عضو",
-                                        avatar = normalizeAvatarUrl(context, u.optString("avatar_url")),
-                                        email = u.optString("email")
-                                    ))
+                                    list.add(buildUserProfileFromJson(context, u))
                                 }
                             }
                             mainHandler.post { callback(true, list) }

@@ -534,8 +534,8 @@ object AdminApiClient {
         callback: (Boolean, String, String?) -> Unit
     ) {
         val primary = getBaseUrl(context)
-        executeSingle(context, primary, path, method, jsonBody, tokenOverride) { ok, resp, err, networkFailed ->
-            if (!ok && networkFailed && primary != FALLBACK_BASE_URL) {
+        executeSingle(context, primary, path, method, jsonBody, tokenOverride) { ok, resp, err, shouldRetryFallback ->
+            if (!ok && shouldRetryFallback && primary != FALLBACK_BASE_URL) {
                 executeSingle(context, FALLBACK_BASE_URL, path, method, jsonBody, tokenOverride) { fOk, fResp, fErr, _ ->
                     if (fOk) setBaseUrl(context, FALLBACK_BASE_URL)
                     mainHandler.post { callback(fOk, fResp, fErr) }
@@ -588,7 +588,8 @@ object AdminApiClient {
                             val eMsg = errObj.optString("error", "")
                             if (eMsg.isNotBlank()) msg = eMsg
                         } catch (_: Exception) {}
-                        callback(false, raw, msg, false)
+                        val retryFallback = (resp.code == 404 || resp.code >= 500)
+                        callback(false, raw, msg, retryFallback)
                     }
                 }
             }

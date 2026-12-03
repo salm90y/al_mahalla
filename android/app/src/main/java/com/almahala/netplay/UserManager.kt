@@ -63,16 +63,28 @@ val token = prefs.getString(KEY_JWT_TOKEN, null)
 val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
         return try {
             val obj = JSONObject(userJson)
+            val uid = obj.optString("id")
+            val uname = obj.optString("username")
+            val email = obj.optString("email", "")
+            val rawRole = obj.optString("role", "")
+            val isSuper = email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                uid == "u_ahmed_1986" ||
+                uname.equals("ahmed", ignoreCase = true)
+            val resolvedIsAdmin = isSuper ||
+                obj.optBoolean("isAdmin", false) ||
+                rawRole == "مدير" || rawRole == "أدمن" || rawRole == "مشرف" ||
+                rawRole.equals("admin", ignoreCase = true)
+            val resolvedRole = if (isSuper) "مدير" else rawRole.ifBlank { if (resolvedIsAdmin) "مشرف" else "عضو" }
             UserProfile(
-                id = obj.optString("id"),
-                username = obj.optString("username"),
-                isAdmin = obj.optBoolean("isAdmin", false) || obj.optString("username").lowercase() == "ahmed",
+                id = uid,
+                username = uname,
+                isAdmin = resolvedIsAdmin,
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                fullName = obj.optString("fullName", obj.optString("username")),
-                role = obj.optString("role", if (obj.optBoolean("isAdmin")) "مشرف" else "عضو"),
+                fullName = obj.optString("fullName", uname),
+                role = resolvedRole,
                 banType = obj.optString("banType", "none"),
                 avatar = obj.optString("avatar", ""),
-                email = obj.optString("email", "")
+                email = email
             )
         } catch (e: Exception) {
             null
@@ -99,17 +111,28 @@ val usersList = mutableListOf<UserProfile>()
                 val array = org.json.JSONArray(jsonStr)
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
+                    val uid = obj.optString("id")
+                    val uname = obj.optString("username")
+                    val email = obj.optString("email", "")
+                    val rawRole = obj.optString("role", "")
+                    val isSuper = email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                        uid == "u_ahmed_1986" ||
+                        uname.equals("ahmed", ignoreCase = true)
+                    val resolvedIsAdmin = isSuper ||
+                        obj.optBoolean("isAdmin", false) ||
+                        rawRole == "مدير" || rawRole == "أدمن" || rawRole == "مشرف" ||
+                        rawRole.equals("admin", ignoreCase = true)
                     usersList.add(
                         UserProfile(
-                            id = obj.optString("id"),
-                            username = obj.optString("username"),
-                            isAdmin = obj.optBoolean("isAdmin", false) || obj.optString("username").lowercase() == "ahmed",
+                            id = uid,
+                            username = uname,
+                            isAdmin = resolvedIsAdmin,
                             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                            fullName = obj.optString("fullName", obj.optString("username")),
-                            role = obj.optString("role", "عضو"),
+                            fullName = obj.optString("fullName", uname),
+                            role = if (isSuper) "مدير" else rawRole.ifBlank { "عضو" },
                             banType = obj.optString("banType", "none"),
                             avatar = obj.optString("avatar", ""),
-                            email = obj.optString("email", "")
+                            email = email
                         )
                     )
                 }

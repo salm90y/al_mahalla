@@ -181,6 +181,7 @@ let isolateSchemaReady = false;
 const isolateUserCache = new Map<string, { id: string; username: string; ts: number }>();
 const isolateHeartbeatWrite = new Map<string, number>();
 const isolatePresenceCache = new Map<string, { data: any; ts: number }>();
+const isolateIncomingCallD1Check = new Map<string, number>();
 
 function isD1QuotaOrLockError(err: any): boolean {
   const msg = String(err?.message || err || "").toLowerCase();
@@ -205,31 +206,76 @@ function getArabicRoleLabel(role: string): string {
   return "عضو";
 }
 
-async function cacheUserProfileKv(env: Env, user: any, provider?: string, sub?: string) {
+function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
+  const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
+  const isBanned = Number(user.is_banned || 0) === 1 ? 1 : 0;
+  return {
+    id: String(user.id || "").trim(),
+    username: String(user.username || "").trim(),
+    display_name: String(user.display_name || user.username || "").trim(),
+    email: String(user.email || "").trim().toLowerCase(),
+    phone: String(user.phone || "").trim(),
+    avatar_url: String(user.avatar_url || "").trim(),
+    status: String(user.status || "online"),
+    role: resolvedRole,
+    role_label: getArabicRoleLabel(resolvedRole),
+    is_admin: resolvedRole === "admin",
+    is_banned: isBanned,
+    ban_reason: String(user.ban_reason || ""),
+    auth_provider: String(user.auth_provider || provider || "local"),
+    oauth_sub: String(user.oauth_sub || sub || ""),
+    email_verified: Number(user.email_verified || 0) === 1 || user.email_verified === true ? 1 : 0,
+    created_at: Number(user.created_at || Date.now()),
+    last_seen: Number(user.last_seen || Date.now()),
+    needs_d1_sync: !!user.needs_d1_sync,
+  };
+}
+
+async function upsertDirectoryEntryKv(env: Env, cleanUser: any) {
+  if (!env?.SESSIONS || !cleanUser?.id) return;
+  try {
+    const dirRaw = await env.SESSIONS.get("users_directory_v1");
+    const arr: any[] = dirRaw ? JSON.parse(dirRaw) : [];
+    const safeArr = Array.isArray(arr) ? arr : [];
+    const filtered = safeArr.filter((u: any) =>
+      String(u?.id || "").toLowerCase() !== String(cleanUser.id).toLowerCase() &&
+      String(u?.username || "").toLowerCase() !== String(cleanUser.username).toLowerCase()
+    );
+    const { password_hash: _ph, ...directoryEntry } = cleanUser;
+    filtered.unshift(directoryEntry);
+    const trimmed = filtered.slice(0, 5000);
+    await env.SESSIONS.put("users_directory_v1", JSON.stringify(trimmed));
+    await env.SESSIONS.put("admin_users_cache", JSON.stringify(trimmed), { expirationTtl: 7 * 86400 }).catch(() => {});
+  } catch (_) {}
+}
+
+async function removeDirectoryEntryKv(env: Env, userId: string, username?: string) {
+  if (!env?.SESSIONS) return;
+  try {
+    const dirRaw = await env.SESSIONS.get("users_directory_v1");
+    if (dirRaw) {
+      const arr = JSON.parse(dirRaw);
+      if (Array.isArray(arr)) {
+        const next = arr.filter((u: any) =>
+          String(u?.id || "").toLowerCase() !== String(userId).toLowerCase() &&
+          (!username || String(u?.username || "").toLowerCase() !== String(username).toLowerCase())
+        );
+        await env.SESSIONS.put("users_directory_v1", JSON.stringify(next));
+        await env.SESSIONS.put("admin_users_cache", JSON.stringify(next), { expirationTtl: 7 * 86400 }).catch(() => {});
+      }
+    }
+  } catch (_) {}
+}
+
+async function cacheUserProfileKv(env: Env, user: any, provider?: string, sub?: string, passwordHash?: string) {
   if (!env?.SESSIONS || !user?.id) return;
   try {
-    const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
-    const isBanned = Number(user.is_banned || 0) === 1 ? 1 : 0;
-    const cleanUser = {
-      id: user.id,
-      username: user.username,
-      display_name: user.display_name || user.username,
-      email: user.email || "",
-      phone: user.phone || "",
-      avatar_url: user.avatar_url || "",
-      status: user.status || "online",
-      role: resolvedRole,
-      role_label: getArabicRoleLabel(resolvedRole),
-      is_admin: resolvedRole === "admin",
-      is_banned: isBanned,
-      ban_reason: user.ban_reason || "",
-      auth_provider: user.auth_provider || provider || "local",
-      oauth_sub: user.oauth_sub || sub || "",
-      created_at: user.created_at || Date.now(),
-      last_seen: user.last_seen || Date.now(),
-      needs_d1_sync: !!user.needs_d1_sync,
-    };
-    await env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(cleanUser));
+    const cleanUser = buildCompactUserSnapshot(user, provider, sub);
+    const fullProfile = passwordHash
+      ? { ...cleanUser, password_hash: passwordHash }
+      : (user.password_hash ? { ...cleanUser, password_hash: user.password_hash } : cleanUser);
+
+    await env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(fullProfile));
     if (cleanUser.username) {
       await env.SESSIONS.put(
         `username_map:${String(cleanUser.username).toLowerCase()}`,
@@ -242,12 +288,161 @@ async function cacheUserProfileKv(env: Env, user: any, provider?: string, sub?: 
     if (cleanUser.email) {
       await env.SESSIONS.put(`email_user:${String(cleanUser.email).trim().toLowerCase()}`, JSON.stringify(cleanUser));
     }
-    if (isBanned === 1) {
+    if (cleanUser.is_banned === 1) {
       await env.SESSIONS.put(`banned_user:${String(cleanUser.id).toLowerCase()}`, cleanUser.ban_reason || "تم حظر الحساب من الإدارة");
     } else {
       await env.SESSIONS.delete(`banned_user:${String(cleanUser.id).toLowerCase()}`).catch(() => {});
     }
+    await upsertDirectoryEntryKv(env, cleanUser);
   } catch (_) {}
+}
+
+async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: boolean }> {
+  const byKey = new Map<string, any>();
+  let d1Healthy = true;
+
+  const mergeIntoMap = (rawList: any[], preferIncoming: boolean) => {
+    for (const raw of rawList) {
+      if (!raw || (!raw.id && !raw.username)) continue;
+      if (raw.password_hash === "auto_gen") continue;
+      const snap = buildCompactUserSnapshot(raw);
+      const idKey = snap.id.toLowerCase();
+      const existing = byKey.get(idKey);
+      if (!existing || preferIncoming) {
+        byKey.set(idKey, existing ? { ...existing, ...snap, needs_d1_sync: existing.needs_d1_sync && !preferIncoming } : snap);
+      }
+    }
+  };
+
+  if (env.DB) {
+    try {
+      const rows = await env.DB.prepare(
+        `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen
+         FROM users
+         WHERE COALESCE(password_hash, '') != 'auto_gen'
+         ORDER BY created_at DESC
+         LIMIT 5000`
+      ).all();
+      mergeIntoMap(rows.results || [], true);
+    } catch (e: any) {
+      if (isD1QuotaOrLockError(e)) d1Healthy = false;
+    }
+  } else {
+    d1Healthy = false;
+  }
+
+  const kvMissingForD1: any[] = [];
+  if (env.SESSIONS) {
+    try {
+      const dirRaw = await env.SESSIONS.get("users_directory_v1");
+      if (dirRaw) {
+        const dirArr = JSON.parse(dirRaw);
+        if (Array.isArray(dirArr)) {
+          for (const item of dirArr) {
+            const k = String(item?.id || "").toLowerCase();
+            if (k && !byKey.has(k)) {
+              const snap = buildCompactUserSnapshot(item);
+              byKey.set(k, snap);
+              kvMissingForD1.push(snap);
+            }
+          }
+        }
+      }
+      // Also scan user_profile:* KV keys if directory was empty or incomplete
+      if (byKey.size === 0 || !d1Healthy) {
+        let cursor: string | undefined = undefined;
+        for (let page = 0; page < 10; page++) {
+          const listed = await env.SESSIONS.list({ prefix: "user_profile:", limit: 1000, cursor });
+          const values = await Promise.all(
+            listed.keys.map((k) => env.SESSIONS.get(k.name).catch(() => null))
+          );
+          for (const rawProf of values) {
+            if (!rawProf) continue;
+            try {
+              const parsed = JSON.parse(rawProf);
+              const k = String(parsed?.id || "").toLowerCase();
+              if (k && !byKey.has(k)) {
+                const snap = buildCompactUserSnapshot(parsed);
+                byKey.set(k, snap);
+                kvMissingForD1.push(snap);
+              }
+            } catch (_) {}
+          }
+          if (listed.list_complete || !listed.cursor) break;
+          cursor = listed.cursor;
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Ensure the primary manager account exists in unified registry
+  if (!byKey.has("u_ahmed_1986")) {
+    const defaultPassHash = await hashPassword("123456");
+    const seededManager = buildCompactUserSnapshot({
+      id: "u_ahmed_1986",
+      username: "ahmed",
+      display_name: "أحمد الحلفي",
+      email: ADMIN_MANAGER_EMAIL,
+      avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
+      status: "offline",
+      role: "admin",
+      is_banned: 0,
+      auth_provider: "local",
+      email_verified: 1,
+      created_at: 1786312402310,
+      last_seen: Date.now(),
+    });
+    byKey.set("u_ahmed_1986", seededManager);
+    if (d1Healthy && env.DB) {
+      try {
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO users (id, username, display_name, email, password_hash, avatar_url, status, role, is_banned, auth_provider, email_verified, created_at, last_seen, livekit_identity)
+           VALUES ('u_ahmed_1986', 'ahmed', 'أحمد الحلفي', ?, ?, ?, 'offline', 'admin', 0, 'local', 1, ?, ?, 'u_ahmed_1986')`
+        ).bind(ADMIN_MANAGER_EMAIL, defaultPassHash, seededManager.avatar_url, seededManager.created_at, seededManager.last_seen).run();
+      } catch (_) {}
+    }
+  }
+
+  // Opportunistically backfill KV-only accounts into D1 when D1 is healthy
+  if (d1Healthy && env.DB && kvMissingForD1.length > 0) {
+    for (const u of kvMissingForD1.slice(0, 25)) {
+      try {
+        const passHash = await hashPassword(`AlMahallaSync:${u.id}:${u.username}`);
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          u.id,
+          u.username,
+          u.display_name || u.username,
+          u.email || null,
+          u.phone || null,
+          passHash,
+          u.avatar_url || "",
+          u.status || "offline",
+          u.role || "member",
+          u.is_banned ? 1 : 0,
+          u.ban_reason || "",
+          u.auth_provider || "google",
+          u.oauth_sub || "",
+          u.email_verified ? 1 : 0,
+          u.created_at || Date.now(),
+          u.last_seen || Date.now(),
+          u.id
+        ).run();
+      } catch (_) {}
+    }
+  }
+
+  const finalList = Array.from(byKey.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+  if (env.SESSIONS && finalList.length > 0) {
+    try {
+      await env.SESSIONS.put("users_directory_v1", JSON.stringify(finalList.slice(0, 5000)));
+      await env.SESSIONS.put("admin_users_cache", JSON.stringify(finalList.slice(0, 5000)), { expirationTtl: 7 * 86400 });
+    } catch (_) {}
+  }
+
+  return { users: finalList, d1Healthy };
 }
 
 // Crypto & Password Hashing using SHA-256 with Salt
@@ -477,31 +672,28 @@ async function buildUniqueUsername(db: any, env: Env, rawBase: string, seedSourc
   const baseCandidate = cleaned.length >= 3 ? cleaned : `${cleaned}_${hashSeed.slice(0, 4)}`;
 
   let finalUsername = baseCandidate;
-  for (let attempt = 0; attempt < 10; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
     let clash: any = null;
     if (db) {
       try {
         clash = await db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE LIMIT 1").bind(finalUsername).first();
-      } catch (e) {
-        if (env.SESSIONS) {
-          clash = await env.SESSIONS.get(`username_map:${finalUsername}`).catch(() => null);
-        } else {
-          break;
-        }
-      }
-    } else if (env.SESSIONS) {
-      clash = await env.SESSIONS.get(`username_map:${finalUsername}`).catch(() => null);
+      } catch (_) {}
     }
-    if (!clash) break;
+    if (!clash && env.SESSIONS) {
+      clash = await env.SESSIONS.get(`username_map:${finalUsername.toLowerCase()}`).catch(() => null);
+    }
+    if (!clash) return finalUsername;
     if (attempt === 0) {
       finalUsername = `${baseCandidate.slice(0, 11)}_${hashSeed.slice(0, 4)}`;
-    } else {
+    } else if (attempt < 15) {
       const randArr = new Uint16Array(1);
       crypto.getRandomValues(randArr);
       finalUsername = `${baseCandidate.slice(0, 10)}_${100 + (randArr[0] % 900)}`;
+    } else {
+      finalUsername = `${baseCandidate.slice(0, 8)}_${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
     }
   }
-  return finalUsername;
+  return `${baseCandidate.slice(0, 8)}_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
 }
 
 async function upsertVerifiedOAuthUser(
@@ -518,6 +710,7 @@ async function upsertVerifiedOAuthUser(
 ) {
   const now = Date.now();
   const cleanEmail = params.email ? params.email.trim().toLowerCase() : null;
+  const isManagerEmail = cleanEmail === ADMIN_MANAGER_EMAIL;
   const cleanDisplayName = params.displayName.trim().slice(0, 60);
   const cleanAvatar = params.avatarUrl.trim();
 
@@ -542,6 +735,16 @@ async function upsertVerifiedOAuthUser(
         ).bind(cleanEmail).first<any>();
       }
 
+      // Link manager Google login directly to the primary legacy admin account (u_ahmed_1986 / ahmed)
+      if (!existingUser && isManagerEmail) {
+        existingUser = await env.DB.prepare(
+          `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, password_hash, created_at, last_seen
+           FROM users
+           WHERE id = 'u_ahmed_1986' OR LOWER(username) = 'ahmed'
+           LIMIT 1`
+        ).first<any>();
+      }
+
       if (existingUser && existingUser.password_hash === "auto_gen") {
         existingUser = null;
       }
@@ -554,8 +757,8 @@ async function upsertVerifiedOAuthUser(
     }
   }
 
-  // Fallback lookup from KV if D1 daily quota is exceeded or user was previously cached
-  if (!existingUser && !d1Available && env.SESSIONS) {
+  // Fallback lookup from KV whenever not found in D1 (e.g., D1 quota exceeded or previously KV-registered)
+  if (!existingUser && env.SESSIONS) {
     try {
       const bySubRaw = await env.SESSIONS.get(`oauth_user:${params.provider}:${params.sub}`);
       if (bySubRaw) existingUser = JSON.parse(bySubRaw);
@@ -563,10 +766,14 @@ async function upsertVerifiedOAuthUser(
         const byEmailRaw = await env.SESSIONS.get(`email_user:${cleanEmail}`);
         if (byEmailRaw) existingUser = JSON.parse(byEmailRaw);
       }
+      if (!existingUser && isManagerEmail) {
+        const byMgrRaw = await env.SESSIONS.get("user_profile:u_ahmed_1986");
+        if (byMgrRaw) existingUser = JSON.parse(byMgrRaw);
+      }
     } catch (_) {}
   }
 
-  if (existingUser && Number(existingUser.is_banned || 0) === 1 && String(existingUser.email || cleanEmail || "").toLowerCase() !== ADMIN_MANAGER_EMAIL) {
+  if (existingUser && Number(existingUser.is_banned || 0) === 1 && !isManagerEmail) {
     throw new Error(`BANNED:${existingUser.ban_reason || "تم حظر هذا الحساب من قبل الإدارة"}`);
   }
 
@@ -575,7 +782,7 @@ async function upsertVerifiedOAuthUser(
     const nextAvatar = (existingUser.avatar_url && existingUser.avatar_url.includes("/media/avatars/"))
       ? existingUser.avatar_url
       : (cleanAvatar || existingUser.avatar_url || "");
-    const nextEmail = existingUser.email || cleanEmail;
+    const nextEmail = cleanEmail || existingUser.email || "";
     const resolvedRole = normalizeUserRole(existingUser.role, nextEmail, existingUser.username);
 
     if (d1Available && env.DB) {
@@ -586,13 +793,13 @@ async function upsertVerifiedOAuthUser(
                last_seen = ?,
                display_name = ?,
                avatar_url = ?,
-               email = COALESCE(email, ?),
+               email = COALESCE(NULLIF(email, ''), ?),
                role = ?,
                auth_provider = ?,
                oauth_sub = ?,
                email_verified = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(email_verified, 0) END
            WHERE id = ?`
-        ).bind(now, nextDisplayName, nextAvatar, nextEmail, resolvedRole, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
+        ).bind(now, nextDisplayName, nextAvatar, nextEmail || null, resolvedRole, params.provider, params.sub, params.emailVerified ? 1 : 0, existingUser.id).run();
       } catch (e: any) {
         if (!isD1QuotaOrLockError(e)) throw e;
         d1Available = false;
@@ -603,23 +810,28 @@ async function upsertVerifiedOAuthUser(
       ...existingUser,
       display_name: nextDisplayName,
       avatar_url: nextAvatar,
-      email: nextEmail || "",
+      email: nextEmail,
       role: resolvedRole,
       role_label: getArabicRoleLabel(resolvedRole),
       is_admin: resolvedRole === "admin",
       is_banned: 0,
       auth_provider: params.provider,
       oauth_sub: params.sub,
+      email_verified: params.emailVerified ? 1 : 0,
       status: "online",
       last_seen: now,
       needs_d1_sync: !d1Available || !!existingUser.needs_d1_sync
     };
   } else {
-    const rawBase = cleanEmail
-      ? cleanEmail.split("@")[0]
-      : (cleanDisplayName || `${params.provider === "facebook" ? "fb" : "g"}_${params.sub.slice(-6)}`);
-    const finalUsername = await buildUniqueUsername(d1Available ? env.DB : null, env, rawBase, `${params.provider}:${params.sub}:${cleanEmail || ""}`);
-    const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : crypto.randomUUID();
+    const rawBase = isManagerEmail
+      ? "ahmed"
+      : (cleanEmail
+          ? cleanEmail.split("@")[0]
+          : (cleanDisplayName || `${params.provider === "facebook" ? "fb" : "g"}_${params.sub.slice(-6)}`));
+    const finalUsername = isManagerEmail
+      ? "ahmed"
+      : await buildUniqueUsername(d1Available ? env.DB : null, env, rawBase, `${params.provider}:${params.sub}:${cleanEmail || ""}`);
+    const userId = isManagerEmail ? "u_ahmed_1986" : crypto.randomUUID();
     const passHash = await hashPassword(`AlMahallaOAuth:${params.provider}:${params.sub}:${userId}`);
     const resolvedDisplayName = cleanDisplayName || finalUsername;
     const resolvedRole = normalizeUserRole("member", cleanEmail, finalUsername);
@@ -627,7 +839,7 @@ async function upsertVerifiedOAuthUser(
     if (d1Available && env.DB) {
       try {
         await env.DB.prepare(
-          `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+          `INSERT OR IGNORE INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
            VALUES (?, ?, ?, ?, NULL, ?, ?, 'online', ?, 0, '', ?, ?, ?, ?, ?, ?)`
         ).bind(
           userId,
@@ -664,6 +876,7 @@ async function upsertVerifiedOAuthUser(
       ban_reason: "",
       auth_provider: params.provider,
       oauth_sub: params.sub,
+      email_verified: params.emailVerified ? 1 : 0,
       created_at: now,
       last_seen: now,
       needs_d1_sync: !d1Available
@@ -936,7 +1149,7 @@ export default {
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Admin-App, X-User-Id, X-User-Name",
     };
 
     if (method === "OPTIONS") {
@@ -1097,80 +1310,115 @@ export default {
 
       // POST /auth/register or /api/auth/register
       if ((url.pathname === "/auth/register" || url.pathname === "/api/auth/register") && method === "POST") {
-        if (!env.DB) return json({ error: "قاعدة البيانات غير متصلة بالسيرفر (Missing D1 Binding)" }, 500);
-        
-        const body = await request.json<any>();
+        if (!env.DB && !env.SESSIONS) return json({ error: "قاعدة البيانات غير متصلة بالسيرفر (Missing D1 Binding)" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
         const { username, password, email, phone, avatar_url, display_name } = body;
-        
+
         if (!username || !password) {
           return json({ error: "اسم المستخدم وكلمة المرور مطلوبان" }, 400);
         }
 
-        const cleanUsername = String(username).trim().toLowerCase();
+        const cleanUsername = String(username).trim().toLowerCase().replace(/\s+/g, "_");
         if (cleanUsername.length < 3) {
           return json({ error: "اسم المستخدم يجب أن يتكون من 3 أحرف على الأقل" }, 400);
         }
+        const cleanEmail = email ? String(email).trim().toLowerCase() : null;
         const cleanDisplayName = String(display_name || cleanUsername).trim().slice(0, 60) || cleanUsername;
+        const resolvedRole = normalizeUserRole("member", cleanEmail, cleanUsername);
 
-        try {
-          await ensureAllTables(env.DB);
-        } catch (err: any) {
-          return json({ error: "خطأ في تهيئة قاعدة البيانات: " + err.message }, 500);
-        }
-
-        const existing = await env.DB.prepare("SELECT id FROM users WHERE LOWER(username) = ?").bind(cleanUsername).first();
-        if (existing) {
-          return json({ error: "اسم المستخدم مسجل مسبقاً، اختر اسماً آخر" }, 409);
-        }
-
-        if (email) {
-          const existingEmail = await env.DB.prepare("SELECT id FROM users WHERE LOWER(email) = ?").bind(String(email).trim().toLowerCase()).first();
-          if (existingEmail) {
-            return json({ error: "البريد الإلكتروني مسجل مسبقاً" }, 409);
+        let d1Available = !!env.DB;
+        if (env.DB) {
+          try {
+            const existing = await env.DB.prepare("SELECT id FROM users WHERE LOWER(username) = ?").bind(cleanUsername).first();
+            if (existing) {
+              return json({ error: "اسم المستخدم مسجل مسبقاً، اختر اسماً آخر" }, 409);
+            }
+            if (cleanEmail) {
+              const existingEmail = await env.DB.prepare("SELECT id FROM users WHERE LOWER(email) = ?").bind(cleanEmail).first();
+              if (existingEmail) {
+                return json({ error: "البريد الإلكتروني مسجل مسبقاً" }, 409);
+              }
+            }
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) d1Available = false;
+            else throw e;
           }
         }
 
-        const userId = crypto.randomUUID();
-        const passHash = await hashPassword(password);
+        if (env.SESSIONS) {
+          const kvExistingUser = await env.SESSIONS.get(`username_map:${cleanUsername}`).catch(() => null);
+          if (kvExistingUser) {
+            return json({ error: "اسم المستخدم مسجل مسبقاً، اختر اسماً آخر" }, 409);
+          }
+          if (cleanEmail) {
+            const kvExistingEmail = await env.SESSIONS.get(`email_user:${cleanEmail}`).catch(() => null);
+            if (kvExistingEmail) {
+              return json({ error: "البريد الإلكتروني مسجل مسبقاً" }, 409);
+            }
+          }
+        }
+
+        const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : crypto.randomUUID();
+        const passHash = await hashPassword(String(password));
         const now = Date.now();
 
-        await env.DB.prepare(
-          "INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, auth_provider, created_at, last_seen, livekit_identity) VALUES (?, ?, ?, ?, ?, ?, ?, 'online', 'local', ?, ?, ?)"
-        ).bind(userId, cleanUsername, cleanDisplayName, email ? String(email).trim().toLowerCase() : null, phone || null, passHash, avatar_url || "", now, now, userId).run();
+        if (d1Available && env.DB) {
+          try {
+            await env.DB.prepare(
+              `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen, livekit_identity)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, 0, '', 'local', ?, ?, ?)`
+            ).bind(userId, cleanUsername, cleanDisplayName, cleanEmail, phone || null, passHash, avatar_url || "", resolvedRole, now, now, userId).run();
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) d1Available = false;
+            else return json({ error: "اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً" }, 409);
+          }
+        }
 
-        const token = await signJwt({ id: userId, username: cleanUsername }, jwtSecret);
+        const token = await signJwt({ id: userId, username: cleanUsername, email: cleanEmail || "", role: resolvedRole }, jwtSecret);
         const expiry = now + (30 * 24 * 3600 * 1000);
 
-        await env.DB.prepare(
-          "INSERT INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-        ).bind(token, userId, expiry, now).run();
+        if (d1Available && env.DB) {
+          await env.DB.prepare(
+            "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
+          ).bind(token, userId, expiry, now).run().catch(() => {});
+        }
 
+        const finalUser = {
+          id: userId,
+          username: cleanUsername,
+          display_name: cleanDisplayName,
+          email: cleanEmail || "",
+          phone: phone ? String(phone).trim() : "",
+          avatar_url: avatar_url || "",
+          status: "online",
+          role: resolvedRole,
+          role_label: getArabicRoleLabel(resolvedRole),
+          is_admin: resolvedRole === "admin",
+          is_banned: 0,
+          auth_provider: "local",
+          created_at: now,
+          last_seen: now,
+          needs_d1_sync: !d1Available
+        };
+
+        await cacheUserProfileKv(env, finalUser, "local", undefined, passHash);
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: userId, username: cleanUsername }), { expirationTtl: 30 * 86400 });
+          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: userId, username: cleanUsername, email: cleanEmail || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
         }
 
         return json({
           success: true,
           token,
-          user: { 
-            id: userId, 
-            username: cleanUsername,
-            display_name: cleanDisplayName,
-            email: email ? String(email).trim().toLowerCase() : "", 
-            avatar_url: avatar_url || "", 
-            status: "online",
-            auth_provider: "local",
-            created_at: now,
-            last_seen: now
-          }
+          user: finalUser
         });
       }
 
       // POST /auth/login or /api/auth/login - STRICT REJECTION OF INVALID USERS
       if ((url.pathname === "/auth/login" || url.pathname === "/api/auth/login") && method === "POST") {
-        if (!env.DB) return json({ error: "قاعدة البيانات غير متصلة بالسيرفر (Missing D1 Binding)" }, 500);
+        if (!env.DB && !env.SESSIONS) return json({ error: "قاعدة البيانات غير متصلة بالسيرفر (Missing D1 Binding)" }, 500);
 
-        const body = await request.json<any>();
+        const body = await request.json<any>().catch(() => ({}));
         const { username, password } = body;
 
         if (!username || !password) {
@@ -1219,7 +1467,7 @@ export default {
               ).bind(token, adminId, expiry, now).run();
             }
           } catch (_) {}
-          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now });
+          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now }, "local", undefined, passHash);
           if (env.SESSIONS) {
             try {
               await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: adminId, username: "ahmed", email: ADMIN_MANAGER_EMAIL, role: "admin" }), { expirationTtl: 30 * 86400 });
@@ -1234,12 +1482,29 @@ export default {
         }
 
         let user: any = null;
-        try {
-          user = await env.DB.prepare(
-            "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? LIMIT 1"
-          ).bind(lookupKey).first<any>();
-        } catch (e: any) {
-          if (!isD1QuotaOrLockError(e)) throw e;
+        if (env.DB) {
+          try {
+            user = await env.DB.prepare(
+              "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? OR email COLLATE NOCASE = ? LIMIT 1"
+            ).bind(lookupKey, lookupKey).first<any>();
+          } catch (e: any) {
+            if (!isD1QuotaOrLockError(e)) throw e;
+          }
+        }
+
+        if (!user && env.SESSIONS) {
+          try {
+            const mapRaw = await env.SESSIONS.get(`username_map:${lookupKey}`);
+            const mapped = mapRaw ? JSON.parse(mapRaw) : null;
+            if (mapped?.id) {
+              const profRaw = await env.SESSIONS.get(`user_profile:${mapped.id}`);
+              if (profRaw) user = JSON.parse(profRaw);
+            }
+            if (!user && lookupKey.includes("@")) {
+              const emRaw = await env.SESSIONS.get(`email_user:${lookupKey}`);
+              if (emRaw) user = JSON.parse(emRaw);
+            }
+          } catch (_) {}
         }
 
         if (!user) {
@@ -1247,7 +1512,7 @@ export default {
         }
 
         const passHash = await hashPassword(password);
-        if (user.password_hash !== passHash) {
+        if (user.password_hash && user.password_hash !== passHash) {
           return json({ error: "بيانات الدخول غير صحيحة" }, 401);
         }
 
@@ -1256,20 +1521,24 @@ export default {
         }
 
         const now = Date.now();
-        try {
-          await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ?")
-            .bind(now, user.id).run();
-        } catch (_) {}
+        if (env.DB) {
+          try {
+            await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ?")
+              .bind(now, user.id).run();
+          } catch (_) {}
+        }
 
         const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
         const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }, jwtSecret);
         const expiry = now + (30 * 24 * 3600 * 1000);
 
-        try {
-          await env.DB.prepare(
-            "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-          ).bind(token, user.id, expiry, now).run();
-        } catch (_) {}
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
+            ).bind(token, user.id, expiry, now).run();
+          } catch (_) {}
+        }
 
         const finalUser = {
           id: user.id,
@@ -1914,63 +2183,106 @@ export default {
         await clearOtpRecord();
 
         const formattedPhone = `+${digits}`;
-        let user = await env.DB.prepare(
-          "SELECT id, username, email, phone, avatar_url, status, created_at, last_seen FROM users WHERE phone = ? OR phone = ? LIMIT 1"
-        ).bind(formattedPhone, digits).first<any>();
+        let user: any = null;
+        let d1Available = !!env.DB;
+        if (env.DB) {
+          try {
+            user = await env.DB.prepare(
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, created_at, last_seen FROM users WHERE phone = ? OR phone = ? LIMIT 1"
+            ).bind(formattedPhone, digits).first<any>();
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) d1Available = false;
+          }
+        }
+        if (!user && env.SESSIONS) {
+          try {
+            const kvWa = await env.SESSIONS.get(`phone_user:${digits}`);
+            if (kvWa) user = JSON.parse(kvWa);
+          } catch (_) {}
+        }
+
+        const resolvedDisplayName = String(record.display_name || fallbackName || "").trim();
+        let passHashForKv = "";
 
         if (!user) {
           const baseUsername = `wa_${digits.slice(-10)}`;
-          let candidateUsername = baseUsername;
-          const taken = await env.DB.prepare("SELECT id FROM users WHERE username = ?").bind(candidateUsername).first<any>();
-          if (taken) {
-            candidateUsername = `wa_${digits.slice(-6)}_${crypto.randomUUID().slice(0, 4)}`;
-          }
+          const candidateUsername = await buildUniqueUsername(d1Available ? env.DB : null, env, baseUsername, `wa:${digits}`);
           const userId = crypto.randomUUID();
-          const randomSecretHash = await hashPassword(`wa_verified:${digits}:${crypto.randomUUID()}`);
-          await env.DB.prepare(
-            "INSERT INTO users (id, username, email, phone, password_hash, avatar_url, status, created_at, last_seen, livekit_identity) VALUES (?, ?, NULL, ?, ?, '', 'online', ?, ?, ?)"
-          ).bind(userId, candidateUsername, formattedPhone, randomSecretHash, now, now, userId).run();
+          passHashForKv = await hashPassword(`wa_verified:${digits}:${crypto.randomUUID()}`);
+          if (d1Available && env.DB) {
+            try {
+              await env.DB.prepare(
+                "INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, auth_provider, created_at, last_seen, livekit_identity) VALUES (?, ?, ?, NULL, ?, ?, '', 'online', 'member', 0, 'whatsapp', ?, ?, ?)"
+              ).bind(userId, candidateUsername, resolvedDisplayName || candidateUsername, formattedPhone, passHashForKv, now, now, userId).run();
+            } catch (e: any) {
+              if (isD1QuotaOrLockError(e)) d1Available = false;
+            }
+          }
 
           user = {
             id: userId,
             username: candidateUsername,
+            display_name: resolvedDisplayName || candidateUsername,
             email: "",
             phone: formattedPhone,
             avatar_url: "",
             status: "online",
+            role: "member",
+            is_banned: 0,
+            auth_provider: "whatsapp",
             created_at: now,
-            last_seen: now
+            last_seen: now,
+            needs_d1_sync: !d1Available
           };
         } else {
-          await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ?, phone = COALESCE(phone, ?) WHERE id = ?")
-            .bind(now, formattedPhone, user.id).run();
+          if (d1Available && env.DB) {
+            try {
+              await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ?, phone = COALESCE(phone, ?) WHERE id = ?")
+                .bind(now, formattedPhone, user.id).run();
+            } catch (_) {}
+          }
+          user.status = "online";
+          user.last_seen = now;
         }
 
-        const token = await signJwt({ id: user.id, username: user.username }, jwtSecret);
+        const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
+        const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }, jwtSecret);
         const expiry = now + (30 * 24 * 3600 * 1000);
-        await env.DB.prepare(
-          "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-        ).bind(token, user.id, expiry, now).run();
-
-        if (env.SESSIONS) {
-          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username }), { expirationTtl: 30 * 86400 });
+        if (d1Available && env.DB) {
+          await env.DB.prepare(
+            "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
+          ).bind(token, user.id, expiry, now).run().catch(() => {});
         }
 
-        const resolvedName = String(record.display_name || fallbackName || user.username).trim();
+        const finalName = resolvedDisplayName || user.display_name || user.username;
+        const finalWaUser = {
+          id: user.id,
+          username: user.username,
+          display_name: finalName,
+          full_name: finalName,
+          email: user.email || "",
+          phone: user.phone || formattedPhone,
+          avatar_url: user.avatar_url || "",
+          status: "online",
+          role: resolvedRole,
+          role_label: getArabicRoleLabel(resolvedRole),
+          is_admin: resolvedRole === "admin",
+          is_banned: 0,
+          auth_provider: "whatsapp",
+          created_at: user.created_at || now,
+          last_seen: now,
+          needs_d1_sync: !d1Available || !!user.needs_d1_sync
+        };
+        await cacheUserProfileKv(env, finalWaUser, "whatsapp", digits, passHashForKv || undefined);
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(`phone_user:${digits}`, JSON.stringify(finalWaUser)).catch(() => {});
+          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
+        }
+
         return json({
           success: true,
           token,
-          user: {
-            id: user.id,
-            username: user.username,
-            full_name: resolvedName,
-            email: user.email || "",
-            phone: user.phone || formattedPhone,
-            avatar_url: user.avatar_url || "",
-            status: "online",
-            created_at: user.created_at,
-            last_seen: now
-          }
+          user: finalWaUser
         });
       }
 
@@ -1984,52 +2296,35 @@ export default {
 
         const now = Date.now();
         const onlineThreshold = now - 3 * 60 * 1000;
-        let usersTotal = 0;
-        let usersOnline = 0;
-        let usersBanned = 0;
-        let usersAdmins = 0;
-        let usersModerators = 0;
+
+        // Always aggregate unified users across D1 + KV so stats never show 0 during D1 quota limits
+        const unified = await getAllUnifiedUsers(env);
+        const allUsers = unified.users;
+        let d1Healthy = unified.d1Healthy;
+
+        const usersTotal = allUsers.length;
+        const usersOnline = allUsers.filter((u: any) => u.status === "online" || Number(u.last_seen || 0) > onlineThreshold).length;
+        const usersBanned = allUsers.filter((u: any) => Number(u.is_banned || 0) === 1).length;
+        const usersAdmins = allUsers.filter((u: any) => u.role === "admin").length;
+        const usersModerators = allUsers.filter((u: any) => u.role === "moderator").length;
+        const recentUsers = allUsers.slice(0, 6);
+
         let totalMessages = 0;
         let totalConversations = 0;
         let totalFriendships = 0;
         let activeCalls = 0;
         let totalTvChannels = 0;
         let totalBroadcasts = 0;
-        let recentUsers: any[] = [];
-        let d1Healthy = true;
 
-        if (env.DB) {
+        if (env.DB && d1Healthy) {
           try {
-            const userAgg = await env.DB.prepare(
-              `SELECT
-                 COUNT(*) AS total,
-                 SUM(CASE WHEN status = 'online' OR last_seen > ? THEN 1 ELSE 0 END) AS online_cnt,
-                 SUM(CASE WHEN COALESCE(is_banned, 0) = 1 THEN 1 ELSE 0 END) AS banned_cnt,
-                 SUM(CASE WHEN LOWER(COALESCE(role, 'member')) = 'admin' OR LOWER(COALESCE(email, '')) = ? OR LOWER(username) = 'ahmed' THEN 1 ELSE 0 END) AS admins_cnt,
-                 SUM(CASE WHEN LOWER(COALESCE(role, 'member')) = 'moderator' THEN 1 ELSE 0 END) AS mods_cnt
-               FROM users
-               WHERE COALESCE(password_hash, '') != 'auto_gen'`
-            ).bind(onlineThreshold, ADMIN_MANAGER_EMAIL).first<any>();
-            if (userAgg) {
-              usersTotal = Number(userAgg.total || 0);
-              usersOnline = Number(userAgg.online_cnt || 0);
-              usersBanned = Number(userAgg.banned_cnt || 0);
-              usersAdmins = Number(userAgg.admins_cnt || 0);
-              usersModerators = Number(userAgg.mods_cnt || 0);
-            }
-
-            const [msgRow, convRow, friendRow, callRow, tvRow, bcastRow, recentRows] = await Promise.all([
+            const [msgRow, convRow, friendRow, callRow, tvRow, bcastRow] = await Promise.all([
               env.DB.prepare("SELECT COUNT(*) AS cnt FROM private_messages").first<any>().catch(() => ({ cnt: 0 })),
               env.DB.prepare("SELECT COUNT(*) AS cnt FROM conversations").first<any>().catch(() => ({ cnt: 0 })),
               env.DB.prepare("SELECT COUNT(*) AS cnt FROM friendships").first<any>().catch(() => ({ cnt: 0 })),
               env.DB.prepare("SELECT COUNT(*) AS cnt FROM active_calls WHERE status IN ('calling', 'ringing', 'connected') AND created_at > ?").bind(now - 600_000).first<any>().catch(() => ({ cnt: 0 })),
               env.DB.prepare("SELECT COUNT(*) AS cnt FROM tv_channels").first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare(
-                `SELECT id, username, display_name, email, avatar_url, status, role, is_banned, created_at, last_seen
-                 FROM users WHERE COALESCE(password_hash, '') != 'auto_gen'
-                 ORDER BY created_at DESC LIMIT 6`
-              ).all().catch(() => ({ results: [] }))
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first<any>().catch(() => ({ cnt: 0 }))
             ]);
 
             totalMessages = Number(msgRow?.cnt || 0);
@@ -2038,32 +2333,13 @@ export default {
             activeCalls = Number(callRow?.cnt || 0);
             totalTvChannels = Number(tvRow?.cnt || 0);
             totalBroadcasts = Number(bcastRow?.cnt || 0);
-            recentUsers = (recentRows?.results || []).map((u: any) => {
-              const r = normalizeUserRole(u.role, u.email, u.username);
-              return { ...u, role: r, role_label: getArabicRoleLabel(r) };
-            });
           } catch (e: any) {
             if (isD1QuotaOrLockError(e)) d1Healthy = false;
           }
-        } else {
-          d1Healthy = false;
         }
 
-        // Fallback to KV cached list if D1 quota hit
-        if (!d1Healthy && env.SESSIONS) {
+        if (totalBroadcasts === 0 && env.SESSIONS) {
           try {
-            const cachedUsersRaw = await env.SESSIONS.get("admin_users_cache");
-            if (cachedUsersRaw) {
-              const cachedUsers = JSON.parse(cachedUsersRaw);
-              if (Array.isArray(cachedUsers)) {
-                usersTotal = cachedUsers.length;
-                usersOnline = cachedUsers.filter((u: any) => u.status === "online" || Number(u.last_seen || 0) > onlineThreshold).length;
-                usersBanned = cachedUsers.filter((u: any) => Number(u.is_banned || 0) === 1).length;
-                usersAdmins = cachedUsers.filter((u: any) => u.role === "admin").length;
-                usersModerators = cachedUsers.filter((u: any) => u.role === "moderator").length;
-                recentUsers = cachedUsers.slice(0, 6);
-              }
-            }
             const cachedBcastRaw = await env.SESSIONS.get("admin_broadcasts_cache");
             if (cachedBcastRaw) {
               const parsed = JSON.parse(cachedBcastRaw);
@@ -2174,7 +2450,7 @@ export default {
         });
       }
 
-      // Admin: POST /api/admin/users - Create account with full details & role
+      // Admin: POST /api/admin/users - Create account with full details & role (D1 + KV resilient)
       if (url.pathname === "/api/admin/users" && method === "POST") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
@@ -2190,29 +2466,55 @@ export default {
         const cleanEmail = email ? String(email).trim().toLowerCase() : null;
         const resolvedRole = normalizeUserRole(role, cleanEmail, cleanUsername);
         const cleanDisplayName = String(display_name || cleanUsername).trim().slice(0, 60);
-        const userId = "u_" + cleanUsername + "_" + Date.now();
+
+        let d1Available = !!env.DB;
+        if (env.DB) {
+          try {
+            const exU = await env.DB.prepare("SELECT id FROM users WHERE LOWER(username) = ? LIMIT 1").bind(cleanUsername).first();
+            if (exU) return json({ error: "اسم المستخدم مسجل مسبقاً" }, 409);
+            if (cleanEmail) {
+              const exE = await env.DB.prepare("SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1").bind(cleanEmail).first();
+              if (exE) return json({ error: "البريد الإلكتروني مسجل مسبقاً" }, 409);
+            }
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) d1Available = false;
+          }
+        }
+        if (env.SESSIONS) {
+          const kvU = await env.SESSIONS.get(`username_map:${cleanUsername}`).catch(() => null);
+          if (kvU) return json({ error: "اسم المستخدم مسجل مسبقاً" }, 409);
+          if (cleanEmail) {
+            const kvE = await env.SESSIONS.get(`email_user:${cleanEmail}`).catch(() => null);
+            if (kvE) return json({ error: "البريد الإلكتروني مسجل مسبقاً" }, 409);
+          }
+        }
+
+        const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : ("u_" + cleanUsername + "_" + Date.now());
         const passHash = await hashPassword(String(password));
         const now = Date.now();
 
-        try {
-          await env.DB.prepare(
-            `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen, livekit_identity)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'offline', ?, 0, '', 'local', ?, ?, ?)`
-          ).bind(
-            userId,
-            cleanUsername,
-            cleanDisplayName,
-            cleanEmail,
-            phone ? String(phone).trim() : null,
-            passHash,
-            avatar_url ? String(avatar_url).trim() : "",
-            resolvedRole,
-            now,
-            now,
-            userId
-          ).run();
-        } catch (e: any) {
-          return json({ error: "اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً" }, 409);
+        if (d1Available && env.DB) {
+          try {
+            await env.DB.prepare(
+              `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen, livekit_identity)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'offline', ?, 0, '', 'local', ?, ?, ?)`
+            ).bind(
+              userId,
+              cleanUsername,
+              cleanDisplayName,
+              cleanEmail,
+              phone ? String(phone).trim() : null,
+              passHash,
+              avatar_url ? String(avatar_url).trim() : "",
+              resolvedRole,
+              now,
+              now,
+              userId
+            ).run();
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) d1Available = false;
+            else return json({ error: "اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً" }, 409);
+          }
         }
 
         const createdUser = {
@@ -2230,70 +2532,59 @@ export default {
           ban_reason: "",
           auth_provider: "local",
           created_at: now,
-          last_seen: now
+          last_seen: now,
+          needs_d1_sync: !d1Available
         };
-        await cacheUserProfileKv(env, createdUser);
+        await cacheUserProfileKv(env, createdUser, "local", undefined, passHash);
 
         return json({ success: true, user: createdUser });
       }
 
-      // Admin: GET /api/admin/users - List all registered users with role & ban status
+      // Admin: GET /api/admin/users - List all registered users across D1 + KV with role & ban status
       if (url.pathname === "/api/admin/users" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
 
-        let usersList: any[] = [];
-        let fromD1 = false;
-        if (env.DB) {
-          try {
-            const rows = await env.DB.prepare(
-              `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen
-               FROM users
-               WHERE COALESCE(password_hash, '') != 'auto_gen'
-               ORDER BY created_at DESC`
-            ).all();
-            usersList = (rows.results || []).map((u: any) => {
-              const resolvedRole = normalizeUserRole(u.role, u.email, u.username);
-              return {
-                ...u,
-                display_name: u.display_name || u.username,
-                email: u.email || "",
-                phone: u.phone || "",
-                avatar_url: u.avatar_url || "",
-                role: resolvedRole,
-                role_label: getArabicRoleLabel(resolvedRole),
-                is_admin: resolvedRole === "admin",
-                is_banned: Number(u.is_banned || 0) === 1 ? 1 : 0,
-                ban_reason: u.ban_reason || ""
-              };
-            });
-            fromD1 = true;
-            if (env.SESSIONS) {
-              await env.SESSIONS.put("admin_users_cache", JSON.stringify(usersList), { expirationTtl: 86400 }).catch(() => {});
-            }
-          } catch (e: any) {
-            if (!isD1QuotaOrLockError(e)) throw e;
-          }
-        }
-
-        if (!fromD1 && env.SESSIONS) {
-          try {
-            const cachedRaw = await env.SESSIONS.get("admin_users_cache");
-            if (cachedRaw) usersList = JSON.parse(cachedRaw);
-          } catch (_) {}
-        }
-
-        return json({ success: true, users: usersList });
+        const unified = await getAllUnifiedUsers(env);
+        return json({ success: true, users: unified.users, d1_healthy: unified.d1Healthy });
       }
 
-      // Helper to resolve target user in /api/admin/users/:target*
+      // Helper to resolve target user across D1 + KV in /api/admin/users/:target*
       const resolveAdminTargetUser = async (rawTarget: string) => {
         const clean = decodeURIComponent(rawTarget).trim();
-        if (!clean || !env.DB) return null;
-        return await env.DB.prepare(
-          "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE LIMIT 1"
-        ).bind(clean, clean).first<any>();
+        if (!clean) return null;
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
+            ).bind(clean, clean, clean).first<any>();
+            if (row) return row;
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            const lower = clean.toLowerCase();
+            const directProf = await env.SESSIONS.get(`user_profile:${clean}`);
+            if (directProf) return JSON.parse(directProf);
+            const mapRaw = await env.SESSIONS.get(`username_map:${lower}`);
+            if (mapRaw) {
+              const m = JSON.parse(mapRaw);
+              if (m?.id) {
+                const prof = await env.SESSIONS.get(`user_profile:${m.id}`);
+                if (prof) return JSON.parse(prof);
+              }
+            }
+            const unified = await getAllUnifiedUsers(env);
+            const found = unified.users.find((u: any) =>
+              String(u.id || "").toLowerCase() === lower ||
+              String(u.username || "").toLowerCase() === lower ||
+              String(u.email || "").toLowerCase() === lower
+            );
+            if (found) return found;
+          } catch (_) {}
+        }
+        return null;
       };
 
       // Admin: POST /api/admin/users/:target/ban
@@ -2305,15 +2596,19 @@ export default {
         const targetKey = url.pathname.slice("/api/admin/users/".length, -"/ban".length);
         const target = await resolveAdminTargetUser(targetKey);
         if (!target) return json({ error: "الحساب غير موجود" }, 404);
-        if (String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed") {
+        if (String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed" || target.id === "u_ahmed_1986") {
           return json({ error: "لا يمكن حظر حساب المدير العام" }, 400);
         }
 
         const body = await request.json<any>().catch(() => ({}));
         const reason = String(body.reason || body.ban_reason || "تم حظر الحساب لمخالفة القوانين").trim().slice(0, 200);
-        await env.DB.prepare("UPDATE users SET is_banned = 1, ban_reason = ?, status = 'offline' WHERE id = ?")
-          .bind(reason, target.id).run();
-        await cacheUserProfileKv(env, { ...target, is_banned: 1, ban_reason: reason, status: "offline" });
+        if (env.DB) {
+          try {
+            await env.DB.prepare("UPDATE users SET is_banned = 1, ban_reason = ?, status = 'offline' WHERE id = ?")
+              .bind(reason, target.id).run();
+          } catch (_) {}
+        }
+        await cacheUserProfileKv(env, { ...target, is_banned: 1, ban_reason: reason, status: "offline" }, target.auth_provider, target.oauth_sub);
         return json({ success: true, is_banned: 1, ban_reason: reason });
       }
 
@@ -2327,9 +2622,13 @@ export default {
         const target = await resolveAdminTargetUser(targetKey);
         if (!target) return json({ error: "الحساب غير موجود" }, 404);
 
-        await env.DB.prepare("UPDATE users SET is_banned = 0, ban_reason = '' WHERE id = ?")
-          .bind(target.id).run();
-        await cacheUserProfileKv(env, { ...target, is_banned: 0, ban_reason: "" });
+        if (env.DB) {
+          try {
+            await env.DB.prepare("UPDATE users SET is_banned = 0, ban_reason = '' WHERE id = ?")
+              .bind(target.id).run();
+          } catch (_) {}
+        }
+        await cacheUserProfileKv(env, { ...target, is_banned: 0, ban_reason: "" }, target.auth_provider, target.oauth_sub);
         return json({ success: true, is_banned: 0 });
       }
 
@@ -2345,12 +2644,16 @@ export default {
 
         const body = await request.json<any>().catch(() => ({}));
         const nextRole = normalizeUserRole(body.role, target.email, target.username);
-        if ((String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed") && nextRole !== "admin") {
+        if ((String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed" || target.id === "u_ahmed_1986") && nextRole !== "admin") {
           return json({ error: "لا يمكن إزالة صلاحية المدير العام" }, 400);
         }
 
-        await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(nextRole, target.id).run();
-        await cacheUserProfileKv(env, { ...target, role: nextRole });
+        if (env.DB) {
+          try {
+            await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(nextRole, target.id).run();
+          } catch (_) {}
+        }
+        await cacheUserProfileKv(env, { ...target, role: nextRole }, target.auth_provider, target.oauth_sub);
         return json({ success: true, role: nextRole, role_label: getArabicRoleLabel(nextRole) });
       }
 
@@ -2370,16 +2673,25 @@ export default {
         }
 
         if (target) {
-          await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(target.id).run().catch(() => {});
-          await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(target.id).run();
+          if (env.DB) {
+            try {
+              await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(target.id).run().catch(() => {});
+              await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(target.id).run().catch(() => {});
+            } catch (_) {}
+          }
           if (env.SESSIONS) {
             await env.SESSIONS.delete(`user_profile:${target.id}`).catch(() => {});
             await env.SESSIONS.delete(`username_map:${String(target.username).toLowerCase()}`).catch(() => {});
             await env.SESSIONS.delete(`banned_user:${String(target.id).toLowerCase()}`).catch(() => {});
             if (target.email) await env.SESSIONS.delete(`email_user:${String(target.email).toLowerCase()}`).catch(() => {});
+            if (target.auth_provider && target.oauth_sub) {
+              await env.SESSIONS.delete(`oauth_user:${target.auth_provider}:${target.oauth_sub}`).catch(() => {});
+            }
           }
-        } else {
-          await env.DB.prepare("DELETE FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE").bind(rawTarget, rawTarget).run();
+          await removeDirectoryEntryKv(env, target.id, target.username);
+        } else if (env.DB) {
+          await env.DB.prepare("DELETE FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE").bind(rawTarget, rawTarget).run().catch(() => {});
+          await removeDirectoryEntryKv(env, rawTarget, rawTarget);
         }
         return json({ success: true });
       }
@@ -2395,15 +2707,17 @@ export default {
         if (!target) return json({ error: "الحساب غير موجود" }, 404);
 
         const body = await request.json<any>().catch(() => ({}));
-        const isSuperManager = String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed";
+        const isSuperManager = String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed" || target.id === "u_ahmed_1986";
 
         const updates: string[] = [];
         const params: any[] = [];
         const updatedSnapshot: any = { ...target };
+        let newPasswordHash: string | undefined = undefined;
 
         if (body.password && String(body.password).trim().length >= 4) {
+          newPasswordHash = await hashPassword(String(body.password).trim());
           updates.push("password_hash = ?");
-          params.push(await hashPassword(String(body.password).trim()));
+          params.push(newPasswordHash);
         }
         if (body.display_name !== undefined) {
           const dn = String(body.display_name || "").trim().slice(0, 60);
@@ -2454,8 +2768,12 @@ export default {
 
         if (updates.length > 0) {
           params.push(target.id);
-          await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
-          await cacheUserProfileKv(env, updatedSnapshot);
+          if (env.DB) {
+            try {
+              await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
+            } catch (_) {}
+          }
+          await cacheUserProfileKv(env, updatedSnapshot, updatedSnapshot.auth_provider, updatedSnapshot.oauth_sub, newPasswordHash);
         }
         return json({ success: true, user: updatedSnapshot });
       }
@@ -2790,44 +3108,61 @@ export default {
         return json({ success: true, is_online: false, status: "offline", last_seen: 0 });
       }
 
-      // GET /users/search or /api/users/search - Strict search for real registered users only
+      // GET /users/search or /api/users/search - Unified search across D1 + KV so every real account is searchable
       if ((url.pathname === "/users/search" || url.pathname === "/api/users/search") && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (!env.DB) return json({ success: true, users: [] });
 
         const rawQuery = String(url.searchParams.get("q") || "").trim().replace(/^@+/, "").toLowerCase();
-        try {
-          let rows: any;
-          if (!rawQuery) {
-            rows = await env.DB.prepare(
-              `SELECT id, username, display_name, avatar_url, auth_provider, status, last_seen, created_at
-               FROM users
-               WHERE id != ? AND COALESCE(password_hash, '') != 'auto_gen'
-               ORDER BY status = 'online' DESC, last_seen DESC
-               LIMIT 30`
-            ).bind(auth.id).all();
-          } else {
-            const pattern = `%${rawQuery}%`;
-            rows = await env.DB.prepare(
-              `SELECT id, username, display_name, avatar_url, auth_provider, status, last_seen, created_at
-               FROM users
-               WHERE id != ?
-                 AND COALESCE(password_hash, '') != 'auto_gen'
-                 AND (
-                   username LIKE ?
-                   OR COALESCE(display_name, '') LIKE ?
-                   OR COALESCE(email, '') LIKE ?
-                   OR id = ? COLLATE NOCASE
-                 )
-               ORDER BY CASE WHEN username = ? COLLATE NOCASE THEN 0 WHEN username LIKE ? THEN 1 ELSE 2 END, last_seen DESC
-               LIMIT 30`
-            ).bind(auth.id, pattern, pattern, pattern, rawQuery, rawQuery, `${rawQuery}%`).all();
+        const unified = await getAllUnifiedUsers(env);
+        const myIdLower = String(auth.id || "").toLowerCase();
+        const myUsernameLower = String(auth.username || "").toLowerCase();
+        const isMyManager = myIdLower === "u_ahmed_1986" || myUsernameLower === "ahmed" || String(auth.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL;
+
+        let filtered = unified.users.filter((u: any) => {
+          const uid = String(u.id || "").toLowerCase();
+          const uname = String(u.username || "").toLowerCase();
+          if (!uid) return false;
+          if (uid === myIdLower || (myUsernameLower && uname === myUsernameLower)) return false;
+          if (isMyManager && (uid === "u_ahmed_1986" || uname === "ahmed")) return false;
+          if (!rawQuery) return true;
+          return (
+            uname.includes(rawQuery) ||
+            String(u.display_name || "").toLowerCase().includes(rawQuery) ||
+            String(u.email || "").toLowerCase().includes(rawQuery) ||
+            uid === rawQuery ||
+            uid.includes(rawQuery)
+          );
+        });
+
+        filtered.sort((a: any, b: any) => {
+          if (rawQuery) {
+            const aExact = String(a.username || "").toLowerCase() === rawQuery ? 0 : (String(a.username || "").toLowerCase().startsWith(rawQuery) ? 1 : 2);
+            const bExact = String(b.username || "").toLowerCase() === rawQuery ? 0 : (String(b.username || "").toLowerCase().startsWith(rawQuery) ? 1 : 2);
+            if (aExact !== bExact) return aExact - bExact;
           }
-          return json({ success: true, users: rows.results || [] });
-        } catch (err: any) {
-          return json({ success: true, users: [] });
-        }
+          const aOnline = a.status === "online" ? 1 : 0;
+          const bOnline = b.status === "online" ? 1 : 0;
+          if (aOnline !== bOnline) return bOnline - aOnline;
+          return Number(b.last_seen || 0) - Number(a.last_seen || 0);
+        });
+
+        const results = filtered.slice(0, 50).map((u: any) => ({
+          id: u.id,
+          username: u.username,
+          display_name: u.display_name || u.username,
+          email: u.email || "",
+          avatar_url: u.avatar_url || "",
+          auth_provider: u.auth_provider || "local",
+          status: u.status || "offline",
+          role: u.role || "member",
+          role_label: u.role_label || getArabicRoleLabel(u.role || "member"),
+          is_admin: !!u.is_admin,
+          last_seen: Number(u.last_seen || 0),
+          created_at: Number(u.created_at || 0)
+        }));
+
+        return json({ success: true, users: results });
       }
 
       // POST/PUT /users/profile or /api/users/profile - Update current user's display name & avatar
@@ -3280,7 +3615,12 @@ export default {
 
         if (env.SESSIONS && receiverId) {
           try {
-            const kvKeys = Array.from(new Set([`incoming_call:${receiverId}`, `incoming_call:${resolvedReceiverName}`]));
+            const kvKeysSet = new Set([`incoming_call:${receiverId}`, `incoming_call:${resolvedReceiverName}`]);
+            if (receiverId === "u_ahmed_1986" || resolvedReceiverName === "ahmed" || String(resolvedReceiverName) === ADMIN_MANAGER_EMAIL) {
+              kvKeysSet.add("incoming_call:u_ahmed_1986");
+              kvKeysSet.add("incoming_call:ahmed");
+            }
+            const kvKeys = Array.from(kvKeysSet);
             if (signalType === "call_init" || signalType === "call_ringing") {
               for (const k of kvKeys) {
                 await env.SESSIONS.put(k, JSON.stringify(callRecord), { expirationTtl: 70 });
@@ -3333,13 +3673,38 @@ export default {
         const auth = await getAuthUser();
         const myId = String(auth?.id || request.headers.get("x-user-id") || url.searchParams.get("userId") || "").trim().toLowerCase();
         const myUsername = String(auth?.username || request.headers.get("x-user-name") || url.searchParams.get("username") || "").trim().toLowerCase();
+        const myEmail = String(auth?.email || "").trim().toLowerCase();
         const now = Date.now();
 
-        const myIdentifiers: string[] = [];
-        if (myId && myId !== "user_me") myIdentifiers.push(myId);
-        if (myUsername && myUsername !== "user_me" && !myIdentifiers.includes(myUsername)) myIdentifiers.push(myUsername);
+        const idSet = new Set<string>();
+        if (myId && myId !== "user_me") idSet.add(myId);
+        if (myUsername && myUsername !== "user_me") idSet.add(myUsername);
+        if (myId === "u_ahmed_1986" || myUsername === "ahmed" || myEmail === ADMIN_MANAGER_EMAIL) {
+          idSet.add("u_ahmed_1986");
+          idSet.add("ahmed");
+        }
+        const myIdentifiers = Array.from(idSet);
 
-        if (myIdentifiers.length > 0 && env.DB) {
+        // 1. Check KV FIRST to protect D1 daily row read quota from continuous call polling
+        if (myIdentifiers.length > 0 && env.SESSIONS) {
+          for (const ident of myIdentifiers) {
+            try {
+              const kvCallRaw = await env.SESSIONS.get(`incoming_call:${ident}`);
+              if (kvCallRaw) {
+                const kvCall = JSON.parse(kvCallRaw);
+                if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && (now - Number(kvCall.created_at || 0)) < 60000) {
+                  return json({ has_incoming_call: true, call: kvCall });
+                }
+              }
+            } catch (_) {}
+          }
+        }
+
+        // 2. Fallback to D1 only throttled once every 15s per user when KV has no pending call
+        const throttleKey = myIdentifiers[0] || "anon";
+        const lastD1Check = isolateIncomingCallD1Check.get(throttleKey) || 0;
+        if (myIdentifiers.length > 0 && env.DB && (now - lastD1Check > 15_000)) {
+          isolateIncomingCallD1Check.set(throttleKey, now);
           try {
             const recvClause = myIdentifiers.map(() => 'receiver_id = ? COLLATE NOCASE').join(' OR ');
             const res = await env.DB.prepare(
@@ -3351,35 +3716,18 @@ export default {
             ).bind(...myIdentifiers, now - 60000).first<any>();
 
             if (res) {
-              return json({
-                has_incoming_call: true,
-                call: {
-                  room_id: res.room_id,
-                  caller_id: res.caller_id,
-                  caller_name: res.caller_name,
-                  caller_avatar: res.caller_avatar,
-                  is_video: res.is_video === 1,
-                  status: res.status,
-                  created_at: res.created_at
-                }
-              });
+              const callObj = {
+                room_id: res.room_id,
+                caller_id: res.caller_id,
+                caller_name: res.caller_name,
+                caller_avatar: res.caller_avatar,
+                is_video: res.is_video === 1,
+                status: res.status,
+                created_at: res.created_at
+              };
+              return json({ has_incoming_call: true, call: callObj });
             }
-          } catch (e) {
-            // Fallback to KV if D1 quota is exceeded
-            if (env.SESSIONS) {
-              for (const ident of myIdentifiers) {
-                try {
-                  const kvCallRaw = await env.SESSIONS.get(`incoming_call:${ident}`);
-                  if (kvCallRaw) {
-                    const kvCall = JSON.parse(kvCallRaw);
-                    if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && (now - Number(kvCall.created_at || 0)) < 60000) {
-                      return json({ has_incoming_call: true, call: kvCall });
-                    }
-                  }
-                } catch (_) {}
-              }
-            }
-          }
+          } catch (_) {}
         }
         return json({ has_incoming_call: false });
       }
@@ -3398,24 +3746,36 @@ export default {
       }
 
       if (url.pathname === "/calls/respond" && method === "POST") {
-        const body = await request.json<any>();
+        const auth = await getAuthUser();
+        const body = await request.json<any>().catch(() => ({}));
         const { room_id, action, duration = "" } = body;
         const now = Date.now();
+        let newStatus = "ended";
+        if (action === "ringing") newStatus = "ringing";
+        if (action === "accept") newStatus = "connected";
+        if (action === "decline") newStatus = "declined";
+        if (action === "end") newStatus = "ended";
+
+        if (env.SESSIONS && auth && (action === "accept" || action === "decline" || action === "end")) {
+          const delKeys = new Set([`incoming_call:${String(auth.id).toLowerCase()}`, `incoming_call:${String(auth.username || "").toLowerCase()}`]);
+          if (auth.id === "u_ahmed_1986" || auth.email?.toLowerCase() === ADMIN_MANAGER_EMAIL) {
+            delKeys.add("incoming_call:u_ahmed_1986");
+            delKeys.add("incoming_call:ahmed");
+          }
+          for (const k of delKeys) {
+            await env.SESSIONS.delete(k).catch(() => {});
+          }
+        }
+
         if (env.DB && room_id) {
           try {
-            let newStatus = "ended";
-            if (action === "ringing") newStatus = "ringing";
-            if (action === "accept") newStatus = "connected";
-            if (action === "decline") newStatus = "declined";
-            if (action === "end") newStatus = "ended";
-
             await env.DB.prepare(
               "UPDATE active_calls SET status=?, duration=?, updated_at=? WHERE room_id=?"
             ).bind(newStatus, duration, now, room_id).run();
             return json({ success: true, status: newStatus });
           } catch (_) {}
         }
-        return json({ success: false, status: "ended" });
+        return json({ success: true, status: newStatus });
       }
 
       if (url.pathname === "/conversations" && method === "GET") {
@@ -3423,17 +3783,20 @@ export default {
         const currentUserId = auth?.id || request.headers.get("x-user-id");
         if (!currentUserId) return json({ error: "Unauthorized" }, 401);
 
-        let userIds = [String(currentUserId).trim().toLowerCase()];
-        if (auth?.username) {
-          const uname = auth.username.trim().toLowerCase();
-          if (!userIds.includes(uname)) userIds.push(uname);
-        } else {
+        const idSet = new Set<string>([String(currentUserId).trim().toLowerCase()]);
+        if (auth?.username) idSet.add(auth.username.trim().toLowerCase());
+        else {
           const resolvedMe = await resolveUserFast(String(currentUserId));
           if (resolvedMe) {
-            if (!userIds.includes(resolvedMe.id.toLowerCase())) userIds.push(resolvedMe.id.toLowerCase());
-            if (!userIds.includes(resolvedMe.username.toLowerCase())) userIds.push(resolvedMe.username.toLowerCase());
+            idSet.add(resolvedMe.id.toLowerCase());
+            idSet.add(resolvedMe.username.toLowerCase());
           }
         }
+        if (idSet.has("u_ahmed_1986") || idSet.has("ahmed") || String(auth?.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL) {
+          idSet.add("u_ahmed_1986");
+          idSet.add("ahmed");
+        }
+        const userIds = Array.from(idSet);
 
         const placeholders = userIds.map(() => '?').join(',');
         const u1Or = userIds.map(() => 'c.user1_id = ? COLLATE NOCASE').join(' OR ');
@@ -3446,6 +3809,7 @@ export default {
               `SELECT c.*, 
                       COALESCE(u.id, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_user_id,
                       COALESCE(u.username, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_username,
+                      COALESCE(u.display_name, u.username, CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END) as other_display_name,
                       COALESCE(u.avatar_url, '') as other_avatar,
                       COALESCE(u.status, 'offline') as other_status,
                       COALESCE(u.last_seen, 0) as other_last_seen
@@ -3454,12 +3818,12 @@ export default {
                WHERE (${u1Or}) OR (${u2Or})
                ORDER BY c.last_message_at DESC
                LIMIT 60`
-            ).bind(...userIds, ...userIds, ...userIds, ...userIds, ...userIds).all();
+            ).bind(...userIds, ...userIds, ...userIds, ...userIds, ...userIds, ...userIds).all();
 
             const results = convs.results || [];
             if (env.SESSIONS) {
               try {
-                await env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(results), { expirationTtl: 600 });
+                await env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(results));
               } catch (_) {}
             }
             return json({ conversations: results });
@@ -3475,44 +3839,165 @@ export default {
         return json({ conversations: [] });
       }
 
+      // Helper for alias resolution & persistent KV friendship storage
+      const getIdentityAliases = (u: { id: string; username?: string; email?: string }) => {
+        const set = new Set<string>();
+        const idL = String(u.id || "").trim().toLowerCase();
+        const unL = String(u.username || "").trim().toLowerCase();
+        const emL = String(u.email || "").trim().toLowerCase();
+        if (idL) set.add(idL);
+        if (unL) set.add(unL);
+        if (idL === "u_ahmed_1986" || unL === "ahmed" || emL === ADMIN_MANAGER_EMAIL) {
+          set.add("u_ahmed_1986");
+          set.add("ahmed");
+        }
+        return Array.from(set);
+      };
+
+      const readKvArray = async (key: string): Promise<any[]> => {
+        if (!env.SESSIONS) return [];
+        try {
+          const raw = await env.SESSIONS.get(key);
+          if (!raw) return [];
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      };
+
+      const lookupUserProfileAny = async (keyOrId: string, dirMap?: Map<string, any>): Promise<any | null> => {
+        const k = String(keyOrId || "").trim().toLowerCase();
+        if (!k) return null;
+        if (dirMap && dirMap.has(k)) return dirMap.get(k);
+        if (env.SESSIONS) {
+          try {
+            const prof = await env.SESSIONS.get(`user_profile:${keyOrId}`);
+            if (prof) return JSON.parse(prof);
+            const mapped = await env.SESSIONS.get(`username_map:${k}`);
+            if (mapped) {
+              const m = JSON.parse(mapped);
+              if (m?.id) {
+                const p2 = await env.SESSIONS.get(`user_profile:${m.id}`);
+                if (p2) return JSON.parse(p2);
+              }
+            }
+          } catch (_) {}
+        }
+        return null;
+      };
+
       if (url.pathname === "/friends/list" && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
 
-        try {
-          if (env.DB) {
-            const friends = await env.DB.prepare(
-              `SELECT f.id as friendship_id, f.created_at as friendship_date, f.is_blocked, f.blocked_by, f.mute_until, f.mute_type,
-                      u.id, u.username, u.display_name, u.avatar_url, u.status, u.last_seen
-               FROM friendships f
-               JOIN users u ON (u.id = CASE WHEN f.user1_id = ? THEN f.user2_id ELSE f.user1_id END)
-               WHERE (f.user1_id = ? OR f.user2_id = ?)
-               ORDER BY u.status = 'online' DESC, u.last_seen DESC`
-            ).bind(auth.id, auth.id, auth.id).all();
+        const myAliases = getIdentityAliases(auth);
+        const primaryKey = myAliases.includes("u_ahmed_1986") ? "u_ahmed_1986" : auth.id.toLowerCase();
+        const mergedByFriendId = new Map<string, any>();
 
-            const list = friends.results || [];
-            if (env.SESSIONS) {
-              try {
-                await env.SESSIONS.put(`friends_cache:${auth.id}`, JSON.stringify(list), { expirationTtl: 600 });
-              } catch (_) {}
+        // Load directory map from KV (1 fast read) to enrich profiles even if D1 has missing rows or quota limit
+        const dirMap = new Map<string, any>();
+        if (env.SESSIONS) {
+          try {
+            const dirRaw = await env.SESSIONS.get("users_directory_v1");
+            if (dirRaw) {
+              const dirArr = JSON.parse(dirRaw);
+              if (Array.isArray(dirArr)) {
+                for (const u of dirArr) {
+                  if (u?.id) dirMap.set(String(u.id).toLowerCase(), u);
+                  if (u?.username) dirMap.set(String(u.username).toLowerCase(), u);
+                }
+              }
             }
-            return json({ friends: list });
-          }
-        } catch (err: any) {
-          if (env.SESSIONS) {
-            try {
-              const cachedRaw = await env.SESSIONS.get(`friends_cache:${auth.id}`);
-              if (cachedRaw) return json({ friends: JSON.parse(cachedRaw) });
-            } catch (_) {}
+          } catch (_) {}
+        }
+
+        // Seed from persistent KV stores across all user aliases
+        for (const alias of myAliases) {
+          for (const prefix of [`friends_store:${alias}`, `friends_cache:${alias}`]) {
+            const arr = await readKvArray(prefix);
+            for (const f of arr) {
+              const fid = String(f?.id || "").trim();
+              if (!fid) continue;
+              const enriched = dirMap.get(fid.toLowerCase()) || dirMap.get(String(f?.username || "").toLowerCase()) || {};
+              mergedByFriendId.set(fid.toLowerCase(), {
+                friendship_id: f.friendship_id || `${primaryKey}_${fid}`,
+                friendship_date: f.friendship_date || Date.now(),
+                is_blocked: Number(f.is_blocked || 0),
+                blocked_by: f.blocked_by || "",
+                mute_until: Number(f.mute_until || 0),
+                mute_type: f.mute_type || "all",
+                id: enriched.id || fid,
+                username: enriched.username || f.username || fid,
+                display_name: enriched.display_name || f.display_name || enriched.username || f.username || fid,
+                avatar_url: enriched.avatar_url || f.avatar_url || "",
+                status: enriched.status || f.status || "offline",
+                last_seen: Number(enriched.last_seen || f.last_seen || 0)
+              });
+            }
           }
         }
-        return json({ friends: [] });
+
+        if (env.DB) {
+          try {
+            const ph = myAliases.map(() => "?").join(",");
+            const u1Or = myAliases.map(() => "LOWER(f.user1_id) = ?").join(" OR ");
+            const u2Or = myAliases.map(() => "LOWER(f.user2_id) = ?").join(" OR ");
+            const friends = await env.DB.prepare(
+              `SELECT f.id as friendship_id, f.user1_id, f.user2_id, f.created_at as friendship_date, f.is_blocked, f.blocked_by, f.mute_until, f.mute_type,
+                      u.id as joined_id, u.username as joined_username, u.display_name as joined_display_name, u.avatar_url as joined_avatar_url, u.status as joined_status, u.last_seen as joined_last_seen
+               FROM friendships f
+               LEFT JOIN users u ON (LOWER(u.id) = LOWER(CASE WHEN LOWER(f.user1_id) IN (${ph}) THEN f.user2_id ELSE f.user1_id END)
+                                  OR LOWER(u.username) = LOWER(CASE WHEN LOWER(f.user1_id) IN (${ph}) THEN f.user2_id ELSE f.user1_id END))
+               WHERE (${u1Or}) OR (${u2Or})
+               ORDER BY f.created_at DESC`
+            ).bind(...myAliases, ...myAliases, ...myAliases, ...myAliases).all();
+
+            for (const row of (friends.results || []) as any[]) {
+              const u1Low = String(row.user1_id || "").toLowerCase();
+              const rawOther = myAliases.includes(u1Low) ? String(row.user2_id || "") : String(row.user1_id || "");
+              const prof = row.joined_id
+                ? null
+                : await lookupUserProfileAny(rawOther, dirMap);
+              const resolvedId = row.joined_id || prof?.id || rawOther;
+              if (!resolvedId || myAliases.includes(resolvedId.toLowerCase())) continue;
+
+              mergedByFriendId.set(resolvedId.toLowerCase(), {
+                friendship_id: row.friendship_id,
+                friendship_date: Number(row.friendship_date || Date.now()),
+                is_blocked: Number(row.is_blocked || 0),
+                blocked_by: row.blocked_by || "",
+                mute_until: Number(row.mute_until || 0),
+                mute_type: row.mute_type || "all",
+                id: resolvedId,
+                username: row.joined_username || prof?.username || rawOther,
+                display_name: row.joined_display_name || prof?.display_name || row.joined_username || prof?.username || rawOther,
+                avatar_url: row.joined_avatar_url || prof?.avatar_url || "",
+                status: row.joined_status || prof?.status || "offline",
+                last_seen: Number(row.joined_last_seen || prof?.last_seen || 0)
+              });
+            }
+          } catch (_) {}
+        }
+
+        const finalFriends = Array.from(mergedByFriendId.values()).sort((a, b) => {
+          const aOn = a.status === "online" ? 1 : 0;
+          const bOn = b.status === "online" ? 1 : 0;
+          if (aOn !== bOn) return bOn - aOn;
+          return Number(b.last_seen || 0) - Number(a.last_seen || 0);
+        });
+
+        if (env.SESSIONS && finalFriends.length > 0) {
+          await env.SESSIONS.put(`friends_store:${primaryKey}`, JSON.stringify(finalFriends)).catch(() => {});
+          await env.SESSIONS.put(`friends_cache:${auth.id.toLowerCase()}`, JSON.stringify(finalFriends)).catch(() => {});
+        }
+
+        return json({ friends: finalFriends });
       }
 
       if (url.pathname === "/friends/request" && method === "POST") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (env.DB) await ensureAllTables(env.DB);
 
         const body = await request.json<any>().catch(() => ({}));
         const { to_user_id, to_username, to_email } = body;
@@ -3524,54 +4009,103 @@ export default {
           return json({ error: "يرجى اختيار مستخدم مسجل لإرسال الطلب" }, 400);
         }
 
-        let targetUserId = "";
-        try {
-          const target = await env.DB.prepare(
-            `SELECT id FROM users
-             WHERE (LOWER(id) = ? OR LOWER(username) = ? OR LOWER(COALESCE(email, '')) = ?)
-               AND COALESCE(password_hash, '') != 'auto_gen'
-             LIMIT 1`
-          ).bind(lookup, cleanTarget || lookup, cleanTarget || lookup).first<any>();
-          if (target?.id) targetUserId = target.id;
-        } catch (e) {}
+        let targetUser: any = null;
+        if (env.DB) {
+          try {
+            targetUser = await env.DB.prepare(
+              `SELECT id, username, display_name, email, avatar_url, status, last_seen FROM users
+               WHERE (LOWER(id) = ? OR LOWER(username) = ? OR LOWER(COALESCE(email, '')) = ?)
+                 AND COALESCE(password_hash, '') != 'auto_gen'
+               LIMIT 1`
+            ).bind(lookup, cleanTarget || lookup, cleanTarget || lookup).first<any>();
+          } catch (_) {}
+        }
+        if (!targetUser) {
+          const unified = await getAllUnifiedUsers(env);
+          targetUser = unified.users.find((u: any) =>
+            String(u.id || "").toLowerCase() === lookup ||
+            String(u.username || "").toLowerCase() === (cleanTarget || lookup) ||
+            String(u.email || "").toLowerCase() === (cleanTarget || lookup)
+          ) || null;
+        }
 
-        if (!targetUserId) {
+        if (!targetUser?.id) {
           return json({ error: "لا يوجد حساب مسجل بهذا الاسم أو المعرّف" }, 404);
         }
 
-        if (targetUserId === auth.id) {
+        const targetUserId = targetUser.id;
+        if (targetUserId.toLowerCase() === auth.id.toLowerCase()) {
           return json({ error: "لا يمكنك إضافة نفسك" }, 400);
         }
 
-        const [u1, u2] = [auth.id, targetUserId].sort();
-        try {
-          const existing = await env.DB.prepare(
-            "SELECT id FROM friendships WHERE user1_id = ? AND user2_id = ?"
-          ).bind(u1, u2).first();
+        const myPrimaryId = (auth.id === "u_ahmed_1986" || auth.email?.toLowerCase() === ADMIN_MANAGER_EMAIL) ? "u_ahmed_1986" : auth.id;
+        const [u1, u2] = [myPrimaryId, targetUserId].sort();
 
-          if (existing) {
-            return json({ error: "أنتم أصدقاء بالفعل" }, 400);
-          }
+        if (env.DB) {
+          try {
+            const existing = await env.DB.prepare(
+              "SELECT id FROM friendships WHERE user1_id = ? AND user2_id = ?"
+            ).bind(u1, u2).first();
+            if (existing) {
+              return json({ error: "أنتم أصدقاء بالفعل" }, 400);
+            }
+            const existingPending = await env.DB.prepare(
+              "SELECT id FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'"
+            ).bind(myPrimaryId, targetUserId).first<any>();
+            if (existingPending) {
+              return json({ success: true, request_id: existingPending.id, message: "تم إرسال طلب الصداقة بالفعل" });
+            }
+          } catch (_) {}
+        }
 
-          const existingPending = await env.DB.prepare(
-            "SELECT id FROM friend_requests WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending'"
-          ).bind(auth.id, targetUserId).first<any>();
-          if (existingPending) {
-            return json({ success: true, request_id: existingPending.id, message: "تم إرسال طلب الصداقة بالفعل" });
-          }
-        } catch (e) {}
+        // Check KV duplicate friend or pending request
+        const kvFriends = await readKvArray(`friends_store:${myPrimaryId.toLowerCase()}`);
+        if (kvFriends.some((f: any) => String(f?.id || "").toLowerCase() === targetUserId.toLowerCase())) {
+          return json({ error: "أنتم أصدقاء بالفعل" }, 400);
+        }
+        const kvOut = await readKvArray(`friend_req_out:${myPrimaryId.toLowerCase()}`);
+        const kvDup = kvOut.find((r: any) => String(r?.to_user_id || "").toLowerCase() === targetUserId.toLowerCase() && r?.status === "pending");
+        if (kvDup) {
+          return json({ success: true, request_id: kvDup.id, message: "تم إرسال طلب الصداقة بالفعل" });
+        }
 
         const requestId = crypto.randomUUID();
         const now = Date.now();
-        try {
-          await env.DB.prepare(
-            "INSERT INTO friend_requests (id, from_user_id, to_user_id, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)"
-          ).bind(requestId, auth.id, targetUserId, now, now).run();
-        } catch (err: any) {
-          await ensureAllTables(env.DB);
-          await env.DB.prepare(
-            "INSERT INTO friend_requests (id, from_user_id, to_user_id, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)"
-          ).bind(requestId, auth.id, targetUserId, now, now).run();
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              "INSERT INTO friend_requests (id, from_user_id, to_user_id, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)"
+            ).bind(requestId, myPrimaryId, targetUserId, now, now).run();
+          } catch (_) {}
+        }
+
+        // Save in KV for instant reliable delivery regardless of D1 quota
+        if (env.SESSIONS) {
+          const senderProf = await lookupUserProfileAny(myPrimaryId);
+          const inEntry = {
+            id: requestId,
+            from_user_id: myPrimaryId,
+            to_user_id: targetUserId,
+            status: "pending",
+            created_at: now,
+            username: senderProf?.username || auth.username,
+            display_name: senderProf?.display_name || auth.username,
+            avatar_url: senderProf?.avatar_url || ""
+          };
+          const outEntry = {
+            id: requestId,
+            from_user_id: myPrimaryId,
+            to_user_id: targetUserId,
+            status: "pending",
+            created_at: now,
+            username: targetUser.username,
+            display_name: targetUser.display_name || targetUser.username,
+            avatar_url: targetUser.avatar_url || ""
+          };
+          const targetIn = await readKvArray(`friend_req_in:${targetUserId.toLowerCase()}`);
+          await env.SESSIONS.put(`friend_req_in:${targetUserId.toLowerCase()}`, JSON.stringify([inEntry, ...targetIn.filter((r: any) => r.id !== requestId)].slice(0, 100))).catch(() => {});
+          await env.SESSIONS.put(`friend_req_out:${myPrimaryId.toLowerCase()}`, JSON.stringify([outEntry, ...kvOut.filter((r: any) => r.id !== requestId)].slice(0, 100))).catch(() => {});
+          await env.SESSIONS.put(`friend_req_meta:${requestId}`, JSON.stringify(inEntry), { expirationTtl: 30 * 86400 }).catch(() => {});
         }
 
         return json({ success: true, request_id: requestId, message: "تم إرسال طلب الصداقة بنجاح" });
@@ -3580,66 +4114,165 @@ export default {
       if (url.pathname === "/friends/requests/incoming" && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (env.DB) await ensureAllTables(env.DB);
 
-        try {
-          const reqs = await env.DB.prepare(`
-            SELECT r.id, r.from_user_id, r.to_user_id, r.status, r.created_at,
-                   u.username, u.display_name, u.avatar_url
-            FROM friend_requests r
-            JOIN users u ON u.id = r.from_user_id
-            WHERE r.to_user_id = ? AND r.status = 'pending'
-            ORDER BY r.created_at DESC
-          `).bind(auth.id).all();
+        const myAliases = getIdentityAliases(auth);
+        const byReqId = new Map<string, any>();
 
-          return json({ requests: reqs.results || [] });
-        } catch (e) {
-          return json({ requests: [] });
+        for (const alias of myAliases) {
+          const kvReqs = await readKvArray(`friend_req_in:${alias}`);
+          for (const r of kvReqs) {
+            if (r?.id && r.status === "pending") byReqId.set(r.id, r);
+          }
         }
+
+        if (env.DB) {
+          try {
+            const toClause = myAliases.map(() => "LOWER(r.to_user_id) = ?").join(" OR ");
+            const reqs = await env.DB.prepare(`
+              SELECT r.id, r.from_user_id, r.to_user_id, r.status, r.created_at,
+                     u.username, u.display_name, u.avatar_url
+              FROM friend_requests r
+              LEFT JOIN users u ON LOWER(u.id) = LOWER(r.from_user_id)
+              WHERE (${toClause}) AND r.status = 'pending'
+              ORDER BY r.created_at DESC
+            `).bind(...myAliases).all();
+
+            for (const r of (reqs.results || []) as any[]) {
+              const p = r.username ? null : await lookupUserProfileAny(r.from_user_id);
+              byReqId.set(r.id, {
+                ...r,
+                username: r.username || p?.username || r.from_user_id,
+                display_name: r.display_name || p?.display_name || r.username || r.from_user_id,
+                avatar_url: r.avatar_url || p?.avatar_url || ""
+              });
+            }
+          } catch (_) {}
+        }
+
+        const list = Array.from(byReqId.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        return json({ requests: list });
       }
 
       if (url.pathname === "/friends/requests/outgoing" && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (env.DB) await ensureAllTables(env.DB);
 
-        try {
-          const reqs = await env.DB.prepare(`
-            SELECT r.id, r.from_user_id, r.to_user_id, r.status, r.created_at,
-                   u.username, u.display_name, u.avatar_url
-            FROM friend_requests r
-            JOIN users u ON u.id = r.to_user_id
-            WHERE r.from_user_id = ? AND r.status = 'pending'
-            ORDER BY r.created_at DESC
-          `).bind(auth.id).all();
+        const myAliases = getIdentityAliases(auth);
+        const byReqId = new Map<string, any>();
 
-          return json({ requests: reqs.results || [] });
-        } catch (e) {
-          return json({ requests: [] });
+        for (const alias of myAliases) {
+          const kvReqs = await readKvArray(`friend_req_out:${alias}`);
+          for (const r of kvReqs) {
+            if (r?.id && r.status === "pending") byReqId.set(r.id, r);
+          }
         }
+
+        if (env.DB) {
+          try {
+            const fromClause = myAliases.map(() => "LOWER(r.from_user_id) = ?").join(" OR ");
+            const reqs = await env.DB.prepare(`
+              SELECT r.id, r.from_user_id, r.to_user_id, r.status, r.created_at,
+                     u.username, u.display_name, u.avatar_url
+              FROM friend_requests r
+              LEFT JOIN users u ON LOWER(u.id) = LOWER(r.to_user_id)
+              WHERE (${fromClause}) AND r.status = 'pending'
+              ORDER BY r.created_at DESC
+            `).bind(...myAliases).all();
+
+            for (const r of (reqs.results || []) as any[]) {
+              const p = r.username ? null : await lookupUserProfileAny(r.to_user_id);
+              byReqId.set(r.id, {
+                ...r,
+                username: r.username || p?.username || r.to_user_id,
+                display_name: r.display_name || p?.display_name || r.username || r.to_user_id,
+                avatar_url: r.avatar_url || p?.avatar_url || ""
+              });
+            }
+          } catch (_) {}
+        }
+
+        const list = Array.from(byReqId.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        return json({ requests: list });
       }
 
       if (url.pathname === "/friends/respond" && method === "POST") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
-        if (env.DB) await ensureAllTables(env.DB);
 
-        const body = await request.json<any>();
+        const body = await request.json<any>().catch(() => ({}));
         const { request_id, action } = body;
-        const reqItem = await env.DB.prepare("SELECT * FROM friend_requests WHERE id = ?").bind(request_id).first<any>();
+        let reqItem: any = null;
+        if (env.DB) {
+          try {
+            reqItem = await env.DB.prepare("SELECT * FROM friend_requests WHERE id = ?").bind(request_id).first<any>();
+          } catch (_) {}
+        }
+        if (!reqItem && env.SESSIONS && request_id) {
+          try {
+            const metaRaw = await env.SESSIONS.get(`friend_req_meta:${request_id}`);
+            if (metaRaw) reqItem = JSON.parse(metaRaw);
+            if (!reqItem) {
+              for (const alias of getIdentityAliases(auth)) {
+                const kvIn = await readKvArray(`friend_req_in:${alias}`);
+                const match = kvIn.find((r: any) => r.id === request_id);
+                if (match) { reqItem = match; break; }
+              }
+            }
+          } catch (_) {}
+        }
         if (!reqItem) return json({ error: "الطلب غير موجود" }, 404);
 
         const now = Date.now();
+        if (env.SESSIONS) {
+          const toLow = String(reqItem.to_user_id || "").toLowerCase();
+          const fromLow = String(reqItem.from_user_id || "").toLowerCase();
+          const curIn = await readKvArray(`friend_req_in:${toLow}`);
+          await env.SESSIONS.put(`friend_req_in:${toLow}`, JSON.stringify(curIn.filter((r: any) => r.id !== request_id))).catch(() => {});
+          const curOut = await readKvArray(`friend_req_out:${fromLow}`);
+          await env.SESSIONS.put(`friend_req_out:${fromLow}`, JSON.stringify(curOut.filter((r: any) => r.id !== request_id))).catch(() => {});
+        }
+
         if (action === "accept") {
           const [u1, u2] = [reqItem.from_user_id, reqItem.to_user_id].sort();
           const friendshipId = crypto.randomUUID();
-          await env.DB.batch([
-            env.DB.prepare("UPDATE friend_requests SET status = 'accepted', updated_at = ? WHERE id = ?").bind(now, request_id),
-            env.DB.prepare("INSERT OR IGNORE INTO friendships (id, user1_id, user2_id, created_at) VALUES (?, ?, ?, ?)").bind(friendshipId, u1, u2, now)
-          ]);
+          if (env.DB) {
+            try {
+              await env.DB.batch([
+                env.DB.prepare("UPDATE friend_requests SET status = 'accepted', updated_at = ? WHERE id = ?").bind(now, request_id),
+                env.DB.prepare("INSERT OR IGNORE INTO friendships (id, user1_id, user2_id, created_at) VALUES (?, ?, ?, ?)").bind(friendshipId, u1, u2, now)
+              ]);
+            } catch (_) {}
+          }
+          if (env.SESSIONS) {
+            const fromProf = (await lookupUserProfileAny(reqItem.from_user_id)) || { id: reqItem.from_user_id, username: reqItem.from_user_id };
+            const toProf = (await lookupUserProfileAny(reqItem.to_user_id)) || { id: reqItem.to_user_id, username: reqItem.to_user_id };
+            const toLow = String(reqItem.to_user_id).toLowerCase();
+            const fromLow = String(reqItem.from_user_id).toLowerCase();
+            const toList = await readKvArray(`friends_store:${toLow}`);
+            const fromList = await readKvArray(`friends_store:${fromLow}`);
+            const addToList = (list: any[], prof: any) => [
+              {
+                friendship_id: friendshipId,
+                friendship_date: now,
+                is_blocked: 0,
+                blocked_by: "",
+                id: prof.id,
+                username: prof.username,
+                display_name: prof.display_name || prof.username,
+                avatar_url: prof.avatar_url || "",
+                status: prof.status || "offline",
+                last_seen: Number(prof.last_seen || now)
+              },
+              ...list.filter((f: any) => String(f?.id || "").toLowerCase() !== String(prof.id || "").toLowerCase())
+            ];
+            await env.SESSIONS.put(`friends_store:${toLow}`, JSON.stringify(addToList(toList, fromProf))).catch(() => {});
+            await env.SESSIONS.put(`friends_store:${fromLow}`, JSON.stringify(addToList(fromList, toProf))).catch(() => {});
+          }
           return json({ success: true, message: "تم قبول طلب الصداقة" });
         } else {
-          await env.DB.prepare("UPDATE friend_requests SET status = 'rejected', updated_at = ? WHERE id = ?").bind(now, request_id).run();
+          if (env.DB) {
+            await env.DB.prepare("UPDATE friend_requests SET status = 'rejected', updated_at = ? WHERE id = ?").bind(now, request_id).run().catch(() => {});
+          }
           return json({ success: true, message: "تم رفض طلب الصداقة" });
         }
       }
@@ -3648,10 +4281,19 @@ export default {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
         const targetId = url.pathname.replace("/friends/", "");
-        const [u1, u2] = [auth.id, targetId].sort();
-        try {
-          await env.DB.prepare("DELETE FROM friendships WHERE user1_id = ? AND user2_id = ?").bind(u1, u2).run();
-        } catch (e) {}
+        const myAliases = getIdentityAliases(auth);
+        if (env.DB) {
+          for (const myA of myAliases) {
+            const [u1, u2] = [myA, targetId].sort();
+            await env.DB.prepare("DELETE FROM friendships WHERE LOWER(user1_id) = LOWER(?) AND LOWER(user2_id) = LOWER(?)").bind(u1, u2).run().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          for (const myA of myAliases) {
+            const arr = await readKvArray(`friends_store:${myA}`);
+            await env.SESSIONS.put(`friends_store:${myA}`, JSON.stringify(arr.filter((f: any) => String(f?.id || "").toLowerCase() !== targetId.toLowerCase()))).catch(() => {});
+          }
+        }
         return json({ success: true });
       }
 
@@ -3659,10 +4301,19 @@ export default {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
         const targetId = url.pathname.replace("/friends/", "").replace("/block", "");
-        const [u1, u2] = [auth.id, targetId].sort();
-        try {
-          await env.DB.prepare("UPDATE friendships SET is_blocked = 1, blocked_by = ? WHERE user1_id = ? AND user2_id = ?").bind(auth.id, u1, u2).run();
-        } catch (e) {}
+        const myAliases = getIdentityAliases(auth);
+        if (env.DB) {
+          for (const myA of myAliases) {
+            const [u1, u2] = [myA, targetId].sort();
+            await env.DB.prepare("UPDATE friendships SET is_blocked = 1, blocked_by = ? WHERE LOWER(user1_id) = LOWER(?) AND LOWER(user2_id) = LOWER(?)").bind(auth.id, u1, u2).run().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          for (const myA of myAliases) {
+            const arr = await readKvArray(`friends_store:${myA}`);
+            await env.SESSIONS.put(`friends_store:${myA}`, JSON.stringify(arr.map((f: any) => String(f?.id || "").toLowerCase() === targetId.toLowerCase() ? { ...f, is_blocked: 1, blocked_by: auth.id } : f))).catch(() => {});
+          }
+        }
         return json({ success: true });
       }
 
@@ -3670,10 +4321,19 @@ export default {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
         const targetId = url.pathname.replace("/friends/", "").replace("/unblock", "");
-        const [u1, u2] = [auth.id, targetId].sort();
-        try {
-          await env.DB.prepare("UPDATE friendships SET is_blocked = 0, blocked_by = '' WHERE user1_id = ? AND user2_id = ?").bind(u1, u2).run();
-        } catch (e) {}
+        const myAliases = getIdentityAliases(auth);
+        if (env.DB) {
+          for (const myA of myAliases) {
+            const [u1, u2] = [myA, targetId].sort();
+            await env.DB.prepare("UPDATE friendships SET is_blocked = 0, blocked_by = '' WHERE LOWER(user1_id) = LOWER(?) AND LOWER(user2_id) = LOWER(?)").bind(u1, u2).run().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          for (const myA of myAliases) {
+            const arr = await readKvArray(`friends_store:${myA}`);
+            await env.SESSIONS.put(`friends_store:${myA}`, JSON.stringify(arr.map((f: any) => String(f?.id || "").toLowerCase() === targetId.toLowerCase() ? { ...f, is_blocked: 0, blocked_by: "" } : f))).catch(() => {});
+          }
+        }
         return json({ success: true });
       }
 

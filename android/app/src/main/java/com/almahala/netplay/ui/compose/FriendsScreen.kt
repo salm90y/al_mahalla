@@ -97,7 +97,7 @@ fun FriendsScreen(
     LaunchedEffect(Unit) {
         while (isActive) {
             loadData()
-            delay(3500)
+            delay(10000)
         }
     }
 

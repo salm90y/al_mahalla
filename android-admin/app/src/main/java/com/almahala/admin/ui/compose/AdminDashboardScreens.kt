@@ -101,13 +101,20 @@ fun AdminDashboardRoot(
             if (ok && s != null) {
                 stats = s
                 recentUsers = rec
+                if (allUsers.isEmpty() && rec.isNotEmpty()) {
+                    allUsers = rec
+                }
             } else if (!err.isNullOrBlank()) {
                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
             }
             isRefreshing = false
         }
-        AdminApiClient.fetchUsers(context) { ok, list, _ ->
-            if (ok) allUsers = list
+        AdminApiClient.fetchUsers(context) { ok, list, err ->
+            if (ok) {
+                allUsers = list
+            } else if (!err.isNullOrBlank()) {
+                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+            }
         }
         AdminApiClient.fetchBroadcasts(context) { ok, list, _ ->
             if (ok) broadcasts = list
