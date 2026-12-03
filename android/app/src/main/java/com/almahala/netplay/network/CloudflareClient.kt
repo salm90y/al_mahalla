@@ -414,7 +414,7 @@ fun clearAuthToken(context: Context) {
         return if (nameKey.isNotEmpty() && !isCrypticIdentifier(username)) username!!.trim() else ""
     }
 
-    private fun getDeletedMessageIdsSet(context: Context): Set<String> {
+    fun getDeletedMessageIdsSet(context: Context): Set<String> {
         val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
         return try {
             getPrefs(context).getStringSet("deleted_msg_ids_$myKey", emptySet())?.toSet() ?: emptySet()
