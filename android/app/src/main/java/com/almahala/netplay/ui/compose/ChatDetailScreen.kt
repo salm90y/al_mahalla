@@ -706,8 +706,28 @@ fun ChatDetailScreen(
                             clientMessageId = message.id
                         )
                         val exists = messages.any { it.id == uiMsg.id || it.clientMessageId == uiMsg.clientMessageId }
-                        if (!exists) {
+                        if (!exists && !CloudflareClient.isMessageDeletedOrCleared(context, convId, uiMsg.id, uiMsg.timestampMs)) {
                             messages = (messages + uiMsg).sortedBy { it.timestampMs }
+                            CloudflareClient.saveLocalChatMessage(
+                                context,
+                                convId,
+                                CloudflareClient.ChatMessageItem(
+                                    id = message.id,
+                                    conversationId = convId,
+                                    senderId = message.senderId,
+                                    receiverId = message.receiverId,
+                                    type = message.type,
+                                    content = message.content,
+                                    mediaUrl = message.mediaUrl,
+                                    fileName = message.fileName,
+                                    createdAt = message.createdAt,
+                                    isOutgoing = message.isMe,
+                                    duration = message.duration,
+                                    msgStatus = if (message.isMe) (if (isTargetOnline) "delivered" else "sent") else "read",
+                                    isRead = !message.isMe,
+                                    isDelivered = true
+                                )
+                            )
                         }
                         if (!message.isMe) {
                             MessageNotificationHelper.markConversationReadLocally(context, effectiveTargetId, message.createdAt)
@@ -855,19 +875,12 @@ fun ChatDetailScreen(
                     CloudflareClient.fetchCloudflareMessages(context, effectiveTargetId) { loaded ->
                         if (loaded.isEmpty()) {
                             lastServerSignature = "empty"
-                            val nowPreserveMs = System.currentTimeMillis()
-                            val deletedIds = CloudflareClient.getDeletedMessageIdsSet(context)
-                            val localUnsent = messages.filter { curr ->
-                                curr.isOutgoing &&
-                                    !deletedIds.contains(curr.id) &&
-                                    !deletedIds.contains(curr.clientMessageId) &&
-                                    (curr.status == MessageStatus.SENDING ||
-                                        curr.status == MessageStatus.FAILED ||
-                                        ((curr.status == MessageStatus.SENT || curr.status == MessageStatus.DELIVERED) &&
-                                            (nowPreserveMs - curr.timestampMs < 12_000L)))
+                            val preserved = messages.filter { curr ->
+                                !CloudflareClient.isMessageDeletedOrCleared(context, convId, curr.id, curr.timestampMs) &&
+                                    !CloudflareClient.isMessageDeletedOrCleared(context, convId, curr.clientMessageId, curr.timestampMs)
                             }
-                            if (messages != localUnsent) {
-                                messages = localUnsent
+                            if (messages != preserved) {
+                                messages = preserved
                             }
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
@@ -979,21 +992,14 @@ fun ChatDetailScreen(
 
                                     val loadedIds = mapped.map { it.id }.toSet()
                                     val loadedClientIds = mapped.map { it.clientMessageId }.toSet()
-                                    val nowPreserveMs = System.currentTimeMillis()
-                                    val deletedIds = CloudflareClient.getDeletedMessageIdsSet(context)
-                                    val pending = messages.filter { curr ->
-                                        curr.isOutgoing &&
-                                            !loadedIds.contains(curr.id) &&
+                                    val preservedLocal = messages.filter { curr ->
+                                        !loadedIds.contains(curr.id) &&
                                             !loadedClientIds.contains(curr.clientMessageId) &&
-                                            !deletedIds.contains(curr.id) &&
-                                            !deletedIds.contains(curr.clientMessageId) &&
-                                            (curr.status == MessageStatus.SENDING ||
-                                                curr.status == MessageStatus.FAILED ||
-                                                ((curr.status == MessageStatus.SENT || curr.status == MessageStatus.DELIVERED) &&
-                                                    (nowPreserveMs - curr.timestampMs < 12_000L)))
+                                            !CloudflareClient.isMessageDeletedOrCleared(context, convId, curr.id, curr.timestampMs) &&
+                                            !CloudflareClient.isMessageDeletedOrCleared(context, convId, curr.clientMessageId, curr.timestampMs)
                                     }
                                     val existingById = messages.associateBy { it.clientMessageId.ifEmpty { it.id } }
-                                    val newMerged = (mapped + pending)
+                                    val newMerged = (mapped + preservedLocal)
                                         .distinctBy { it.clientMessageId.ifEmpty { it.id } }
                                         .map { item ->
                                             val prevItem = existingById[item.clientMessageId.ifEmpty { item.id }]
@@ -1099,7 +1105,7 @@ fun ChatDetailScreen(
         val cleanText = text.trim()
         if (cleanText.isEmpty()) return
         val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
-        val nowMs = System.currentTimeMillis()
+        val nowMs = CloudflareClient.estimatedServerNowMs()
         val clientMsgId = retryMsgId ?: "msg_${nowMs}_${java.util.UUID.randomUUID().toString().take(8)}"
         val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
 
@@ -1138,7 +1144,8 @@ fun ChatDetailScreen(
                 }
                 messages = messages.map { m ->
                     if (m.clientMessageId == clientMsgId || m.id == clientMsgId) {
-                        if (m.status == MessageStatus.READ && success) m else m.copy(status = resolvedStatus)
+                        val nextTs = if (success && confirmedItem != null && confirmedItem.createdAt > 0L) confirmedItem.createdAt else m.timestampMs
+                        if (m.status == MessageStatus.READ && success) m.copy(timestampMs = nextTs) else m.copy(status = resolvedStatus, timestampMs = nextTs)
                     } else m
                 }
                 if (!success) {

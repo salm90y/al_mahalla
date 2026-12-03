@@ -433,7 +433,7 @@ fun clearAuthToken(context: Context) {
         prefs.edit().putStringSet("deleted_msg_ids_$myKey", trimmed).apply()
     }
 
-    private fun getClearedConvTimestamp(context: Context, convId: String): Long {
+    fun getClearedConvTimestamp(context: Context, convId: String): Long {
         if (convId.isBlank()) return 0L
         val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
         return getPrefs(context).getLong("cleared_conv_ts_${myKey}_${convId.trim().lowercase()}", 0L)
@@ -443,6 +443,13 @@ fun clearAuthToken(context: Context) {
         if (convId.isBlank()) return
         val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
         getPrefs(context).edit().putLong("cleared_conv_ts_${myKey}_${convId.trim().lowercase()}", ts).apply()
+    }
+
+    fun isMessageDeletedOrCleared(context: Context, convId: String, messageId: String, createdAt: Long): Boolean {
+        val deletedSet = getDeletedMessageIdsSet(context)
+        if (messageId.isNotBlank() && deletedSet.contains(messageId.trim())) return true
+        val clearedTs = getClearedConvTimestamp(context, convId)
+        return clearedTs > 0L && createdAt > 0L && createdAt <= clearedTs
     }
 
     private fun getDeletedConvTimestamp(context: Context, otherUserId: String): Long {
@@ -2782,7 +2789,7 @@ override fun onResponse(call: Call, response: Response) {
 
     fun removeLocalConversation(context: Context, otherUserId: String) {
         if (otherUserId.isBlank()) return
-        val now = System.currentTimeMillis()
+        val now = estimatedServerNowMs()
         val myId = getCurrentUserId(context)
         val convId = getConversationId(myId, otherUserId)
         setDeletedConvTimestamp(context, otherUserId, now)
@@ -2819,6 +2826,7 @@ override fun onResponse(call: Call, response: Response) {
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
+                            updateServerClockFromServerNow(json.optLong("server_now", 0L))
                             val arr = json.optJSONArray("conversations") ?: JSONArray()
                             val existingById = getLocalConversationsRaw(context).associateBy { it.otherUserId.trim().lowercase() }
                             val serverList = mutableListOf<StoredConversation>()
@@ -2857,7 +2865,7 @@ override fun onResponse(call: Call, response: Response) {
                                         getConversationId(myUsername, rawUsername)
                                     )
                                 )
-                                val lastAt = obj.optLong("last_message_at", System.currentTimeMillis())
+                                val lastAt = obj.optLong("last_message_at", estimatedServerNowMs())
                                 val delAt = getDeletedConvTimestamp(context, otherId)
                                 if (delAt > 0L && lastAt <= delAt) continue
 
@@ -2874,15 +2882,15 @@ override fun onResponse(call: Call, response: Response) {
                                     )
                                 )
                             }
-                            // Preserve brand-new locally sent conversations (<12s old) that might still be propagating
-                            val now = System.currentTimeMillis()
+                            // Preserve recent locally-sent conversations that might still be propagating
+                            val now = estimatedServerNowMs()
                             val serverIds = serverList.map { it.otherUserId.trim().lowercase() }.toSet()
                             val freshLocalOnly = existingById.values.filter { loc ->
                                 val lk = loc.otherUserId.trim().lowercase()
                                 val delAt = getDeletedConvTimestamp(context, loc.otherUserId)
                                 !serverIds.contains(lk) &&
                                     (delAt == 0L || loc.lastMessageAt > delAt) &&
-                                    (now - loc.lastMessageAt < 12_000L)
+                                    (now - loc.lastMessageAt < 120_000L)
                             }
                             val reconciled = (serverList + freshLocalOnly).sortedByDescending { it.lastMessageAt }
                             saveLocalConversationsList(context, reconciled)
@@ -3129,7 +3137,7 @@ override fun onResponse(call: Call, response: Response) {
         val myId = getCurrentUserId(context)
         val myUsername = getCurrentUsername(context)
         val convId = getConversationId(myId, otherUserId)
-        val now = System.currentTimeMillis()
+        val now = estimatedServerNowMs()
         setClearedConvTimestamp(context, convId, now)
         if (deleteConversation) {
             removeLocalConversation(context, otherUserId)
@@ -3198,15 +3206,14 @@ override fun onResponse(call: Call, response: Response) {
             clearedTs: Long,
             excludeIds: Set<String>
         ): List<ChatMessageItem> {
-            val nowMs = System.currentTimeMillis()
+            val nowMs = estimatedServerNowMs()
             val cleanTarget = targetUserId.trim()
             val list = mutableListOf<ChatMessageItem>()
             for ((k, item) in recentlySentConfirmed) {
-                if (nowMs - item.createdAt > 30_000L) {
+                if (nowMs - item.createdAt > 180_000L) {
                     recentlySentConfirmed.remove(k)
                     continue
                 }
-                if (nowMs - item.createdAt > 15_000L) continue
                 if (excludeIds.contains(item.id) || deletedSet.contains(item.id)) continue
                 if (clearedTs > 0L && item.createdAt <= clearedTs) continue
                 val matchesTarget = item.conversationId.equals(convId, ignoreCase = true) ||
@@ -3258,6 +3265,25 @@ override fun onResponse(call: Call, response: Response) {
                                 runtimePreferredBaseUrl = baseUrl
                                 val json = JSONObject(resp.body?.string() ?: "{}")
                                 updateServerClockFromServerNow(json.optLong("server_now", 0L))
+
+                                // Sync authoritative global deletion tombstones & cleared timestamps from server
+                                val serverDeletedArr = json.optJSONArray("deleted_ids")
+                                if (serverDeletedArr != null && serverDeletedArr.length() > 0) {
+                                    val srvDelIds = mutableListOf<String>()
+                                    for (idx in 0 until serverDeletedArr.length()) {
+                                        val did = serverDeletedArr.optString(idx, "").trim()
+                                        if (did.isNotEmpty()) srvDelIds.add(did)
+                                    }
+                                    if (srvDelIds.isNotEmpty()) {
+                                        addDeletedMessageIdsLocally(context, srvDelIds)
+                                        srvDelIds.forEach { recentlySentConfirmed.remove(it) }
+                                    }
+                                }
+                                val serverClearedMs = json.optLong("cleared_before_ms", 0L)
+                                if (serverClearedMs > getClearedConvTimestamp(context, convId)) {
+                                    setClearedConvTimestamp(context, convId, serverClearedMs)
+                                }
+
                                 val msgsArray = json.optJSONArray("messages") ?: JSONArray()
                                 val deletedSet = getDeletedMessageIdsSet(context)
                                 val clearedTs = getClearedConvTimestamp(context, convId)
@@ -3265,7 +3291,7 @@ override fun onResponse(call: Call, response: Response) {
                                 for (i in 0 until msgsArray.length()) {
                                     val m = msgsArray.getJSONObject(i)
                                     val msgId = m.optString("id")
-                                    val msgCreatedAt = m.optLong("created_at", System.currentTimeMillis())
+                                    val msgCreatedAt = m.optLong("created_at", estimatedServerNowMs())
                                     if (deletedSet.contains(msgId)) continue
                                     if (clearedTs > 0L && msgCreatedAt <= clearedTs) continue
 
@@ -3322,32 +3348,32 @@ override fun onResponse(call: Call, response: Response) {
                                         )
                                     )
                                 }
-                                val nowMs = System.currentTimeMillis()
+                                val nowMs = estimatedServerNowMs()
                                 val serverIds = loaded.map { it.id }.toSet()
                                 serverIds.forEach { recentlySentConfirmed.remove(it) }
-                                val localUnsent = getLocalChatMessages(context, convId).filter {
-                                    it.isOutgoing &&
-                                        !serverIds.contains(it.id) &&
+                                // Preserve confirmed/received/failed local messages unless explicitly deleted or cleared;
+                                // never wipe confirmed or WS-received messages after an arbitrary 15s cutoff.
+                                val localPreserved = getLocalChatMessages(context, convId).filter {
+                                    !serverIds.contains(it.id) &&
                                         !deletedSet.contains(it.id) &&
                                         (clearedTs == 0L || it.createdAt > clearedTs) &&
-                                        (it.msgStatus == "failed" || it.msgStatus == "sending" ||
-                                            ((it.msgStatus == "sent" || it.msgStatus == "delivered") && (nowMs - it.createdAt < 15_000L)))
+                                        (it.msgStatus != "sending" || (nowMs - it.createdAt < 120_000L))
                                 }
-                                val excludeForRecent = serverIds + localUnsent.map { it.id }.toSet()
+                                val excludeForRecent = serverIds + localPreserved.map { it.id }.toSet()
                                 val freshConfirmed = getFreshRecentlySentForConv(deletedSet, clearedTs, excludeForRecent)
-                                val merged = (loaded + localUnsent + freshConfirmed)
+                                val merged = (loaded + localPreserved + freshConfirmed)
                                     .distinctBy { it.id }
                                     .sortedBy { it.createdAt }
                                 saveLocalChatMessages(context, convId, merged)
-                                if (loaded.isNotEmpty()) {
-                                    val lastMsg = loaded.last()
+                                val lastAny = merged.lastOrNull()
+                                if (lastAny != null) {
                                     updateLocalConversation(
                                         context,
                                         targetUserId,
                                         "",
                                         "",
-                                        lastMsg.content.ifEmpty { "[${lastMsg.type}]" },
-                                        lastMsg.createdAt,
+                                        lastAny.content.ifEmpty { "[${lastAny.type}]" },
+                                        lastAny.createdAt,
                                         status = null
                                     )
                                 }
@@ -3384,7 +3410,7 @@ override fun onResponse(call: Call, response: Response) {
         val convId = getConversationId(myId, cleanReceiverId)
         val token = getAuthToken(context)
         val msgId = messageId
-        val now = System.currentTimeMillis()
+        val now = estimatedServerNowMs()
 
         // Encrypt message content before sending to Cloudflare/R2
         val encryptedContent = if (type == "text") ChatCryptoHelper.encrypt(text, convId) else text
