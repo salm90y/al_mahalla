@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -47,10 +48,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
@@ -796,7 +801,7 @@ fun ChatListScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // 1. Unified Top Bar: Title "الدردشات" on Right (Start in RTL), Action Icons on Left (End in RTL)
+            // 1. Unified Top Bar: Brand Title "المحله جات" on Right (Start in RTL), Action Icons on Left (End in RTL)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -804,14 +809,83 @@ fun ChatListScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Right: Title "الدردشات"
-                Text(
-                    text = "الدردشات",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = Color(0xFF0F172A)
-                )
+                val isDarkBrand = isAppInDarkTheme()
+                // Right: Modern Arabic Brand Wordmark "المحله جات"
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        Color(0xFF1D4ED8),
+                                        Color(0xFF2563EB),
+                                        Color(0xFF0EA5E9)
+                                    )
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ChatBubble,
+                            contentDescription = "المحله جات",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.Center) {
+                        Text(
+                            text = buildAnnotatedString {
+                                withStyle(
+                                    SpanStyle(
+                                        color = if (isDarkBrand) Color(0xFFF8FAFC) else Color(0xFF0F172A),
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                ) {
+                                    append("المحله ")
+                                }
+                                withStyle(
+                                    SpanStyle(
+                                        brush = Brush.linearGradient(
+                                            colors = listOf(
+                                                Color(0xFF2563EB),
+                                                Color(0xFF0EA5E9)
+                                            )
+                                        ),
+                                        fontWeight = FontWeight.Black
+                                    )
+                                ) {
+                                    append("جات")
+                                }
+                            },
+                            fontSize = 22.sp,
+                            fontFamily = TajawalFontFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .width(34.dp)
+                                .height(2.5.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.horizontalGradient(
+                                        colors = listOf(
+                                            Color(0xFF2563EB),
+                                            Color(0xFF38BDF8),
+                                            Color.Transparent
+                                        )
+                                    )
+                                )
+                        )
+                    }
+                }
 
                 // Left Action Icons (Admin Dashboard, Notifications & Settings) - Free/flat icons
                 Row(
