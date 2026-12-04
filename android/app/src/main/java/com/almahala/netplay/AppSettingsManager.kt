@@ -43,6 +43,19 @@ object AppSettingsManager {
     private var activeRingtone: Ringtone? = null
     // Preferences instance
     private var prefs: SharedPreferences? = null
+    // Active Activity registry for immediate global FLAG_SECURE updates
+    private val trackedActivities: MutableSet<Activity> = java.util.Collections.synchronizedSet(
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap())
+    )
+
+    fun registerActivity(activity: Activity) {
+        trackedActivities.add(activity)
+        applyScreenshotBlock(activity, isScreenshotBlock(activity))
+    }
+
+    fun unregisterActivity(activity: Activity) {
+        trackedActivities.remove(activity)
+    }
     // Keys
 const val KEY_THEME = "app_theme" // "dark", "light", "system"
 const val KEY_BG_THEME = "app_bg_theme" // "stories", "login", "pure_white", "slate_light", "dark"
@@ -472,12 +485,35 @@ fun setScreenshotBlock(context: Context, enabled: Boolean) {
         if (context is Activity) {
             applyScreenshotBlock(context, enabled)
         }
+        val snapshot = synchronized(trackedActivities) { trackedActivities.toList() }
+        snapshot.forEach { act ->
+            if (!act.isFinishing && !act.isDestroyed) {
+                applyScreenshotBlock(act, enabled)
+            }
+        }
     }
 fun applyScreenshotBlock(activity: Activity, blocked: Boolean) {
-        if (blocked) {
-            activity.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val applyBlock = {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                if (blocked) {
+                    activity.window?.setFlags(
+                        WindowManager.LayoutParams.FLAG_SECURE,
+                        WindowManager.LayoutParams.FLAG_SECURE
+                    )
+                } else {
+                    activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    try {
+                        activity.setRecentsScreenshotEnabled(!blocked)
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            applyBlock()
         } else {
-            activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            activity.runOnUiThread { applyBlock() }
         }
     }
 fun isAppLock(context: Context): Boolean {

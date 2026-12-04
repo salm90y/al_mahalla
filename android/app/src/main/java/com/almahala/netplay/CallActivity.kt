@@ -167,6 +167,7 @@ class CallActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -346,6 +347,7 @@ class CallActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
         updateProximityWakeLock()
     }
 

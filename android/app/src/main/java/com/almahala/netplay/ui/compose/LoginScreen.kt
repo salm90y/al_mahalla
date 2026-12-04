@@ -169,22 +169,22 @@ fun LoginScreen(
             ) {
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // 1. Hero Brand / Logo Card
+                // 1. Hero Brand / Logo Card (Matches App Icon & Home Header Emblem)
                 Box(
                     modifier = Modifier
                         .size(88.dp)
-                        .clip(CircleShape)
+                        .shadow(8.dp, RoundedCornerShape(26.dp))
+                        .clip(RoundedCornerShape(26.dp))
                         .background(
                             Brush.linearGradient(
-                                colors = listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+                                colors = listOf(Color(0xFF1D4ED8), Color(0xFF2563EB), Color(0xFF0EA5E9))
                             )
-                        )
-                        .shadow(8.dp, CircleShape),
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.SportsEsports,
-                        contentDescription = "المحلة",
+                        imageVector = Icons.Default.ChatBubble,
+                        contentDescription = "المحله جات",
                         tint = Color.White,
                         modifier = Modifier.size(44.dp)
                     )
@@ -193,12 +193,12 @@ fun LoginScreen(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Text(
-                    text = "المَحَلَّة",
+                    text = "المحله جات",
                     fontSize = 30.sp,
                     fontWeight = FontWeight.ExtraBold,
                     fontFamily = TajawalFontFamily,
                     color = Color(0xFF0F172A),
-                    letterSpacing = 1.sp
+                    letterSpacing = 0.5.sp
                 )
 
                 Spacer(modifier = Modifier.height(22.dp))

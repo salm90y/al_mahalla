@@ -39,10 +39,12 @@ class AlMahalaApp : Application() {
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                AppSettingsManager.registerActivity(activity)
                 MessageNotificationHelper.cancelLegacyMonitorNotification(activity)
             }
 
             override fun onActivityStarted(activity: Activity) {
+                AppSettingsManager.registerActivity(activity)
                 startedActivitiesCount++
                 val hasAuth = UserManager.getCurrentUser(activity) != null ||
                     !CloudflareClient.getAuthToken(activity).isNullOrEmpty()
@@ -54,7 +56,9 @@ class AlMahalaApp : Application() {
                 }
             }
 
-            override fun onActivityResumed(activity: Activity) {}
+            override fun onActivityResumed(activity: Activity) {
+                AppSettingsManager.applyScreenshotBlock(activity, AppSettingsManager.isScreenshotBlock(activity))
+            }
             override fun onActivityPaused(activity: Activity) {}
 
             override fun onActivityStopped(activity: Activity) {
@@ -64,7 +68,9 @@ class AlMahalaApp : Application() {
             }
 
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-            override fun onActivityDestroyed(activity: Activity) {}
+            override fun onActivityDestroyed(activity: Activity) {
+                AppSettingsManager.unregisterActivity(activity)
+            }
         })
     }
 }

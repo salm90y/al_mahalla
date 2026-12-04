@@ -814,7 +814,7 @@ fun UserProfileDetailScreen(
                         ProfileInfoItem(
                             icon = Icons.Outlined.Info,
                             title = "الحالة والنبذة",
-                            value = "عضو في تطبيق المحلة • متاح للتواصل والألعاب"
+                            value = "عضو في تطبيق المحله جات • متاح للتواصل والألعاب"
                         )
                     }
                 }

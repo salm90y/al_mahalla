@@ -52,6 +52,7 @@ class DashboardActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         // 1. Ensure notifications are enabled by default, ensure channels, cancel legacy banner
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
         AppSettingsManager.ensureNotificationsDefaultEnabled(this)
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
         MessageNotificationHelper.ensureMessageChannel(this)
@@ -125,6 +126,7 @@ class DashboardActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
         CallSignalingManager.pollIncomingCallOnce(this)
         MessageNotificationHelper.checkNewIncomingMessagesAndNotify(this)
     }

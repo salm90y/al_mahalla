@@ -17,9 +17,9 @@ object AppInfoHelper {
     fun getAppName(context: Context): String {
         return try {
             val labelRes = context.applicationInfo.labelRes
-            if (labelRes != 0) context.getString(labelRes) else "المحلة"
+            if (labelRes != 0) context.getString(labelRes) else "المحله جات"
         } catch (_: Exception) {
-            "المحلة"
+            "المحله جات"
         }
     }
 

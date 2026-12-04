@@ -246,19 +246,6 @@ fun RootAppShell() {
                         }
                     )
                 }
-                composable("quran_home") {
-                    QuranHomeScreen(navController = navController)
-                }
-                composable("games_room") {
-                    val context = androidx.compose.ui.platform.LocalContext.current
-                    GamesRoomScreen(
-                        onBack = { navController.popBackStack() },
-                        onStartPs1 = {
-                            val intent = android.content.Intent(context, com.almahala.netplay.MainActivity::class.java)
-                            context.startActivity(intent)
-                        }
-                    )
-                }
                 composable("youtube_lobby") {
                     YouTubeLobbyScreen(
                         onBack = { navController.popBackStack() },

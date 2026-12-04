@@ -106,9 +106,9 @@ fun AlMahallaLogo(
         }
 
         // Arabic Calligraphic Text - Perfectly Centered & Leveled
-        val emblemTextSize = (clampedHeight.value * 0.32f).sp
+        val emblemTextSize = (clampedHeight.value * 0.25f).sp
         Text(
-            text = "المَحَلَّة",
+            text = "المحله جات",
             style = TextStyle(
                 color = Color.White,
                 fontSize = emblemTextSize,
@@ -271,10 +271,10 @@ fun AlMahallaHeroLogo(
         // Arabic Calligraphic Logo Typography - "المَحَلَّة"
         // Styled like a true emblem: bold, elegant, strictly level baseline, no sagging
         Text(
-            text = "المَحَلَّة",
+            text = "المحله جات",
             style = TextStyle(
                 color = Color.White,
-                fontSize = (size.value * 0.285f).sp,
+                fontSize = (size.value * 0.22f).sp,
                 fontWeight = FontWeight.ExtraBold,
                 fontFamily = TajawalFontFamily,
                 textAlign = TextAlign.Center,

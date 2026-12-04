@@ -13,8 +13,9 @@ import com.almahala.netplay.ui.compose.WhatsAppSettingsScreen
 class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
         // Ensure status bar is visible, transparent, and icons are light
-WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
         val insetsController = WindowCompat.getInsetsController(window, window.decorView)
@@ -28,4 +29,10 @@ WindowCompat.setDecorFitsSystemWindows(window, false)
                 )
             }
         }
-    }}
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+    }
+}

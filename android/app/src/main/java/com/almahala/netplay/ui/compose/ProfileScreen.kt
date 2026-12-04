@@ -296,7 +296,7 @@ fun ProfileScreen(
                 ) {
                     AlMahallaHeroLogo(size = 80.dp)
                     Text(
-                        text = "$appName (المحلة)",
+                        text = "$appName (المحله جات)",
                         color = Color.White,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold

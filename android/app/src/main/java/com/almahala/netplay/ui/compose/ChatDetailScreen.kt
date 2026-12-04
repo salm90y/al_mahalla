@@ -400,7 +400,7 @@ fun saveImageToGallery(context: Context, model: Any, onResult: (Boolean, String)
 
 fun shareImageContent(context: Context, model: Any) {
     try {
-        val shareText = if (model is File) "صورة من تطبيق المحلة" else model.toString()
+        val shareText = if (model is File) "صورة من تطبيق المحله جات" else model.toString()
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, shareText)
@@ -2810,7 +2810,12 @@ fun FullscreenPhotoViewerDialog(
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             dismissOnBackPress = true,
-            dismissOnClickOutside = false
+            dismissOnClickOutside = false,
+            securePolicy = if (com.almahala.netplay.AppSettingsManager.isScreenshotBlockState.value) {
+                androidx.compose.ui.window.SecureFlagPolicy.SecureOn
+            } else {
+                androidx.compose.ui.window.SecureFlagPolicy.Inherit
+            }
         )
     ) {
         Column(

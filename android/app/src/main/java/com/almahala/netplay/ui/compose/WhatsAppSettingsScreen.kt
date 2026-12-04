@@ -734,7 +734,7 @@ fun WhatsAppSettingsScreen(
                             )
 
                             SettingsSwitchSubItem(
-                                title = "حظر لقطات الشاشة في المحادثات",
+                                title = "حظر لقطات الشاشة وتسجيل الفيديو",
                                 checked = screenshotBlock,
                                 onCheckedChange = {
                                     screenshotBlock = it
@@ -928,7 +928,7 @@ fun WhatsAppSettingsScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SettingsSubItem(
                                 title = "اسم التطبيق",
-                                subtitle = "$appName (المحلة)",
+                                subtitle = appName,
                                 onClick = { showAppAboutDialog = true }
                             )
 
@@ -1546,7 +1546,7 @@ fun WhatsAppSettingsScreen(
                 ) {
                     AlMahallaHeroLogo(size = 86.dp)
                     Text(
-                        text = "$appName (المحلة)",
+                        text = appName,
                         fontSize = 19.sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = TajawalFontFamily,
@@ -1700,7 +1700,7 @@ fun WhatsAppSettingsScreen(
                             type = "text/plain"
                             putExtra(
                                 Intent.EXTRA_TEXT,
-                                "أضفني على تطبيق المحلة عبر اليوزر: @$shareHandle"
+                                "أضفني على تطبيق المحله جات عبر اليوزر: @$shareHandle"
                             )
                         }
                         try {
