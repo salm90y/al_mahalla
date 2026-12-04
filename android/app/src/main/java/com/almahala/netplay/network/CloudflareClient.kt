@@ -4155,6 +4155,8 @@ override fun onResponse(call: Call, response: Response) {
         }
         val bodyStr = bodyJson.toString()
         val token = getAuthToken(context)
+        val myId = getCurrentUserId(context)
+        val myUsername = getCurrentUsername(context)
         val primaryBase = effectiveApiBaseUrl(context)
 
         fun executeRespond(baseUrl: String, attempt: Int) {
@@ -4163,6 +4165,12 @@ override fun onResponse(call: Call, response: Response) {
             val reqBuilder = Request.Builder().url(url).post(requestBody)
             if (!token.isNullOrEmpty()) {
                 reqBuilder.addHeader("Authorization", "Bearer $token")
+            }
+            if (myId.isNotEmpty() && myId != "user_me") {
+                reqBuilder.header("x-user-id", safeHeaderValue(myId, "user_me"))
+            }
+            if (myUsername.isNotEmpty() && myUsername != "أنا") {
+                reqBuilder.header("x-user-name", safeHeaderValue(myUsername, "user"))
             }
 
             httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {

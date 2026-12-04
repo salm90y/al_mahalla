@@ -2,6 +2,7 @@ package com.almahala.netplay.network
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
@@ -63,6 +64,28 @@ object RealVoipEngine {
         } catch (_: Exception) {}
     }
 
+    private fun applyCommunicationRouting(audioManager: AudioManager?, speaker: Boolean) {
+        if (audioManager == null) return
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = audioManager.availableCommunicationDevices
+                val targetType = if (speaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                val preferred = devices.firstOrNull { it.type == targetType }
+                    ?: if (speaker) devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } else devices.firstOrNull()
+                if (preferred != null) {
+                    audioManager.setCommunicationDevice(preferred)
+                } else {
+                    audioManager.clearCommunicationDevice()
+                }
+            }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = speaker
+        } catch (e: Throwable) {
+            Log.w(TAG, "Communication routing warning: ${e.message}")
+        }
+    }
+
     /**
      * Start voice session: configure AudioManager and coordinate with Zego
      */
@@ -79,9 +102,7 @@ object RealVoipEngine {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         requestVoiceAudioFocus(audioManager)
         try {
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = speakerOn
+            applyCommunicationRouting(audioManager, speakerOn)
             audioManager?.isMicrophoneMute = false
         } catch (e: Exception) {
             Log.w(TAG, "Failed setting audio manager mode: ${e.message}")
@@ -95,10 +116,8 @@ object RealVoipEngine {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         requestVoiceAudioFocus(audioManager)
         try {
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+            applyCommunicationRouting(audioManager, isSpeaker.get())
             audioManager?.isMicrophoneMute = isMuted.get()
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = isSpeaker.get()
         } catch (_: Exception) {}
     }
 
@@ -118,9 +137,7 @@ object RealVoipEngine {
         ZegoCallManager.setSpeakerEnabled(context, speaker)
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = speaker
+            applyCommunicationRouting(audioManager, speaker)
         } catch (e: Exception) {
             Log.w(TAG, "Set speaker error: ${e.message}")
         }
@@ -137,6 +154,9 @@ object RealVoipEngine {
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             abandonVoiceAudioFocus(audioManager)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try { audioManager?.clearCommunicationDevice() } catch (_: Throwable) {}
+            }
             audioManager?.mode = AudioManager.MODE_NORMAL
             @Suppress("DEPRECATION")
             audioManager?.isSpeakerphoneOn = false

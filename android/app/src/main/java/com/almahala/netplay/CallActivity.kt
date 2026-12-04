@@ -183,16 +183,10 @@ class CallActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true  // dark system icons on soft light background
-            isAppearanceLightNavigationBars = true
-        }
-
         isEnding = false
         isMinimizing = false
 
         callID = intent.getStringExtra("callID") ?: "call_${System.currentTimeMillis()}"
-        currentActiveRoomId = callID
         isVideo = intent.getBooleanExtra("isVideo", false)
         isIncoming = intent.getBooleanExtra("isIncoming", false)
         val showIncomingUi = intent.getBooleanExtra("showIncomingUi", false)
@@ -212,6 +206,20 @@ class CallActivity : AppCompatActivity() {
             CallSignalingManager.callState != CallState.DECLINED &&
             CallSignalingManager.callState != CallState.TIMEOUT &&
             CallSignalingManager.callState != CallState.FAILED
+
+        if (!isResumingExisting && CallSignalingManager.isCallDismissed(callID)) {
+            isEnding = true
+            isCallActive = false
+            isRingingOnly = false
+            finish()
+            return
+        }
+
+        currentActiveRoomId = callID
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !isVideo
+            isAppearanceLightNavigationBars = !isVideo
+        }
 
         if (!isResumingExisting && isIncoming && showIncomingUi && !autoAccept) {
             isRingingOnly = true
@@ -312,7 +320,11 @@ class CallActivity : AppCompatActivity() {
                     },
                     onToggleCamera = { camera ->
                         try {
-                            ZegoCallManager.setCameraEnabled(camera)
+                            if (camera && ContextCompat.checkSelfPermission(this@CallActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                ActivityCompat.requestPermissions(this@CallActivity, arrayOf(Manifest.permission.CAMERA), PERMISSION_REQUEST_CODE)
+                            } else {
+                                ZegoCallManager.setCameraEnabled(camera)
+                            }
                         } catch (_: Exception) {}
                         updateProximityWakeLock()
                     },
@@ -346,10 +358,14 @@ class CallActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val newRoomId = intent.getStringExtra("callID") ?: ""
+        if (newRoomId.isNotBlank() && CallSignalingManager.isCallDismissed(newRoomId)) {
+            if (!isFinishing && !isDestroyed) finish()
+            return
+        }
         isMinimizing = false
         val newAutoAccept = intent.getBooleanExtra("autoAccept", false)
-        val newRoomId = intent.getStringExtra("callID")
-        if (!newRoomId.isNullOrBlank()) {
+        if (newRoomId.isNotBlank()) {
             callID = newRoomId
             currentActiveRoomId = newRoomId
         }
@@ -399,16 +415,13 @@ class CallActivity : AppCompatActivity() {
                     CallSignalingManager.endCall(this)
                 }
             } catch (_: Throwable) {}
+            CallSignalingManager.stopAllSounds(this)
+            ZegoCallManager.endCall(this, callID)
+            RealVoipEngine.stopVoipSession(this)
+        } else {
+            CallSignalingManager.stopAllSounds(this)
+            RealVoipEngine.stopVoipSession(this)
         }
-        CallSignalingManager.stopAllSounds(this)
-        ZegoCallManager.endCall(this, callID)
-        RealVoipEngine.stopVoipSession(this)
-        try {
-            audioManager?.mode = AudioManager.MODE_NORMAL
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = false
-            audioManager?.isMicrophoneMute = false
-        } catch (_: Exception) {}
     }
 
     private fun checkAndRequestPermissions() {

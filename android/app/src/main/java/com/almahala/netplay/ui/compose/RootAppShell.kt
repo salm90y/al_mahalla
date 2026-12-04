@@ -81,20 +81,28 @@ fun RootAppShell() {
                 containerColor = MaterialTheme.colorScheme.background,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 topBar = {
-                    if (CallActivity.isCallActive || activeCallSession != null) {
+                    val isLiveCallState = activeCallSession != null && CallSignalingManager.callState !in listOf(
+                        com.almahala.netplay.network.CallState.IDLE,
+                        com.almahala.netplay.network.CallState.ENDED,
+                        com.almahala.netplay.network.CallState.REJECTED,
+                        com.almahala.netplay.network.CallState.TIMEOUT,
+                        com.almahala.netplay.network.CallState.FAILED
+                    )
+                    if ((CallActivity.isCallActive || isLiveCallState) && !CallSignalingManager.isCallDismissed(activeCallSession?.roomId.orEmpty())) {
                         OngoingCallTopBanner(
                             callerName = activeCallSession?.targetUserName ?: "مكالمة جارية",
                             duration = CallSignalingManager.formatDuration(CallSignalingManager.callDurationSeconds),
                             isVideo = activeCallSession?.isVideo ?: false,
                             onReturnToCall = {
-                                val sess = CallSignalingManager.currentSession
+                                val sess = CallSignalingManager.currentSession ?: return@OngoingCallTopBanner
                                 val intent = Intent(context, CallActivity::class.java).apply {
-                                    putExtra("callID", sess?.roomId ?: "call_${System.currentTimeMillis()}")
-                                    putExtra("isVideo", sess?.isVideo ?: false)
-                                    putExtra("isIncoming", sess?.isOutgoing != true)
-                                    putExtra("targetUserId", sess?.targetUserId ?: "")
-                                    putExtra("targetUserName", sess?.targetUserName ?: "مستخدم")
-                                    putExtra("targetUserAvatar", sess?.targetUserAvatar ?: "")
+                                    flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                    putExtra("callID", sess.roomId)
+                                    putExtra("isVideo", sess.isVideo)
+                                    putExtra("isIncoming", !sess.isOutgoing)
+                                    putExtra("targetUserId", sess.targetUserId)
+                                    putExtra("targetUserName", sess.targetUserName)
+                                    putExtra("targetUserAvatar", sess.targetUserAvatar)
                                 }
                                 context.startActivity(intent)
                             },

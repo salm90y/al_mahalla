@@ -5,12 +5,12 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.view.TextureView
 import android.widget.Toast
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,14 +28,17 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
-import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -45,15 +47,14 @@ import com.almahala.netplay.network.CallState
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
+import kotlin.math.roundToInt
 
 /**
- * High-fidelity, modern Call Screen matching global reference apps:
- * - Soft pastel blue/white gradient background
- * - Large circular avatar with double border ring & green online badge
- * - Bold user name in Tajawal font, dynamic status ("يجري الاتصال...", "يرن...", "متصل الآن", "انتهت المكالمة")
- * - Live elapsed timer only counting up when connected
- * - 6-button rounded action card: Mute, Speaker, Camera, Add Person, Keypad, More
- * - Floating circular red End-Call button at bottom (Single-tap immediate disconnect)
+ * Unified Call Screen:
+ * - Video Calls: Authentic Messenger-style Video Call layout (Full-screen remote video,
+ *   draggable PiP local camera preview, translucent top action row, and frosted bottom
+ *   control pill bar with exact Messenger control order).
+ * - Voice Calls: Clean pastel gradient dialer layout that switches into Video mode on camera tap.
  */
 @Composable
 fun ModernCallScreen(
@@ -75,8 +76,6 @@ fun ModernCallScreen(
     val isSpeakerOn = CallSignalingManager.isSpeakerOn
     val isCameraOn = CallSignalingManager.isCameraOn
     val endNotice = CallSignalingManager.endCallNoticeMessage
-    val isZegoConnected = CallSignalingManager.isZegoConnected
-    val zegoNotice = CallSignalingManager.zegoConnectNotice
 
     val effectiveTargetId = targetUserId.ifBlank { CallSignalingManager.currentSession?.targetUserId.orEmpty() }
     val sessionAvatar = CallSignalingManager.currentSession?.targetUserAvatar.orEmpty()
@@ -124,15 +123,14 @@ fun ModernCallScreen(
     LaunchedEffect(callState) {
         if (!hasAutoEnded && (callState == CallState.ENDED || callState == CallState.REJECTED || callState == CallState.TIMEOUT || callState == CallState.BUSY || callState == CallState.FAILED)) {
             hasAutoEnded = true
-            kotlinx.coroutines.delay(900)
+            kotlinx.coroutines.delay(750)
             onEndCall()
         }
     }
 
-    // Dynamic status text and color
     val statusText = when (callState) {
         CallState.IDLE -> ""
-        CallState.OUTGOING, CallState.CONNECTING -> "يجري الاتصال..."
+        CallState.OUTGOING, CallState.CONNECTING -> "يتصل..."
         CallState.RINGING -> "يرن..."
         CallState.CONNECTED -> "متصل الآن"
         CallState.RECONNECTING -> "جاري إعادة الاتصال..."
@@ -143,444 +141,85 @@ fun ModernCallScreen(
         CallState.ENDED -> endNotice.ifBlank { "انتهت المكالمة" }
     }
 
-    val statusColor = when (callState) {
-        CallState.IDLE, CallState.OUTGOING, CallState.CONNECTING -> Color(0xFF3B82F6)
-        CallState.RINGING, CallState.CONNECTED -> Color(0xFF10B981)
-        CallState.RECONNECTING -> Color(0xFFF59E0B)
-        CallState.BUSY, CallState.TIMEOUT, CallState.REJECTED, CallState.FAILED, CallState.ENDED -> Color(0xFFEF4444)
-    }
-
     val timeFormatted = CallSignalingManager.formatDuration(durationSeconds)
+    val isVideoExperience = isVideoCall || isCameraOn || hasRemoteVideo
+    val showRemoteFullVideo = hasRemoteVideo && callState != CallState.ENDED
 
-    val showVideoStage = (isVideoCall || isCameraOn) && callState != CallState.ENDED
-    val showRemoteFullVideo = showVideoStage && hasRemoteVideo
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = if (showRemoteFullVideo) {
-                        listOf(
-                            Color(0xFF0B1220),
-                            Color(0xFF111827),
-                            Color(0xFF0B1220)
-                        )
-                    } else {
-                        listOf(
-                            Color(0xFFF7FBFE),
-                            Color(0xFFEFF5FA),
-                            Color(0xFFE4F0F9)
-                        )
-                    }
-                )
-            )
-    ) {
-        // Remote full-screen Zego video layer when remote stream is active
-        if (showRemoteFullVideo) {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).also { tv ->
-                        ZegoCallManager.attachRemoteVideoView(tv)
-                    }
-                },
-                update = { tv ->
-                    ZegoCallManager.attachRemoteVideoView(tv)
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-            // Subtle top/bottom gradient scrim for legibility
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.45f),
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.45f)
-                            )
-                        )
-                    )
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // 1. TOP BAR (Circular back on right, 3-dots on left for RTL)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Left: 3-dots Menu Button
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.85f))
-                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                        .clickable { showMoreMenu = true },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "خيارات",
-                        tint = Color(0xFF3B82F6),
-                        modifier = Modifier.size(20.dp)
-                    )
+    if (isVideoExperience) {
+        MessengerVideoCallStage(
+            context = context,
+            callerName = callerName,
+            effectiveTargetId = effectiveTargetId,
+            liveAvatarUrl = liveAvatarUrl,
+            callState = callState,
+            statusText = statusText,
+            timeFormatted = timeFormatted,
+            showRemoteFullVideo = showRemoteFullVideo,
+            isMuted = isMuted,
+            isSpeakerOn = isSpeakerOn,
+            isCameraOn = isCameraOn,
+            onEndCall = {
+                if (!hasAutoEnded) {
+                    hasAutoEnded = true
+                    onEndCall()
                 }
-
-                // Right: Back / Minimize Button (Returns to app while call remains active)
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.85f))
-                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                        .clickable {
-                            onMinimize()
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ChevronRight,
-                        contentDescription = "رجوع",
-                        tint = Color(0xFF3B82F6),
-                        modifier = Modifier.size(24.dp)
-                    )
+            },
+            onMinimize = onMinimize,
+            onToggleMute = { next ->
+                CallSignalingManager.isMuted = next
+                RealVoipEngine.setMute(next)
+                onToggleMute(next)
+            },
+            onToggleSpeaker = { next ->
+                CallSignalingManager.isSpeakerOn = next
+                RealVoipEngine.setSpeaker(context, next)
+                onToggleSpeaker(next)
+            },
+            onToggleCamera = { next ->
+                CallSignalingManager.isCameraOn = next
+                onToggleCamera(next)
+            },
+            onSwitchCamera = onSwitchCamera,
+            onOpenAddPerson = { showAddPersonDialog = true },
+            onOpenMore = { showMoreMenu = true }
+        )
+    } else {
+        VoiceCallStage(
+            context = context,
+            callerName = callerName,
+            effectiveTargetId = effectiveTargetId,
+            liveAvatarUrl = liveAvatarUrl,
+            callState = callState,
+            statusText = statusText,
+            timeFormatted = timeFormatted,
+            isMuted = isMuted,
+            isSpeakerOn = isSpeakerOn,
+            isCameraOn = isCameraOn,
+            onEndCall = {
+                if (!hasAutoEnded) {
+                    hasAutoEnded = true
+                    onEndCall()
                 }
-            }
-
-            // 2. CENTER PROFILE SECTION (Avatar, Name, Status, Timer)
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(vertical = 12.dp)
-            ) {
-                if (!showRemoteFullVideo) {
-                    // Large Avatar with Glow and Status Dot
-                    Box(
-                        modifier = Modifier.size(150.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        // Outer Soft Ring
-                        Box(
-                            modifier = Modifier
-                                .size(150.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.6f))
-                                .border(2.dp, Color(0xFFDCEBFA), CircleShape)
-                        )
-
-                        // Inner Avatar Container
-                        Box(
-                            modifier = Modifier
-                                .size(126.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFD6E8FA)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            val resolvedCallAvatar = remember(liveAvatarUrl, effectiveTargetId, callerName) {
-                                CloudflareClient.resolveAvatarModel(
-                                    context,
-                                    liveAvatarUrl,
-                                    effectiveTargetId,
-                                    callerName
-                                )
-                            }
-                            if (resolvedCallAvatar.toString().isNotBlank()) {
-                                val avatarRequest = remember(resolvedCallAvatar) {
-                                    ImageRequest.Builder(context)
-                                        .data(resolvedCallAvatar)
-                                        .crossfade(true)
-                                        .diskCachePolicy(CachePolicy.ENABLED)
-                                        .memoryCachePolicy(CachePolicy.ENABLED)
-                                        .networkCachePolicy(CachePolicy.ENABLED)
-                                        .build()
-                                }
-                                SubcomposeAsyncImage(
-                                    model = avatarRequest,
-                                    contentDescription = callerName,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(CircleShape),
-                                    contentScale = ContentScale.Crop,
-                                    loading = {
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Default.Person,
-                                                contentDescription = null,
-                                                tint = Color(0xFF3B82F6),
-                                                modifier = Modifier.size(76.dp)
-                                            )
-                                        }
-                                    },
-                                    error = {
-                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Default.Person,
-                                                contentDescription = null,
-                                                tint = Color(0xFF3B82F6),
-                                                modifier = Modifier.size(76.dp)
-                                            )
-                                        }
-                                    }
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = Color(0xFF3B82F6),
-                                    modifier = Modifier.size(76.dp)
-                                )
-                            }
-                        }
-
-                        // Online / Offline Status Badge: Green if connected/ringing, Red if offline/ended
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 14.dp, bottom = 12.dp)
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (callState == CallState.CONNECTED || callState == CallState.RINGING) Color(0xFF10B981) else Color(0xFFEF4444)
-                                )
-                                .border(3.dp, Color.White, CircleShape)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(18.dp))
-                }
-
-                // Caller Name
-                Text(
-                    text = callerName.ifBlank { "مستخدم" },
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = if (showRemoteFullVideo) Color.White else Color(0xFF0F2942),
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                // Status Text
-                Text(
-                    text = statusText,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = TajawalFontFamily,
-                    color = statusColor,
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Timer Display (Only counts up when CONNECTED)
-                Text(
-                    text = if (callState == CallState.CONNECTED) timeFormatted else if (callState == CallState.ENDED) timeFormatted else "00:00",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = if (showRemoteFullVideo) Color.White else Color(0xFF1E3A5F),
-                    textAlign = TextAlign.Center
-                )
-
-                AnimatedVisibility(
-                    visible = isZegoConnected && zegoNotice.isNotBlank() && callState != CallState.ENDED,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Surface(
-                        modifier = Modifier.padding(top = 8.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color(0xFFECFDF5),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFA7F3D0))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Verified,
-                                contentDescription = null,
-                                tint = Color(0xFF10B981),
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = zegoNotice,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = Color(0xFF047857)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. ACTION CONTROL PANEL (Rounded White Card with 6 Buttons)
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .shadow(8.dp, RoundedCornerShape(32.dp), spotColor = Color(0x1A0F2942)),
-                shape = RoundedCornerShape(32.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp)
-                ) {
-                    // Row 1: Mute | Speaker | Camera
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceAround,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // 1. كتم الصوت (Mute)
-                        CallActionButton(
-                            icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                            label = "كتم الصوت",
-                            isActive = isMuted,
-                            activeBgColor = Color(0xFFFEE2E2),
-                            activeIconColor = Color(0xFFEF4444),
-                            onClick = {
-                                val next = !isMuted
-                                CallSignalingManager.isMuted = next
-                                RealVoipEngine.setMute(next)
-                                onToggleMute(next)
-                            }
-                        )
-
-                        // 2. مكبر الصوت (Speaker)
-                        CallActionButton(
-                            icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
-                            label = "مكبر الصوت",
-                            isActive = isSpeakerOn,
-                            activeBgColor = Color(0xFFEFF6FF),
-                            activeIconColor = Color(0xFF2563EB),
-                            onClick = {
-                                val next = !isSpeakerOn
-                                CallSignalingManager.isSpeakerOn = next
-                                RealVoipEngine.setSpeaker(context, next)
-                                onToggleSpeaker(next)
-                            }
-                        )
-
-                        // 3. الكاميرا (Camera)
-                        CallActionButton(
-                            icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
-                            label = "الكاميرا",
-                            isActive = isCameraOn,
-                            activeBgColor = Color(0xFF3B82F6),
-                            activeIconColor = Color.White,
-                            onClick = {
-                                val next = !isCameraOn
-                                CallSignalingManager.isCameraOn = next
-                                onToggleCamera(next)
-                            }
-                        )
-                    }
-
-                    // Row 2: Add Person | Keypad | More
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceAround,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // 4. إضافة شخص (Add Person)
-                        CallActionButton(
-                            icon = Icons.Default.PersonAdd,
-                            label = "إضافة شخص",
-                            isActive = false,
-                            onClick = { showAddPersonDialog = true }
-                        )
-
-                        // 5. لوحة الأرقام (Keypad)
-                        CallActionButton(
-                            icon = Icons.Default.Dialpad,
-                            label = "لوحة الأرقام",
-                            isActive = showKeypad,
-                            onClick = { showKeypad = true }
-                        )
-
-                        // 6. المزيد (More)
-                        CallActionButton(
-                            icon = Icons.Default.MoreVert,
-                            label = "المزيد",
-                            isActive = false,
-                            onClick = { showMoreMenu = true }
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // 4. BOTTOM END-CALL BUTTON (Single tap terminates immediately)
-            Box(
-                modifier = Modifier
-                    .padding(bottom = 12.dp)
-                    .size(72.dp)
-                    .shadow(12.dp, CircleShape, spotColor = Color(0x4DEF4444))
-                    .clip(CircleShape)
-                    .background(Color(0xFFEF4444))
-                    .clickable {
-                        onEndCall()
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.CallEnd,
-                    contentDescription = "إنهاء المكالمة",
-                    tint = Color.White,
-                    modifier = Modifier.size(36.dp)
-                )
-            }
-        }
-
-        // Local camera PiP preview when camera is turned on
-        if (isCameraOn && callState != CallState.ENDED) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .statusBarsPadding()
-                    .padding(top = 68.dp, start = 20.dp)
-                    .width(104.dp)
-                    .height(146.dp)
-                    .shadow(10.dp, RoundedCornerShape(18.dp))
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF0F172A))
-                    .border(2.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
-                    .clickable { onSwitchCamera() }
-            ) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).also { tv ->
-                            ZegoCallManager.attachLocalVideoView(tv)
-                        }
-                    },
-                    update = { tv ->
-                        ZegoCallManager.attachLocalVideoView(tv)
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        }
+            },
+            onMinimize = onMinimize,
+            onToggleMute = { next ->
+                CallSignalingManager.isMuted = next
+                RealVoipEngine.setMute(next)
+                onToggleMute(next)
+            },
+            onToggleSpeaker = { next ->
+                CallSignalingManager.isSpeakerOn = next
+                RealVoipEngine.setSpeaker(context, next)
+                onToggleSpeaker(next)
+            },
+            onToggleCamera = { next ->
+                CallSignalingManager.isCameraOn = next
+                onToggleCamera(next)
+            },
+            onOpenAddPerson = { showAddPersonDialog = true },
+            onOpenKeypad = { showKeypad = true },
+            onOpenMore = { showMoreMenu = true }
+        )
     }
 
     // Keypad Dialog
@@ -628,8 +267,801 @@ fun ModernCallScreen(
 }
 
 /**
- * Reusable Circular Action Button with Label underneath
+ * Messenger-Style Video Call Interface:
+ * - Full-screen remote camera view with dark radial backdrop & pulsing avatar while ringing
+ * - Top Messenger header (Back/Minimize | Name + Timer | Add Person + Switch Camera)
+ * - Draggable Picture-in-Picture (PiP) local camera preview card
+ * - Bottom Messenger frosted pill bar in exact Messenger control order:
+ *   [Camera] [Flip Camera] [Speaker] [Mute Mic] [Red End Call]
  */
+@Composable
+private fun MessengerVideoCallStage(
+    context: Context,
+    callerName: String,
+    effectiveTargetId: String,
+    liveAvatarUrl: String,
+    callState: CallState,
+    statusText: String,
+    timeFormatted: String,
+    showRemoteFullVideo: Boolean,
+    isMuted: Boolean,
+    isSpeakerOn: Boolean,
+    isCameraOn: Boolean,
+    onEndCall: () -> Unit,
+    onMinimize: () -> Unit,
+    onToggleMute: (Boolean) -> Unit,
+    onToggleSpeaker: (Boolean) -> Unit,
+    onToggleCamera: (Boolean) -> Unit,
+    onSwitchCamera: () -> Unit,
+    onOpenAddPerson: () -> Unit,
+    onOpenMore: () -> Unit
+) {
+    var pipOffsetX by remember { mutableFloatStateOf(0f) }
+    var pipOffsetY by remember { mutableFloatStateOf(0f) }
+
+    val pulseTransition = rememberInfiniteTransition(label = "messengerRingPulse")
+    val haloScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.14f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "haloScale"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFF0A0E17),
+                        Color(0xFF141B2D),
+                        Color(0xFF090C14)
+                    )
+                )
+            )
+    ) {
+        // 1. Full-Screen Remote Video Layer
+        if (showRemoteFullVideo) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).also { tv ->
+                        ZegoCallManager.attachRemoteVideoView(tv)
+                    }
+                },
+                update = { tv ->
+                    ZegoCallManager.attachRemoteVideoView(tv)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            // Centered Messenger Waiting / Ringing Canvas (Dark Blur Aesthetic)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 32.dp)
+                    .padding(bottom = 48.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier.size(152.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (callState == CallState.OUTGOING || callState == CallState.RINGING || callState == CallState.CONNECTING) {
+                        Box(
+                            modifier = Modifier
+                                .size((134 * haloScale).dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF0084FF).copy(alpha = 0.16f))
+                                .border(1.5.dp, Color(0xFF0084FF).copy(alpha = 0.35f), CircleShape)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(116.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF1E293B))
+                            .border(2.5.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CallTargetAvatarImage(
+                            context = context,
+                            liveAvatarUrl = liveAvatarUrl,
+                            effectiveTargetId = effectiveTargetId,
+                            callerName = callerName,
+                            iconSizeDp = 56
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    text = callerName.ifBlank { "مستخدم" },
+                    fontSize = 25.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = if (callState == CallState.CONNECTED) "$statusText • $timeFormatted" else statusText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = TajawalFontFamily,
+                    color = if (callState == CallState.ENDED || callState == CallState.REJECTED || callState == CallState.FAILED) {
+                        Color(0xFFFCA5A5)
+                    } else {
+                        Color.White.copy(alpha = 0.78f)
+                    },
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
+        // Top & Bottom Dark Scrims for Crisp Messenger Contrast
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(150.dp)
+                .align(Alignment.TopCenter)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Black.copy(alpha = 0.62f), Color.Transparent)
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(180.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                    )
+                )
+        )
+
+        // 2. Messenger Top Overlay Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Left Group (Switch Camera & Add Person + More, Messenger style)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MessengerTopCircleIcon(
+                    icon = Icons.Default.MoreHoriz,
+                    contentDescription = "خيارات",
+                    onClick = onOpenMore
+                )
+                MessengerTopCircleIcon(
+                    icon = Icons.Default.PersonAdd,
+                    contentDescription = "إضافة شخص",
+                    onClick = onOpenAddPerson
+                )
+                MessengerTopCircleIcon(
+                    icon = Icons.Default.FlipCameraAndroid,
+                    contentDescription = "تبديل الكاميرا",
+                    onClick = onSwitchCamera
+                )
+            }
+
+            // Center Compact Name + Timer when video is streaming
+            if (showRemoteFullVideo) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = callerName.ifBlank { "مستخدم" },
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (callState == CallState.CONNECTED) timeFormatted else statusText,
+                        fontSize = 12.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White.copy(alpha = 0.85f)
+                    )
+                }
+            }
+
+            // Right: Minimize / Back Chevron
+            MessengerTopCircleIcon(
+                icon = Icons.Default.KeyboardArrowDown,
+                contentDescription = "تصغير المكالمة",
+                onClick = onMinimize
+            )
+        }
+
+        // 3. Draggable Picture-in-Picture (PiP) Local Camera Card (Top-Start / Messenger Corner)
+        if (callState != CallState.ENDED) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(top = 74.dp, start = 16.dp)
+                    .offset {
+                        IntOffset(
+                            x = pipOffsetX.roundToInt().coerceIn(-40, 560),
+                            y = pipOffsetY.roundToInt().coerceIn(-30, 900)
+                        )
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            pipOffsetX = (pipOffsetX + dragAmount.x).coerceIn(-40f, 560f)
+                            pipOffsetY = (pipOffsetY + dragAmount.y).coerceIn(-30f, 900f)
+                        }
+                    }
+                    .width(106.dp)
+                    .height(156.dp)
+                    .shadow(14.dp, RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF171C26))
+                    .border(1.5.dp, Color.White.copy(alpha = 0.72f), RoundedCornerShape(18.dp))
+                    .clickable {
+                        if (isCameraOn) onSwitchCamera() else onToggleCamera(true)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (isCameraOn) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { tv ->
+                                ZegoCallManager.attachLocalVideoView(tv)
+                            }
+                        },
+                        update = { tv ->
+                            ZegoCallManager.attachLocalVideoView(tv)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // Subtle corner flip badge on PiP
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FlipCameraAndroid,
+                            contentDescription = "تبديل",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VideocamOff,
+                            contentDescription = "الكاميرا متوقفة",
+                            tint = Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Text(
+                            text = "الكاميرا متوقفة",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White.copy(alpha = 0.7f),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Messenger Bottom Frosted Control Pill Dock (Exact Messenger Control Order)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 22.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(38.dp),
+                color = Color(0xD91E2025),
+                shadowElevation = 16.dp,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // 1. Camera Toggle (Messenger Video icon)
+                    MessengerDockButton(
+                        icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                        contentDescription = "الكاميرا",
+                        isHighlighted = isCameraOn,
+                        highlightBg = Color.White,
+                        highlightTint = Color(0xFF111827),
+                        defaultBg = Color.White.copy(alpha = 0.16f),
+                        defaultTint = Color.White,
+                        onClick = { onToggleCamera(!isCameraOn) }
+                    )
+
+                    // 2. Flip Camera
+                    MessengerDockButton(
+                        icon = Icons.Default.Cameraswitch,
+                        contentDescription = "تبديل الكاميرا",
+                        isHighlighted = false,
+                        defaultBg = Color.White.copy(alpha = 0.16f),
+                        defaultTint = Color.White,
+                        onClick = onSwitchCamera
+                    )
+
+                    // 3. Speaker Toggle
+                    MessengerDockButton(
+                        icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                        contentDescription = "مكبر الصوت",
+                        isHighlighted = isSpeakerOn,
+                        highlightBg = Color.White,
+                        highlightTint = Color(0xFF111827),
+                        defaultBg = Color.White.copy(alpha = 0.16f),
+                        defaultTint = Color.White,
+                        onClick = { onToggleSpeaker(!isSpeakerOn) }
+                    )
+
+                    // 4. Microphone Mute Toggle
+                    MessengerDockButton(
+                        icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                        contentDescription = "كتم الصوت",
+                        isHighlighted = isMuted,
+                        highlightBg = Color.White,
+                        highlightTint = Color(0xFFEF4444),
+                        defaultBg = Color.White.copy(alpha = 0.16f),
+                        defaultTint = Color.White,
+                        onClick = { onToggleMute(!isMuted) }
+                    )
+
+                    // 5. Red End-Call Pill Button (Messenger End Call)
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFF3B30))
+                            .clickable { onEndCall() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CallEnd,
+                            contentDescription = "إنهاء المكالمة",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessengerTopCircleIcon(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.42f))
+            .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = Color.White,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+@Composable
+private fun MessengerDockButton(
+    icon: ImageVector,
+    contentDescription: String,
+    isHighlighted: Boolean,
+    highlightBg: Color = Color.White,
+    highlightTint: Color = Color(0xFF111827),
+    defaultBg: Color = Color.White.copy(alpha = 0.16f),
+    defaultTint: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(50.dp)
+            .clip(CircleShape)
+            .background(if (isHighlighted) highlightBg else defaultBg)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (isHighlighted) highlightTint else defaultTint,
+            modifier = Modifier.size(24.dp)
+        )
+    }
+}
+
+/**
+ * Clean Voice-Only Call Layout
+ */
+@Composable
+private fun VoiceCallStage(
+    context: Context,
+    callerName: String,
+    effectiveTargetId: String,
+    liveAvatarUrl: String,
+    callState: CallState,
+    statusText: String,
+    timeFormatted: String,
+    isMuted: Boolean,
+    isSpeakerOn: Boolean,
+    isCameraOn: Boolean,
+    onEndCall: () -> Unit,
+    onMinimize: () -> Unit,
+    onToggleMute: (Boolean) -> Unit,
+    onToggleSpeaker: (Boolean) -> Unit,
+    onToggleCamera: (Boolean) -> Unit,
+    onOpenAddPerson: () -> Unit,
+    onOpenKeypad: () -> Unit,
+    onOpenMore: () -> Unit
+) {
+    val statusColor = when (callState) {
+        CallState.IDLE, CallState.OUTGOING, CallState.CONNECTING -> Color(0xFF3B82F6)
+        CallState.RINGING, CallState.CONNECTED -> Color(0xFF10B981)
+        CallState.RECONNECTING -> Color(0xFFF59E0B)
+        CallState.BUSY, CallState.TIMEOUT, CallState.REJECTED, CallState.FAILED, CallState.ENDED -> Color(0xFFEF4444)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFFF7FBFE),
+                        Color(0xFFEFF5FA),
+                        Color(0xFFE4F0F9)
+                    )
+                )
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.85f))
+                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
+                        .clickable { onOpenMore() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "خيارات",
+                        tint = Color(0xFF3B82F6),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.85f))
+                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
+                        .clickable { onMinimize() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = "رجوع",
+                        tint = Color(0xFF3B82F6),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+
+            // Center Profile
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(vertical = 12.dp)
+            ) {
+                Box(
+                    modifier = Modifier.size(150.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(150.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.6f))
+                            .border(2.dp, Color(0xFFDCEBFA), CircleShape)
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(126.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFD6E8FA)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CallTargetAvatarImage(
+                            context = context,
+                            liveAvatarUrl = liveAvatarUrl,
+                            effectiveTargetId = effectiveTargetId,
+                            callerName = callerName,
+                            iconSizeDp = 72
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 14.dp, bottom = 12.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (callState == CallState.CONNECTED || callState == CallState.RINGING) Color(0xFF10B981) else Color(0xFFEF4444)
+                            )
+                            .border(3.dp, Color.White, CircleShape)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    text = callerName.ifBlank { "مستخدم" },
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = Color(0xFF0F2942),
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = statusText,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = TajawalFontFamily,
+                    color = statusColor,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = if (callState == CallState.CONNECTED || callState == CallState.ENDED) timeFormatted else "00:00",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = Color(0xFF1E3A5F),
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            // Control Panel Card
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .shadow(8.dp, RoundedCornerShape(32.dp), spotColor = Color(0x1A0F2942)),
+                shape = RoundedCornerShape(32.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CallActionButton(
+                            icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                            label = "كتم الصوت",
+                            isActive = isMuted,
+                            activeBgColor = Color(0xFFFEE2E2),
+                            activeIconColor = Color(0xFFEF4444),
+                            onClick = { onToggleMute(!isMuted) }
+                        )
+
+                        CallActionButton(
+                            icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
+                            label = "مكبر الصوت",
+                            isActive = isSpeakerOn,
+                            activeBgColor = Color(0xFFEFF6FF),
+                            activeIconColor = Color(0xFF2563EB),
+                            onClick = { onToggleSpeaker(!isSpeakerOn) }
+                        )
+
+                        CallActionButton(
+                            icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                            label = "الكاميرا",
+                            isActive = isCameraOn,
+                            activeBgColor = Color(0xFF3B82F6),
+                            activeIconColor = Color.White,
+                            onClick = { onToggleCamera(!isCameraOn) }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CallActionButton(
+                            icon = Icons.Default.PersonAdd,
+                            label = "إضافة شخص",
+                            isActive = false,
+                            onClick = onOpenAddPerson
+                        )
+
+                        CallActionButton(
+                            icon = Icons.Default.Dialpad,
+                            label = "لوحة الأرقام",
+                            isActive = false,
+                            onClick = onOpenKeypad
+                        )
+
+                        CallActionButton(
+                            icon = Icons.Default.MoreVert,
+                            label = "المزيد",
+                            isActive = false,
+                            onClick = onOpenMore
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Single-tap Red End-Call Button
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 12.dp)
+                    .size(72.dp)
+                    .shadow(12.dp, CircleShape, spotColor = Color(0x4DEF4444))
+                    .clip(CircleShape)
+                    .background(Color(0xFFEF4444))
+                    .clickable { onEndCall() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CallEnd,
+                    contentDescription = "إنهاء المكالمة",
+                    tint = Color.White,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallTargetAvatarImage(
+    context: Context,
+    liveAvatarUrl: String,
+    effectiveTargetId: String,
+    callerName: String,
+    iconSizeDp: Int
+) {
+    val resolvedCallAvatar = remember(liveAvatarUrl, effectiveTargetId, callerName) {
+        CloudflareClient.resolveAvatarModel(
+            context,
+            liveAvatarUrl,
+            effectiveTargetId,
+            callerName
+        )
+    }
+    if (resolvedCallAvatar.toString().isNotBlank()) {
+        val avatarRequest = remember(resolvedCallAvatar) {
+            ImageRequest.Builder(context)
+                .data(resolvedCallAvatar)
+                .crossfade(true)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .memoryCachePolicy(CachePolicy.ENABLED)
+                .networkCachePolicy(CachePolicy.ENABLED)
+                .build()
+        }
+        SubcomposeAsyncImage(
+            model = avatarRequest,
+            contentDescription = callerName,
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape),
+            contentScale = ContentScale.Crop,
+            loading = {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = Color(0xFF3B82F6),
+                        modifier = Modifier.size(iconSizeDp.dp)
+                    )
+                }
+            },
+            error = {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = Color(0xFF3B82F6),
+                        modifier = Modifier.size(iconSizeDp.dp)
+                    )
+                }
+            }
+        )
+    } else {
+        Icon(
+            imageVector = Icons.Default.Person,
+            contentDescription = null,
+            tint = Color(0xFF3B82F6),
+            modifier = Modifier.size(iconSizeDp.dp)
+        )
+    }
+}
+
 @Composable
 private fun CallActionButton(
     icon: ImageVector,
@@ -678,9 +1110,6 @@ private fun CallActionButton(
     }
 }
 
-/**
- * Interactive Dialpad overlay
- */
 @Composable
 fun DialpadBottomSheet(
     onDismiss: () -> Unit,
@@ -759,9 +1188,6 @@ fun DialpadBottomSheet(
     }
 }
 
-/**
- * More options bottom sheet dialog
- */
 @Composable
 fun CallMoreOptionsDialog(
     onDismiss: () -> Unit,
@@ -813,9 +1239,6 @@ fun CallMoreOptionsDialog(
     }
 }
 
-/**
- * Add Person to Call dialog
- */
 @Composable
 fun AddPersonToCallDialog(
     onDismiss: () -> Unit,

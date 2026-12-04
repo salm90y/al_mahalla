@@ -221,7 +221,7 @@ async function overlayLivePresenceKv(env, list, idKey = "id", unameKey = "userna
         const uid = String(item[idKey] || "").trim().toLowerCase();
         const uname = String(item[unameKey] || "").trim().toLowerCase();
         const uemail = String(item.email || item.other_email || "").trim().toLowerCase();
-        const candidates = getPresenceAliases(uid, uname, uemail);
+        const candidates = await getExpandedPresenceAliases(env, uid, uname, uemail);
         let bestKv = null;
         const kvValues = await Promise.all(
           candidates.map((c) => env.SESSIONS.get(`presence:${c}`).catch(() => null))
@@ -4069,8 +4069,13 @@ var index_default = {
               status: "online",
               last_seen: now
             });
-            await env.SESSIONS.put(`presence:${finalId.toLowerCase()}`, presPayload, { expirationTtl: 600 }).catch(() => {
-            });
+            const presKeys = Array.from(new Set(
+              [finalId.toLowerCase(), finalUsername.toLowerCase()].filter((k) => k && k !== "user_me" && k !== "\u0623\u0646\u0627")
+            ));
+            await Promise.all(
+              presKeys.map((k) => env.SESSIONS.put(`presence:${k}`, presPayload, { expirationTtl: 600 }).catch(() => {
+              }))
+            );
           }
         }
         return json({ success: true, status: "online", last_seen: now, server_now: now });
@@ -4932,6 +4937,27 @@ var index_default = {
           receiverId = resolvedReceiver.id.toLowerCase();
           resolvedReceiverName = resolvedReceiver.username.toLowerCase();
         }
+        if (signalType === "call_init" || signalType === "call_ringing") {
+          if (env.SESSIONS && roomId) {
+            const endedMarker = await env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null);
+            if (endedMarker) {
+              return json({ success: true, room_id: roomId, ignored: "already_ended" });
+            }
+          }
+          if (env.DB && roomId) {
+            try {
+              const curCall = await env.DB.prepare("SELECT status FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
+              if (curCall && (curCall.status === "ended" || curCall.status === "declined")) {
+                if (env.SESSIONS) {
+                  await env.SESSIONS.put(`ended_call:${roomId}`, curCall.status, { expirationTtl: 180 }).catch(() => {
+                  });
+                }
+                return json({ success: true, room_id: roomId, ignored: "already_ended" });
+              }
+            } catch (_) {
+            }
+          }
+        }
         const callRecord = {
           room_id: roomId,
           caller_id: senderId,
@@ -4942,12 +4968,31 @@ var index_default = {
           status: signalType === "call_init" ? "calling" : signalType === "call_ringing" ? "ringing" : signalType === "call_accepted" ? "connected" : signalType === "call_declined" ? "declined" : "ended",
           created_at: now
         };
-        if (env.SESSIONS && receiverId) {
+        if (env.SESSIONS) {
           try {
-            const kvKeysSet = /* @__PURE__ */ new Set([`incoming_call:${receiverId}`, `incoming_call:${resolvedReceiverName}`]);
-            if (receiverId === "u_ahmed_1986" || resolvedReceiverName === "ahmed" || String(resolvedReceiverName) === ADMIN_MANAGER_EMAIL) {
-              kvKeysSet.add("incoming_call:u_ahmed_1986");
-              kvKeysSet.add("incoming_call:ahmed");
+            if (signalType === "call_declined" || signalType === "call_ended") {
+              await env.SESSIONS.put(`ended_call:${roomId}`, signalType, { expirationTtl: 180 }).catch(() => {
+              });
+            }
+            const kvKeysSet = /* @__PURE__ */ new Set();
+            const addAliases = async (uid, uname = "") => {
+              if (!uid && !uname) return;
+              const list = await getExpandedPresenceAliases(env, uid, uname, "");
+              for (const a of list) kvKeysSet.add(`incoming_call:${a}`);
+            };
+            await addAliases(receiverId, resolvedReceiverName);
+            if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
+              await addAliases(String(senderId), senderName);
+              if (env.DB && roomId) {
+                try {
+                  const row = await env.DB.prepare("SELECT caller_id, receiver_id FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
+                  if (row) {
+                    if (row.caller_id) await addAliases(String(row.caller_id));
+                    if (row.receiver_id) await addAliases(String(row.receiver_id));
+                  }
+                } catch (_) {
+                }
+              }
             }
             const kvKeys = Array.from(kvKeysSet);
             if (signalType === "call_init" || signalType === "call_ringing") {
@@ -4955,9 +5000,8 @@ var index_default = {
                 await env.SESSIONS.put(k, JSON.stringify(callRecord), { expirationTtl: 70 });
               }
             } else {
-              for (const k of kvKeys) {
-                await env.SESSIONS.delete(k);
-              }
+              await Promise.all(kvKeys.map((k) => env.SESSIONS.delete(k).catch(() => {
+              })));
             }
           } catch (_) {
           }
@@ -4968,12 +5012,13 @@ var index_default = {
               await env.DB.prepare(
                 `INSERT INTO active_calls (room_id, caller_id, caller_name, caller_avatar, receiver_id, is_video, status, created_at, updated_at, duration)
                  VALUES (?, ?, ?, ?, ?, ?, 'calling', ?, ?, '')
-                 ON CONFLICT(room_id) DO UPDATE SET status='calling', caller_id=excluded.caller_id, caller_name=excluded.caller_name, caller_avatar=excluded.caller_avatar, receiver_id=excluded.receiver_id, is_video=excluded.is_video, created_at=excluded.created_at, updated_at=excluded.updated_at, duration=''`
+                 ON CONFLICT(room_id) DO UPDATE SET status='calling', caller_id=excluded.caller_id, caller_name=excluded.caller_name, caller_avatar=excluded.caller_avatar, receiver_id=excluded.receiver_id, is_video=excluded.is_video, created_at=excluded.created_at, updated_at=excluded.updated_at, duration=''
+                 WHERE active_calls.status NOT IN ('ended', 'declined', 'connected')`
               ).bind(roomId, senderId, senderName, callRecord.caller_avatar, receiverId, isVideo ? 1 : 0, now, now).run();
             } else if (signalType === "call_ringing") {
-              await env.DB.prepare("UPDATE active_calls SET status='ringing', updated_at=? WHERE room_id=?").bind(now, roomId).run();
+              await env.DB.prepare("UPDATE active_calls SET status='ringing', updated_at=? WHERE room_id=? AND status='calling'").bind(now, roomId).run();
             } else if (signalType === "call_accepted") {
-              await env.DB.prepare("UPDATE active_calls SET status='connected', updated_at=? WHERE room_id=?").bind(now, roomId).run();
+              await env.DB.prepare("UPDATE active_calls SET status='connected', updated_at=? WHERE room_id=? AND status NOT IN ('ended', 'declined')").bind(now, roomId).run();
             } else if (signalType === "call_declined") {
               await env.DB.prepare("UPDATE active_calls SET status='declined', updated_at=? WHERE room_id=?").bind(now, roomId).run();
             } else if (signalType === "call_ended") {
@@ -5000,20 +5045,21 @@ var index_default = {
         const myUsername = String(auth?.username || request.headers.get("x-user-name") || url.searchParams.get("username") || "").trim().toLowerCase();
         const myEmail = String(auth?.email || "").trim().toLowerCase();
         const now = Date.now();
-        const idSet = /* @__PURE__ */ new Set();
-        if (myId && myId !== "user_me") idSet.add(myId);
-        if (myUsername && myUsername !== "user_me") idSet.add(myUsername);
-        if (myId === "u_ahmed_1986" || myUsername === "ahmed" || myEmail === ADMIN_MANAGER_EMAIL) {
-          idSet.add("u_ahmed_1986");
-          idSet.add("ahmed");
-        }
-        const myIdentifiers = Array.from(idSet);
+        const myIdentifiers = await getExpandedPresenceAliases(env, myId, myUsername, myEmail);
         if (myIdentifiers.length > 0 && env.SESSIONS) {
           for (const ident of myIdentifiers) {
             try {
               const kvCallRaw = await env.SESSIONS.get(`incoming_call:${ident}`);
               if (kvCallRaw) {
                 const kvCall = JSON.parse(kvCallRaw);
+                if (kvCall && kvCall.room_id) {
+                  const endedFlag = await env.SESSIONS.get(`ended_call:${kvCall.room_id}`).catch(() => null);
+                  if (endedFlag) {
+                    await env.SESSIONS.delete(`incoming_call:${ident}`).catch(() => {
+                    });
+                    continue;
+                  }
+                }
                 if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && now - Number(kvCall.created_at || 0) < 6e4) {
                   return json({ has_incoming_call: true, call: kvCall });
                 }
@@ -5036,16 +5082,19 @@ var index_default = {
                ORDER BY created_at DESC LIMIT 1`
             ).bind(...myIdentifiers, now - 6e4).first();
             if (res) {
-              const callObj = {
-                room_id: res.room_id,
-                caller_id: res.caller_id,
-                caller_name: res.caller_name,
-                caller_avatar: res.caller_avatar,
-                is_video: res.is_video === 1,
-                status: res.status,
-                created_at: res.created_at
-              };
-              return json({ has_incoming_call: true, call: callObj });
+              const endedFlag = env.SESSIONS ? await env.SESSIONS.get(`ended_call:${res.room_id}`).catch(() => null) : null;
+              if (!endedFlag) {
+                const callObj = {
+                  room_id: res.room_id,
+                  caller_id: res.caller_id,
+                  caller_name: res.caller_name,
+                  caller_avatar: res.caller_avatar,
+                  is_video: res.is_video === 1,
+                  status: res.status,
+                  created_at: res.created_at
+                };
+                return json({ has_incoming_call: true, call: callObj });
+              }
             }
           } catch (_) {
           }
@@ -5054,6 +5103,15 @@ var index_default = {
       }
       if (url.pathname === "/calls/status" && method === "GET") {
         const roomId = url.searchParams.get("room_id") || "";
+        if (env.SESSIONS && roomId) {
+          const endedFlag = await env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null);
+          if (endedFlag === "call_declined" || endedFlag === "decline") {
+            return json({ success: true, status: "declined" });
+          }
+          if (endedFlag) {
+            return json({ success: true, status: "ended" });
+          }
+        }
         if (env.DB && roomId) {
           try {
             const res = await env.DB.prepare("SELECT * FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
@@ -5075,22 +5133,39 @@ var index_default = {
         if (action === "accept") newStatus = "connected";
         if (action === "decline") newStatus = "declined";
         if (action === "end") newStatus = "ended";
-        if (env.SESSIONS && auth && (action === "accept" || action === "decline" || action === "end")) {
-          const delKeys = /* @__PURE__ */ new Set([`incoming_call:${String(auth.id).toLowerCase()}`, `incoming_call:${String(auth.username || "").toLowerCase()}`]);
-          if (auth.id === "u_ahmed_1986" || auth.email?.toLowerCase() === ADMIN_MANAGER_EMAIL) {
-            delKeys.add("incoming_call:u_ahmed_1986");
-            delKeys.add("incoming_call:ahmed");
+        const reqUid = String(auth?.id || request.headers.get("x-user-id") || "").trim();
+        const reqUname = String(auth?.username || request.headers.get("x-user-name") || "").trim();
+        let callRow = null;
+        if (env.DB && room_id) {
+          try {
+            callRow = await env.DB.prepare("SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1").bind(room_id).first();
+          } catch (_) {
           }
-          for (const k of delKeys) {
-            await env.SESSIONS.delete(k).catch(() => {
+        }
+        if (env.SESSIONS && (action === "accept" || action === "decline" || action === "end")) {
+          if (room_id && (action === "decline" || action === "end")) {
+            await env.SESSIONS.put(`ended_call:${room_id}`, action, { expirationTtl: 180 }).catch(() => {
             });
           }
+          const delKeys = /* @__PURE__ */ new Set();
+          const addPartyAliases = async (uid, uname = "", email = "") => {
+            if (!uid && !uname && !email) return;
+            const list = await getExpandedPresenceAliases(env, uid, uname, email);
+            for (const a of list) delKeys.add(`incoming_call:${a}`);
+          };
+          await addPartyAliases(reqUid, reqUname, auth?.email || "");
+          if (callRow?.caller_id) await addPartyAliases(String(callRow.caller_id));
+          if (callRow?.receiver_id) await addPartyAliases(String(callRow.receiver_id));
+          await Promise.all(Array.from(delKeys).map((k) => env.SESSIONS.delete(k).catch(() => {
+          })));
         }
         if (env.DB && room_id) {
           try {
-            await env.DB.prepare(
-              "UPDATE active_calls SET status=?, duration=?, updated_at=? WHERE room_id=?"
-            ).bind(newStatus, duration, now, room_id).run();
+            if (action === "ringing") {
+              await env.DB.prepare("UPDATE active_calls SET status=?, updated_at=? WHERE room_id=? AND status='calling'").bind(newStatus, now, room_id).run();
+            } else {
+              await env.DB.prepare("UPDATE active_calls SET status=?, duration=?, updated_at=? WHERE room_id=?").bind(newStatus, duration, now, room_id).run();
+            }
             return json({ success: true, status: newStatus });
           } catch (_) {
           }
@@ -5187,8 +5262,9 @@ var index_default = {
                     COALESCE(u.status, 'offline') as other_status,
                     COALESCE(u.last_seen, 0) as other_last_seen
              FROM conversations c
-             LEFT JOIN users u ON (u.id COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)
-                                OR u.username COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END))
+             LEFT JOIN users u ON (COALESCE(u.password_hash, '') != 'auto_gen'
+                               AND (u.id COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)
+                                 OR u.username COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)))
              WHERE (${u1Or}) OR (${u2Or})
              ORDER BY c.last_message_at DESC
              LIMIT 60`
@@ -5311,6 +5387,48 @@ var index_default = {
                   const delAt = deletedConvsMap[oid] || 0;
                   if (delAt > 0 && Number(c?.last_message_at || 0) <= delAt) continue;
                   enrichedList.push(c);
+                }
+              }
+            }
+          } catch (_) {
+          }
+        }
+        if (env.DB && enrichedList.length > 0) {
+          try {
+            const lookupKeys = Array.from(new Set(
+              enrichedList.flatMap((c) => [
+                String(c.other_user_id || "").trim(),
+                String(c.other_username || "").trim()
+              ]).filter((k) => k && k.toLowerCase() !== "\u0645\u0633\u062A\u062E\u062F\u0645")
+            )).slice(0, 60);
+            if (lookupKeys.length > 0) {
+              const ph = lookupKeys.map(() => "? COLLATE NOCASE").join(",");
+              const uRowsRes = await env.DB.prepare(
+                `SELECT id, username, display_name, email, oauth_sub, avatar_url, status, last_seen
+                 FROM users
+                 WHERE COALESCE(password_hash, '') != 'auto_gen'
+                   AND (id IN (${ph}) OR username IN (${ph}) OR email IN (${ph}) OR oauth_sub IN (${ph}))`
+              ).bind(...lookupKeys, ...lookupKeys, ...lookupKeys, ...lookupKeys).all();
+              const uByKey = /* @__PURE__ */ new Map();
+              for (const u of uRowsRes?.results || []) {
+                if (u?.id) uByKey.set(String(u.id).toLowerCase(), u);
+                if (u?.username) uByKey.set(String(u.username).toLowerCase(), u);
+                if (u?.email) uByKey.set(String(u.email).toLowerCase(), u);
+                if (u?.oauth_sub) uByKey.set(String(u.oauth_sub).toLowerCase(), u);
+              }
+              for (const item of enrichedList) {
+                const dbU = uByKey.get(String(item.other_user_id || "").toLowerCase()) || uByKey.get(String(item.other_username || "").toLowerCase());
+                if (dbU) {
+                  const dbSeen = Number(dbU.last_seen || 0);
+                  const curSeen = Number(item.other_last_seen || 0);
+                  if (dbSeen >= curSeen) {
+                    item.other_status = String(dbU.status || item.other_status || "offline");
+                    item.other_last_seen = dbSeen;
+                  }
+                  if (dbU.email && !item.other_email) item.other_email = String(dbU.email);
+                  if (dbU.avatar_url && !item.other_avatar) item.other_avatar = String(dbU.avatar_url);
+                  if (dbU.username) item.other_username = pickHumanName(dbU.username, dbU.display_name, item.other_username);
+                  if (dbU.display_name) item.other_display_name = pickHumanName(dbU.display_name, dbU.username, item.other_display_name);
                 }
               }
             }

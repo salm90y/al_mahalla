@@ -642,24 +642,30 @@ fun ChatDetailScreen(
                         val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(message.createdAt))
                         val isCallType = message.type in listOf("audio_call", "video_call", "call", "call_init")
                         val callAgeMs = CloudflareClient.estimatedServerNowMs() - message.createdAt
+                        val callRoomCandidate = message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
                         if (isCallType && !message.isMe && !CallActivity.isCallActive &&
                             (callAgeMs < 55_000L) &&
-                            !CallSignalingManager.dismissedCallIds.contains(message.id) &&
-                            !CallSignalingManager.dismissedCallIds.contains(message.mediaUrl)
+                            !CallSignalingManager.isCallDismissed(message.id) &&
+                            !CallSignalingManager.isCallDismissed(callRoomCandidate)
                         ) {
                             val isVid = message.type == "video_call" || message.content.contains("فيديو")
-                            val callRoom = message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
                             CallSignalingManager.presentIncomingCallFromChat(
                                 context,
                                 IncomingCallData(
                                     callerId = effectiveTargetId,
                                     callerName = resolvedDisplayName,
                                     callerAvatar = resolvedAvatar,
-                                    callRoomId = callRoom,
+                                    callRoomId = callRoomCandidate,
                                     isVideo = isVid,
                                     timestamp = message.createdAt
                                 )
                             )
+                        } else if (message.type == "call_ended" || message.type == "call_declined") {
+                            if (message.mediaUrl.isNotBlank() && CallSignalingManager.globalIncomingCall?.callRoomId == message.mediaUrl) {
+                                CallSignalingManager.globalIncomingCall = null
+                                CallSignalingManager.stopAllSounds(context)
+                                CallSignalingManager.dismissCallNotification(context)
+                            }
                         }
 
                         val content = when (message.type) {
@@ -963,15 +969,21 @@ fun ChatDetailScreen(
                                     // Check for recent incoming call signals & surface via global ringer controller
                                     if (!CallActivity.isCallActive) {
                                         val estNow = CloudflareClient.estimatedServerNowMs()
+                                        val endedOrHandledRooms = loaded
+                                            .filter { it.type == "call_ended" || it.type == "call_declined" || it.type == "call_accepted" }
+                                            .mapNotNull { it.mediaUrl.takeIf { u -> u.isNotBlank() } }
+                                            .toSet()
                                         val incomingCallMsg = loaded.lastOrNull { m ->
+                                            val candidateRoom = m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
                                             (m.type == "audio_call" || m.type == "video_call" || m.type == "call" || m.type == "call_init") &&
                                             !m.isOutgoing &&
                                             m.senderId != myId &&
                                             m.senderId != myUsername &&
                                             !m.senderId.startsWith("user_me") &&
                                             (estNow - m.createdAt < 55_000L) &&
-                                            !CallSignalingManager.dismissedCallIds.contains(m.id) &&
-                                            !CallSignalingManager.dismissedCallIds.contains(m.mediaUrl)
+                                            !endedOrHandledRooms.contains(candidateRoom) &&
+                                            !CallSignalingManager.isCallDismissed(m.id) &&
+                                            !CallSignalingManager.isCallDismissed(candidateRoom)
                                         }
                                         if (incomingCallMsg != null) {
                                             val isVid = incomingCallMsg.type == "video_call" || incomingCallMsg.content.contains("فيديو")
