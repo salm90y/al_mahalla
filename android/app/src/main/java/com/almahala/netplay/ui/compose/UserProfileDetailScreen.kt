@@ -36,10 +36,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.model.FriendItem
@@ -201,7 +203,9 @@ fun UserProfileDetailScreen(
     if (showMuteDialog) {
         AlertDialog(
             onDismissRequest = { showMuteDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             title = {
+                AppSettingsManager.EnforceSecureDialogWindow()
                 Text(
                     text = "كتم إشعارات المحادثة",
                     fontFamily = TajawalFontFamily,
@@ -244,7 +248,9 @@ fun UserProfileDetailScreen(
     if (showBlockConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showBlockConfirmDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             title = {
+                AppSettingsManager.EnforceSecureDialogWindow()
                 Text("حظر المستخدم", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
             },
             text = {
@@ -277,7 +283,9 @@ fun UserProfileDetailScreen(
     if (showDeleteConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirmDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             title = {
+                AppSettingsManager.EnforceSecureDialogWindow()
                 Text("حذف الصداقة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
             },
             text = {

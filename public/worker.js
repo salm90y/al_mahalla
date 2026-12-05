@@ -364,18 +364,39 @@ async function removeDirectoryEntryKv(env, userId, username, email) {
       await env.SESSIONS.delete(`user_dir:${lowerId}`).catch(() => {
       });
     }
-    const dirRaw = await env.SESSIONS.get("users_directory_v1");
-    if (dirRaw) {
-      const arr = JSON.parse(dirRaw);
-      if (Array.isArray(arr)) {
-        const next = arr.filter(
-          (u) => String(u?.id || "").toLowerCase() !== lowerId && (!lowerUser || String(u?.username || "").toLowerCase() !== lowerUser) && (!lowerEmail || String(u?.email || "").toLowerCase() !== lowerEmail)
-        );
-        await env.SESSIONS.put("users_directory_v1", JSON.stringify(next));
-        await env.SESSIONS.put("admin_users_cache", JSON.stringify(next), { expirationTtl: 7 * 86400 }).catch(() => {
-        });
-      }
+    const filterList = (raw) => {
+      if (!raw) return null;
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return null;
+      return arr.filter((u) => {
+        const uid = String(u?.id || "").trim().toLowerCase();
+        const uname = String(u?.username || "").trim().toLowerCase();
+        const uemail = String(u?.email || "").trim().toLowerCase();
+        if (lowerId && uid === lowerId) return false;
+        if (lowerUser && uname === lowerUser) return false;
+        if (lowerEmail && uemail === lowerEmail) return false;
+        return true;
+      });
+    };
+    const [dirRaw, cacheRaw] = await Promise.all([
+      env.SESSIONS.get("users_directory_v1").catch(() => null),
+      env.SESSIONS.get("admin_users_cache").catch(() => null)
+    ]);
+    const nextDir = filterList(dirRaw);
+    const nextCache = filterList(cacheRaw);
+    const writes = [];
+    if (nextDir) {
+      writes.push(env.SESSIONS.put("users_directory_v1", JSON.stringify(nextDir)).catch(() => {
+      }));
+      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextDir), { expirationTtl: 7 * 86400 }).catch(() => {
+      }));
+    } else if (nextCache) {
+      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextCache), { expirationTtl: 7 * 86400 }).catch(() => {
+      }));
     }
+    await Promise.all(writes);
+    isolateLastDirKvWrite.sig = "";
+    isolateLastDirKvWrite.ts = 0;
   } catch (_) {
   }
 }
@@ -544,11 +565,39 @@ async function upsertUserRowInD1(db, env, u, passwordHashOverride, forceOverwrit
   }
   return { ok: false, quotaError: false, username: candUsername };
 }
+async function isAccountDeletedKv(env, identity) {
+  if (!env?.SESSIONS) return false;
+  try {
+    const uidL = String(identity.id || "").trim().toLowerCase();
+    const unameL = String(identity.username || "").trim().toLowerCase();
+    const emailL = String(identity.email || "").trim().toLowerCase();
+    const oauthL = String(identity.oauthKey || "").trim().toLowerCase();
+    if (uidL === "u_ahmed_1986" || unameL === "ahmed" || emailL === ADMIN_MANAGER_EMAIL) return false;
+    const delRaw = await env.SESSIONS.get("admin_deleted_users_v1").catch(() => null);
+    if (!delRaw) return false;
+    const delMap = JSON.parse(delRaw);
+    if (!delMap || typeof delMap !== "object") return false;
+    const delTs = Math.max(
+      uidL ? Number(delMap[uidL] || 0) : 0,
+      unameL ? Number(delMap[unameL] || 0) : 0,
+      emailL ? Number(delMap[emailL] || 0) : 0,
+      oauthL ? Number(delMap[oauthL] || 0) : 0
+    );
+    if (delTs <= 0) return false;
+    const refTs = Number(identity.createdAt || identity.tokenIat || 0);
+    return refTs === 0 || refTs <= delTs;
+  } catch (_) {
+    return false;
+  }
+}
 async function ensureAuthenticatedUserPersisted(env, auth, profileHint) {
   if (!env?.DB || !auth?.id) return;
   const uidLower = String(auth.id).trim().toLowerCase();
   if (!uidLower || uidLower === "user_me" || uidLower.startsWith("probe_")) return;
   if (isolatePersistedUserIds.has(uidLower)) return;
+  if (await isAccountDeletedKv(env, { id: auth.id, username: auth.username, email: auth.email, tokenIat: auth.iat })) {
+    return;
+  }
   try {
     const exists = await env.DB.prepare("SELECT id FROM users WHERE id = ? COLLATE NOCASE LIMIT 1").bind(auth.id).first();
     if (exists?.id) {
@@ -629,11 +678,14 @@ async function getAllUnifiedUsers(env) {
     const uidL = String(u?.id || "").trim().toLowerCase();
     const unameL = String(u?.username || "").trim().toLowerCase();
     const emailL = String(u?.email || "").trim().toLowerCase();
+    const oauthL = u?.auth_provider && u?.oauth_sub && String(u.auth_provider).toLowerCase() !== "local" ? `${String(u.auth_provider).trim().toLowerCase()}:${String(u.oauth_sub).trim().toLowerCase()}` : "";
     if (uidL === "u_ahmed_1986" || unameL === "ahmed" || emailL === ADMIN_MANAGER_EMAIL) return false;
     const createdAt = Number(u?.created_at || 0);
     const delTs = Math.max(
       uidL ? Number(deletedMap[uidL] || 0) : 0,
-      emailL ? Number(deletedMap[emailL] || 0) : 0
+      unameL ? Number(deletedMap[unameL] || 0) : 0,
+      emailL ? Number(deletedMap[emailL] || 0) : 0,
+      oauthL ? Number(deletedMap[oauthL] || 0) : 0
     );
     return delTs > 0 && (createdAt === 0 || createdAt <= delTs);
   };
@@ -811,7 +863,8 @@ async function getAllUnifiedUsers(env) {
       for (const k of oauthList?.keys || []) {
         const name = String(k?.name || "");
         const oauthPart = name.slice("oauth_user:".length);
-        if (oauthPart && !oauthToKey.has(oauthPart.toLowerCase())) {
+        const oauthPartLower = oauthPart.toLowerCase();
+        if (oauthPart && !oauthToKey.has(oauthPartLower) && !deletedMap[oauthPartLower]) {
           keysToFetch.push(name);
         }
       }
@@ -855,7 +908,7 @@ async function getAllUnifiedUsers(env) {
               const pid = String(parsed.user_id || "").trim();
               const pidLow = pid.toLowerCase();
               const puname = String(parsed.username || "").trim();
-              if (pid && !pidLow.startsWith("user_me") && !pidLow.startsWith("probe_") && !puname.toLowerCase().startsWith("probe_") && !byKey.has(pidLow) && !managerLegacySet.has(pidLow) && !deletedMap[pidLow] && (!isCrypticIdentifier(puname) || !isCrypticIdentifier(parsed.display_name))) {
+              if (pid && !pidLow.startsWith("user_me") && !pidLow.startsWith("probe_") && !puname.toLowerCase().startsWith("probe_") && !byKey.has(pidLow) && !managerLegacySet.has(pidLow) && !deletedMap[pidLow] && !deletedMap[puname.toLowerCase()] && (!isCrypticIdentifier(puname) || !isCrypticIdentifier(parsed.display_name))) {
                 presRecovered.push({
                   id: pid,
                   username: puname || pid,
@@ -870,11 +923,13 @@ async function getAllUnifiedUsers(env) {
               const parts = kName.split(":");
               if (!parsed.auth_provider && parts[1]) parsed.auth_provider = parts[1];
               if (!parsed.oauth_sub && parts[2]) parsed.oauth_sub = parts.slice(2).join(":");
-              oauthFound.push(parsed);
+              if (!isDeletedUser(parsed)) oauthFound.push(parsed);
             } else if (kName.startsWith("session:")) {
               const sid = String(parsed.id || "").trim();
               const sidLow = sid.toLowerCase();
-              if (sid && !sidLow.startsWith("user_me") && !sidLow.startsWith("probe_") && !deletedMap[sidLow]) {
+              const sUnameL = String(parsed.username || "").trim().toLowerCase();
+              const sEmailL = String(parsed.email || "").trim().toLowerCase();
+              if (sid && !sidLow.startsWith("user_me") && !sidLow.startsWith("probe_") && !deletedMap[sidLow] && (!sUnameL || !deletedMap[sUnameL]) && (!sEmailL || !deletedMap[sEmailL])) {
                 otherFound.push({
                   id: sid,
                   username: parsed.username || (parsed.email ? String(parsed.email).split("@")[0] : sid),
@@ -888,7 +943,7 @@ async function getAllUnifiedUsers(env) {
                 });
               }
             } else {
-              otherFound.push(parsed);
+              if (!isDeletedUser(parsed)) otherFound.push(parsed);
             }
           } catch (_) {
           }
@@ -1005,6 +1060,45 @@ async function hashPassword(password, salt = "ps1_combat_salt_2026") {
   const enc = new TextEncoder().encode(password + salt);
   const hash = await crypto.subtle.digest("SHA-256", enc);
   return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function decodeB64Bytes(b64) {
+  const bin = atob(b64.replace(/\s+/g, ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function tryDecryptChatText(cipherText, convId) {
+  const raw = String(cipherText || "");
+  if (!raw.startsWith("ENC::GCM::")) return raw;
+  try {
+    const rest = raw.slice("ENC::GCM::".length);
+    const sepIdx = rest.indexOf("::");
+    if (sepIdx <= 0) return raw;
+    const ivB64 = rest.slice(0, sepIdx);
+    const ctB64 = rest.slice(sepIdx + 2);
+    const normConv = String(convId || "").split("_").map((s) => s.trim().toLowerCase()).sort().join("_");
+    const keyMaterial = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode("almahalla_conv_salt_" + normConv)
+    );
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      keyMaterial,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"]
+    );
+    const iv = decodeB64Bytes(ivB64);
+    const cipherBytes = decodeB64Bytes(ctB64);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, tagLength: 128 },
+      cryptoKey,
+      cipherBytes
+    );
+    return new TextDecoder("utf-8").decode(decrypted);
+  } catch (_) {
+    return raw;
+  }
 }
 async function signJwt(payload, secret) {
   const header = { alg: "HS256", typ: "JWT" };
@@ -1423,7 +1517,8 @@ async function upsertVerifiedOAuthUser(env, jwtSecret, params) {
       id: existingUser.id,
       username: existingUser.username,
       email: existingUser.email || "",
-      role: existingUser.role || "member"
+      role: existingUser.role || "member",
+      iat: now
     },
     jwtSecret
   );
@@ -2025,14 +2120,16 @@ var index_default = {
             id: "u_ahmed_1986",
             username: "ahmed",
             email: ADMIN_MANAGER_EMAIL,
-            role: "admin"
+            role: "admin",
+            iat: Number(raw.iat || 0)
           };
         }
         return {
           id: raw.id,
           username: raw.username || "",
           email: em,
-          role: raw.role || ""
+          role: raw.role || "",
+          iat: Number(raw.iat || 0)
         };
       };
       const authHeader = request.headers.get("Authorization") || request.headers.get("authorization");
@@ -2044,7 +2141,8 @@ var index_default = {
             id: verified.id,
             username: verified.username || "",
             email: verified.email || "",
-            role: verified.role || ""
+            role: verified.role || "",
+            iat: Number(verified.iat || 0)
           });
         }
         if (env.SESSIONS) {
@@ -2186,7 +2284,7 @@ var index_default = {
             else return json({ error: "\u0627\u0633\u0645 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645 \u0623\u0648 \u0627\u0644\u0628\u0631\u064A\u062F \u0627\u0644\u0625\u0644\u0643\u062A\u0631\u0648\u0646\u064A \u0645\u0633\u062C\u0644 \u0645\u0633\u0628\u0642\u0627\u064B" }, 409);
           }
         }
-        const token = await signJwt({ id: userId, username: cleanUsername, email: cleanEmail || "", role: resolvedRole }, jwtSecret);
+        const token = await signJwt({ id: userId, username: cleanUsername, email: cleanEmail || "", role: resolvedRole, iat: now }, jwtSecret);
         const expiry = now + 30 * 24 * 3600 * 1e3;
         if (d1Available && env.DB) {
           await env.DB.prepare(
@@ -2316,7 +2414,7 @@ var index_default = {
           }
         }
         const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
-        const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }, jwtSecret);
+        const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole, iat: now }, jwtSecret);
         const expiry = now + 30 * 24 * 3600 * 1e3;
         if (env.DB) {
           try {
@@ -2358,6 +2456,9 @@ var index_default = {
       if ((url.pathname === "/auth/me" || url.pathname === "/api/auth/me") && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D - \u0627\u0644\u062C\u0644\u0633\u0629 \u0645\u0646\u062A\u0647\u064A\u0629" }, 401);
+        if (await isAccountDeletedKv(env, { id: auth.id, username: auth.username, email: auth.email, tokenIat: auth.iat })) {
+          return json({ error: "\u062A\u0645 \u062D\u0630\u0641 \u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0646 \u0642\u0628\u0644 \u0627\u0644\u0625\u062F\u0627\u0631\u0629" }, 401);
+        }
         if (env.SESSIONS && String(auth.email || "").toLowerCase() !== ADMIN_MANAGER_EMAIL && auth.id !== "u_ahmed_1986") {
           try {
             const banReason = await env.SESSIONS.get(`banned_user:${String(auth.id).toLowerCase()}`);
@@ -3404,73 +3505,144 @@ var index_default = {
         await cacheUserProfileKv(env, updatedTarget, target.auth_provider, target.oauth_sub);
         return json({ success: true, role: nextRole, role_label: getArabicRoleLabel(nextRole) });
       }
-      if (url.pathname.startsWith("/api/admin/users/") && method === "DELETE") {
+      if (url.pathname.startsWith("/api/admin/users/") && method === "DELETE" || url.pathname === "/api/admin/users/delete" && method === "POST") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
-        const rawTarget = decodeURIComponent(url.pathname.replace("/api/admin/users/", "")).trim();
-        const target = await resolveAdminTargetUser(rawTarget);
-        if (target && (String(target.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL || String(target.username).toLowerCase() === "ahmed" || target.id === "u_ahmed_1986")) {
+        let rawTarget = "";
+        let extraUsername = "";
+        let extraEmail = "";
+        if (method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          rawTarget = String(body.target || body.id || body.username || body.email || "").trim();
+          extraUsername = String(body.username || "").trim();
+          extraEmail = String(body.email || "").trim().toLowerCase();
+        } else {
+          rawTarget = decodeURIComponent(url.pathname.replace("/api/admin/users/", "")).trim();
+        }
+        if (!rawTarget) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u062D\u0633\u0627\u0628 \u0645\u0637\u0644\u0648\u0628" }, 400);
+        const target = await resolveAdminTargetUser(rawTarget) || (extraEmail ? await resolveAdminTargetUser(extraEmail) : null) || (extraUsername ? await resolveAdminTargetUser(extraUsername) : null);
+        const targetId = String(target?.id || rawTarget).trim();
+        const targetUsername = String(target?.username || extraUsername || rawTarget).trim();
+        const targetEmail = String(target?.email || extraEmail || "").trim().toLowerCase();
+        if (targetEmail === ADMIN_MANAGER_EMAIL || targetUsername.toLowerCase() === "ahmed" || targetId.toLowerCase() === "u_ahmed_1986" || rawTarget.toLowerCase() === "ahmed" || rawTarget.toLowerCase() === "u_ahmed_1986" || rawTarget.toLowerCase() === ADMIN_MANAGER_EMAIL) {
           return json({ error: "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062D\u0630\u0641 \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0639\u0627\u0645" }, 400);
         }
-        if (rawTarget.toLowerCase() === "ahmed" || rawTarget === "u_ahmed_1986") {
-          return json({ error: "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062D\u0630\u0641 \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u062F\u064A\u0631 \u0627\u0644\u0639\u0627\u0645" }, 400);
+        const delTs = Date.now();
+        const tidLower = targetId.toLowerCase();
+        const tunameLower = targetUsername.toLowerCase();
+        const temailLower = targetEmail.toLowerCase();
+        const rawLower = rawTarget.toLowerCase();
+        const aliasesToPurge = Array.from(new Set([tidLower, tunameLower, temailLower, rawLower].filter(Boolean)));
+        for (const a of aliasesToPurge) {
+          isolatePersistedUserIds.delete(a);
+          isolateUserCache.delete(a);
+          isolatePresenceCache.delete(a);
+          isolateHeartbeatWrite.delete(`d1:${a}`);
+          isolateHeartbeatWrite.delete(`kv:${a}`);
         }
-        if (target) {
-          const delTs = Date.now();
-          isolatePersistedUserIds.delete(String(target.id || "").toLowerCase());
-          if (env.DB) {
-            try {
-              await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(target.id).run().catch(() => {
-              });
-              await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(target.id).run().catch(() => {
-              });
-            } catch (_) {
-            }
+        if (env.DB) {
+          const idCandidates = Array.from(new Set([targetId, targetUsername, targetEmail, rawTarget].filter(Boolean)));
+          for (const candidate of idCandidates) {
+            await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? COLLATE NOCASE").bind(candidate).run().catch(() => {
+            });
+            await env.DB.prepare("DELETE FROM friendships WHERE user1_id = ? COLLATE NOCASE OR user2_id = ? COLLATE NOCASE").bind(candidate, candidate).run().catch(() => {
+            });
+            await env.DB.prepare("DELETE FROM friend_requests WHERE from_user_id = ? COLLATE NOCASE OR to_user_id = ? COLLATE NOCASE").bind(candidate, candidate).run().catch(() => {
+            });
           }
-          if (env.SESSIONS) {
-            const tidLower = String(target.id || "").toLowerCase();
-            const tunameLower = String(target.username || "").toLowerCase();
-            const temailLower = String(target.email || "").toLowerCase();
-            await env.SESSIONS.delete(`user_profile:${target.id}`).catch(() => {
-            });
-            await env.SESSIONS.delete(`user_profile:${tidLower}`).catch(() => {
-            });
-            await env.SESSIONS.delete(`user_dir:${tidLower}`).catch(() => {
-            });
-            await env.SESSIONS.delete(`id_map:${tidLower}`).catch(() => {
-            });
-            await env.SESSIONS.delete(`username_map:${tunameLower}`).catch(() => {
-            });
-            await env.SESSIONS.delete(`banned_user:${tidLower}`).catch(() => {
-            });
-            for (const a of getPresenceAliases(target.id, target.username, target.email)) {
-              await env.SESSIONS.delete(`presence:${a}`).catch(() => {
-              });
-            }
-            if (temailLower) await env.SESSIONS.delete(`email_user:${temailLower}`).catch(() => {
-            });
-            if (target.auth_provider && target.oauth_sub) {
-              await env.SESSIONS.delete(`oauth_user:${target.auth_provider}:${target.oauth_sub}`).catch(() => {
-              });
-            }
-            try {
-              const delRaw = await env.SESSIONS.get("admin_deleted_users_v1").catch(() => null);
-              const delMap = delRaw ? JSON.parse(delRaw) : {};
-              if (tidLower) delMap[tidLower] = delTs;
-              if (temailLower) delMap[temailLower] = delTs;
-              await env.SESSIONS.put("admin_deleted_users_v1", JSON.stringify(delMap)).catch(() => {
-              });
-            } catch (_) {
-            }
-          }
-          await removeDirectoryEntryKv(env, target.id, target.username, target.email);
-        } else if (env.DB) {
-          await env.DB.prepare("DELETE FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE").bind(rawTarget, rawTarget).run().catch(() => {
+          await env.DB.prepare(
+            "DELETE FROM users WHERE id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR (? != '' AND email = ? COLLATE NOCASE) OR id = ? COLLATE NOCASE"
+          ).bind(targetId, targetUsername, temailLower, temailLower, rawTarget).run().catch(() => {
           });
-          await removeDirectoryEntryKv(env, rawTarget, rawTarget);
         }
-        return json({ success: true });
+        if (env.SESSIONS) {
+          const deletes = [];
+          for (const a of aliasesToPurge) {
+            deletes.push(
+              env.SESSIONS.delete(`user_profile:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`user_dir:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`id_map:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`username_map:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`alias_map:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`email_user:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`banned_user:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`presence:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`conv_cache:${a}`).catch(() => {
+              }),
+              env.SESSIONS.delete(`conv_store:${a}`).catch(() => {
+              })
+            );
+          }
+          if (targetId && targetId !== tidLower) deletes.push(env.SESSIONS.delete(`user_profile:${targetId}`).catch(() => {
+          }));
+          if (rawTarget && rawTarget !== rawLower) deletes.push(env.SESSIONS.delete(`user_profile:${rawTarget}`).catch(() => {
+          }));
+          if (target?.auth_provider && target?.oauth_sub) {
+            deletes.push(env.SESSIONS.delete(`oauth_user:${target.auth_provider}:${target.oauth_sub}`).catch(() => {
+            }));
+          }
+          const oauthKeysToCheck = [];
+          const sessionKeysToCheck = [];
+          try {
+            const [oauthList, sessionList] = await Promise.all([
+              env.SESSIONS.list({ prefix: "oauth_user:", limit: 500 }).catch(() => ({ keys: [] })),
+              env.SESSIONS.list({ prefix: "session:", limit: 500 }).catch(() => ({ keys: [] }))
+            ]);
+            for (const k of oauthList?.keys || []) {
+              if (k?.name) oauthKeysToCheck.push(String(k.name));
+            }
+            for (const k of sessionList?.keys || []) {
+              if (k?.name) sessionKeysToCheck.push(String(k.name));
+            }
+          } catch (_) {
+          }
+          const extraTombstones = [];
+          const scanKeys = [...oauthKeysToCheck, ...sessionKeysToCheck];
+          if (scanKeys.length > 0) {
+            const kvVals = await kvBatchGetMap(env, scanKeys, 60);
+            for (const [kName, rawVal] of kvVals.entries()) {
+              try {
+                const parsed = JSON.parse(rawVal);
+                const pId = String(parsed?.id || "").trim().toLowerCase();
+                const pUn = String(parsed?.username || "").trim().toLowerCase();
+                const pEm = String(parsed?.email || "").trim().toLowerCase();
+                const matched = pId && aliasesToPurge.includes(pId) || pUn && aliasesToPurge.includes(pUn) || pEm && temailLower && pEm === temailLower;
+                if (matched) {
+                  deletes.push(env.SESSIONS.delete(kName).catch(() => {
+                  }));
+                  if (kName.startsWith("oauth_user:")) {
+                    extraTombstones.push(kName.slice("oauth_user:".length).toLowerCase());
+                  }
+                }
+              } catch (_) {
+              }
+            }
+          }
+          await Promise.all(deletes);
+          try {
+            const delRaw = await env.SESSIONS.get("admin_deleted_users_v1").catch(() => null);
+            const delMap = delRaw ? JSON.parse(delRaw) : {};
+            for (const a of aliasesToPurge) delMap[a] = delTs;
+            if (target?.auth_provider && target?.oauth_sub) {
+              delMap[`${String(target.auth_provider).toLowerCase()}:${String(target.oauth_sub).toLowerCase()}`] = delTs;
+            }
+            for (const oKey of extraTombstones) delMap[oKey] = delTs;
+            await env.SESSIONS.put("admin_deleted_users_v1", JSON.stringify(delMap)).catch(() => {
+            });
+          } catch (_) {
+          }
+        }
+        await removeDirectoryEntryKv(env, targetId, targetUsername, targetEmail);
+        return json({ success: true, deleted_id: targetId });
       }
       if (url.pathname.startsWith("/api/admin/users/") && method === "PUT") {
         const auth = await getAuthUser();
@@ -3646,25 +3818,49 @@ var index_default = {
         }
         return json({ success: true });
       }
+      const classifyMediaKind = (rawType, urlOrKey, contentType = "") => {
+        const t = String(rawType || "").toLowerCase();
+        if (t === "image" || t === "photo") return "image";
+        if (t === "video") return "video";
+        if (t === "voice" || t === "audio" || t === "ptt") return "voice";
+        if (t === "file" || t === "document") return "file";
+        const ct = String(contentType || "").toLowerCase();
+        if (ct.startsWith("image/")) return "image";
+        if (ct.startsWith("video/")) return "video";
+        if (ct.startsWith("audio/")) return "voice";
+        const k = String(urlOrKey || "").toLowerCase().split("?")[0];
+        if (/\.(jpg|jpeg|png|gif|webp|bmp|heic|svg)$/.test(k)) return "image";
+        if (/\.(mp4|mov|mkv|webm|avi|3gp|m4v)$/.test(k)) return "video";
+        if (/\.(m4a|aac|mp3|ogg|opus|wav|amr|voice)$/.test(k) || k.includes("/voice_") || k.startsWith("voice/")) return "voice";
+        return "file";
+      };
+      const normalizeMediaPublicUrl = (rawUrl) => {
+        const s = String(rawUrl || "").trim();
+        if (!s) return "";
+        if (s.startsWith("/")) return `${url.origin}${s}`;
+        return s.replace(/^https?:\/\/api\.ahmed1986y\.com(?=\/)/i, url.origin);
+      };
       if (url.pathname === "/api/admin/media" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
         if (!env.MEDIA_BUCKET) return json({ success: true, files: [], total_bytes: 0, total_files: 0 });
         const cursor = url.searchParams.get("cursor") || void 0;
-        const limit = Math.min(200, Math.max(20, Number(url.searchParams.get("limit") || 100)));
+        const limit = Math.min(200, Math.max(20, Number(url.searchParams.get("limit") || 150)));
         const listed = await env.MEDIA_BUCKET.list({ limit, cursor });
         let pageBytes = 0;
         const files = listed.objects.map((obj) => {
           const sz = Number(obj.size || 0);
           pageBytes += sz;
-          const category = obj.key.startsWith("avatars/") ? "avatar" : obj.key.startsWith("chat_media/") || obj.key.startsWith("messages/") || obj.key.startsWith("voice/") ? "chat" : "other";
+          const kind = obj.key.startsWith("messages/") && obj.key.endsWith(".json") ? "message_json" : classifyMediaKind("", obj.key, obj.httpMetadata?.contentType || "");
+          const category = obj.key.startsWith("avatars/") ? "avatar" : obj.key.startsWith("chat_media/") || obj.key.startsWith("uploads/") || obj.key.startsWith("voice/") ? "chat" : "other";
           return {
             key: obj.key,
             size: sz,
             uploaded: obj.uploaded ? obj.uploaded.getTime() : 0,
             category,
-            url: `https://api.ahmed1986y.com/media/${obj.key}`
+            media_type: kind,
+            url: `${url.origin}/media/${obj.key}`
           };
         }).sort((a, b) => b.uploaded - a.uploaded);
         return json({
@@ -3689,6 +3885,363 @@ var index_default = {
         if (!key) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0645\u0644\u0641 \u0645\u0641\u0642\u0648\u062F" }, 400);
         await env.MEDIA_BUCKET.delete(key);
         return json({ success: true, deleted_key: key });
+      }
+      if (url.pathname === "/api/admin/content" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const filterUserRaw = String(url.searchParams.get("userId") || "").trim();
+        let filterAliases = null;
+        if (filterUserRaw) {
+          const targetUser = await resolveAdminTargetUser(filterUserRaw);
+          const aliasArr = await getExpandedPresenceAliases(
+            env,
+            targetUser?.id || filterUserRaw,
+            targetUser?.username || filterUserRaw,
+            targetUser?.email || ""
+          );
+          if (!aliasArr.includes(filterUserRaw.toLowerCase())) aliasArr.push(filterUserRaw.toLowerCase());
+          filterAliases = new Set(aliasArr);
+        }
+        const userMap = /* @__PURE__ */ new Map();
+        try {
+          const unified = await getAllUnifiedUsers(env);
+          for (const u of unified.users) {
+            if (u.id) userMap.set(String(u.id).toLowerCase(), u);
+            if (u.username) userMap.set(String(u.username).toLowerCase(), u);
+            if (u.email) userMap.set(String(u.email).toLowerCase(), u);
+          }
+        } catch (_) {
+        }
+        const resolveUserDisplay = (rawId, fallbackName = "") => {
+          const s = String(rawId || "").trim();
+          const hit = s ? userMap.get(s.toLowerCase()) : null;
+          if (hit) {
+            return {
+              id: hit.id || s,
+              name: pickHumanName(hit.display_name, hit.username, fallbackName, s),
+              avatar: normalizeMediaPublicUrl(hit.avatar_url || "")
+            };
+          }
+          return {
+            id: s,
+            name: pickHumanName(fallbackName, s),
+            avatar: ""
+          };
+        };
+        const matchesUserFilter = (...ids) => {
+          if (!filterAliases) return true;
+          for (const id of ids) {
+            const s = String(id || "").trim().toLowerCase();
+            if (s && filterAliases.has(s)) return true;
+          }
+          return false;
+        };
+        const r2ByKey = /* @__PURE__ */ new Map();
+        const r2ListedObjects = [];
+        if (env.MEDIA_BUCKET) {
+          try {
+            let cursor = void 0;
+            for (let page = 0; page < 3; page++) {
+              const listed = await env.MEDIA_BUCKET.list({ limit: 500, cursor });
+              for (const obj of listed.objects) {
+                r2ByKey.set(obj.key, obj);
+                r2ListedObjects.push(obj);
+              }
+              if (!listed.truncated || !listed.cursor) break;
+              cursor = listed.cursor;
+            }
+          } catch (_) {
+          }
+        }
+        let rawMessages = [];
+        if (env.DB) {
+          try {
+            const rows = await env.DB.prepare(
+              `SELECT id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, file_size, duration, location_lat, location_lng, created_at
+               FROM private_messages
+               ORDER BY created_at DESC
+               LIMIT 400`
+            ).all();
+            rawMessages = rows.results || [];
+          } catch (_) {
+          }
+        }
+        if (rawMessages.length === 0 && env.SESSIONS) {
+          try {
+            const convKeys = await env.SESSIONS.list({ prefix: "conv_msgs:", limit: 40 });
+            const keyNames = (convKeys?.keys || []).map((k) => String(k.name || "")).filter(Boolean);
+            const kvMap = await kvBatchGetMap(env, keyNames, 40);
+            const seenIds = /* @__PURE__ */ new Set();
+            for (const rawArr of kvMap.values()) {
+              try {
+                const arr = JSON.parse(rawArr);
+                if (Array.isArray(arr)) {
+                  for (const m of arr) {
+                    if (m?.id && !seenIds.has(String(m.id))) {
+                      seenIds.add(String(m.id));
+                      rawMessages.push(m);
+                    }
+                  }
+                }
+              } catch (_) {
+              }
+            }
+          } catch (_) {
+          }
+        }
+        if (rawMessages.length === 0 && env.MEDIA_BUCKET) {
+          try {
+            const msgObjs = r2ListedObjects.filter((o) => o.key.startsWith("messages/") && o.key.endsWith(".json")).sort((a, b) => (b.uploaded?.getTime() || 0) - (a.uploaded?.getTime() || 0)).slice(0, 60);
+            const fetched = await Promise.all(msgObjs.map((o) => env.MEDIA_BUCKET.get(o.key).catch(() => null)));
+            for (const f of fetched) {
+              if (!f) continue;
+              try {
+                const parsed = await f.json();
+                if (parsed?.id) rawMessages.push(parsed);
+              } catch (_) {
+              }
+            }
+          } catch (_) {
+          }
+        }
+        const images = [];
+        const videos = [];
+        const voices = [];
+        const messages = [];
+        const files = [];
+        const linkedR2Keys = /* @__PURE__ */ new Set();
+        for (const m of rawMessages) {
+          if (!matchesUserFilter(m.sender_id, m.receiver_id)) continue;
+          const mType = String(m.type || "text").toLowerCase();
+          const sender = resolveUserDisplay(m.sender_id);
+          const receiver = resolveUserDisplay(m.receiver_id);
+          const mediaUrl = normalizeMediaPublicUrl(m.media_url || "");
+          const r2KeyMatch = mediaUrl.match(/\/media\/(.+)$/);
+          const r2Key = r2KeyMatch ? decodeURIComponent(r2KeyMatch[1]) : "";
+          if (r2Key) linkedR2Keys.add(r2Key);
+          const r2Obj = r2Key ? r2ByKey.get(r2Key) : void 0;
+          const decrypted = await tryDecryptChatText(m.content || "", m.conversation_id || "");
+          const fileSize = Number(m.file_size || r2Obj?.size || 0);
+          const fileName = String(m.file_name || (r2Key ? r2Key.substring(r2Key.lastIndexOf("/") + 1) : "") || "").trim();
+          const createdAt = Number(m.created_at || r2Obj?.uploaded?.getTime() || 0);
+          if (mType === "image" || mType === "video" || mType === "voice" || mType === "audio" || mType === "ptt" || mType === "file" || mType === "document") {
+            if (!mediaUrl && mType !== "file") continue;
+            const kind = classifyMediaKind(mType, mediaUrl || fileName, r2Obj?.httpMetadata?.contentType || "");
+            const item = {
+              id: String(m.id),
+              kind,
+              conversation_id: String(m.conversation_id || ""),
+              sender_id: sender.id,
+              sender_name: sender.name,
+              receiver_id: receiver.id,
+              receiver_name: receiver.name,
+              url: mediaUrl,
+              r2_key: r2Key,
+              file_name: fileName || (kind === "voice" ? "\u0631\u0633\u0627\u0644\u0629 \u0635\u0648\u062A\u064A\u0629" : kind === "image" ? "\u0635\u0648\u0631\u0629" : kind === "video" ? "\u0641\u064A\u062F\u064A\u0648" : "\u0645\u0644\u0641"),
+              file_size: fileSize,
+              duration: Number(m.duration || 0),
+              caption: decrypted,
+              created_at: createdAt
+            };
+            if (kind === "image") images.push(item);
+            else if (kind === "video") videos.push(item);
+            else if (kind === "voice") voices.push(item);
+            else files.push(item);
+          } else if (!mType.includes("call")) {
+            messages.push({
+              id: String(m.id),
+              conversation_id: String(m.conversation_id || ""),
+              sender_id: sender.id,
+              sender_name: sender.name,
+              receiver_id: receiver.id,
+              receiver_name: receiver.name,
+              type: mType,
+              content: decrypted,
+              raw_content: String(m.content || ""),
+              location_lat: Number(m.location_lat || 0),
+              location_lng: Number(m.location_lng || 0),
+              created_at: createdAt
+            });
+          }
+        }
+        for (const obj of r2ListedObjects) {
+          if (obj.key.startsWith("messages/") && obj.key.endsWith(".json")) continue;
+          if (linkedR2Keys.has(obj.key)) continue;
+          const parts = obj.key.split("/");
+          const inferredUploader = parts.length >= 2 && (parts[0] === "uploads" || parts[0] === "avatars" || parts[0] === "voice" || parts[0] === "chat_media") ? parts[1] : "";
+          if (!matchesUserFilter(inferredUploader)) continue;
+          const uploader = inferredUploader ? resolveUserDisplay(inferredUploader) : { id: "", name: "\u0627\u0644\u0646\u0638\u0627\u0645 / \u0627\u0644\u062A\u062E\u0632\u064A\u0646", avatar: "" };
+          const kind = classifyMediaKind("", obj.key, obj.httpMetadata?.contentType || "");
+          const isAvatar = obj.key.startsWith("avatars/");
+          const item = {
+            id: `r2_${obj.key}`,
+            kind,
+            conversation_id: "",
+            sender_id: uploader.id,
+            sender_name: isAvatar ? `${uploader.name} (\u0635\u0648\u0631\u0629 \u0634\u062E\u0635\u064A\u0629)` : uploader.name,
+            receiver_id: "",
+            receiver_name: isAvatar ? "\u0627\u0644\u0645\u0644\u0641 \u0627\u0644\u0634\u062E\u0635\u064A" : "\u062A\u062E\u0632\u064A\u0646 R2",
+            url: `${url.origin}/media/${obj.key}`,
+            r2_key: obj.key,
+            file_name: obj.key.substring(obj.key.lastIndexOf("/") + 1),
+            file_size: Number(obj.size || 0),
+            duration: 0,
+            caption: isAvatar ? "\u0635\u0648\u0631\u0629 \u062D\u0633\u0627\u0628 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645" : "",
+            created_at: obj.uploaded ? obj.uploaded.getTime() : 0
+          };
+          if (kind === "image") images.push(item);
+          else if (kind === "video") videos.push(item);
+          else if (kind === "voice") voices.push(item);
+          else files.push(item);
+        }
+        const voice_calls = [];
+        const video_calls = [];
+        if (env.DB) {
+          try {
+            const callRows = await env.DB.prepare(
+              `SELECT room_id, caller_id, caller_name, caller_avatar, receiver_id, is_video, status, duration, created_at, updated_at
+               FROM active_calls
+               ORDER BY created_at DESC
+               LIMIT 200`
+            ).all();
+            for (const c of callRows.results || []) {
+              if (!matchesUserFilter(c.caller_id, c.receiver_id)) continue;
+              const caller = resolveUserDisplay(c.caller_id, c.caller_name || "");
+              const receiver = resolveUserDisplay(c.receiver_id);
+              const isVid = Number(c.is_video || 0) === 1;
+              const entry = {
+                room_id: String(c.room_id || ""),
+                caller_id: caller.id,
+                caller_name: caller.name,
+                receiver_id: receiver.id,
+                receiver_name: receiver.name,
+                is_video: isVid,
+                status: String(c.status || ""),
+                duration: String(c.duration || ""),
+                created_at: Number(c.created_at || 0),
+                updated_at: Number(c.updated_at || c.created_at || 0)
+              };
+              if (isVid) video_calls.push(entry);
+              else voice_calls.push(entry);
+            }
+          } catch (_) {
+          }
+        }
+        images.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        videos.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        voices.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        messages.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        files.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        return json({
+          success: true,
+          filter_user_id: filterUserRaw || null,
+          counts: {
+            images: images.length,
+            videos: videos.length,
+            voices: voices.length,
+            messages: messages.length,
+            files: files.length,
+            voice_calls: voice_calls.length,
+            video_calls: video_calls.length
+          },
+          images: images.slice(0, 250),
+          videos: videos.slice(0, 200),
+          voices: voices.slice(0, 200),
+          messages: messages.slice(0, 300),
+          files: files.slice(0, 200),
+          voice_calls: voice_calls.slice(0, 150),
+          video_calls: video_calls.slice(0, 150)
+        });
+      }
+      if (url.pathname.startsWith("/api/admin/conversations/") && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const convId = decodeURIComponent(url.pathname.slice("/api/admin/conversations/".length)).trim();
+        if (!convId) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0645\u062D\u0627\u062F\u062B\u0629 \u0645\u0637\u0644\u0648\u0628" }, 400);
+        let rows = [];
+        if (env.DB) {
+          try {
+            const res = await env.DB.prepare(
+              `SELECT id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, file_size, duration, location_lat, location_lng, created_at
+               FROM private_messages
+               WHERE conversation_id = ? COLLATE NOCASE
+               ORDER BY created_at ASC
+               LIMIT 300`
+            ).bind(convId).all();
+            rows = res.results || [];
+          } catch (_) {
+          }
+        }
+        if (rows.length === 0 && env.SESSIONS) {
+          try {
+            const rawKv = await env.SESSIONS.get(`conv_msgs:${convId.toLowerCase()}`);
+            if (rawKv) {
+              const arr = JSON.parse(rawKv);
+              if (Array.isArray(arr)) rows = arr;
+            }
+          } catch (_) {
+          }
+        }
+        const unified = await getAllUnifiedUsers(env).catch(() => ({ users: [] }));
+        const uMap = /* @__PURE__ */ new Map();
+        for (const u of unified.users) {
+          if (u.id) uMap.set(String(u.id).toLowerCase(), u);
+          if (u.username) uMap.set(String(u.username).toLowerCase(), u);
+        }
+        const thread = await Promise.all(
+          rows.map(async (m) => {
+            const s = uMap.get(String(m.sender_id || "").toLowerCase());
+            const r = uMap.get(String(m.receiver_id || "").toLowerCase());
+            return {
+              id: String(m.id || ""),
+              conversation_id: String(m.conversation_id || convId),
+              sender_id: String(m.sender_id || ""),
+              sender_name: pickHumanName(s?.display_name, s?.username, m.sender_id),
+              receiver_id: String(m.receiver_id || ""),
+              receiver_name: pickHumanName(r?.display_name, r?.username, m.receiver_id),
+              type: String(m.type || "text").toLowerCase(),
+              content: await tryDecryptChatText(m.content || "", m.conversation_id || convId),
+              raw_content: String(m.content || ""),
+              media_url: normalizeMediaPublicUrl(m.media_url || ""),
+              file_name: String(m.file_name || ""),
+              file_size: Number(m.file_size || 0),
+              duration: Number(m.duration || 0),
+              created_at: Number(m.created_at || 0)
+            };
+          })
+        );
+        return json({ success: true, conversation_id: convId, messages: thread });
+      }
+      if (url.pathname.startsWith("/api/admin/messages/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        const msgId = decodeURIComponent(url.pathname.slice("/api/admin/messages/".length)).trim();
+        if (!msgId) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0631\u0633\u0627\u0644\u0629 \u0645\u0637\u0644\u0648\u0628" }, 400);
+        let convId = "";
+        let mediaUrl = "";
+        if (env.DB) {
+          try {
+            const existing = await env.DB.prepare("SELECT conversation_id, media_url FROM private_messages WHERE id = ? LIMIT 1").bind(msgId).first();
+            convId = String(existing?.conversation_id || "");
+            mediaUrl = String(existing?.media_url || "");
+            await env.DB.prepare("DELETE FROM private_messages WHERE id = ?").bind(msgId).run();
+          } catch (_) {
+          }
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(`deleted_msg_global:${msgId}`, "1").catch(() => {
+          });
+          if (convId) await kvRemoveConvMessages([convId], /* @__PURE__ */ new Set([msgId]));
+        }
+        if (env.MEDIA_BUCKET && mediaUrl) {
+          const mKey = mediaUrl.match(/\/media\/(.+)$/)?.[1];
+          if (mKey) await env.MEDIA_BUCKET.delete(decodeURIComponent(mKey)).catch(() => {
+          });
+        }
+        return json({ success: true, deleted_id: msgId });
       }
       if (url.pathname === "/api/admin/rooms" && method === "GET") {
         const auth = await getAuthUser();
@@ -3765,7 +4318,7 @@ var index_default = {
         if (env.DB) {
           try {
             const rows = await env.DB.prepare(
-              "SELECT room_id, caller_id, caller_name, receiver_id, is_video, status, duration, created_at FROM active_calls ORDER BY created_at DESC LIMIT 25"
+              "SELECT room_id, caller_id, caller_name, receiver_id, is_video, status, duration, created_at FROM active_calls ORDER BY created_at DESC LIMIT 80"
             ).all();
             calls = rows.results || [];
           } catch (_) {

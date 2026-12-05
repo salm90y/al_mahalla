@@ -723,8 +723,12 @@ fun YouTubeLobbyScreen(
         if (isJoinRoomDialogOpen) {
             Dialog(
                 onDismissRequest = { if (!isVerifyingJoin) isJoinRoomDialogOpen = false },
-                properties = DialogProperties(usePlatformDefaultWidth = false)
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                )
             ) {
+                com.almahala.netplay.EnforceSecureDialogWindow()
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = Color.White,

@@ -3953,7 +3953,10 @@ fun YouTubeRoomScreen(
                 val isModalDark = isAppInDarkTheme()
                 Dialog(
                     onDismissRequest = { isSearchModalOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
                     Surface(
                         shape = RoundedCornerShape(24.dp),
@@ -4101,7 +4104,10 @@ fun YouTubeRoomScreen(
                 val isDialogDark = isAppInDarkTheme()
                 Dialog(
                     onDismissRequest = { isExitConfirmDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
                     Surface(
                         modifier = Modifier
@@ -4224,7 +4230,10 @@ fun YouTubeRoomScreen(
                 val chromeMobileUa = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
                 Dialog(
                     onDismissRequest = { googleAuthDialogUrl = null },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
                     Surface(
                         modifier = Modifier

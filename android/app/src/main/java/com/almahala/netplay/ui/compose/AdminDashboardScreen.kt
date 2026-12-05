@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -262,6 +263,7 @@ fun AdminDashboardScreen(
 
         AlertDialog(
             onDismissRequest = { userToEdit = null },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             title = {
                 Text(
                     text = "تعديل حساب @${target.username}",
@@ -374,6 +376,7 @@ fun AdminDashboardScreen(
         val target = userToDelete!!
         AlertDialog(
             onDismissRequest = { userToDelete = null },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             title = {
                 Text(
                     text = "حذف حساب @${target.username}",

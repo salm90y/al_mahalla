@@ -22,6 +22,7 @@ class AlMahalaApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppSettingsManager.initIfNeeded(this)
         AppSettingsManager.ensureNotificationsDefaultEnabled(this)
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
         MessageNotificationHelper.ensureMessageChannel(this)

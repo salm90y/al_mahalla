@@ -1075,6 +1075,9 @@ fun ChatDetailScreen(
     if (showNoStoryNotice) {
         AlertDialog(
             onDismissRequest = { showNoStoryNotice = false },
+            properties = DialogProperties(
+                securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+            ),
             confirmButton = {
                 Button(
                     onClick = {
@@ -2268,7 +2271,13 @@ fun StoryViewerDialog(
     story: UserStory,
     onDismiss: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth(0.95f)
@@ -3128,6 +3137,9 @@ fun FullscreenPhotoViewerDialog(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
+            properties = DialogProperties(
+                securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+            ),
             containerColor = Color.White,
             shape = RoundedCornerShape(20.dp),
             title = {

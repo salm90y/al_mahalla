@@ -67,6 +67,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.almahala.admin.model.AdminBroadcast
 import com.almahala.admin.model.AdminCallActivity
+import com.almahala.admin.model.AdminCategorizedContent
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.LiveRoomItem
@@ -96,6 +97,9 @@ fun AdminDashboardRoot(
     var mediaTotalBytes by remember { mutableStateOf(0L) }
     var liveRooms by remember { mutableStateOf<List<LiveRoomItem>>(emptyList()) }
     var recentCalls by remember { mutableStateOf<List<AdminCallActivity>>(emptyList()) }
+    var categorizedContent by remember { mutableStateOf(AdminCategorizedContent()) }
+    var contentFilterUser by remember { mutableStateOf<AdminUser?>(null) }
+    var isLoadingContent by remember { mutableStateOf(false) }
 
     fun syncAllData(showSpinner: Boolean = true, forceDeepSync: Boolean = false) {
         if (showSpinner) isRefreshing = true
@@ -138,10 +142,29 @@ fun AdminDashboardRoot(
         AdminApiClient.fetchRecentCalls(context) { ok, list, _ ->
             if (ok) recentCalls = list
         }
+        isLoadingContent = true
+        val uidFilter = contentFilterUser?.let { it.id.ifBlank { it.username } }
+        AdminApiClient.fetchCategorizedContent(context, uidFilter) { ok, bundle, _ ->
+            isLoadingContent = false
+            if (ok && bundle != null) {
+                categorizedContent = bundle
+            }
+        }
     }
 
     fun refreshAllData() {
         syncAllData(showSpinner = true, forceDeepSync = true)
+    }
+
+    LaunchedEffect(contentFilterUser) {
+        isLoadingContent = true
+        val uidFilter = contentFilterUser?.let { it.id.ifBlank { it.username } }
+        AdminApiClient.fetchCategorizedContent(context, uidFilter) { ok, bundle, _ ->
+            isLoadingContent = false
+            if (ok && bundle != null) {
+                categorizedContent = bundle
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -345,6 +368,26 @@ fun AdminDashboardRoot(
                     1 -> AccountsConsoleTab(
                         users = allUsers,
                         isDark = isDark,
+                        onInspectUserContent = { u ->
+                            contentFilterUser = u
+                            selectedTab = 3
+                        },
+                        onUserDeleted = { deleted ->
+                            val dId = deleted.id.trim().lowercase()
+                            val dUn = deleted.username.trim().lowercase()
+                            val dEm = deleted.email.trim().lowercase()
+                            fun sameUser(u: AdminUser): Boolean {
+                                return (dId.isNotBlank() && u.id.trim().lowercase() == dId) ||
+                                    (dUn.isNotBlank() && u.username.trim().lowercase() == dUn) ||
+                                    (dEm.isNotBlank() && u.email.trim().lowercase() == dEm)
+                            }
+                            allUsers = allUsers.filterNot(::sameUser)
+                            recentUsers = recentUsers.filterNot(::sameUser)
+                            if (contentFilterUser != null && sameUser(contentFilterUser!!)) {
+                                contentFilterUser = null
+                            }
+                            refreshAllData()
+                        },
                         onRefresh = { refreshAllData() }
                     )
                     2 -> NotificationsConsoleTab(
@@ -352,13 +395,15 @@ fun AdminDashboardRoot(
                         isDark = isDark,
                         onRefresh = { refreshAllData() }
                     )
-                    3 -> StorageRoomsMonitorTab(
+                    3 -> CategorizedMonitorTab(
                         stats = stats,
-                        mediaFiles = mediaFiles,
+                        content = categorizedContent,
                         mediaTotalBytes = mediaTotalBytes,
                         liveRooms = liveRooms,
-                        recentCalls = recentCalls,
+                        filteredUser = contentFilterUser,
+                        isLoadingContent = isLoadingContent,
                         isDark = isDark,
+                        onClearUserFilter = { contentFilterUser = null },
                         onRefresh = { refreshAllData() }
                     )
                     4 -> SystemSettingsTab(
@@ -678,6 +723,8 @@ private fun ConsoleCommandTab(
 private fun AccountsConsoleTab(
     users: List<AdminUser>,
     isDark: Boolean,
+    onInspectUserContent: (AdminUser) -> Unit,
+    onUserDeleted: (AdminUser) -> Unit,
     onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
@@ -906,7 +953,7 @@ private fun AccountsConsoleTab(
 
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
@@ -918,13 +965,33 @@ private fun AccountsConsoleTab(
                                                 .clickable { editingUser = user }
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
+                                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
                                                 horizontalArrangement = Arrangement.Center,
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Icon(Icons.Default.Edit, contentDescription = null, tint = primaryAccent, modifier = Modifier.size(14.dp))
-                                                Spacer(modifier = Modifier.width(5.dp))
-                                                Text("تعديل / صلاحية", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("تعديل", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1)
+                                            }
+                                        }
+
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = CommandCyan.copy(alpha = 0.14f),
+                                            border = BorderStroke(1.dp, CommandCyan.copy(alpha = 0.5f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onInspectUserContent(user) }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = CommandCyan, modifier = Modifier.size(14.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("المحتوى", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = CommandCyan, maxLines = 1)
                                             }
                                         }
 
@@ -934,7 +1001,7 @@ private fun AccountsConsoleTab(
                                                 color = if (user.isBanned) CommandEmerald.copy(alpha = 0.16f) else CommandGold.copy(alpha = 0.16f),
                                                 border = BorderStroke(1.dp, if (user.isBanned) CommandEmerald else CommandGold),
                                                 modifier = Modifier
-                                                    .weight(0.75f)
+                                                    .weight(0.85f)
                                                     .clip(RoundedCornerShape(8.dp))
                                                     .clickable {
                                                         if (user.isBanned) {
@@ -964,11 +1031,12 @@ private fun AccountsConsoleTab(
                                                     )
                                                     Spacer(modifier = Modifier.width(4.dp))
                                                     Text(
-                                                        if (user.isBanned) "فك الحظر" else "حظر",
+                                                        if (user.isBanned) "فك" else "حظر",
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         fontFamily = TajawalFontFamily,
-                                                        color = if (user.isBanned) CommandEmerald else CommandGold
+                                                        color = if (user.isBanned) CommandEmerald else CommandGold,
+                                                        maxLines = 1
                                                     )
                                                 }
                                             }
@@ -1083,36 +1151,45 @@ private fun AccountsConsoleTab(
     }
 
     deletingUser?.let { target ->
+        var isDeleting by remember(target) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { deletingUser = null },
+            onDismissRequest = { if (!isDeleting) deletingUser = null },
             title = { Text("حذف الحساب نهائياً", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = CommandRose) },
             text = {
                 Text(
-                    text = "هل تريد حذف حساب @${target.username} (${target.displayName}) نهائياً؟",
+                    text = "هل تريد حذف حساب @${target.username} (${target.displayName}) نهائياً؟ سيتم إنهاء جلساته ومسحه من جميع السجلات.",
                     fontFamily = TajawalFontFamily,
                     fontSize = 13.sp
                 )
             },
             confirmButton = {
                 Button(
+                    enabled = !isDeleting,
                     onClick = {
-                        AdminApiClient.deleteUser(context, target.id.ifBlank { target.username }) { ok, err ->
+                        isDeleting = true
+                        AdminApiClient.deleteUser(
+                            context = context,
+                            targetIdOrUsername = target.id.ifBlank { target.username },
+                            username = target.username,
+                            email = target.email
+                        ) { ok, err ->
+                            isDeleting = false
                             if (ok) {
-                                Toast.makeText(context, "تم حذف الحساب", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "تم حذف الحساب نهائياً", Toast.LENGTH_SHORT).show()
                                 deletingUser = null
-                                onRefresh()
+                                onUserDeleted(target)
                             } else {
-                                Toast.makeText(context, err ?: "تعذر حذف الحساب", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, err ?: "تعذر حذف الحساب", Toast.LENGTH_LONG).show()
                             }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = CommandRose)
                 ) {
-                    Text("حذف نهائي", fontFamily = TajawalFontFamily, color = Color.White)
+                    Text(if (isDeleting) "جارٍ الحذف..." else "حذف نهائي", fontFamily = TajawalFontFamily, color = Color.White)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deletingUser = null }) {
+                TextButton(enabled = !isDeleting, onClick = { deletingUser = null }) {
                     Text("إلغاء", fontFamily = TajawalFontFamily)
                 }
             }
@@ -1496,206 +1573,6 @@ private fun NotificationsConsoleTab(
                         }
                         Text(text = item.content, fontSize = 12.sp, fontFamily = TajawalFontFamily, color = textMuted)
                         Text(text = formatTimestampArabic(item.createdAt), fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textMuted)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StorageRoomsMonitorTab(
-    stats: AdminStats?,
-    mediaFiles: List<R2MediaFile>,
-    mediaTotalBytes: Long,
-    liveRooms: List<LiveRoomItem>,
-    recentCalls: List<AdminCallActivity>,
-    isDark: Boolean,
-    onRefresh: () -> Unit
-) {
-    val context = LocalContext.current
-    val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
-    val border = if (isDark) ConsoleBorderDark else ConsoleBorderLight
-    val textPrimary = if (isDark) ConsoleTextPrimaryDark else ConsoleTextPrimaryLight
-    val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
-    val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
-
-    var subTab by remember { mutableStateOf(0) }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                Triple(0, "تخزين R2 (${mediaFiles.size})", Icons.Default.FolderOpen),
-                Triple(1, "الغرف (${liveRooms.size})", Icons.Default.LiveTv),
-                Triple(2, "المكالمات (${recentCalls.size})", Icons.Default.Call)
-            ).forEach { (idx, label, icon) ->
-                val active = subTab == idx
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (active) primaryAccent.copy(alpha = 0.18f) else panel,
-                    border = BorderStroke(1.dp, if (active) primaryAccent else border),
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { subTab = idx }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(icon, contentDescription = null, tint = if (active) primaryAccent else textMuted, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = label,
-                            fontFamily = TajawalFontFamily,
-                            fontSize = 11.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) primaryAccent else textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            when (subTab) {
-                0 -> {
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = panel,
-                            border = BorderStroke(1.dp, border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text("إجمالي حجم البيانات على R2", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
-                                    Text("${stats?.r2TotalFiles ?: mediaFiles.size} ملف مرفوع", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
-                                }
-                                Text(formatByteSize(stats?.r2TotalBytes ?: mediaTotalBytes), fontSize = 16.sp, fontWeight = FontWeight.Black, fontFamily = TajawalFontFamily, color = primaryAccent)
-                            }
-                        }
-                    }
-                    items(mediaFiles, key = { it.key }) { file ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = panel,
-                            border = BorderStroke(1.dp, border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (file.category == "avatar") Icons.Default.Image else Icons.Default.FolderOpen,
-                                    contentDescription = null,
-                                    tint = CommandCyan,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(file.key.substringAfterLast('/'), fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${formatByteSize(file.size)} • ${formatTimestampArabic(file.uploaded)}", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
-                                }
-                                IconButton(
-                                    onClick = {
-                                        AdminApiClient.deleteMediaFile(context, file.key) { ok, err ->
-                                            if (ok) {
-                                                Toast.makeText(context, "تم حذف الملف", Toast.LENGTH_SHORT).show()
-                                                onRefresh()
-                                            } else {
-                                                Toast.makeText(context, err ?: "تعذر حذف الملف", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "حذف", tint = CommandRose, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-                1 -> {
-                    if (liveRooms.isEmpty()) {
-                        item {
-                            Text("لا توجد غرف بث نشطة حالياً", fontFamily = TajawalFontFamily, color = textMuted, modifier = Modifier.padding(24.dp))
-                        }
-                    } else {
-                        items(liveRooms, key = { "${it.type}_${it.id}" }) { room ->
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = panel,
-                                border = BorderStroke(1.dp, border),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Icon(Icons.Default.OndemandVideo, contentDescription = null, tint = CommandGold, modifier = Modifier.size(24.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(room.title, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("${room.typeLabel} • المضيف: ${room.host} • ${room.viewers} مشاهد", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            AdminApiClient.closeLiveRoom(context, room.id, room.type) { ok, err ->
-                                                if (ok) {
-                                                    Toast.makeText(context, "تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
-                                                    onRefresh()
-                                                } else {
-                                                    Toast.makeText(context, err ?: "تعذر الإغلاق", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        },
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CommandRose),
-                                        shape = RoundedCornerShape(8.dp)
-                                    ) {
-                                        Text("إغلاق", fontSize = 11.sp, fontFamily = TajawalFontFamily)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                else -> {
-                    items(recentCalls, key = { "${it.roomId}_${it.createdAt}" }) { call ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = panel,
-                            border = BorderStroke(1.dp, border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(Icons.Default.Call, contentDescription = null, tint = if (call.status == "connected") CommandEmerald else CommandCyan, modifier = Modifier.size(18.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${call.callerName} → ${call.receiverId}", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
-                                    Text("${if (call.isVideo) "فيديو" else "صوتية"} • ${call.status} • ${formatTimestampArabic(call.createdAt)}", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
-                                }
-                            }
-                        }
                     }
                 }
             }

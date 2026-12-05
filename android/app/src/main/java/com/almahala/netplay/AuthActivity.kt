@@ -112,7 +112,20 @@ class AuthActivity : AppCompatActivity() {
         return true
     }
 
+    override fun onResume() {
+        super.onResume()
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        }
+    }
+
     private fun renderAuthUi() {
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT

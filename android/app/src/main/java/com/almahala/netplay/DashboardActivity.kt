@@ -131,6 +131,13 @@ class DashboardActivity : AppCompatActivity() {
         MessageNotificationHelper.checkNewIncomingMessagesAndNotify(this)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        }
+    }
+
     override fun onPause() {
         isInForeground = false
         super.onPause()

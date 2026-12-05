@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -1118,7 +1119,12 @@ fun DialpadBottomSheet(
     var dialString by remember { mutableStateOf("") }
     val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#")
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
+    ) {
         Card(
             modifier = Modifier
                 .fillMaxWidth(0.95f)
@@ -1194,7 +1200,12 @@ fun CallMoreOptionsDialog(
     onSwitchCamera: () -> Unit,
     onToggleRecording: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
+    ) {
         Card(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
@@ -1246,7 +1257,12 @@ fun AddPersonToCallDialog(
 ) {
     var personName by remember { mutableStateOf("") }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
+    ) {
         Card(
             modifier = Modifier
                 .fillMaxWidth(0.92f)

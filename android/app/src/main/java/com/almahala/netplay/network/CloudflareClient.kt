@@ -2529,19 +2529,49 @@ val list = mutableListOf<com.almahala.netplay.UserProfile>()
             }
         })
     }
-fun deleteUser(context: Context, username: String, callback: (Boolean) -> Unit) {
+    fun deleteUser(context: Context, username: String, callback: (Boolean) -> Unit) {
         val token = getAuthToken(context)
         if (token.isNullOrEmpty()) {
             mainHandler.post { callback(false) }
             return
         }
-val url = "${getBaseUrl(context)}/api/admin/users/$username"
+        val encoded = try {
+            java.net.URLEncoder.encode(username, "UTF-8")
+        } catch (_: Exception) {
+            username
+        }
+        val baseUrl = getBaseUrl(context)
+        val url = "$baseUrl/api/admin/users/$encoded"
         val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $token").delete().build()
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                deleteUserPostFallback(baseUrl, token, username, callback)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        mainHandler.post { callback(true) }
+                    } else {
+                        deleteUserPostFallback(baseUrl, token, username, callback)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun deleteUserPostFallback(baseUrl: String, token: String, target: String, callback: (Boolean) -> Unit) {
+        val bodyJson = JSONObject().apply { put("target", target) }.toString()
+        val reqBody = bodyJson.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/users/delete")
+            .addHeader("Authorization", "Bearer $token")
+            .post(reqBody)
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post { callback(false) }
             }
-override fun onResponse(call: Call, response: Response) {
+            override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     mainHandler.post { callback(resp.isSuccessful) }
                 }

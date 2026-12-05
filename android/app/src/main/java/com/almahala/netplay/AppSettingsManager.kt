@@ -1,7 +1,9 @@
 package com.almahala.netplay
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -15,9 +17,20 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
+import android.widget.Toast
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import java.io.File
@@ -47,6 +60,9 @@ object AppSettingsManager {
     private val trackedActivities: MutableSet<Activity> = java.util.Collections.synchronizedSet(
         java.util.Collections.newSetFromMap(java.util.WeakHashMap())
     )
+    private val screenCaptureCallbacks: MutableMap<Activity, Any> = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap()
+    )
 
     fun registerActivity(activity: Activity) {
         trackedActivities.add(activity)
@@ -55,6 +71,16 @@ object AppSettingsManager {
 
     fun unregisterActivity(activity: Activity) {
         trackedActivities.remove(activity)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val existingCb = synchronized(screenCaptureCallbacks) {
+                screenCaptureCallbacks.remove(activity)
+            } as? Activity.ScreenCaptureCallback
+            if (existingCb != null) {
+                try {
+                    activity.unregisterScreenCaptureCallback(existingCb)
+                } catch (_: Throwable) {}
+            }
+        }
     }
     // Keys
 const val KEY_THEME = "app_theme" // "dark", "light", "system"
@@ -88,6 +114,7 @@ const val KEY_LAST_SEEN = "privacy_last_seen"
     const val KEY_GROUPS_ADD = "privacy_groups"
     const val KEY_HIDE_ONLINE = "hide_online"
     const val KEY_SCREENSHOT_BLOCK = "screenshot_block"
+    private const val KEY_SCREENSHOT_BLOCK_DEFAULT_V2 = "screenshot_block_default_v2"
     // Account
 const val KEY_TWO_STEP_PIN = "two_step_pin"
     const val KEY_APP_LOCK = "app_lock_biometric"
@@ -135,7 +162,7 @@ val aboutPrivacyState = mutableStateOf("الكل")
 val statusPrivacyState = mutableStateOf("جهات اتصالي")
 val isReadReceiptsState = mutableStateOf(true)
 val isHideOnlineState = mutableStateOf(false)
-val isScreenshotBlockState = mutableStateOf(false)
+val isScreenshotBlockState = mutableStateOf(true)
 val blockedUsersState = mutableStateListOf<String>()
     // Account
     val isAppLockState = mutableStateOf(false)
@@ -189,7 +216,17 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         statusPrivacyState.value = p.getString(KEY_STATUS, "جهات اتصالي") ?: "جهات اتصالي"
         isReadReceiptsState.value = p.getBoolean(KEY_READ_RECEIPTS, true)
         isHideOnlineState.value = p.getBoolean(KEY_HIDE_ONLINE, false)
-        isScreenshotBlockState.value = p.getBoolean(KEY_SCREENSHOT_BLOCK, false)
+        val defaultV2Applied = p.getBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V2, false)
+        val screenshotBlocked = if (!defaultV2Applied) {
+            p.edit()
+                .putBoolean(KEY_SCREENSHOT_BLOCK, true)
+                .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V2, true)
+                .apply()
+            true
+        } else {
+            p.getBoolean(KEY_SCREENSHOT_BLOCK, true)
+        }
+        isScreenshotBlockState.value = screenshotBlocked
         isAppLockState.value = p.getBoolean(KEY_APP_LOCK, false)
         twoStepPinState.value = p.getString(KEY_TWO_STEP_PIN, "") ?: ""
         appLanguageState.value = p.getString(KEY_APP_LANGUAGE, "العربية (اللغة الرسمية للتطبيق)") ?: "العربية (اللغة الرسمية للتطبيق)"
@@ -475,13 +512,17 @@ fun setHideOnline(context: Context, enabled: Boolean) {
         isHideOnlineState.value = enabled
         getPrefs(context).edit().putBoolean(KEY_HIDE_ONLINE, enabled).apply()
     }
-fun isScreenshotBlock(context: Context): Boolean {
+    fun isScreenshotBlock(context: Context): Boolean {
         initIfNeeded(context)
         return isScreenshotBlockState.value
     }
-fun setScreenshotBlock(context: Context, enabled: Boolean) {
+
+    fun setScreenshotBlock(context: Context, enabled: Boolean) {
         isScreenshotBlockState.value = enabled
-        getPrefs(context).edit().putBoolean(KEY_SCREENSHOT_BLOCK, enabled).apply()
+        getPrefs(context).edit()
+            .putBoolean(KEY_SCREENSHOT_BLOCK, enabled)
+            .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V2, true)
+            .apply()
         if (context is Activity) {
             applyScreenshotBlock(context, enabled)
         }
@@ -492,20 +533,116 @@ fun setScreenshotBlock(context: Context, enabled: Boolean) {
             }
         }
     }
-fun applyScreenshotBlock(activity: Activity, blocked: Boolean) {
+
+    fun composeSecurePolicy(): SecureFlagPolicy =
+        if (isScreenshotBlockState.value) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+
+    fun applyScreenshotBlockToWindow(window: Window?, blocked: Boolean) {
+        if (window == null) return
+        try {
+            if (blocked) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun applyScreenshotBlockToViewTree(root: View?, blocked: Boolean) {
+        if (root == null) return
+        try {
+            if (root is SurfaceView) {
+                root.setSecure(blocked)
+            }
+            if (root is ViewGroup) {
+                for (i in 0 until root.childCount) {
+                    applyScreenshotBlockToViewTree(root.getChildAt(i), blocked)
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun applyScreenshotBlockToDialog(dialog: Dialog?, context: Context? = null) {
+        if (dialog == null) return
+        val blocked = if (context != null) isScreenshotBlock(context) else isScreenshotBlockState.value
+        val applyNow = {
+            applyScreenshotBlockToWindow(dialog.window, blocked)
+            applyScreenshotBlockToViewTree(dialog.window?.decorView, blocked)
+        }
+        applyNow()
+        dialog.window?.decorView?.post { applyNow() }
+    }
+
+    private fun findActivityWindow(context: Context): Window? {
+        var ctx: Context? = context
+        while (ctx is ContextWrapper) {
+            if (ctx is Activity) return ctx.window
+            ctx = ctx.baseContext
+        }
+        return null
+    }
+
+    @Composable
+    fun EnforceSecureDialogWindow() {
+        val blocked = isScreenshotBlockState.value
+        val view = LocalView.current
+        val context = LocalContext.current
+        DisposableEffect(view, blocked) {
+            val applyToDialogWindow = {
+                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                val targetWindow = dialogWindow ?: findActivityWindow(context)
+                applyScreenshotBlockToWindow(targetWindow, blocked)
+                applyScreenshotBlockToViewTree(view.rootView, blocked)
+            }
+            applyToDialogWindow()
+            view.post { applyToDialogWindow() }
+            onDispose {}
+        }
+    }
+
+    fun applyScreenshotBlock(activity: Activity, blocked: Boolean) {
         val applyBlock = {
             if (!activity.isFinishing && !activity.isDestroyed) {
-                if (blocked) {
-                    activity.window?.setFlags(
-                        WindowManager.LayoutParams.FLAG_SECURE,
-                        WindowManager.LayoutParams.FLAG_SECURE
-                    )
-                } else {
-                    activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                applyScreenshotBlockToWindow(activity.window, blocked)
+                applyScreenshotBlockToViewTree(activity.window?.decorView, blocked)
+                activity.window?.decorView?.post {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        applyScreenshotBlockToWindow(activity.window, blocked)
+                        applyScreenshotBlockToViewTree(activity.window?.decorView, blocked)
+                    }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     try {
                         activity.setRecentsScreenshotEnabled(!blocked)
+                    } catch (_: Throwable) {}
+                    try {
+                        val existingCb = synchronized(screenCaptureCallbacks) {
+                            screenCaptureCallbacks[activity]
+                        } as? Activity.ScreenCaptureCallback
+                        if (blocked) {
+                            if (existingCb == null) {
+                                val cb = Activity.ScreenCaptureCallback {
+                                    if (isScreenshotBlockState.value && !activity.isFinishing && !activity.isDestroyed) {
+                                        activity.runOnUiThread {
+                                            Toast.makeText(
+                                                activity,
+                                                "تم حظر لقطات الشاشة وتسجيل الفيديو لحماية الخصوصية",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                                activity.registerScreenCaptureCallback(activity.mainExecutor, cb)
+                                synchronized(screenCaptureCallbacks) {
+                                    screenCaptureCallbacks[activity] = cb
+                                }
+                            }
+                        } else if (existingCb != null) {
+                            activity.unregisterScreenCaptureCallback(existingCb)
+                            synchronized(screenCaptureCallbacks) {
+                                screenCaptureCallbacks.remove(activity)
+                            }
+                        }
                     } catch (_: Throwable) {}
                 }
             }

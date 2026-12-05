@@ -35,4 +35,11 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
     }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        }
+    }
 }

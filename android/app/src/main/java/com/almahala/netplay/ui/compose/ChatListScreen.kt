@@ -53,6 +53,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -312,6 +313,7 @@ fun ChatListScreen(
     if (showAdminDialog) {
         AlertDialog(
             onDismissRequest = { showAdminDialog = false },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = { showAdminDialog = false },
@@ -345,6 +347,7 @@ fun ChatListScreen(
         val encodedPName = try { java.net.URLEncoder.encode(pConv.name, "UTF-8") } catch (_: Exception) { pConv.name }
         AlertDialog(
             onDismissRequest = { photoPreviewConv = null },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             containerColor = Color.White,
             shape = RoundedCornerShape(24.dp),
             title = {
@@ -431,6 +434,7 @@ fun ChatListScreen(
     groupTargetConv?.let { gConv ->
         AlertDialog(
             onDismissRequest = { groupTargetConv = null },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             containerColor = Color.White,
             shape = RoundedCornerShape(22.dp),
             title = {
@@ -481,6 +485,7 @@ fun ChatListScreen(
     blockTargetConv?.let { bConv ->
         AlertDialog(
             onDismissRequest = { blockTargetConv = null },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             containerColor = Color.White,
             shape = RoundedCornerShape(22.dp),
             title = {
@@ -519,6 +524,7 @@ fun ChatListScreen(
     deleteTargetConv?.let { dConv ->
         AlertDialog(
             onDismissRequest = { deleteTargetConv = null },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
             containerColor = Color.White,
             shape = RoundedCornerShape(22.dp),
             title = {
@@ -579,6 +585,7 @@ fun ChatListScreen(
                 )
             }
         ) {
+            com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
                 modifier = Modifier

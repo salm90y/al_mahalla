@@ -14,8 +14,10 @@ import com.almahala.netplay.core.NativeCoreBridge
         holder.addCallback(this)
         isFocusable = true
         isFocusableInTouchMode = true
+        runCatching { setSecure(com.almahala.netplay.AppSettingsManager.isScreenshotBlock(context)) }
     }
 override fun surfaceCreated(holder: SurfaceHolder) {
+        runCatching { setSecure(com.almahala.netplay.AppSettingsManager.isScreenshotBlock(context)) }
         NativeCoreBridge.safeSetSurface(holder.surface)
     }
 override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {

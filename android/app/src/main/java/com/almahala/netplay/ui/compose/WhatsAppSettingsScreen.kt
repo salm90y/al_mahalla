@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.AuthActivity
@@ -116,7 +117,10 @@ fun WhatsAppSettingsScreen(
     // Privacy & Security
     var readReceipts by remember { mutableStateOf(AppSettingsManager.isReadReceipts(context)) }
     var hideOnline by remember { mutableStateOf(AppSettingsManager.isHideOnline(context)) }
-    var screenshotBlock by remember { mutableStateOf(AppSettingsManager.isScreenshotBlock(context)) }
+    val screenshotBlock by remember {
+        AppSettingsManager.initIfNeeded(context)
+        AppSettingsManager.isScreenshotBlockState
+    }
     var appLock by remember { mutableStateOf(AppSettingsManager.isAppLock(context)) }
 
     // General
@@ -737,8 +741,12 @@ fun WhatsAppSettingsScreen(
                                 title = "حظر لقطات الشاشة وتسجيل الفيديو",
                                 checked = screenshotBlock,
                                 onCheckedChange = {
-                                    screenshotBlock = it
                                     AppSettingsManager.setScreenshotBlock(context, it)
+                                    Toast.makeText(
+                                        context,
+                                        if (it) "تم تفعيل الحماية: لن يُسمح بالتقاط الصور أو تسجيل الفيديو" else "تم إيقاف حظر لقطات الشاشة",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                             )
 
@@ -989,6 +997,7 @@ fun WhatsAppSettingsScreen(
     if (showThemeDialog) {
         AlertDialog(
             onDismissRequest = { showThemeDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 TextButton(onClick = { showThemeDialog = false }) {
                     Text("إغلاق", fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
@@ -1039,6 +1048,7 @@ fun WhatsAppSettingsScreen(
     if (showLanguageDialog) {
         AlertDialog(
             onDismissRequest = { showLanguageDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 TextButton(onClick = { showLanguageDialog = false }) {
                     Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
@@ -1086,6 +1096,7 @@ fun WhatsAppSettingsScreen(
         val target = showTonePickerSheet!!
         AlertDialog(
             onDismissRequest = { showTonePickerSheet = null },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 TextButton(onClick = { showTonePickerSheet = null }) {
                     Text("تم", fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
@@ -1183,6 +1194,7 @@ fun WhatsAppSettingsScreen(
 
         AlertDialog(
             onDismissRequest = { if (!isSavingProfile) showProfileEditDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = {
@@ -1364,6 +1376,7 @@ fun WhatsAppSettingsScreen(
         var tempPin by remember { mutableStateOf(twoStepPin) }
         AlertDialog(
             onDismissRequest = { showTwoStepDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = {
@@ -1407,6 +1420,7 @@ fun WhatsAppSettingsScreen(
         var newPhone by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showChangePhoneDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = {
@@ -1451,6 +1465,7 @@ fun WhatsAppSettingsScreen(
     if (showDeleteAccountDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteAccountDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = {
@@ -1482,6 +1497,7 @@ fun WhatsAppSettingsScreen(
     if (showPermissionsDialog) {
         AlertDialog(
             onDismissRequest = { showPermissionsDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = {
@@ -1521,6 +1537,7 @@ fun WhatsAppSettingsScreen(
     if (showAppAboutDialog) {
         AlertDialog(
             onDismissRequest = { showAppAboutDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = { showAppAboutDialog = false },
@@ -1607,6 +1624,7 @@ fun WhatsAppSettingsScreen(
         val shareHandle = accountUsername.ifBlank { userName }
         AlertDialog(
             onDismissRequest = { showShareAccountDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             containerColor = Color.White,
             shape = RoundedCornerShape(24.dp),
             title = {

@@ -30,7 +30,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.NavController
+import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.SettingsActivity
 import com.almahala.netplay.network.CloudflareClient
@@ -173,7 +175,9 @@ fun CallsScreen(
         var inputName by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showStartCallDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
+                AppSettingsManager.EnforceSecureDialogWindow()
                 Button(
                     onClick = {
                         val nameToCall = inputName.trim().ifEmpty { "صديق" }

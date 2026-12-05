@@ -35,6 +35,7 @@ private lateinit var accountsContainer: LinearLayout
 private var searchQuery = ""
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
 val currentUser = UserManager.getCurrentUser(this)
         if (currentUser == null || (!currentUser.isAdmin && currentUser.role != "مشرف" && currentUser.role != "مدير" && currentUser.role != "أدمن" && currentUser.role != "admin" && !currentUser.email.equals("ahmed1986y5@gmail.com", ignoreCase = true))) {
             Toast.makeText(this, "هذه الصفحة مخصصة لمدير النظام فقط", Toast.LENGTH_SHORT).show()
@@ -347,8 +348,16 @@ val deleteBtn = TextView(this).apply {
     /**
      * نافذة منبثقة أنيقة ومستقلة لحقول إنشاء الحساب وحفظه في السيرفر وقاعدة البيانات
      */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        }
+    }
+
     private fun showCreateAccountDialog() {
         val dialog = Dialog(this)
+        AppSettingsManager.applyScreenshotBlockToDialog(dialog, this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
 val dialogScroll = ScrollView(this).apply {
@@ -585,6 +594,7 @@ dialog.window?.setLayout(
     }
 private fun showUpdateAccountDialog(user: UserProfile) {
         val dialog = Dialog(this)
+        AppSettingsManager.applyScreenshotBlockToDialog(dialog, this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
 val dialogScroll = ScrollView(this).apply {

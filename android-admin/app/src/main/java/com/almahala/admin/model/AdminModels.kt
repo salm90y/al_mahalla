@@ -109,6 +109,64 @@ data class AdminCallActivity(
     val createdAt: Long
 )
 
+data class AdminMediaContentItem(
+    val id: String,
+    val kind: String, // "image" | "video" | "voice" | "file"
+    val conversationId: String,
+    val senderId: String,
+    val senderName: String,
+    val receiverId: String,
+    val receiverName: String,
+    val url: String,
+    val r2Key: String,
+    val fileName: String,
+    val fileSize: Long,
+    val durationSec: Int,
+    val caption: String,
+    val createdAt: Long
+)
+
+data class AdminMessageItem(
+    val id: String,
+    val conversationId: String,
+    val senderId: String,
+    val senderName: String,
+    val receiverId: String,
+    val receiverName: String,
+    val type: String,
+    val content: String,
+    val rawContent: String,
+    val mediaUrl: String = "",
+    val fileName: String = "",
+    val locationLat: Double = 0.0,
+    val locationLng: Double = 0.0,
+    val createdAt: Long
+)
+
+data class AdminCallRecordItem(
+    val roomId: String,
+    val callerId: String,
+    val callerName: String,
+    val receiverId: String,
+    val receiverName: String,
+    val isVideo: Boolean,
+    val status: String,
+    val duration: String,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+data class AdminCategorizedContent(
+    val filterUserId: String? = null,
+    val images: List<AdminMediaContentItem> = emptyList(),
+    val videos: List<AdminMediaContentItem> = emptyList(),
+    val voices: List<AdminMediaContentItem> = emptyList(),
+    val messages: List<AdminMessageItem> = emptyList(),
+    val files: List<AdminMediaContentItem> = emptyList(),
+    val voiceCalls: List<AdminCallRecordItem> = emptyList(),
+    val videoCalls: List<AdminCallRecordItem> = emptyList()
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0
@@ -117,6 +175,25 @@ fun formatByteSize(bytes: Long): String {
     if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
     val gb = mb / 1024.0
     return String.format(Locale.US, "%.2f GB", gb)
+}
+
+fun formatDurationSeconds(seconds: Int): String {
+    if (seconds <= 0) return "00:00"
+    val mins = seconds / 60
+    val secs = seconds % 60
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+fun normalizeArabicCallStatus(status: String): String {
+    return when (status.lowercase().trim()) {
+        "connected", "active" -> "مكالمة متصلة"
+        "ended", "completed" -> "منتهية"
+        "declined", "rejected" -> "مرفوضة"
+        "ringing" -> "جاري الرنين"
+        "calling" -> "جاري الاتصال"
+        "missed" -> "فائتة"
+        else -> status.ifBlank { "غير محددة" }
+    }
 }
 
 fun formatTimestampArabic(ts: Long): String {

@@ -633,6 +633,7 @@ fun ChatInputBar(
                 )
             }
         ) {
+            com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
             AttachmentGrid(
                 onPickPhoto = {
                     showAttachments = false
@@ -781,7 +782,11 @@ fun CapturedPhotoReviewDialog(
 ) {
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
     ) {
         Box(
             modifier = Modifier

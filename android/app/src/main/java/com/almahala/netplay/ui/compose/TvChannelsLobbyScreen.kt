@@ -702,8 +702,12 @@ fun TvChannelsLobbyScreen(
             if (isCreateRoomDialogOpen) {
                 Dialog(
                     onDismissRequest = { isCreateRoomDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
+                    com.almahala.netplay.EnforceSecureDialogWindow()
                     Card(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
@@ -867,8 +871,12 @@ fun TvChannelsLobbyScreen(
             if (isJoinRoomDialogOpen) {
                 Dialog(
                     onDismissRequest = { isJoinRoomDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
+                    com.almahala.netplay.EnforceSecureDialogWindow()
                     Card(
                         modifier = Modifier
                             .fillMaxWidth(0.88f)

@@ -43,6 +43,7 @@ private val COLOR_CRIMSON = Color.rgb(220, 38, 38) // #DC2626
 private val COLOR_TEXT_MUTED = Color.rgb(148, 163, 184) // #94A3B8
     private fun showInBottomSheet(context: Context, view: View): BottomSheetDialog {
         val bottomSheetDialog = BottomSheetDialog(context)
+        com.almahala.netplay.AppSettingsManager.applyScreenshotBlockToDialog(bottomSheetDialog, context)
 val density = context.resources.displayMetrics.density
                 val wrapper = LinearLayout(context).apply {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)

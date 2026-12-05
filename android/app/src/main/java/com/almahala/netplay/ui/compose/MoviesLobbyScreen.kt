@@ -528,8 +528,12 @@ fun MoviesLobbyScreen(
             if (isCreateRoomDialogOpen) {
                 Dialog(
                     onDismissRequest = { if (!isCreatingRoom) isCreateRoomDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
+                    com.almahala.netplay.EnforceSecureDialogWindow()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
@@ -684,8 +688,12 @@ fun MoviesLobbyScreen(
             if (isJoinRoomDialogOpen) {
                 Dialog(
                     onDismissRequest = { if (!isVerifyingJoin) isJoinRoomDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
+                    com.almahala.netplay.EnforceSecureDialogWindow()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)

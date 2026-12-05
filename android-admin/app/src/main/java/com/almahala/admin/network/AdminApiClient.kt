@@ -6,6 +6,10 @@ import android.os.Handler
 import android.os.Looper
 import com.almahala.admin.model.AdminBroadcast
 import com.almahala.admin.model.AdminCallActivity
+import com.almahala.admin.model.AdminCallRecordItem
+import com.almahala.admin.model.AdminCategorizedContent
+import com.almahala.admin.model.AdminMediaContentItem
+import com.almahala.admin.model.AdminMessageItem
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.LiveRoomItem
@@ -357,11 +361,25 @@ object AdminApiClient {
     fun deleteUser(
         context: Context,
         targetIdOrUsername: String,
+        username: String = "",
+        email: String = "",
         callback: (Boolean, String?) -> Unit
     ) {
-        val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
+        val cleanTarget = targetIdOrUsername.trim().ifBlank { username.trim() }.ifBlank { email.trim() }
+        val encoded = URLEncoder.encode(cleanTarget, "UTF-8")
         executeWithFallback(context, "/api/admin/users/$encoded", "DELETE") { ok, _, err ->
-            callback(ok, err)
+            if (ok) {
+                callback(true, null)
+            } else {
+                val body = JSONObject().apply {
+                    put("target", cleanTarget)
+                    if (username.isNotBlank()) put("username", username.trim())
+                    if (email.isNotBlank()) put("email", email.trim())
+                }
+                executeWithFallback(context, "/api/admin/users/delete", "POST", body.toString()) { pOk, _, pErr ->
+                    callback(pOk, pErr ?: err)
+                }
+            }
         }
     }
 
@@ -449,7 +467,7 @@ object AdminApiClient {
                             size = o.optLong("size", 0L),
                             uploaded = o.optLong("uploaded", 0L),
                             category = o.optString("category", "other"),
-                            url = o.optString("url")
+                            url = normalizeMediaUrl(context, o.optString("url"))
                         )
                     )
                 }
@@ -468,6 +486,239 @@ object AdminApiClient {
         val encoded = URLEncoder.encode(key, "UTF-8")
         executeWithFallback(context, "/api/admin/media?key=$encoded", "DELETE") { ok, _, err ->
             callback(ok, err)
+        }
+    }
+
+    fun fetchCategorizedContent(
+        context: Context,
+        userIdFilter: String? = null,
+        callback: (Boolean, AdminCategorizedContent?, String?) -> Unit
+    ) {
+        val path = if (!userIdFilter.isNullOrBlank()) {
+            "/api/admin/content?userId=${URLEncoder.encode(userIdFilter.trim(), "UTF-8")}"
+        } else {
+            "/api/admin/content"
+        }
+        executeWithFallback(context, path, "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(body)
+
+                fun parseMediaList(arr: JSONArray?, defaultKind: String): List<AdminMediaContentItem> {
+                    if (arr == null) return emptyList()
+                    val list = mutableListOf<AdminMediaContentItem>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val convId = o.optString("conversation_id", "")
+                        val rawCaption = o.optString("caption", "")
+                        val decryptedCaption = if (convId.isNotBlank()) AdminCryptoHelper.decrypt(rawCaption, convId) else rawCaption
+                        list.add(
+                            AdminMediaContentItem(
+                                id = o.optString("id"),
+                                kind = o.optString("kind", defaultKind),
+                                conversationId = convId,
+                                senderId = o.optString("sender_id"),
+                                senderName = o.optString("sender_name", o.optString("sender_id")),
+                                receiverId = o.optString("receiver_id"),
+                                receiverName = o.optString("receiver_name", o.optString("receiver_id")),
+                                url = normalizeMediaUrl(context, o.optString("url")),
+                                r2Key = o.optString("r2_key"),
+                                fileName = o.optString("file_name"),
+                                fileSize = o.optLong("file_size", 0L),
+                                durationSec = o.optInt("duration", 0),
+                                caption = decryptedCaption,
+                                createdAt = o.optLong("created_at", 0L)
+                            )
+                        )
+                    }
+                    return list
+                }
+
+                fun parseMessagesList(arr: JSONArray?): List<AdminMessageItem> {
+                    if (arr == null) return emptyList()
+                    val list = mutableListOf<AdminMessageItem>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val convId = o.optString("conversation_id", "")
+                        val rawC = o.optString("raw_content", o.optString("content", ""))
+                        val serverContent = o.optString("content", "")
+                        val finalText = if (serverContent.startsWith("ENC::")) {
+                            AdminCryptoHelper.decrypt(serverContent, convId)
+                        } else if (serverContent.isBlank() && rawC.startsWith("ENC::")) {
+                            AdminCryptoHelper.decrypt(rawC, convId)
+                        } else {
+                            serverContent
+                        }
+                        list.add(
+                            AdminMessageItem(
+                                id = o.optString("id"),
+                                conversationId = convId,
+                                senderId = o.optString("sender_id"),
+                                senderName = o.optString("sender_name", o.optString("sender_id")),
+                                receiverId = o.optString("receiver_id"),
+                                receiverName = o.optString("receiver_name", o.optString("receiver_id")),
+                                type = o.optString("type", "text"),
+                                content = finalText,
+                                rawContent = rawC,
+                                mediaUrl = normalizeMediaUrl(context, o.optString("media_url", "")),
+                                fileName = o.optString("file_name", ""),
+                                locationLat = o.optDouble("location_lat", 0.0),
+                                locationLng = o.optDouble("location_lng", 0.0),
+                                createdAt = o.optLong("created_at", 0L)
+                            )
+                        )
+                    }
+                    return list
+                }
+
+                fun parseCallList(arr: JSONArray?, defaultVideo: Boolean): List<AdminCallRecordItem> {
+                    if (arr == null) return emptyList()
+                    val list = mutableListOf<AdminCallRecordItem>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        list.add(
+                            AdminCallRecordItem(
+                                roomId = o.optString("room_id"),
+                                callerId = o.optString("caller_id"),
+                                callerName = o.optString("caller_name", o.optString("caller_id")),
+                                receiverId = o.optString("receiver_id"),
+                                receiverName = o.optString("receiver_name", o.optString("receiver_id")),
+                                isVideo = o.optBoolean("is_video", defaultVideo),
+                                status = o.optString("status"),
+                                duration = o.optString("duration"),
+                                createdAt = o.optLong("created_at", 0L),
+                                updatedAt = o.optLong("updated_at", o.optLong("created_at", 0L))
+                            )
+                        )
+                    }
+                    return list
+                }
+
+                val bundle = AdminCategorizedContent(
+                    filterUserId = userIdFilter?.takeIf { it.isNotBlank() },
+                    images = parseMediaList(json.optJSONArray("images"), "image"),
+                    videos = parseMediaList(json.optJSONArray("videos"), "video"),
+                    voices = parseMediaList(json.optJSONArray("voices"), "voice"),
+                    messages = parseMessagesList(json.optJSONArray("messages")),
+                    files = parseMediaList(json.optJSONArray("files"), "file"),
+                    voiceCalls = parseCallList(json.optJSONArray("voice_calls"), false),
+                    videoCalls = parseCallList(json.optJSONArray("video_calls"), true)
+                )
+                callback(true, bundle, null)
+            } catch (_: Exception) {
+                callback(false, null, "تعذر قراءة المحتوى المصنف")
+            }
+        }
+    }
+
+    fun fetchConversationThread(
+        context: Context,
+        conversationId: String,
+        callback: (Boolean, List<AdminMessageItem>, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(conversationId, "UTF-8")
+        executeWithFallback(context, "/api/admin/conversations/$encoded", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("messages") ?: JSONArray()
+                val list = mutableListOf<AdminMessageItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val convId = o.optString("conversation_id", conversationId)
+                    val rawC = o.optString("raw_content", o.optString("content", ""))
+                    val serverContent = o.optString("content", "")
+                    val finalText = if (serverContent.startsWith("ENC::")) {
+                        AdminCryptoHelper.decrypt(serverContent, convId)
+                    } else if (serverContent.isBlank() && rawC.startsWith("ENC::")) {
+                        AdminCryptoHelper.decrypt(rawC, convId)
+                    } else {
+                        serverContent
+                    }
+                    list.add(
+                        AdminMessageItem(
+                            id = o.optString("id"),
+                            conversationId = convId,
+                            senderId = o.optString("sender_id"),
+                            senderName = o.optString("sender_name", o.optString("sender_id")),
+                            receiverId = o.optString("receiver_id"),
+                            receiverName = o.optString("receiver_name", o.optString("receiver_id")),
+                            type = o.optString("type", "text"),
+                            content = finalText,
+                            rawContent = rawC,
+                            mediaUrl = normalizeMediaUrl(context, o.optString("media_url", "")),
+                            fileName = o.optString("file_name", ""),
+                            createdAt = o.optLong("created_at", 0L)
+                        )
+                    )
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر تحميل المحادثة")
+            }
+        }
+    }
+
+    fun deleteMessage(
+        context: Context,
+        messageId: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(messageId, "UTF-8")
+        executeWithFallback(context, "/api/admin/messages/$encoded", "DELETE") { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun downloadMediaBytes(
+        context: Context,
+        rawUrl: String,
+        callback: (Boolean, ByteArray?, String?, String?) -> Unit
+    ) {
+        val resolvedUrl = normalizeMediaUrl(context, rawUrl)
+        if (resolvedUrl.isBlank()) {
+            mainHandler.post { callback(false, null, null, "الرابط غير صالح") }
+            return
+        }
+        val reqBuilder = Request.Builder().url(resolvedUrl)
+        val token = getAuthToken(context)
+        if (!token.isNullOrBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, null, "تعذر تحميل الملف") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        mainHandler.post { callback(false, null, null, "فشل التحميل (${resp.code})") }
+                        return
+                    }
+                    val bytes = resp.body?.bytes()
+                    val mime = resp.header("Content-Type")
+                    mainHandler.post { callback(true, bytes, mime, null) }
+                }
+            }
+        })
+    }
+
+    fun normalizeMediaUrl(context: Context, raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        val base = getBaseUrl(context)
+        return when {
+            trimmed.startsWith("/") -> "$base$trimmed"
+            trimmed.startsWith("https://api.ahmed1986y.com", ignoreCase = true) ->
+                base + trimmed.substring("https://api.ahmed1986y.com".length)
+            trimmed.startsWith("http://api.ahmed1986y.com", ignoreCase = true) ->
+                base + trimmed.substring("http://api.ahmed1986y.com".length)
+            else -> trimmed
         }
     }
 
@@ -665,6 +916,13 @@ object AdminApiClient {
     private fun normalizeAvatar(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return ""
-        return if (trimmed.startsWith("/")) "$DEFAULT_BASE_URL$trimmed" else trimmed
+        return when {
+            trimmed.startsWith("/") -> "$DEFAULT_BASE_URL$trimmed"
+            trimmed.startsWith("https://api.ahmed1986y.com", ignoreCase = true) ->
+                DEFAULT_BASE_URL + trimmed.substring("https://api.ahmed1986y.com".length)
+            trimmed.startsWith("http://api.ahmed1986y.com", ignoreCase = true) ->
+                DEFAULT_BASE_URL + trimmed.substring("http://api.ahmed1986y.com".length)
+            else -> trimmed
+        }
     }
 }

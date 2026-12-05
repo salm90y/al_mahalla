@@ -35,7 +35,12 @@ import com.almahala.netplay.R
     ): View? {
         return inflater.inflate(R.layout.dialog_isolated_settings, container, false)
     }
-override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    override fun onStart() {
+        super.onStart()
+        com.almahala.netplay.AppSettingsManager.applyScreenshotBlockToDialog(dialog, context)
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         // 1. Room Header Info
 view.findViewById<TextView>(R.id.txt_dialog_room_title)?.text = roomTitle

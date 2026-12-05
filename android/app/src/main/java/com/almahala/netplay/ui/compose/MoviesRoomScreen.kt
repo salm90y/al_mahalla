@@ -2474,7 +2474,10 @@ fun MoviesRoomScreen(
             if (isSearchModalOpen) {
                 Dialog(
                     onDismissRequest = { isSearchModalOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
                     val isDark = isAppInDarkTheme()
                     Surface(
@@ -2623,7 +2626,10 @@ fun MoviesRoomScreen(
             if (isExitConfirmDialogOpen) {
                 Dialog(
                     onDismissRequest = { isExitConfirmDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
                     val isDark = isAppInDarkTheme()
                     Surface(

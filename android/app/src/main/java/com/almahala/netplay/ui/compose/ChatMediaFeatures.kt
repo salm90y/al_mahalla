@@ -305,7 +305,11 @@ fun ImageEditorDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
     ) {
         Box(
             modifier = Modifier
@@ -803,7 +807,10 @@ fun RealLocationShareDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        )
     ) {
         Card(
             modifier = Modifier
@@ -974,6 +981,9 @@ fun MessageContextMenuSheet(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+        ),
         confirmButton = {},
         dismissButton = {
             TextButton(onClick = onDismiss) {
@@ -1141,7 +1151,8 @@ fun IncomingCallAlertModal(
         properties = DialogProperties(
             dismissOnBackPress = true,
             dismissOnClickOutside = false,
-            usePlatformDefaultWidth = false
+            usePlatformDefaultWidth = false,
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
         )
     ) {
         Box(

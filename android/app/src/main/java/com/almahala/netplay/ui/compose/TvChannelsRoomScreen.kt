@@ -1916,8 +1916,12 @@ fun TvChannelsRoomScreen(
             if (isExitConfirmDialogOpen) {
                 Dialog(
                     onDismissRequest = { isExitConfirmDialogOpen = false },
-                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                    )
                 ) {
+                    com.almahala.netplay.EnforceSecureDialogWindow()
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth(0.85f)
