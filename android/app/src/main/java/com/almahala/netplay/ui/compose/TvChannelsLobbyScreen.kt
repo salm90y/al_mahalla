@@ -707,7 +707,7 @@ fun TvChannelsLobbyScreen(
                         securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
                     )
                 ) {
-                    com.almahala.netplay.EnforceSecureDialogWindow()
+                    com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
                     Card(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
@@ -876,7 +876,7 @@ fun TvChannelsLobbyScreen(
                         securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
                     )
                 ) {
-                    com.almahala.netplay.EnforceSecureDialogWindow()
+                    com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
                     Card(
                         modifier = Modifier
                             .fillMaxWidth(0.88f)

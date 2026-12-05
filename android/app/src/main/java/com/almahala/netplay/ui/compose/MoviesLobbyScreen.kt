@@ -533,7 +533,7 @@ fun MoviesLobbyScreen(
                         securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
                     )
                 ) {
-                    com.almahala.netplay.EnforceSecureDialogWindow()
+                    com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
@@ -693,7 +693,7 @@ fun MoviesLobbyScreen(
                         securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
                     )
                 ) {
-                    com.almahala.netplay.EnforceSecureDialogWindow()
+                    com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)

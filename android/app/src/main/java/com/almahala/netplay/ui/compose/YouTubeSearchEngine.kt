@@ -84,31 +84,104 @@ object YouTubeSearchEngine {
         return@withContext emptyList()
     }
 
+    @Volatile
+    private var cachedVisitorData: String? = null
+
+    @Volatile
+    private var cachedVisitorFetchedAt: Long = 0L
+
+    private fun getOrFetchVisitorData(): String? {
+        val now = System.currentTimeMillis()
+        val existing = cachedVisitorData
+        if (!existing.isNullOrBlank() && (now - cachedVisitorFetchedAt) < 25 * 60 * 1000L) {
+            return existing
+        }
+        // Try official InnerTube visitor_id endpoint first
+        try {
+            val payload = JSONObject().apply {
+                put("context", JSONObject().apply {
+                    put("client", JSONObject().apply {
+                        put("clientName", "ANDROID_VR")
+                        put("clientVersion", "1.62.27")
+                        put("hl", "ar")
+                        put("gl", "IQ")
+                    })
+                })
+            }
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
+                .header("X-YouTube-Client-Name", "28")
+                .header("X-YouTube-Client-Version", "1.62.27")
+                .header("Content-Type", "application/json")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val vd = JSONObject(body).optJSONObject("responseContext")?.optString("visitorData", "").orEmpty()
+                    if (vd.isNotBlank()) {
+                        cachedVisitorData = vd
+                        cachedVisitorFetchedAt = now
+                        return vd
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        // Fallback: extract visitorData from nocookie embed HTML
+        try {
+            val req = Request.Builder()
+                .url("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                .header("Accept-Language", "ar,en;q=0.9")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val html = resp.body?.string().orEmpty()
+                    val m = Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"").find(html)
+                    val vd = m?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    if (vd.isNotBlank()) {
+                        cachedVisitorData = vd
+                        cachedVisitorFetchedAt = now
+                        return vd
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        return cachedVisitorData
+    }
+
     private fun searchViaInnerTube(query: String): List<YouTubeVideoItem> {
         val url = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+        val visitorData = getOrFetchVisitorData()
         val payload = JSONObject().apply {
             put("context", JSONObject().apply {
                 put("client", JSONObject().apply {
                     put("clientName", "WEB")
-                    put("clientVersion", "2.20240101.01.00")
+                    put("clientVersion", "2.20250312.01.00")
                     put("hl", "ar")
-                    put("gl", "US")
+                    put("gl", "IQ")
+                    if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
                 })
             })
             put("query", query)
         }
 
         val requestBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
             .post(requestBody)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .header("Content-Type", "application/json")
             .header("Accept-Language", "ar,en;q=0.9")
-            .header("Cookie", "PREF=hl=ar&gl=US; CONSENT=YES+cb")
-            .build()
+            .header("Cookie", "PREF=hl=ar&gl=IQ; CONSENT=YES+cb")
+        if (!visitorData.isNullOrBlank()) {
+            reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+        }
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) return emptyList()
             val body = response.body?.string() ?: return emptyList()
             val json = JSONObject(body)
@@ -121,9 +194,9 @@ object YouTubeSearchEngine {
         val url = "https://www.youtube.com/results?search_query=$encodedQuery"
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .header("Accept-Language", "ar,en;q=0.9")
-            .header("Cookie", "PREF=hl=ar&gl=US; CONSENT=YES+cb")
+            .header("Cookie", "PREF=hl=ar&gl=IQ; CONSENT=YES+cb")
             .build()
 
         httpClient.newCall(request).execute().use { response ->
@@ -242,7 +315,7 @@ object YouTubeSearchEngine {
         val includeThirdPartyEmbed: Boolean = false
     )
 
-    // 3. Resolve a direct playable stream URL from user's device IP (supports authenticated YouTube cookies + SAPISIDHASH)
+    // 3. Resolve a direct playable stream URL from user's device IP without requiring login
     suspend fun resolveDirectStreamUrl(
         videoId: String,
         youtubeCookies: String? = null
@@ -250,10 +323,37 @@ object YouTubeSearchEngine {
         val cleanId = videoId.trim()
         if (cleanId.isEmpty()) return@withContext null
 
+        val visitorData = getOrFetchVisitorData()
         val cleanCookies = youtubeCookies?.trim()?.takeIf { it.isNotEmpty() }
-        val sapisidHash = cleanCookies?.let { computeSapisidHash(it) }
+            ?: "CONSENT=YES+cb; PREF=hl=ar&gl=IQ"
+        val sapisidHash = computeSapisidHash(cleanCookies)
 
         val clients = buildList {
+            add(
+                InnerTubePlayerClient(
+                    clientName = "ANDROID_VR",
+                    clientVersion = "1.62.27",
+                    clientIdHeader = "28",
+                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                    osName = "Android",
+                    osVersion = "12L",
+                    deviceMake = "Oculus",
+                    deviceModel = "Quest 3",
+                    androidSdkVersion = 32
+                )
+            )
+            add(
+                InnerTubePlayerClient(
+                    clientName = "IOS",
+                    clientVersion = "20.11.6",
+                    clientIdHeader = "5",
+                    userAgent = "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                    osName = "iPhone",
+                    osVersion = "18.3.2.22D82",
+                    deviceMake = "Apple",
+                    deviceModel = "iPhone16,2"
+                )
+            )
             add(
                 InnerTubePlayerClient(
                     clientName = "ANDROID_VR",
@@ -269,22 +369,10 @@ object YouTubeSearchEngine {
             )
             add(
                 InnerTubePlayerClient(
-                    clientName = "IOS",
-                    clientVersion = "20.10.4",
-                    clientIdHeader = "5",
-                    userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-                    osName = "iPhone",
-                    osVersion = "18.3.2.22D82",
-                    deviceMake = "Apple",
-                    deviceModel = "iPhone16,2"
-                )
-            )
-            add(
-                InnerTubePlayerClient(
                     clientName = "ANDROID",
-                    clientVersion = "20.10.38",
+                    clientVersion = "20.14.43",
                     clientIdHeader = "3",
-                    userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
+                    userAgent = "com.google.android.youtube/20.14.43 (Linux; U; Android 15) gzip",
                     osName = "Android",
                     osVersion = "15",
                     androidSdkVersion = 35
@@ -292,10 +380,18 @@ object YouTubeSearchEngine {
             )
             add(
                 InnerTubePlayerClient(
+                    clientName = "TVHTML5",
+                    clientVersion = "7.20250312.16.00",
+                    clientIdHeader = "7",
+                    userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+                )
+            )
+            add(
+                InnerTubePlayerClient(
                     clientName = "MWEB",
                     clientVersion = "2.20250312.01.00",
                     clientIdHeader = "2",
-                    userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                    userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 )
             )
             if (sapisidHash != null) {
@@ -304,7 +400,7 @@ object YouTubeSearchEngine {
                         clientName = "WEB",
                         clientVersion = "2.20250312.01.00",
                         clientIdHeader = "1",
-                        userAgent = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                        userAgent = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                     )
                 )
             }
@@ -312,7 +408,7 @@ object YouTubeSearchEngine {
 
         for (client in clients) {
             try {
-                val resolved = fetchPlayerStreamForClient(cleanId, client, cleanCookies, sapisidHash)
+                val resolved = fetchPlayerStreamForClient(cleanId, client, cleanCookies, sapisidHash, visitorData)
                 if (resolved != null) {
                     return@withContext resolved
                 }
@@ -348,7 +444,8 @@ object YouTubeSearchEngine {
         videoId: String,
         client: InnerTubePlayerClient,
         cookies: String?,
-        sapisidHash: String?
+        sapisidHash: String?,
+        visitorData: String?
     ): ResolvedYouTubeStream? {
         val url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         val clientJson = JSONObject().apply {
@@ -356,6 +453,7 @@ object YouTubeSearchEngine {
             put("clientVersion", client.clientVersion)
             put("hl", "ar")
             put("gl", "IQ")
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
             client.osName?.let { put("osName", it) }
             client.osVersion?.let { put("osVersion", it) }
             client.deviceMake?.let { put("deviceMake", it) }
@@ -366,7 +464,7 @@ object YouTubeSearchEngine {
             put("client", clientJson)
             if (client.includeThirdPartyEmbed) {
                 put("thirdParty", JSONObject().apply {
-                    put("embedUrl", "https://www.youtube.com/")
+                    put("embedUrl", "https://www.youtube-nocookie.com/")
                 })
             }
         }
@@ -389,6 +487,9 @@ object YouTubeSearchEngine {
             .header("Content-Type", "application/json")
             .header("Accept-Language", "ar,en;q=0.9")
 
+        if (!visitorData.isNullOrBlank()) {
+            reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+        }
         if (!cookies.isNullOrBlank()) {
             reqBuilder.header("Cookie", cookies)
         }
@@ -457,7 +558,7 @@ object YouTubeSearchEngine {
                 reqBuilder.header("Range", "bytes=0-1023")
             }
             probeClient.newCall(reqBuilder.build()).execute().use { resp ->
-                resp.code == 200 || resp.code == 206
+                resp.code in 200..299
             }
         } catch (_: Exception) {
             false

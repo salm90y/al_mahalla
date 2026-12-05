@@ -158,46 +158,46 @@ data class YouTubeRoomUser(
 // Initial library
 val INITIAL_YOUTUBE_CATALOG = listOf(
     YouTubeVideoItem(
-        id = "yK4U4XkMhFk",
-        title = "تلاوة خاشعة ومريحة للأعصاب من سورة مريم بصوت القارئ إسلام صبحي",
+        id = "X2YnP50cwNU",
+        title = "تلاوة سورة البقرة كاملة بصوت القارئ مشاري راشد العفاسي",
         channelTitle = "تلاوات القرآن الكريم المباركة",
-        duration = "32:45",
+        duration = "01:49:10",
         viewCount = "14.2M مشاهدة",
         publishedTime = "منذ 3 أشهر",
-        thumbnailUrl = "https://images.unsplash.com/photo-1609599006353-e629aaabfeae?w=600&auto=format&fit=crop&q=80",
+        thumbnailUrl = "https://img.youtube.com/vi/X2YnP50cwNU/hqdefault.jpg",
+        category = "يوتيوب",
+        isLive = false
+    ),
+    YouTubeVideoItem(
+        id = "o50N3-OaGdM",
+        title = "أفريقيا 4K - رحلة مذهلة في عالم الطبيعة والحياة البرية",
+        channelTitle = "BBC Earth Explorations",
+        duration = "10:15",
+        viewCount = "8.4M مشاهدة",
+        publishedTime = "منذ 4 أشهر",
+        thumbnailUrl = "https://img.youtube.com/vi/o50N3-OaGdM/hqdefault.jpg",
+        category = "يوتيوب",
+        isLive = false
+    ),
+    YouTubeVideoItem(
+        id = "wnhvanMdx4s",
+        title = "الأرض من الفضاء 4K - مشاهد مذهلة من محطة الفضاء الدولية",
+        channelTitle = "NASA Ultra HD",
+        duration = "22:30",
+        viewCount = "6.1M مشاهدة",
+        publishedTime = "منذ شهرين",
+        thumbnailUrl = "https://img.youtube.com/vi/wnhvanMdx4s/hqdefault.jpg",
         category = "يوتيوب",
         isLive = false
     ),
     YouTubeVideoItem(
         id = "dQw4w9WgXcQ",
-        title = "وثائقي مذهل: كيف غيرت الحوسبة السحابية وشبكات Cloudflare خوادم الإنترنت؟",
-        channelTitle = "عالم التكنولوجيا والأفلام الوثائقية",
-        duration = "24:18",
-        viewCount = "2.1M مشاهدة",
-        publishedTime = "منذ أسبوعين",
-        thumbnailUrl = "https://images.unsplash.com/photo-1451187580459-43490279c0fa?w=600&auto=format&fit=crop&q=80",
-        category = "يوتيوب",
-        isLive = false
-    ),
-    YouTubeVideoItem(
-        id = "nature_relax_4k",
-        title = "رحلة ساحرة عبر جبال الألب السويسرية والطبيعة الخلابة بجودة 4K 60FPS",
-        channelTitle = "Earth Relax Studio",
-        duration = "45:00",
-        viewCount = "8.4M مشاهدة",
-        publishedTime = "منذ 4 أشهر",
-        thumbnailUrl = "https://images.unsplash.com/photo-1506744038136-46273834b3fb?w=600&auto=format&fit=crop&q=80",
-        category = "يوتيوب",
-        isLive = false
-    ),
-    YouTubeVideoItem(
-        id = "tech_future",
-        title = "مراجعة شاملة: أفضل هواتف وتقنيات عام 2026 مقارنة بالذكاء الاصطناعي",
-        channelTitle = "فيصل السيف | Tech Voice",
-        duration = "19:50",
-        viewCount = "1.6M مشاهدة",
-        publishedTime = "منذ 5 أيام",
-        thumbnailUrl = "https://images.unsplash.com/photo-1519389950473-47ba0277781c?w=600&auto=format&fit=crop&q=80",
+        title = "كلاسيكيات وموسيقى عالمية شهيرة بجودة عالية HD",
+        channelTitle = "Global Classics HD",
+        duration = "03:33",
+        viewCount = "1.5B مشاهدة",
+        publishedTime = "كلاسيكي",
+        thumbnailUrl = "https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
         category = "يوتيوب",
         isLive = false
     )
@@ -308,30 +308,11 @@ fun YouTubeRoomScreen(
     var pendingNativeSeekMs by remember { mutableIntStateOf(0) }
     var activeTextureSurface by remember { mutableStateOf<Surface?>(null) }
     var isWebViewInteractive by remember { mutableStateOf(false) }
-    var authRefreshTrigger by remember { mutableIntStateOf(0) }
-    var googleAuthDialogUrl by remember { mutableStateOf<String?>(null) }
-    var hasYouTubeAuthSession by remember {
-        mutableStateOf(
-            try {
-                val c = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""
-                c.contains("SAPISID=") || c.contains("__Secure-3PAPISID=") || c.contains("SID=")
-            } catch (_: Throwable) { false }
-        )
-    }
     var isRoomDisposed by remember { mutableStateOf(false) }
     var isWebViewMounted by remember { mutableStateOf(false) }
     var webViewCrashFallback by remember { mutableStateOf(false) }
     var hasJoinedZegoAudio by remember { mutableStateOf(false) }
     var lastRemoteSyncAppliedAt by remember { mutableLongStateOf(0L) }
-
-    fun refreshYouTubeAuthCookieFlag(): Boolean {
-        val signedIn = try {
-            val c = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""
-            c.contains("SAPISID=") || c.contains("__Secure-3PAPISID=") || c.contains("SID=")
-        } catch (_: Throwable) { false }
-        hasYouTubeAuthSession = signedIn
-        return signedIn
-    }
 
     fun releaseNativeMediaPlayer() {
         isMediaPrepared = false
@@ -374,8 +355,8 @@ fun YouTubeRoomScreen(
         } catch (_: Throwable) {}
     }
 
-    // Resolve direct stream whenever currentVideo.id or authRefreshTrigger changes
-    LaunchedEffect(currentVideo.id, authRefreshTrigger) {
+    // Resolve direct stream whenever currentVideo.id changes
+    LaunchedEffect(currentVideo.id) {
         val vid = currentVideo.id.trim()
         if (vid.isEmpty()) return@LaunchedEffect
         releaseNativeMediaPlayer()
@@ -1188,7 +1169,6 @@ fun YouTubeRoomScreen(
     // System phone Back button / gesture handling
     BackHandler {
         when {
-            googleAuthDialogUrl != null -> googleAuthDialogUrl = null
             isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             selectedUserForPermissions != null -> selectedUserForPermissions = null
             isSearchModalOpen -> isSearchModalOpen = false
@@ -1415,7 +1395,44 @@ fun YouTubeRoomScreen(
                             modifier = Modifier.size(28.dp)
                         )
                     } else {
-                        val chromeMobileUa = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                        val genuineBrowserUa = remember {
+                            try {
+                                WebSettings.getDefaultUserAgent(context)
+                                    .replace("; wv)", ")")
+                                    .replace("; wv;", ";")
+                            } catch (_: Throwable) {
+                                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                            }
+                        }
+                        fun buildNoCookiePlayerHtml(videoId: String, autoPlay: Boolean, volPercent: Int): String {
+                            val cleanId = videoId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16).ifBlank { "dQw4w9WgXcQ" }
+                            val ap = if (autoPlay) 1 else 0
+                            val v = volPercent.coerceIn(0, 100)
+                            return """<!DOCTYPE html>
+<html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe{width:100%;height:100%;background:#000;border:none;overflow:hidden}</style>
+</head><body><div id="wrap"><div id="player"></div></div>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+var player=null,isPlayerReady=false,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=null,pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v;
+function onYouTubeIframeAPIReady(){
+  try{
+    var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
+    player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
+      onReady:function(e){isPlayerReady=true;try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null){e.target.seekTo(pendingSeek,true);pendingSeek=null;}if(pendingPlayState)e.target.playVideo();else e.target.pauseVideo();}}catch(err){}},
+      onStateChange:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);},
+      onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}
+    }});
+    setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0;if(d>0&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d);}}catch(e){}},350);
+  }catch(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(999);}
+}
+function playVideo(){pendingPlayState=true;try{if(player&&isPlayerReady)player.playVideo();}catch(e){}}
+function pauseVideo(){pendingPlayState=false;try{if(player&&isPlayerReady)player.pauseVideo();}catch(e){}}
+function seekTo(sec){pendingSeek=sec;try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
+function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
+function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;try{if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
+</script></body></html>"""
+                        }
                         Box(modifier = Modifier.fillMaxSize()) {
                             AndroidView(
                                 factory = { ctx ->
@@ -1427,6 +1444,8 @@ fun YouTubeRoomScreen(
                                                 cookieMgr.setAcceptThirdPartyCookies(this, true)
                                                 cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
                                                 cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                                                cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                                                cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
                                                 cookieMgr.flush()
                                             } catch (_: Throwable) {}
                                             layoutParams = ViewGroup.LayoutParams(
@@ -1434,13 +1453,13 @@ fun YouTubeRoomScreen(
                                                 ViewGroup.LayoutParams.MATCH_PARENT
                                             )
                                             settings.apply {
-                                                userAgentString = chromeMobileUa
+                                                userAgentString = genuineBrowserUa
                                                 javaScriptEnabled = true
                                                 domStorageEnabled = true
                                                 databaseEnabled = true
                                                 mediaPlaybackRequiresUserGesture = false
-                                                javaScriptCanOpenWindowsAutomatically = true
-                                                setSupportMultipleWindows(true)
+                                                javaScriptCanOpenWindowsAutomatically = false
+                                                setSupportMultipleWindows(false)
                                                 loadWithOverviewMode = true
                                                 useWideViewPort = true
                                                 allowContentAccess = true
@@ -1448,73 +1467,62 @@ fun YouTubeRoomScreen(
                                                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                                                 cacheMode = WebSettings.LOAD_DEFAULT
                                             }
-                                            webChromeClient = object : WebChromeClient() {
-                                                override fun onCreateWindow(
-                                                    view: WebView?,
-                                                    isDialog: Boolean,
-                                                    isUserGesture: Boolean,
-                                                    resultMsg: android.os.Message?
-                                                ): Boolean {
-                                                    val helperCtx = view?.context ?: return false
-                                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                                    val popupHelper = WebView(helperCtx).apply {
-                                                        webViewClient = object : WebViewClient() {
-                                                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
-                                                                val targetUrl = req?.url?.toString() ?: return true
-                                                                val lowerTarget = targetUrl.lowercase()
-                                                                if (lowerTarget.startsWith("https://accounts.google.com") ||
-                                                                    lowerTarget.startsWith("https://accounts.youtube.com") ||
-                                                                    lowerTarget.startsWith("https://www.youtube.com/signin") ||
-                                                                    lowerTarget.startsWith("https://myaccount.google.com")
-                                                                ) {
-                                                                    googleAuthDialogUrl = targetUrl
-                                                                }
-                                                                try { destroy() } catch (_: Throwable) {}
-                                                                return true
-                                                            }
-                                                        }
-                                                    }
-                                                    transport.webView = popupHelper
-                                                    resultMsg.sendToTarget()
-                                                    return true
-                                                }
-                                            }
-                                            var usedWorkerYtPlayer = true
+                                            webChromeClient = WebChromeClient()
+                                            var fallbackWatchVideoId = ""
                                             webViewClient = object : WebViewClient() {
                                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                                     val rawUrl = request?.url?.toString() ?: return true
                                                     val urlStr = rawUrl.lowercase()
+                                                    // Never navigate to or prompt Google / YouTube login screens
                                                     if (urlStr.startsWith("https://accounts.google.com") ||
                                                         urlStr.startsWith("https://accounts.youtube.com") ||
                                                         urlStr.startsWith("https://myaccount.google.com") ||
-                                                        urlStr.startsWith("https://www.youtube.com/signin")
+                                                        urlStr.contains("/servicelogin") ||
+                                                        urlStr.startsWith("https://www.youtube.com/signin") ||
+                                                        urlStr.startsWith("https://m.youtube.com/signin")
                                                     ) {
-                                                        googleAuthDialogUrl = rawUrl
                                                         return true
                                                     }
-                                                    val isAllowedEmbed = urlStr.startsWith("https://www.youtube.com/embed/") ||
+                                                    val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
+                                                        urlStr.startsWith("https://www.youtube.com/embed/") ||
                                                         urlStr.startsWith("https://youtube.com/embed/") ||
-                                                        urlStr.startsWith("https://www.youtube-nocookie.com/embed/") ||
-                                                        urlStr.startsWith("https://ooki-game.ahmed1986y5.workers.dev") ||
+                                                        urlStr.startsWith("https://m.youtube.com/watch") ||
+                                                        urlStr.startsWith("https://www.youtube.com/watch") ||
                                                         urlStr == "about:blank"
-                                                    return !isAllowedEmbed
+                                                    return !isAllowedUrl
                                                 }
                                                 override fun onPageFinished(view: WebView?, url: String?) {
                                                     try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
-                                                    refreshYouTubeAuthCookieFlag()
-                                                }
-                                                override fun onReceivedHttpError(
-                                                    view: WebView?,
-                                                    request: WebResourceRequest?,
-                                                    errorResponse: WebResourceResponse?
-                                                ) {
-                                                    val reqUrl = request?.url?.toString() ?: ""
-                                                    if (usedWorkerYtPlayer && reqUrl.contains("/yt-player") && (errorResponse?.statusCode ?: 0) >= 400) {
-                                                        usedWorkerYtPlayer = false
-                                                        view?.post {
-                                                            val fallbackId = currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
-                                                            view.loadUrl("https://www.youtube.com/embed/$fallbackId?autoplay=1&controls=0&playsinline=1&rel=0&iv_load_policy=3")
-                                                        }
+                                                    val lower = url?.lowercase() ?: ""
+                                                    if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
+                                                        val watchShimJs = """
+                                                            (function(){
+                                                              try {
+                                                                var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
+                                                                s.id = 'almahala-yt-shim';
+                                                                s.textContent = 'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar{display:none!important}body{background:#000!important}';
+                                                                if (!s.parentNode) document.head.appendChild(s);
+                                                                function getV(){ return document.querySelector('video'); }
+                                                                window.playVideo = function(){ var v=getV(); if(v){ v.muted=false; v.play().catch(function(){}); } };
+                                                                window.pauseVideo = function(){ var v=getV(); if(v) v.pause(); };
+                                                                window.seekTo = function(sec){ var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
+                                                                window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
+                                                                window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
+                                                                if(!window.__almahalaTimer){
+                                                                  window.__almahalaTimer = setInterval(function(){
+                                                                    var v = getV();
+                                                                    if(v && window.AndroidBridge){
+                                                                      if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
+                                                                      if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
+                                                                    }
+                                                                  }, 350);
+                                                                }
+                                                                var v = getV();
+                                                                if(v && ${if (isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
+                                                              } catch(e){}
+                                                            })();
+                                                        """.trimIndent()
+                                                        view?.evaluateJavascript(watchShimJs, null)
                                                     }
                                                 }
                                                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -1544,6 +1552,17 @@ fun YouTubeRoomScreen(
                                                             else if (state == 2) isPlaying = false
                                                         }
                                                     }
+
+                                                    @JavascriptInterface
+                                                    fun reportEmbedError(code: Int) {
+                                                        mainHandler.post {
+                                                            val activeId = currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
+                                                            if (fallbackWatchVideoId != activeId) {
+                                                                fallbackWatchVideoId = activeId
+                                                                loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
+                                                            }
+                                                        }
+                                                    }
                                                 },
                                                 "AndroidBridge"
                                             )
@@ -1551,8 +1570,13 @@ fun YouTubeRoomScreen(
                                             val initialId = currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
                                             val initialVolPercent = (videoVolume * 100).toInt()
                                             webViewRefHolder.set(this)
-                                            val workerPlayerUrl = "https://ooki-game.ahmed1986y5.workers.dev/yt-player?v=${Uri.encode(initialId)}&autoplay=${if (isPlaying) 1 else 0}&vol=$initialVolPercent"
-                                            loadUrl(workerPlayerUrl)
+                                            loadDataWithBaseURL(
+                                                "https://www.youtube-nocookie.com",
+                                                buildNoCookiePlayerHtml(initialId, isPlaying, initialVolPercent),
+                                                "text/html",
+                                                "utf-8",
+                                                "https://www.youtube-nocookie.com"
+                                            )
                                         }
                                     } catch (_: Throwable) {
                                         android.view.View(ctx).apply {
@@ -1583,39 +1607,6 @@ fun YouTubeRoomScreen(
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
-                            if (!hasYouTubeAuthSession && !isCompactChatTyping) {
-                                Surface(
-                                    onClick = {
-                                        googleAuthDialogUrl = "https://accounts.google.com/ServiceLogin?service=youtube&hl=ar&continue=https%3A%2F%2Fwww.youtube.com%2F"
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = Color(0xFF1D4ED8).copy(alpha = 0.88f),
-                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .padding(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.LockOpen,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                        Text(
-                                            text = "تأكيد حساب Google للتشغيل",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = Color.White
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -4217,109 +4208,6 @@ fun YouTubeRoomScreen(
                                     )
                                 }
                             }
-                        }
-                    }
-                }
-            }
-            // ====================================================
-            // GOOGLE / YOUTUBE VERIFICATION MODAL (Roomy Chrome-UA WebView)
-            // ====================================================
-            val activeAuthUrl = googleAuthDialogUrl
-            if (activeAuthUrl != null) {
-                val isAuthDark = isAppInDarkTheme()
-                val chromeMobileUa = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-                Dialog(
-                    onDismissRequest = { googleAuthDialogUrl = null },
-                    properties = DialogProperties(
-                        usePlatformDefaultWidth = false,
-                        securePolicy = AppSettingsManager.composeSecurePolicy()
-                    )
-                ) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth(0.95f)
-                            .fillMaxHeight(0.86f)
-                            .imePadding(),
-                        shape = RoundedCornerShape(24.dp),
-                        color = if (isAuthDark) DarkSurface else Color.White,
-                        border = BorderStroke(1.dp, if (isAuthDark) DarkBorder else Color(0xFFDBEAFE)),
-                        shadowElevation = 12.dp
-                    ) {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isAuthDark) DarkSurfaceVariant else Color(0xFFEEF5FF))
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "تأكيد حساب Google للمشاهدة",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = if (isAuthDark) DarkTextPrimary else Color(0xFF1E3A8A)
-                                )
-                                IconButton(
-                                    onClick = { googleAuthDialogUrl = null },
-                                    modifier = Modifier.size(30.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "إغلاق",
-                                        tint = if (isAuthDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                            AndroidView(
-                                factory = { ctx ->
-                                    WebView(ctx).apply {
-                                        try {
-                                            val cookieMgr = CookieManager.getInstance()
-                                            cookieMgr.setAcceptCookie(true)
-                                            cookieMgr.setAcceptThirdPartyCookies(this, true)
-                                        } catch (_: Throwable) {}
-                                        settings.apply {
-                                            userAgentString = chromeMobileUa
-                                            javaScriptEnabled = true
-                                            domStorageEnabled = true
-                                            databaseEnabled = true
-                                            javaScriptCanOpenWindowsAutomatically = true
-                                            loadWithOverviewMode = true
-                                            useWideViewPort = true
-                                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                        }
-                                        webChromeClient = WebChromeClient()
-                                        webViewClient = object : WebViewClient() {
-                                            override fun onPageFinished(view: WebView?, url: String?) {
-                                                try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
-                                                val lower = url?.lowercase() ?: ""
-                                                val signedInNow = refreshYouTubeAuthCookieFlag()
-                                                val landedOnYouTube = lower.startsWith("https://www.youtube.com") ||
-                                                    lower.startsWith("https://m.youtube.com")
-                                                if (signedInNow && landedOnYouTube) {
-                                                    googleAuthDialogUrl = null
-                                                    authRefreshTrigger++
-                                                    Toast.makeText(context, "تم تفعيل الحساب بنجاح، جاري تشغيل الفيديو 🎬", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        }
-                                        loadUrl(activeAuthUrl)
-                                    }
-                                },
-                                onRelease = { view ->
-                                    try {
-                                        view.stopLoading()
-                                        view.loadUrl("about:blank")
-                                        view.destroy()
-                                    } catch (_: Throwable) {}
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                            )
                         }
                     }
                 }

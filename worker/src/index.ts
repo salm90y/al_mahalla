@@ -7955,7 +7955,7 @@ export default {
         const autoPlay = url.searchParams.get("autoplay") === "0" ? 0 : 1;
         const vol = Math.max(0, Math.min(100, parseInt(url.searchParams.get("vol") || "100", 10) || 100));
         const ytHtml = `<!DOCTYPE html>
-<html lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe{width:100%;height:100%;background:#000;border:none;overflow:hidden}</style>
 </head><body><div id="wrap"><div id="player"></div></div>
 <script src="https://www.youtube.com/iframe_api"></script>
@@ -7964,9 +7964,10 @@ var player=null,isPlayerReady=false,currentVideoId='${rawVid}',pendingVideoId=nu
 function onYouTubeIframeAPIReady(){
   try{
     var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
-    player=new YT.Player('player',{height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:${autoPlay},controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,origin:location.origin},events:{
+    player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:${autoPlay},controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,origin:location.origin,widget_referrer:location.origin},events:{
       onReady:function(e){isPlayerReady=true;try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null){e.target.seekTo(pendingSeek,true);pendingSeek=null;}if(pendingPlayState)e.target.playVideo();else e.target.pauseVideo();}}catch(err){}},
-      onStateChange:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);}
+      onStateChange:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);},
+      onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError){window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}else{location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(currentVideoId)+'&app=m');}}
     }});
     setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0;if(d>0&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d);}}catch(e){}},350);
   }catch(e){}

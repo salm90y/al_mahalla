@@ -1921,7 +1921,7 @@ fun TvChannelsRoomScreen(
                         securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
                     )
                 ) {
-                    com.almahala.netplay.EnforceSecureDialogWindow()
+                    com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth(0.85f)

@@ -728,7 +728,7 @@ fun YouTubeLobbyScreen(
                     securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
                 )
             ) {
-                com.almahala.netplay.EnforceSecureDialogWindow()
+                com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = Color.White,
