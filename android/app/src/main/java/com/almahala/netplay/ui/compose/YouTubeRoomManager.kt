@@ -112,10 +112,11 @@ object YouTubeRoomManager {
     fun isAppOwner(context: Context): Boolean {
         val u = UserManager.getCurrentUser(context)
         if (u?.isAdmin == true) return true
-        val name = CloudflareClient.getCurrentUsername(context)
-        val email = u?.email ?: ""
+        val name = CloudflareClient.getCurrentUsername(context).trim()
+        val email = (u?.email ?: "").trim()
         return name.equals("ahmed", ignoreCase = true) ||
-               name.contains("1986") ||
+               name.equals("ahmed1986y5", ignoreCase = true) ||
+               name.equals("ahmed1986", ignoreCase = true) ||
                email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
     }
 
@@ -361,15 +362,17 @@ object YouTubeRoomManager {
                         }
                     }
 
+                    val finalRooms = if (isOwner) resultList else resultList.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+
                     // Save verified authoritative rooms from server locally
-                    resultList.forEach { saveRoomLocally(context, it) }
+                    finalRooms.forEach { saveRoomLocally(context, it) }
 
                     mainHandler.post {
                         synchronized(roomsLock) {
                             activeRealRooms.clear()
-                            activeRealRooms.addAll(resultList)
+                            activeRealRooms.addAll(finalRooms)
                         }
-                        onComplete(resultList)
+                        onComplete(finalRooms)
                     }
                 }
             }
@@ -730,8 +733,16 @@ class YouTubeSyncWebSocket(
                         "yt_video_change" -> {
                             val vId = obj.optString("videoId")
                             val vTitle = obj.optString("videoTitle")
+                            val hasPos = obj.has("positionSec")
+                            val pos = obj.optDouble("positionSec", 0.0).toFloat()
+                            val playing = obj.optBoolean("isPlaying", true)
                             if (vId.isNotEmpty()) {
-                                mainHandler.post { onVideoChangeReceived(vId, vTitle) }
+                                mainHandler.post {
+                                    onVideoChangeReceived(vId, vTitle)
+                                    if (hasPos && pos > 0f) {
+                                        onPlaybackStateReceived(playing, pos)
+                                    }
+                                }
                             }
                         }
                         "yt_playback_state" -> {
@@ -878,11 +889,15 @@ class YouTubeSyncWebSocket(
         safeSend(payload)
     }
 
-    fun broadcastVideoChange(videoId: String, videoTitle: String) {
+    fun broadcastVideoChange(videoId: String, videoTitle: String, positionSec: Float = 0f, isPlaying: Boolean = true) {
         val payload = JSONObject().apply {
             put("type", "yt_video_change")
             put("videoId", videoId)
             put("videoTitle", videoTitle)
+            if (positionSec > 0f) {
+                put("positionSec", positionSec.toDouble())
+                put("isPlaying", isPlaying)
+            }
         }
         safeSend(payload)
     }

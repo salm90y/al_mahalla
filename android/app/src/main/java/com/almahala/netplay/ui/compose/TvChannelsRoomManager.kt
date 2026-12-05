@@ -472,8 +472,10 @@ object TvChannelsRoomManager {
 
     fun fetchRealPublicRooms(context: Context, onComplete: (List<PublicTvRoom>) -> Unit) {
         val baseUrl = CloudflareClient.getBaseUrl(context)
+        val isOwner = isAppOwner(context)
+        val endpoint = if (isOwner) "$baseUrl/api/tv/rooms/all" else "$baseUrl/api/tv/rooms/active"
         val request = Request.Builder()
-            .url("$baseUrl/api/tv/rooms/active")
+            .url(endpoint)
             .get()
             .build()
 
@@ -481,7 +483,9 @@ object TvChannelsRoomManager {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
                     val local = loadRoomsLocally(context)
-                    val merged = (activeRealRooms + local + getPreseededDefaultRooms()).distinctBy { it.roomId }
+                    val merged = (activeRealRooms + local + getPreseededDefaultRooms()).distinctBy { it.roomId }.let { list ->
+                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    }
                     onComplete(merged)
                 }
             }
@@ -493,6 +497,8 @@ object TvChannelsRoomManager {
                         val arr = JSONArray(body)
                         for (i in 0 until arr.length()) {
                             val obj = arr.getJSONObject(i)
+                            val privStr = obj.optString("privacyMode", obj.optString("privacy", "PUBLIC"))
+                            val privMode = try { RoomPrivacyMode.valueOf(privStr) } catch (_: Exception) { RoomPrivacyMode.PUBLIC }
                             serverList.add(
                                 PublicTvRoom(
                                     roomId = obj.optString("roomId"),
@@ -504,14 +510,17 @@ object TvChannelsRoomManager {
                                     streamUrl = obj.optString("streamUrl"),
                                     logoUrl = obj.optString("logoUrl", DEFAULT_TV_CHANNELS[0].logo),
                                     viewersCount = obj.optInt("viewersCount", 1),
-                                    isLive = true
+                                    isLive = true,
+                                    privacyMode = privMode
                                 )
                             )
                         }
                     } catch (_: Exception) {}
 
                     val local = loadRoomsLocally(context)
-                    val merged = (serverList + activeRealRooms + local + getPreseededDefaultRooms()).distinctBy { it.roomId }
+                    val merged = (serverList + activeRealRooms + local + getPreseededDefaultRooms()).distinctBy { it.roomId }.let { list ->
+                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    }
                     onComplete(merged)
                 }
             }

@@ -57,10 +57,11 @@ object MoviesRoomManager {
         return try {
             val u = UserManager.getCurrentUser(context)
             if (u?.isAdmin == true) return true
-            val name = CloudflareClient.getCurrentUsername(context)
-            val email = u?.email ?: ""
+            val name = CloudflareClient.getCurrentUsername(context).trim()
+            val email = (u?.email ?: "").trim()
             name.equals("ahmed", ignoreCase = true) ||
-            name.contains("1986") ||
+            name.equals("ahmed1986y5", ignoreCase = true) ||
+            name.equals("ahmed1986", ignoreCase = true) ||
             email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
         } catch (_: Throwable) {
             false
@@ -180,15 +181,19 @@ object MoviesRoomManager {
 
     fun fetchRealPublicRooms(context: Context, onResult: (List<PublicMoviesRoom>) -> Unit) {
         val baseUrl = CloudflareClient.getBaseUrl(context)
+        val isOwner = isAppOwner(context)
+        val endpoint = if (isOwner) "$baseUrl/api/movies/rooms/all" else "$baseUrl/api/movies/rooms/public"
         val request = Request.Builder()
-            .url("$baseUrl/api/movies/rooms/public")
+            .url(endpoint)
             .get()
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
+                    val local = loadRoomsLocally(context).let { list ->
+                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    }
                     onResult(local)
                 }
             }
@@ -208,7 +213,9 @@ object MoviesRoomManager {
 
                 mainHandler.post {
                     val local = loadRoomsLocally(context)
-                    val combined = (list + local).distinctBy { it.roomId }
+                    val combined = (list + local).distinctBy { it.roomId }.let { merged ->
+                        if (isOwner) merged else merged.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    }
                     activeRealRooms.clear()
                     activeRealRooms.addAll(combined)
                     onResult(combined)

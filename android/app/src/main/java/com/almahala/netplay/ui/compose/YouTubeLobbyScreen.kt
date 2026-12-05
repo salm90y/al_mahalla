@@ -89,9 +89,12 @@ fun YouTubeLobbyScreen(
         isLoadingRooms = true
         YouTubeRoomManager.fetchRealPublicRooms(context) { rooms ->
             val myRooms = YouTubeRoomManager.loadRoomsLocally(context).filter {
-                it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                val isMine = it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                isAppOwner || (isMine && it.privacyMode == RoomPrivacyMode.PUBLIC)
             }
-            val combined = (rooms + myRooms).distinctBy { it.roomId }
+            val combined = (rooms + myRooms).distinctBy { it.roomId }.let { list ->
+                if (isAppOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+            }
             publicRooms.clear()
             publicRooms.addAll(combined)
             isLoadingRooms = false
@@ -248,9 +251,8 @@ fun YouTubeLobbyScreen(
                     }
                 }
 
-                // App Owner & Room Host Stealth Mode Control Banner
-                val isHostOfAnyRoom = publicRooms.any { it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true)) }
-                if (isAppOwner || isHostOfAnyRoom) {
+                // App Owner / Admin Exclusive Stealth Mode Control Banner
+                if (isAppOwner) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -268,7 +270,7 @@ fun YouTubeLobbyScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = if (isStealthModeActive) "👻 وضع التخفي مفعّل (دخول مخفي 100% بدون ظهور الاسم)" else if (isAppOwner) "🛡️ مالك التطبيق (دخول إجباري وتخفي متاح)" else "👑 مالك الغرفة (دخول متخفي متاح)",
+                                    text = if (isStealthModeActive) "👻 وضع التخفي مفعّل (دخول مخفي 100% بدون ظهور الاسم)" else "🛡️ مالك التطبيق (تظهر كافة الغرف العامة والخاصة + دخول متخفي)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -433,7 +435,7 @@ fun YouTubeLobbyScreen(
                                 .background(Color(0xFFDC2626), CircleShape)
                         )
                         Text(
-                            text = "الغرف العامة النشطة (${filteredRooms.size})",
+                            text = if (isAppOwner) "جميع الغرف (العامة والخاصة) (${filteredRooms.size})" else "الغرف العامة النشطة (${filteredRooms.size})",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
@@ -513,7 +515,7 @@ fun YouTubeLobbyScreen(
                         items(filteredRooms, key = { it.roomId }) { room ->
                             Surface(
                                 onClick = {
-                                    onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isStealthModeActive)
+                                    onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isAppOwner && isStealthModeActive)
                                 },
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.White,
@@ -608,6 +610,15 @@ fun YouTubeLobbyScreen(
                                                     color = Color(0xFF475569)
                                                 )
 
+                                                if (isAppOwner && room.privacyMode != RoomPrivacyMode.PUBLIC) {
+                                                    Text(
+                                                        text = "• 🔒 خاصة",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = Color(0xFFB45309)
+                                                    )
+                                                }
                                                 if (isAppOwner && isStealthModeActive) {
                                                     Text(
                                                         text = "• 👻 متخفي",
@@ -693,7 +704,7 @@ fun YouTubeLobbyScreen(
                                         // Enter Room Icon Button
                                         IconButton(
                                             onClick = {
-                                                onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isStealthModeActive)
+                                                onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isAppOwner && isStealthModeActive)
                                             },
                                             modifier = Modifier
                                                 .size(34.dp)
@@ -819,7 +830,7 @@ fun YouTubeLobbyScreen(
                                     result.onSuccess { matchedRoom ->
                                         isJoinRoomDialogOpen = false
                                         Toast.makeText(context, "تم الانضمام للغرفة بنجاح! 🎬", Toast.LENGTH_SHORT).show()
-                                        onEnterRoom(matchedRoom.roomId, matchedRoom.videoId, matchedRoom.title, matchedRoom.roomCode, isStealthModeActive)
+                                        onEnterRoom(matchedRoom.roomId, matchedRoom.videoId, matchedRoom.title, matchedRoom.roomCode, isAppOwner && isStealthModeActive)
                                     }.onFailure { error ->
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         joinErrorMessage = error.message ?: "رمز الغرفة غير صحيح أو الغرفة غير موجودة"

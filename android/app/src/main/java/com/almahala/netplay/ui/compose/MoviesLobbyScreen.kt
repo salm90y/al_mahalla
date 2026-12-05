@@ -88,9 +88,12 @@ fun MoviesLobbyScreen(
         isLoadingRooms = true
         MoviesRoomManager.fetchRealPublicRooms(context) { rooms ->
             val myRooms = MoviesRoomManager.loadRoomsLocally(context).filter {
-                it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                val isMine = it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                isAppOwner || (isMine && it.privacyMode == RoomPrivacyMode.PUBLIC)
             }
-            val combined = (rooms + myRooms).distinctBy { it.roomId }
+            val combined = (rooms + myRooms).distinctBy { it.roomId }.let { list ->
+                if (isAppOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+            }
             publicRooms.clear()
             publicRooms.addAll(combined)
             isLoadingRooms = false
@@ -353,7 +356,7 @@ fun MoviesLobbyScreen(
                                 .background(Color(0xFF10B981), CircleShape)
                         )
                         Text(
-                            text = "الغرف السينمائية النشطة (${filteredRooms.size})",
+                            text = if (isAppOwner) "جميع الغرف السينمائية (${filteredRooms.size})" else "الغرف السينمائية النشطة (${filteredRooms.size})",
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
@@ -505,7 +508,7 @@ fun MoviesLobbyScreen(
                                         room.streamUrl,
                                         room.title,
                                         room.roomCode,
-                                        isStealthModeActive
+                                        isAppOwner && isStealthModeActive
                                     )
                                 },
                                 onCopyCode = {
@@ -653,7 +656,7 @@ fun MoviesLobbyScreen(
                                                 createdRoom.streamUrl,
                                                 createdRoom.title,
                                                 createdRoom.roomCode,
-                                                isStealthModeActive
+                                                isAppOwner && isStealthModeActive
                                             )
                                         }.onFailure {
                                             joinErrorMessage = "تعذر إنشاء الغرفة، يرجى المحاولة ثانية"
@@ -772,7 +775,7 @@ fun MoviesLobbyScreen(
                                                 targetRoom.streamUrl,
                                                 targetRoom.title,
                                                 targetRoom.roomCode,
-                                                isStealthModeActive
+                                                isAppOwner && isStealthModeActive
                                             )
                                         } else {
                                             joinErrorMessage = "رمز الغرفة غير صحيح أو أن الغرفة قد تم إغلاقها."
@@ -861,10 +864,10 @@ private fun MovieRoomItemCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "المضيف: ${room.hostName}",
+                            text = if (isAppOwner && room.privacyMode != RoomPrivacyMode.PUBLIC) "المضيف: ${room.hostName} • 🔒 خاصة" else "المضيف: ${room.hostName}",
                             fontFamily = TajawalFontFamily,
                             fontSize = 11.sp,
-                            color = Color(0xFF64748B)
+                            color = if (isAppOwner && room.privacyMode != RoomPrivacyMode.PUBLIC) Color(0xFFB45309) else Color(0xFF64748B)
                         )
                     }
                 }

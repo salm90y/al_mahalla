@@ -41,8 +41,8 @@ export interface Env {
 export class ChatRoomDO {
   state: DurableObjectState;
   sessions: Map<WebSocket, { userId: string; username: string; isStealth: boolean }>;
-  currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number } | null = null;
-  currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number } | null = null;
+  currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
+  currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
 
   constructor(state: DurableObjectState) {
     this.state = state;
@@ -72,27 +72,39 @@ export class ChatRoomDO {
         this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "online" }), server);
       }
 
-      // Immediately send current playing video to newly connected client
+      // Immediately send current playing video + elapsed live position to newly connected client
       if (this.currentVideo) {
         try {
+          const elapsedSec = this.currentVideo.isPlaying
+            ? Math.max(0, (Date.now() - (this.currentVideo.updatedAt || Date.now())) / 1000)
+            : 0;
+          const livePosSec = Number((this.currentVideo.positionSec + elapsedSec).toFixed(2));
           server.send(JSON.stringify({
             type: "yt_video_change",
             videoId: this.currentVideo.videoId,
             videoTitle: this.currentVideo.videoTitle,
+            positionSec: livePosSec,
+            isPlaying: this.currentVideo.isPlaying,
             senderId: "server"
           }));
           server.send(JSON.stringify({
             type: "yt_playback_state",
+            videoId: this.currentVideo.videoId,
+            videoTitle: this.currentVideo.videoTitle,
             isPlaying: this.currentVideo.isPlaying,
-            positionSec: this.currentVideo.positionSec,
+            positionSec: livePosSec,
             senderId: "server"
           }));
         } catch (_) {}
       }
 
-      // Immediately send current playing movie to newly connected client
+      // Immediately send current playing movie + elapsed live position to newly connected client
       if (this.currentMovie) {
         try {
+          const elapsedMovieSec = this.currentMovie.isPlaying
+            ? Math.max(0, (Date.now() - (this.currentMovie.updatedAt || Date.now())) / 1000)
+            : 0;
+          const liveMoviePosSec = Number((this.currentMovie.positionSec + elapsedMovieSec).toFixed(2));
           server.send(JSON.stringify({
             type: "movie_change",
             streamUrl: this.currentMovie.streamUrl,
@@ -103,7 +115,7 @@ export class ChatRoomDO {
           server.send(JSON.stringify({
             type: "movie_playback_state",
             isPlaying: this.currentMovie.isPlaying,
-            positionSec: this.currentMovie.positionSec,
+            positionSec: liveMoviePosSec,
             senderId: "server"
           }));
         } catch (_) {}
@@ -115,26 +127,46 @@ export class ChatRoomDO {
             try {
               const data = JSON.parse(event.data);
               if (data.type === "yt_video_change" && data.videoId) {
+                const isSameVideo = this.currentVideo && this.currentVideo.videoId === data.videoId;
+                const incomingPos = typeof data.positionSec === "number" && Number.isFinite(data.positionSec) ? Math.max(0, data.positionSec) : null;
+                const preservedPos = isSameVideo
+                  ? (incomingPos !== null ? incomingPos : (this.currentVideo!.positionSec + (this.currentVideo!.isPlaying ? Math.max(0, (Date.now() - (this.currentVideo!.updatedAt || Date.now())) / 1000) : 0)))
+                  : (incomingPos !== null ? incomingPos : 0);
                 this.currentVideo = {
                   videoId: data.videoId,
-                  videoTitle: data.videoTitle || "فيديو متزامن",
-                  isPlaying: true,
-                  positionSec: 0
+                  videoTitle: data.videoTitle || this.currentVideo?.videoTitle || "فيديو متزامن",
+                  isPlaying: data.isPlaying !== undefined ? !!data.isPlaying : (isSameVideo ? this.currentVideo!.isPlaying : true),
+                  positionSec: Number(preservedPos.toFixed(2)),
+                  updatedAt: Date.now()
                 };
-              } else if (data.type === "yt_playback_state" && this.currentVideo) {
-                this.currentVideo.isPlaying = !!data.isPlaying;
-                this.currentVideo.positionSec = Number(data.positionSec || 0);
+              } else if (data.type === "yt_playback_state") {
+                if (!this.currentVideo && data.videoId) {
+                  this.currentVideo = {
+                    videoId: data.videoId,
+                    videoTitle: data.videoTitle || "فيديو متزامن",
+                    isPlaying: !!data.isPlaying,
+                    positionSec: Number(data.positionSec || 0),
+                    updatedAt: Date.now()
+                  };
+                } else if (this.currentVideo) {
+                  this.currentVideo.isPlaying = !!data.isPlaying;
+                  this.currentVideo.positionSec = Number(data.positionSec || 0);
+                  this.currentVideo.updatedAt = Date.now();
+                }
               } else if (data.type === "movie_change" && data.streamUrl) {
+                const isSameMovie = this.currentMovie && this.currentMovie.streamUrl === data.streamUrl;
                 this.currentMovie = {
                   streamUrl: data.streamUrl,
                   title: data.title || "فلم / مسلسل متزامن",
                   posterUrl: data.posterUrl || "",
-                  isPlaying: true,
-                  positionSec: 0
+                  isPlaying: isSameMovie ? this.currentMovie!.isPlaying : true,
+                  positionSec: isSameMovie ? this.currentMovie!.positionSec : 0,
+                  updatedAt: Date.now()
                 };
               } else if (data.type === "movie_playback_state" && this.currentMovie) {
                 this.currentMovie.isPlaying = !!data.isPlaying;
                 this.currentMovie.positionSec = Number(data.positionSec || 0);
+                this.currentMovie.updatedAt = Date.now();
               }
               this.broadcast(JSON.stringify({ ...data, senderId: userId, senderName: username }), server);
             } catch {
@@ -7204,6 +7236,12 @@ export default {
           try {
             await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 86400 });
             await env.SESSIONS.put(`yt_code:${codeNum}`, roomId, { expirationTtl: 86400 });
+            const allListRaw = await env.SESSIONS.get("yt_all_rooms");
+            const allList: string[] = allListRaw ? JSON.parse(allListRaw) : [];
+            if (!allList.includes(roomId)) {
+              allList.unshift(roomId);
+              await env.SESSIONS.put("yt_all_rooms", JSON.stringify(allList.slice(0, 100)), { expirationTtl: 86400 });
+            }
             if (privacyMode === "PUBLIC") {
               const currentListRaw = await env.SESSIONS.get("yt_public_rooms");
               const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
@@ -7218,7 +7256,7 @@ export default {
         return json({ success: true, room: roomData });
       }
 
-      // 2. Get public active rooms (ONLY real active rooms, no fake items)
+      // 2. Get public active rooms (ONLY real public active rooms, no private rooms)
       if ((url.pathname === "/api/youtube/rooms/public" || url.pathname === "/youtube/rooms/public") && method === "GET") {
         const rooms: any[] = [];
         if (env.SESSIONS) {
@@ -7228,7 +7266,10 @@ export default {
             for (const rId of currentList) {
               const rRaw = await env.SESSIONS.get(`yt_room:${rId}`);
               if (rRaw) {
-                rooms.push(JSON.parse(rRaw));
+                const parsed = JSON.parse(rRaw);
+                if (!parsed.privacyMode || parsed.privacyMode === "PUBLIC") {
+                  rooms.push(parsed);
+                }
               }
             }
           } catch (e) {}
@@ -7290,25 +7331,34 @@ export default {
         if (roomId && env.SESSIONS) {
           try {
             await env.SESSIONS.delete(`yt_room:${roomId}`);
-            const currentListRaw = await env.SESSIONS.get("yt_public_rooms");
-            if (currentListRaw) {
-              const currentList: string[] = JSON.parse(currentListRaw);
-              const updatedList = currentList.filter((id: string) => id !== roomId);
-              await env.SESSIONS.put("yt_public_rooms", JSON.stringify(updatedList), { expirationTtl: 86400 });
+            for (const key of ["yt_public_rooms", "yt_all_rooms"]) {
+              const currentListRaw = await env.SESSIONS.get(key);
+              if (currentListRaw) {
+                const currentList: string[] = JSON.parse(currentListRaw);
+                const updatedList = currentList.filter((id: string) => id !== roomId);
+                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+              }
             }
           } catch (e) {}
         }
         return json({ success: true });
       }
 
-      // 5. Get all rooms (including private for App Owner)
+      // 5. Get all rooms (including private & public for App Owner / Admin)
       if ((url.pathname === "/api/youtube/rooms/all" || url.pathname === "/youtube/rooms/all") && method === "GET") {
         const rooms: any[] = [];
+        const seenIds = new Set<string>();
         if (env.SESSIONS) {
           try {
-            const currentListRaw = await env.SESSIONS.get("yt_public_rooms");
-            const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
-            for (const rId of currentList) {
+            const allRaw = await env.SESSIONS.get("yt_all_rooms");
+            const pubRaw = await env.SESSIONS.get("yt_public_rooms");
+            const combinedIds = [
+              ...(allRaw ? JSON.parse(allRaw) : []),
+              ...(pubRaw ? JSON.parse(pubRaw) : [])
+            ];
+            for (const rId of combinedIds) {
+              if (!rId || seenIds.has(rId)) continue;
+              seenIds.add(rId);
               const rRaw = await env.SESSIONS.get(`yt_room:${rId}`);
               if (rRaw) rooms.push(JSON.parse(rRaw));
             }
@@ -7566,6 +7616,13 @@ export default {
             await env.SESSIONS.put(`mov_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 86400 });
             await env.SESSIONS.put(`mov_code:${codeNum}`, roomId, { expirationTtl: 86400 });
 
+            const allListRaw = await env.SESSIONS.get("mov_all_rooms");
+            const allList: string[] = allListRaw ? JSON.parse(allListRaw) : [];
+            if (!allList.includes(roomId)) {
+              allList.unshift(roomId);
+              await env.SESSIONS.put("mov_all_rooms", JSON.stringify(allList.slice(0, 100)), { expirationTtl: 86400 });
+            }
+
             if (privacy === "PUBLIC") {
               const currentListRaw = await env.SESSIONS.get("mov_public_rooms");
               const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
@@ -7588,6 +7645,34 @@ export default {
             const currentListRaw = await env.SESSIONS.get("mov_public_rooms");
             const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
             for (const rId of currentList) {
+              const rRaw = await env.SESSIONS.get(`mov_room:${rId}`);
+              if (rRaw) {
+                const parsed = JSON.parse(rRaw);
+                if (!parsed.privacyMode || parsed.privacyMode === "PUBLIC") {
+                  rooms.push(parsed);
+                }
+              }
+            }
+          } catch (e) {}
+        }
+        return json({ success: true, rooms });
+      }
+
+      // 4b. Get ALL Active Movies Rooms (private + public for App Owner / Admin)
+      if ((url.pathname === "/api/movies/rooms/all" || url.pathname === "/movies/rooms/all") && method === "GET") {
+        const rooms: any[] = [];
+        const seenIds = new Set<string>();
+        if (env.SESSIONS) {
+          try {
+            const allRaw = await env.SESSIONS.get("mov_all_rooms");
+            const pubRaw = await env.SESSIONS.get("mov_public_rooms");
+            const combinedIds = [
+              ...(allRaw ? JSON.parse(allRaw) : []),
+              ...(pubRaw ? JSON.parse(pubRaw) : [])
+            ];
+            for (const rId of combinedIds) {
+              if (!rId || seenIds.has(rId)) continue;
+              seenIds.add(rId);
               const rRaw = await env.SESSIONS.get(`mov_room:${rId}`);
               if (rRaw) rooms.push(JSON.parse(rRaw));
             }
@@ -7645,11 +7730,13 @@ export default {
         if (roomId && env.SESSIONS) {
           try {
             await env.SESSIONS.delete(`mov_room:${roomId}`);
-            const currentListRaw = await env.SESSIONS.get("mov_public_rooms");
-            if (currentListRaw) {
-              const currentList: string[] = JSON.parse(currentListRaw);
-              const updatedList = currentList.filter((id: string) => id !== roomId);
-              await env.SESSIONS.put("mov_public_rooms", JSON.stringify(updatedList), { expirationTtl: 86400 });
+            for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
+              const currentListRaw = await env.SESSIONS.get(key);
+              if (currentListRaw) {
+                const currentList: string[] = JSON.parse(currentListRaw);
+                const updatedList = currentList.filter((id: string) => id !== roomId);
+                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+              }
             }
           } catch (e) {}
         }
@@ -7862,6 +7949,13 @@ export default {
             await env.SESSIONS.put(`tv_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 86400 });
             await env.SESSIONS.put(`tv_code:${roomCode.replace(/[^0-9A-Za-z]/g, "")}`, roomId, { expirationTtl: 86400 });
 
+            const allListRaw = await env.SESSIONS.get("tv_all_rooms");
+            const allList: string[] = allListRaw ? JSON.parse(allListRaw) : [];
+            if (!allList.includes(roomId)) {
+              allList.unshift(roomId);
+              await env.SESSIONS.put("tv_all_rooms", JSON.stringify(allList.slice(0, 100)), { expirationTtl: 86400 });
+            }
+
             if (privacy === "PUBLIC") {
               const currentListRaw = await env.SESSIONS.get("tv_public_rooms");
               const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
@@ -7883,6 +7977,33 @@ export default {
             const currentListRaw = await env.SESSIONS.get("tv_public_rooms");
             const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
             for (const rId of currentList) {
+              const rRaw = await env.SESSIONS.get(`tv_room:${rId}`);
+              if (rRaw) {
+                const parsed = JSON.parse(rRaw);
+                if (!parsed.privacyMode || parsed.privacyMode === "PUBLIC") {
+                  rooms.push(parsed);
+                }
+              }
+            }
+          } catch (e) {}
+        }
+        return json(rooms);
+      }
+
+      if ((url.pathname === "/api/tv/rooms/all" || url.pathname === "/tv/rooms/all") && method === "GET") {
+        const rooms: any[] = [];
+        const seenIds = new Set<string>();
+        if (env.SESSIONS) {
+          try {
+            const allRaw = await env.SESSIONS.get("tv_all_rooms");
+            const pubRaw = await env.SESSIONS.get("tv_public_rooms");
+            const combinedIds = [
+              ...(allRaw ? JSON.parse(allRaw) : []),
+              ...(pubRaw ? JSON.parse(pubRaw) : [])
+            ];
+            for (const rId of combinedIds) {
+              if (!rId || seenIds.has(rId)) continue;
+              seenIds.add(rId);
               const rRaw = await env.SESSIONS.get(`tv_room:${rId}`);
               if (rRaw) rooms.push(JSON.parse(rRaw));
             }

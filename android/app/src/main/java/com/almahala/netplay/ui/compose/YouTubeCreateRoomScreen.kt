@@ -240,7 +240,7 @@ fun YouTubeCreateRoomScreen(
                                             ).show()
                                         } catch (_: Throwable) {}
                                         try {
-                                            onRoomCreated(createdRoom, isStealthMode)
+                                            onRoomCreated(createdRoom, isAppOwner && isStealthMode)
                                         } catch (_: Throwable) {}
                                     }.onFailure { err ->
                                         try {

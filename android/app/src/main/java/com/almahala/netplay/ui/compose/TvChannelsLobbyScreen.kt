@@ -93,11 +93,14 @@ fun TvChannelsLobbyScreen(
             TvChannelsRoomManager.fetchRealPublicRooms(context) { rooms ->
                 try {
                     val myRooms = TvChannelsRoomManager.loadRoomsLocally(context).filter {
-                        it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                        val isMine = it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                        isAppOwner || (isMine && it.privacyMode == RoomPrivacyMode.PUBLIC)
                     }
                     val combined = (rooms + myRooms).mapIndexed { index, r ->
                         if (r.roomId.isBlank()) r.copy(roomId = "tv_room_${index}_${r.roomCode}") else r
-                    }.distinctBy { it.roomId }
+                    }.distinctBy { it.roomId }.let { list ->
+                        if (isAppOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    }
                     publicRooms.clear()
                     publicRooms.addAll(combined)
                 } catch (_: Throwable) {}
@@ -545,7 +548,7 @@ fun TvChannelsLobbyScreen(
                                             room.streamUrl,
                                             room.title,
                                             room.roomCode,
-                                            isStealthModeActive
+                                            isAppOwner && isStealthModeActive
                                         )
                                     },
                                 shape = RoundedCornerShape(16.dp),
@@ -637,10 +640,10 @@ fun TvChannelsLobbyScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Text(
-                                                text = "المضيف: ${room.hostName}",
+                                                text = if (isAppOwner && room.privacyMode != RoomPrivacyMode.PUBLIC) "المضيف: ${room.hostName} • 🔒 خاصة" else "المضيف: ${room.hostName}",
                                                 fontFamily = TajawalFontFamily,
                                                 fontSize = 10.sp,
-                                                color = Color(0xFF64748B)
+                                                color = if (isAppOwner && room.privacyMode != RoomPrivacyMode.PUBLIC) Color(0xFFB45309) else Color(0xFF64748B)
                                             )
                                             Text(
                                                 text = "•",
@@ -676,7 +679,7 @@ fun TvChannelsLobbyScreen(
                                                 room.streamUrl,
                                                 room.title,
                                                 room.roomCode,
-                                                isStealthModeActive
+                                                isAppOwner && isStealthModeActive
                                             )
                                         },
                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
@@ -836,7 +839,7 @@ fun TvChannelsLobbyScreen(
                                                     createdRoom.streamUrl,
                                                     createdRoom.title,
                                                     createdRoom.roomCode,
-                                                    isStealthModeActive
+                                                    isAppOwner && isStealthModeActive
                                                 )
                                             },
                                             onError = {
@@ -942,7 +945,7 @@ fun TvChannelsLobbyScreen(
                                                     foundRoom.streamUrl,
                                                     foundRoom.title,
                                                     foundRoom.roomCode,
-                                                    isStealthModeActive
+                                                    isAppOwner && isStealthModeActive
                                                 )
                                             },
                                             onError = { errMsg ->

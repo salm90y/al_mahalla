@@ -150,7 +150,7 @@ data class YouTubeRoomUser(
     val hasCameraActive: Boolean = false,
     val isFrontCamera: Boolean = true,
     val avatarBg: Color = Color(0xFF2563EB),
-    val canChangeVideo: Boolean = true,
+    val canChangeVideo: Boolean = false,
     val isMutedVoice: Boolean = false,
     val isMutedChat: Boolean = false
 )
@@ -246,14 +246,18 @@ fun YouTubeRoomScreen(
     val currentUserId = remember { CloudflareClient.getCurrentUserId(context) }
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" } }
     val isAppOwner = remember { YouTubeRoomManager.isAppOwner(context) }
-    val isHost = remember(roomId, currentUserId, currentUserName) {
+    var serverRoomHostId by remember(roomId) { mutableStateOf("") }
+    var serverRoomHostName by remember(roomId) { mutableStateOf("") }
+    val isHost = remember(roomId, currentUserId, currentUserName, serverRoomHostId, serverRoomHostName) {
         val inMemoryMatch = YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }?.let {
-            it.hostId == currentUserId || it.hostName == currentUserName
+            it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
         } == true
         val localMatch = YouTubeRoomManager.loadRoomsLocally(context).find { it.roomId == roomId }?.let {
-            it.hostId == currentUserId || it.hostName == currentUserName
+            it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
         } == true
-        isAppOwner || roomTitle.contains(currentUserName) || inMemoryMatch || localMatch
+        val serverMatch = (serverRoomHostId.isNotBlank() && serverRoomHostId == currentUserId) ||
+            (serverRoomHostName.isNotBlank() && serverRoomHostName.equals(currentUserName, ignoreCase = true))
+        inMemoryMatch || localMatch || serverMatch
     }
 
     // Sub-tab selection (PLAYER default)
@@ -306,6 +310,8 @@ fun YouTubeRoomScreen(
     var useWebViewFallback by remember { mutableStateOf(false) }
     var isMediaPrepared by remember { mutableStateOf(false) }
     var pendingNativeSeekMs by remember { mutableIntStateOf(0) }
+    var pendingInitialSeekSec by remember { mutableFloatStateOf(0f) }
+    var isLocallyPausedByGuest by remember { mutableStateOf(false) }
     var activeTextureSurface by remember { mutableStateOf<Surface?>(null) }
     var isWebViewInteractive by remember { mutableStateOf(false) }
     var isRoomDisposed by remember { mutableStateOf(false) }
@@ -423,9 +429,14 @@ fun YouTubeRoomScreen(
                     if (durSec > 0f) totalDurationSec = durSec
                     val vol = videoVolume.coerceIn(0f, 1f)
                     try { preparedMp.setVolume(vol, vol) } catch (_: Throwable) {}
-                    if (pendingNativeSeekMs > 0) {
-                        try { preparedMp.seekTo(pendingNativeSeekMs) } catch (_: Throwable) {}
-                        pendingNativeSeekMs = 0
+                    val initialSeekMs = maxOf(pendingNativeSeekMs, (pendingInitialSeekSec * 1000f).toInt())
+                    if (initialSeekMs > 1200) {
+                        try { preparedMp.seekTo(initialSeekMs) } catch (_: Throwable) {}
+                        currentPositionSec = initialSeekMs / 1000f
+                    }
+                    pendingNativeSeekMs = 0
+                    preparedMp.setOnSeekCompleteListener {
+                        pendingInitialSeekSec = 0f
                     }
                     if (isPlaying) {
                         try { preparedMp.start() } catch (_: Throwable) {}
@@ -470,7 +481,15 @@ fun YouTubeRoomScreen(
                         val posMs = mp.currentPosition
                         if (durMs > 0) {
                             totalDurationSec = durMs / 1000f
-                            currentPositionSec = (posMs / 1000f).coerceIn(0f, totalDurationSec)
+                            val posSec = posMs / 1000f
+                            if (pendingInitialSeekSec > 1.5f && posSec < pendingInitialSeekSec - 3f) {
+                                try { mp.seekTo((pendingInitialSeekSec * 1000f).toInt()) } catch (_: Throwable) {}
+                            } else {
+                                if (pendingInitialSeekSec > 0f && kotlin.math.abs(posSec - pendingInitialSeekSec) <= 3f) {
+                                    pendingInitialSeekSec = 0f
+                                }
+                                currentPositionSec = posSec.coerceIn(0f, totalDurationSec)
+                            }
                         }
                     }
                 } catch (_: Throwable) {}
@@ -532,12 +551,15 @@ fun YouTubeRoomScreen(
                         hasCameraActive = false,
                         isFrontCamera = true,
                         avatarBg = Color(0xFF2563EB),
-                        canChangeVideo = true
+                        canChangeVideo = isHost || isAppOwner
                     )
                 )
             }
         }
     }
+
+    val myMemberRecord = roomUsers.find { it.id == currentUserId }
+    val hasPlaybackPermission = isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true)
 
     // Keep local user's voice/camera flags synced in roomUsers
     LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking) {
@@ -643,35 +665,43 @@ fun YouTubeRoomScreen(
                     thumbnailUrl = "https://img.youtube.com/vi/$vId/hqdefault.jpg"
                 )
                 if (!alreadyLoaded) {
+                    isLocallyPausedByGuest = false
                     isPlaying = true
                     currentPositionSec = 0f
+                    pendingNativeSeekMs = 0
+                    pendingInitialSeekSec = 0f
                     applyVideoInWebView(vId, autoPlay = true, seekSec = 0f)
                 }
             },
             onPlaybackStateReceived = { playState, pos ->
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
+                val allowSyncPlayPause = hasPlaybackPermission || !isLocallyPausedByGuest
                 if (pos >= 0f && kotlin.math.abs(currentPositionSec - pos) > 1.8f) {
                     currentPositionSec = pos
+                    pendingInitialSeekSec = pos
+                    pendingNativeSeekMs = (pos * 1000f).toInt().coerceAtLeast(0)
                     if (!useWebViewFallback && resolvedDirectStream != null) {
-                        val ms = (pos * 1000f).toInt().coerceAtLeast(0)
                         if (isMediaPrepared) {
-                            try { mediaPlayerRefHolder.get()?.seekTo(ms) } catch (_: Throwable) {}
-                        } else {
-                            pendingNativeSeekMs = ms
+                            try {
+                                mediaPlayerRefHolder.get()?.seekTo(pendingNativeSeekMs)
+                                pendingNativeSeekMs = 0
+                            } catch (_: Throwable) {}
                         }
                     } else {
                         safeEvaluateJs("if (typeof seekTo === 'function') { seekTo($pos); }")
                     }
                 }
-                if (playState && !isPlaying) {
-                    isPlaying = true
-                    if (useWebViewFallback) {
-                        safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-                    }
-                } else if (!playState && isPlaying) {
-                    isPlaying = false
-                    if (useWebViewFallback) {
-                        safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                if (allowSyncPlayPause) {
+                    if (playState && !isPlaying) {
+                        isPlaying = true
+                        if (useWebViewFallback) {
+                            safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
+                        }
+                    } else if (!playState && isPlaying) {
+                        isPlaying = false
+                        if (useWebViewFallback) {
+                            safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                        }
                     }
                 }
             },
@@ -692,8 +722,8 @@ fun YouTubeRoomScreen(
             onStateRequested = { client ->
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
                 client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
-                if (isHost || isAppOwner || roomUsers.size <= 1) {
-                    client.broadcastVideoChange(currentVideo.id, currentVideo.title)
+                if (isHost && !isStealthMode) {
+                    client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
                     client.broadcastPlaybackState(isPlaying, currentPositionSec)
                 }
             },
@@ -943,20 +973,24 @@ fun YouTubeRoomScreen(
             syncSocket.connect()
             YouTubeRoomManager.getRoomLatest(context.applicationContext, roomId) { latestRoom ->
                 if (isRoomDisposed) return@getRoomLatest
-                if (latestRoom != null && latestRoom.videoId.isNotBlank()) {
-                    val changed = latestRoom.videoId != currentVideo.id
-                    currentVideo = YouTubeVideoItem(
-                        id = latestRoom.videoId,
-                        title = latestRoom.currentVideoTitle.ifBlank { "فيديو يوتيوب متزامن" },
-                        channelTitle = "مشاهدة متزامنة",
-                        duration = "مباشر",
-                        viewCount = "متزامن",
-                        publishedTime = "الآن",
-                        thumbnailUrl = latestRoom.thumbnailUrl.ifBlank { "https://img.youtube.com/vi/${latestRoom.videoId}/hqdefault.jpg" }
-                    )
-                    if (changed) {
-                        lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                        applyVideoInWebView(latestRoom.videoId, autoPlay = true, seekSec = 0f)
+                if (latestRoom != null) {
+                    if (latestRoom.hostId.isNotBlank()) serverRoomHostId = latestRoom.hostId
+                    if (latestRoom.hostName.isNotBlank()) serverRoomHostName = latestRoom.hostName
+                    if (latestRoom.videoId.isNotBlank()) {
+                        val changed = latestRoom.videoId != currentVideo.id
+                        currentVideo = YouTubeVideoItem(
+                            id = latestRoom.videoId,
+                            title = latestRoom.currentVideoTitle.ifBlank { "فيديو يوتيوب متزامن" },
+                            channelTitle = "مشاهدة متزامنة",
+                            duration = "مباشر",
+                            viewCount = "متزامن",
+                            publishedTime = "الآن",
+                            thumbnailUrl = latestRoom.thumbnailUrl.ifBlank { "https://img.youtube.com/vi/${latestRoom.videoId}/hqdefault.jpg" }
+                        )
+                        if (changed) {
+                            lastRemoteSyncAppliedAt = System.currentTimeMillis()
+                            applyVideoInWebView(latestRoom.videoId, autoPlay = isPlaying, seekSec = pendingInitialSeekSec)
+                        }
                     }
                 }
             }
@@ -964,20 +998,20 @@ fun YouTubeRoomScreen(
                 delay(350)
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
                 syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
-                if (isHost || isAppOwner) {
-                    syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title)
+                if (isHost && (isMediaPrepared || currentPositionSec > 0f)) {
+                    syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
                     syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
                 }
             }
         } catch (_: Throwable) {}
     }
 
-    // Periodic Heartbeat Sync: Host synchronizes playhead every 5 seconds to prevent any drift
-    LaunchedEffect(isPlaying, isHost, isAppOwner) {
-        if ((isHost || isAppOwner) && isPlaying) {
+    // Periodic Heartbeat Sync: Only active room Host synchronizes playhead every 5 seconds to prevent drift
+    LaunchedEffect(isPlaying, isHost, isStealthMode) {
+        if (isHost && !isStealthMode && isPlaying) {
             while (true) {
                 delay(5000)
-                if (isPlaying && !isRoomDisposed) {
+                if (isPlaying && !isRoomDisposed && (isMediaPrepared || useWebViewFallback)) {
                     syncSocket.broadcastPlaybackState(true, currentPositionSec)
                 }
             }
@@ -1007,19 +1041,21 @@ fun YouTubeRoomScreen(
 
     // Seeking & Playback Control Functions with TRUE ROOM SYNCHRONIZATION
     fun performSeek(targetSeconds: Float) {
-        val myUser = roomUsers.find { it.id == currentUserId }
-        val canControl = isHost || isAppOwner || (myUser?.canChangeVideo == true) || roomUsers.size <= 1
-        if (!canControl) {
-            Toast.makeText(context, "التحكم في تقديم وإيقاف الفيديو مخصص للمشرفين 🔒", Toast.LENGTH_SHORT).show()
+        if (!hasPlaybackPermission) {
+            Toast.makeText(context, "تقديم وتأخير الفيديو متاح لصاحب الغرفة أو من لديه الإذن 🔒", Toast.LENGTH_SHORT).show()
             return
         }
         val safeTarget = targetSeconds.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         currentPositionSec = safeTarget
+        pendingInitialSeekSec = safeTarget
         if (!useWebViewFallback && resolvedDirectStream != null) {
             val ms = (safeTarget * 1000f).toInt().coerceAtLeast(0)
             if (isMediaPrepared) {
-                try { mediaPlayerRefHolder.get()?.seekTo(ms) } catch (_: Throwable) {}
+                try {
+                    mediaPlayerRefHolder.get()?.seekTo(ms)
+                    pendingInitialSeekSec = 0f
+                } catch (_: Throwable) {}
             } else {
                 pendingNativeSeekMs = ms
             }
@@ -1030,13 +1066,21 @@ fun YouTubeRoomScreen(
     }
 
     fun togglePlayback() {
-        val myUser = roomUsers.find { it.id == currentUserId }
-        val canControl = isHost || isAppOwner || (myUser?.canChangeVideo == true) || roomUsers.size <= 1
-        if (!canControl) {
-            Toast.makeText(context, "التحكم في تشغيل وإيقاف الفيديو مخصص للمشرفين 🔒", Toast.LENGTH_SHORT).show()
+        val nextPlay = !isPlaying
+        if (!hasPlaybackPermission) {
+            // Guest without room permission: pause/resume applies ONLY locally for this guest
+            isLocallyPausedByGuest = !nextPlay
+            isPlaying = nextPlay
+            if (useWebViewFallback) {
+                if (nextPlay) {
+                    safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
+                } else {
+                    safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                }
+            }
             return
         }
-        val nextPlay = !isPlaying
+        isLocallyPausedByGuest = false
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         isPlaying = nextPlay
         if (useWebViewFallback) {
@@ -1051,11 +1095,12 @@ fun YouTubeRoomScreen(
 
     fun resyncRoomNow() {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        if (isHost || isAppOwner) {
-            syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title)
+        if (hasPlaybackPermission && !isStealthMode) {
+            syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
             syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
         } else {
+            isLocallyPausedByGuest = false
             syncSocket.requestCurrentState()
             Toast.makeText(context, "جاري المزامنة مع المضيف... ⚡", Toast.LENGTH_SHORT).show()
         }
@@ -1073,9 +1118,7 @@ fun YouTubeRoomScreen(
 
     // Direct, Instant Video Change that IMMEDIATELY updates on Room Owner & All Users
     fun playSelectedVideo(video: YouTubeVideoItem) {
-        val myUser = roomUsers.find { it.id == currentUserId }
-        val canControl = isHost || isAppOwner || (myUser?.canChangeVideo == true) || roomUsers.size <= 1
-        if (!canControl) {
+        if (!hasPlaybackPermission) {
             syncSocket.requestVideoChange(video.id, video.title)
             Toast.makeText(context, "تم إرسال طلب تغيير الفيديو للمضيف 📩", Toast.LENGTH_SHORT).show()
             return
@@ -1083,10 +1126,13 @@ fun YouTubeRoomScreen(
         val cleanId = extractYouTubeVideoId(video.id) ?: video.id.trim()
         if (cleanId.isEmpty()) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        isLocallyPausedByGuest = false
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         currentVideo = video.copy(id = cleanId)
         isPlaying = true
         currentPositionSec = 0f
+        pendingNativeSeekMs = 0
+        pendingInitialSeekSec = 0f
         isSearchModalOpen = false
         isDropdownOpen = false
 
@@ -1094,7 +1140,7 @@ fun YouTubeRoomScreen(
 
         // Broadcast to room owner and all participants
         YouTubeRoomManager.updateRoomVideo(context, roomId, cleanId, video.title)
-        syncSocket.broadcastVideoChange(cleanId, video.title)
+        syncSocket.broadcastVideoChange(cleanId, video.title, 0f, true)
         syncSocket.broadcastPlaybackState(true, 0f)
         Toast.makeText(context, "جاري تشغيل: ${video.title.take(35)}... 🎬", Toast.LENGTH_SHORT).show()
     }
@@ -1404,22 +1450,23 @@ fun YouTubeRoomScreen(
                                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
                             }
                         }
-                        fun buildNoCookiePlayerHtml(videoId: String, autoPlay: Boolean, volPercent: Int): String {
+                        fun buildNoCookiePlayerHtml(videoId: String, autoPlay: Boolean, volPercent: Int, startSec: Int): String {
                             val cleanId = videoId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16).ifBlank { "dQw4w9WgXcQ" }
                             val ap = if (autoPlay) 1 else 0
                             val v = volPercent.coerceIn(0, 100)
+                            val safeStart = startSec.coerceAtLeast(0)
                             return """<!DOCTYPE html>
 <html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe{width:100%;height:100%;background:#000;border:none;overflow:hidden}</style>
 </head><body><div id="wrap"><div id="player"></div></div>
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
-var player=null,isPlayerReady=false,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=null,pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v;
+var player=null,isPlayerReady=false,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=${if (safeStart > 0) safeStart else "null"},pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v;
 function onYouTubeIframeAPIReady(){
   try{
     var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
-    player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
-      onReady:function(e){isPlayerReady=true;try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null){e.target.seekTo(pendingSeek,true);pendingSeek=null;}if(pendingPlayState)e.target.playVideo();else e.target.pauseVideo();}}catch(err){}},
+    player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
+      onReady:function(e){isPlayerReady=true;try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){e.target.seekTo(pendingSeek,true);pendingSeek=null;}if(pendingPlayState)e.target.playVideo();else e.target.pauseVideo();}}catch(err){}},
       onStateChange:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);},
       onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}
     }});
@@ -1495,6 +1542,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                     try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
                                                     val lower = url?.lowercase() ?: ""
                                                     if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
+                                                        val syncSeekOnWatch = maxOf(pendingInitialSeekSec, currentPositionSec).toInt().coerceAtLeast(0)
                                                         val watchShimJs = """
                                                             (function(){
                                                               try {
@@ -1508,12 +1556,16 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                                 window.seekTo = function(sec){ var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
                                                                 window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
                                                                 window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
+                                                                var targetInitSec = $syncSeekOnWatch;
                                                                 if(!window.__almahalaTimer){
                                                                   window.__almahalaTimer = setInterval(function(){
                                                                     var v = getV();
-                                                                    if(v && window.AndroidBridge){
-                                                                      if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
-                                                                      if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
+                                                                    if(v){
+                                                                      if(targetInitSec > 2 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) > 3){ v.currentTime = targetInitSec; targetInitSec = 0; }
+                                                                      if(window.AndroidBridge){
+                                                                        if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
+                                                                        if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
+                                                                      }
                                                                     }
                                                                   }, 350);
                                                                 }
@@ -1539,7 +1591,14 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                     @JavascriptInterface
                                                     fun reportTime(curr: Float, dur: Float) {
                                                         mainHandler.post {
-                                                            currentPositionSec = curr
+                                                            if (pendingInitialSeekSec > 2f && curr < pendingInitialSeekSec - 3f) {
+                                                                safeEvaluateJs("if (typeof seekTo === 'function') { seekTo($pendingInitialSeekSec); }")
+                                                            } else {
+                                                                if (pendingInitialSeekSec > 0f && kotlin.math.abs(curr - pendingInitialSeekSec) <= 3f) {
+                                                                    pendingInitialSeekSec = 0f
+                                                                }
+                                                                currentPositionSec = curr
+                                                            }
                                                             if (dur > 0f) totalDurationSec = dur
                                                         }
                                                     }
@@ -1569,10 +1628,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
 
                                             val initialId = currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
                                             val initialVolPercent = (videoVolume * 100).toInt()
+                                            val initialStartSec = maxOf(pendingInitialSeekSec, currentPositionSec).toInt().coerceAtLeast(0)
                                             webViewRefHolder.set(this)
                                             loadDataWithBaseURL(
                                                 "https://www.youtube-nocookie.com",
-                                                buildNoCookiePlayerHtml(initialId, isPlaying, initialVolPercent),
+                                                buildNoCookiePlayerHtml(initialId, isPlaying, initialVolPercent, initialStartSec),
                                                 "text/html",
                                                 "utf-8",
                                                 "https://www.youtube-nocookie.com"
@@ -1630,11 +1690,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                // Top Tier: Sleek Timeline + Crisp Tabular Timestamps
+                                // Top Tier: Full Timeline Slider for authorized users; Timestamps only for guests without permission
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = if (hasPlaybackPermission) Arrangement.spacedBy(8.dp) else Arrangement.SpaceBetween
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(50),
@@ -1649,20 +1709,30 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                         )
                                     }
-                                    Slider(
-                                        value = currentPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
-                                        onValueChange = { currentPositionSec = it },
-                                        onValueChangeFinished = { performSeek(currentPositionSec) },
-                                        valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(22.dp),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = Color(0xFF2563EB),
-                                            activeTrackColor = Color(0xFF2563EB),
-                                            inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+                                    if (hasPlaybackPermission) {
+                                        Slider(
+                                            value = currentPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
+                                            onValueChange = { currentPositionSec = it },
+                                            onValueChangeFinished = { performSeek(currentPositionSec) },
+                                            valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(22.dp),
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFF2563EB),
+                                                activeTrackColor = Color(0xFF2563EB),
+                                                inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+                                            )
                                         )
-                                    )
+                                    } else {
+                                        Text(
+                                            text = if (isLocallyPausedByGuest) "متوقف لديك مؤقتاً" else "بث متزامن مباشر ⚡",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                        )
+                                    }
                                     Surface(
                                         shape = RoundedCornerShape(50),
                                         color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF)
@@ -1709,30 +1779,32 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         }
                                     }
 
-                                    // Centered Circular Transport Cluster
+                                    // Centered Circular Transport Cluster (Seek -10s/+10s hidden for guests without permission)
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                                     ) {
-                                        // Rewind 10s Circular Tonal Orb
-                                        Surface(
-                                            onClick = { performSeek(currentPositionSec - 10f) },
-                                            shape = CircleShape,
-                                            color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF),
-                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                                            modifier = Modifier.size(38.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Replay10,
-                                                    contentDescription = "ترجيع 10 ثواني",
-                                                    tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                                                    modifier = Modifier.size(20.dp)
-                                                )
+                                        if (hasPlaybackPermission) {
+                                            // Rewind 10s Circular Tonal Orb
+                                            Surface(
+                                                onClick = { performSeek(currentPositionSec - 10f) },
+                                                shape = CircleShape,
+                                                color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF),
+                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                                modifier = Modifier.size(38.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Replay10,
+                                                        contentDescription = "ترجيع 10 ثواني",
+                                                        tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
                                             }
                                         }
 
-                                        // Hero Play / Pause App-Blue Gradient Orb
+                                        // Hero Play / Pause App-Blue Gradient Orb (For guests without permission, pauses locally only)
                                         Surface(
                                             onClick = { togglePlayback() },
                                             shape = CircleShape,
@@ -1760,21 +1832,23 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             }
                                         }
 
-                                        // Forward 10s Circular Tonal Orb
-                                        Surface(
-                                            onClick = { performSeek(currentPositionSec + 10f) },
-                                            shape = CircleShape,
-                                            color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF),
-                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                                            modifier = Modifier.size(38.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Forward10,
-                                                    contentDescription = "تقديم 10 ثواني",
-                                                    tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                                                    modifier = Modifier.size(20.dp)
-                                                )
+                                        if (hasPlaybackPermission) {
+                                            // Forward 10s Circular Tonal Orb
+                                            Surface(
+                                                onClick = { performSeek(currentPositionSec + 10f) },
+                                                shape = CircleShape,
+                                                color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF),
+                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                                modifier = Modifier.size(38.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Forward10,
+                                                        contentDescription = "تقديم 10 ثواني",
+                                                        tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
