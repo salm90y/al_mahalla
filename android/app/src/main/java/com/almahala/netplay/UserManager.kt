@@ -71,10 +71,10 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
                 uid == "u_ahmed_1986" ||
                 uname.equals("ahmed", ignoreCase = true)
             val resolvedIsAdmin = isSuper ||
-                obj.optBoolean("isAdmin", false) ||
-                rawRole == "مدير" || rawRole == "أدمن" || rawRole == "مشرف" ||
-                rawRole.equals("admin", ignoreCase = true)
-            val resolvedRole = if (isSuper) "مدير" else rawRole.ifBlank { if (resolvedIsAdmin) "مشرف" else "عضو" }
+                rawRole == "مدير" || rawRole == "أدمن" ||
+                rawRole.equals("admin", ignoreCase = true) ||
+                (obj.optBoolean("isAdmin", false) && rawRole != "مشرف" && rawRole != "عضو")
+            val resolvedRole = if (isSuper) "مدير" else rawRole.ifBlank { if (resolvedIsAdmin) "مدير" else "عضو" }
             UserProfile(
                 id = uid,
                 username = uname,
@@ -119,9 +119,9 @@ val usersList = mutableListOf<UserProfile>()
                         uid == "u_ahmed_1986" ||
                         uname.equals("ahmed", ignoreCase = true)
                     val resolvedIsAdmin = isSuper ||
-                        obj.optBoolean("isAdmin", false) ||
-                        rawRole == "مدير" || rawRole == "أدمن" || rawRole == "مشرف" ||
-                        rawRole.equals("admin", ignoreCase = true)
+                        rawRole == "مدير" || rawRole == "أدمن" ||
+                        rawRole.equals("admin", ignoreCase = true) ||
+                        (obj.optBoolean("isAdmin", false) && rawRole != "مشرف" && rawRole != "عضو")
                     usersList.add(
                         UserProfile(
                             id = uid,

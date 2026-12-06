@@ -744,7 +744,7 @@ fun clearAuthToken(context: Context) {
             rawRole.equals("moderator", ignoreCase = true) || rawRole == "مشرف" || roleLabel == "مشرف" -> "مشرف"
             else -> "عضو"
         }
-        val resolvedIsAdmin = isSuperManager || isAdminServerFlag || resolvedRole == "مدير" || resolvedRole == "مشرف"
+        val resolvedIsAdmin = isSuperManager || isAdminServerFlag || resolvedRole == "مدير"
         val dName = userObj.optString("display_name", "")
             .ifBlank { userObj.optString("full_name", "") }
             .ifBlank { fallbackName }
@@ -900,6 +900,7 @@ val userObj = json.optJSONObject("user")
                                 val profile = buildUserProfileFromJson(context, userObj)
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
                                 UserManager.saveAuthenticatedSession(context, profile, token)
+                                markNeedsProfileSetup(context, true)
                                 mainHandler.post { callback(true, null, profile) }
                                 return
                             }
@@ -919,6 +920,16 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
         })
     }
 
+    private const val KEY_NEEDS_PROFILE_SETUP = "needs_profile_setup"
+
+    fun markNeedsProfileSetup(context: Context, needed: Boolean) {
+        getPrefs(context).edit().putBoolean(KEY_NEEDS_PROFILE_SETUP, needed).apply()
+    }
+
+    fun needsProfileSetup(context: Context): Boolean {
+        return getPrefs(context).getBoolean(KEY_NEEDS_PROFILE_SETUP, false)
+    }
+
     fun getGoogleOAuthStartUrl(context: Context): String {
         return "${getBaseUrl(context)}/auth/google/start?platform=android"
     }
@@ -930,6 +941,7 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
     fun completeOAuthTokenLogin(
         context: Context,
         token: String,
+        isNewAccount: Boolean = false,
         callback: (Boolean, String?, com.almahala.netplay.UserProfile?) -> Unit
     ) {
         val cleanToken = token.trim()
@@ -963,6 +975,7 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                                 UserManager.saveAuthenticatedSession(context, profile, cleanToken)
                                 UserManager.addUser(context, profile)
                                 com.almahala.netplay.AppSettingsManager.setUserName(context, profile.fullName)
+                                if (isNewAccount) markNeedsProfileSetup(context, true)
                                 HeartbeatManager.startHeartbeat(context)
                                 HeartbeatManager.forceImmediateHeartbeat(context)
                                 mainHandler.post { callback(true, null, profile) }

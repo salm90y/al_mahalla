@@ -56,13 +56,17 @@ object MoviesRoomManager {
     fun isAppOwner(context: Context): Boolean {
         return try {
             val u = UserManager.getCurrentUser(context)
-            if (u?.isAdmin == true) return true
-            val name = CloudflareClient.getCurrentUsername(context).trim()
+            val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
             val email = (u?.email ?: "").trim()
-            name.equals("ahmed", ignoreCase = true) ||
-            name.equals("ahmed1986y5", ignoreCase = true) ||
-            name.equals("ahmed1986", ignoreCase = true) ||
-            email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+            val role = (u?.role ?: "").trim()
+            val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
+            email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                uid == "u_ahmed_1986" ||
+                role == "مدير" ||
+                role == "أدمن" ||
+                name.equals("ahmed", ignoreCase = true) ||
+                name.equals("ahmed1986y5", ignoreCase = true) ||
+                name.equals("ahmed1986", ignoreCase = true)
         } catch (_: Throwable) {
             false
         }
@@ -140,6 +144,8 @@ object MoviesRoomManager {
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonBody = JSONObject().apply {
+            put("roomId", roomId)
+            put("roomCode", roomCode)
             put("title", cleanTitle)
             put("hostName", hostName)
             put("hostId", hostId)
@@ -147,6 +153,7 @@ object MoviesRoomManager {
             put("movieTitle", initialMovieTitle)
             put("posterUrl", initialPosterUrl)
             put("privacy", privacyMode.name)
+            put("privacyMode", privacyMode.name)
         }
 
         val request = Request.Builder()

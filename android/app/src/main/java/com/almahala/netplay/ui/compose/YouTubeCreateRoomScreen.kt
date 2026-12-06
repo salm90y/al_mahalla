@@ -58,12 +58,10 @@ fun YouTubeCreateRoomScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" } }
-    val isAppOwner = remember { YouTubeRoomManager.isAppOwner(context) }
 
     var roomTitle by remember { mutableStateOf("غرفة $currentUserName") }
     var videoUrlInput by remember { mutableStateOf("") }
     var selectedPrivacy by remember { mutableStateOf(RoomPrivacyMode.PUBLIC) }
-    var isStealthMode by remember { mutableStateOf(false) }
     var isCreating by remember { mutableStateOf(false) }
     var isScreenActive by remember { mutableStateOf(true) }
 
@@ -240,7 +238,7 @@ fun YouTubeCreateRoomScreen(
                                             ).show()
                                         } catch (_: Throwable) {}
                                         try {
-                                            onRoomCreated(createdRoom, isAppOwner && isStealthMode)
+                                            onRoomCreated(createdRoom, false)
                                         } catch (_: Throwable) {}
                                     }.onFailure { err ->
                                         try {
@@ -694,44 +692,6 @@ fun YouTubeCreateRoomScreen(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-
-                // Card 4: Stealth Entry Switch for Owner
-                if (isAppOwner) {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (isStealthMode) Color(0xFF0F172A) else Color.White,
-                        border = BorderStroke(1.dp, if (isStealthMode) Color(0xFF334155) else cardBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "دخول بوضع التخفي",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = if (isStealthMode) Color.White else textPrimary
-                                )
-                                Text(
-                                    text = "إخفاء اسمك من قائمة المشاهدين عند إنشاء الغرفة",
-                                    fontSize = 11.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = if (isStealthMode) Color(0xFF94A3B8) else textSecondary
-                                )
-                            }
-                            Switch(
-                                checked = isStealthMode,
-                                onCheckedChange = { if (!isCreating) isStealthMode = it }
-                            )
                         }
                     }
                 }

@@ -2038,8 +2038,8 @@ fun ChatTopBar(
                 Text(
                     text = userName,
                     color = Color(0xFF050505),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
                     fontFamily = TajawalFontFamily,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -2053,6 +2053,7 @@ fun ChatTopBar(
                     text = statusText,
                     color = if (isTyping) Color(0xFF006AFF) else Color(0xFF65676B),
                     fontSize = 12.sp,
+                    fontWeight = FontWeight.Normal,
                     fontFamily = TajawalFontFamily,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -2596,6 +2597,7 @@ fun TextBubble(
                     text = text,
                     color = if (isOutgoing) Color.White else Color(0xFF050505),
                     fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Normal,
                     fontSize = 15.sp,
                     lineHeight = 21.sp
                 )

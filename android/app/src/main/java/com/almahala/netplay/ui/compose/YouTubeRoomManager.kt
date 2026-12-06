@@ -75,9 +75,9 @@ object YouTubeRoomManager {
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
     private val createRoomHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
     val sharedSyncHttpClient: OkHttpClient = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
@@ -111,13 +111,17 @@ object YouTubeRoomManager {
      */
     fun isAppOwner(context: Context): Boolean {
         val u = UserManager.getCurrentUser(context)
-        if (u?.isAdmin == true) return true
-        val name = CloudflareClient.getCurrentUsername(context).trim()
+        val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
         val email = (u?.email ?: "").trim()
-        return name.equals("ahmed", ignoreCase = true) ||
+        val role = (u?.role ?: "").trim()
+        val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
+        return email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+               uid == "u_ahmed_1986" ||
+               role == "مدير" ||
+               role == "أدمن" ||
+               name.equals("ahmed", ignoreCase = true) ||
                name.equals("ahmed1986y5", ignoreCase = true) ||
-               name.equals("ahmed1986", ignoreCase = true) ||
-               email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+               name.equals("ahmed1986", ignoreCase = true)
     }
 
     /**
@@ -220,6 +224,8 @@ object YouTubeRoomManager {
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonBody = JSONObject().apply {
+            put("roomId", room.roomId)
+            put("roomCode", room.roomCode)
             put("title", room.title)
             put("hostName", room.hostName)
             put("hostId", hostId)

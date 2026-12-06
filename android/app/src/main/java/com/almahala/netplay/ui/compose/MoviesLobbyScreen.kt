@@ -37,6 +37,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.almahala.netplay.network.CloudflareClient
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -100,11 +103,21 @@ fun MoviesLobbyScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(Unit) {
         refreshRooms()
     }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshRooms()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-    val filteredRooms = remember(searchQuery, publicRooms.size) {
+    val filteredRooms = remember(searchQuery, publicRooms.toList()) {
         if (searchQuery.trim().isEmpty()) {
             publicRooms.toList()
         } else {
@@ -117,7 +130,7 @@ fun MoviesLobbyScreen(
         }
     }
 
-    val totalOnlineViewers = remember(publicRooms.size) {
+    val totalOnlineViewers = remember(publicRooms.toList()) {
         publicRooms.sumOf { it.viewersCount }
     }
 

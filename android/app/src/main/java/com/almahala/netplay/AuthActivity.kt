@@ -30,11 +30,20 @@ import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.IncomingCallMonitorService
 import com.almahala.netplay.ui.compose.LoginScreen
 import com.almahala.netplay.ui.compose.NetPlayTheme
+import com.almahala.netplay.ui.compose.ProfileSetupScreen
 import com.almahala.netplay.ui.compose.TajawalFontFamily
 
 class AuthActivity : AppCompatActivity() {
 
     private var isVerifyingOAuth by mutableStateOf(false)
+    private var showProfileSetup by mutableStateOf(false)
+    private var setupUser by mutableStateOf<UserProfile?>(null)
+
+    private fun proceedToDashboard() {
+        IncomingCallMonitorService.start(this)
+        startActivity(Intent(this, DashboardActivity::class.java))
+        finish()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,19 +59,26 @@ class AuthActivity : AppCompatActivity() {
         val currentUser = UserManager.getCurrentUser(this)
         val existingToken = CloudflareClient.getAuthToken(this)
         if (currentUser != null && !existingToken.isNullOrEmpty()) {
-            IncomingCallMonitorService.start(this)
-            startActivity(Intent(this, DashboardActivity::class.java))
-            finish()
+            if (CloudflareClient.needsProfileSetup(this)) {
+                setupUser = currentUser
+                showProfileSetup = true
+                renderAuthUi()
+                return
+            }
+            proceedToDashboard()
             return
         }
 
         // Auto-login verification via Cloudflare /auth/me for network validation
         if (!existingToken.isNullOrEmpty()) {
-            CloudflareClient.checkAuth(this) { isAuthenticated, _ ->
+            CloudflareClient.checkAuth(this) { isAuthenticated, verifiedUser ->
                 if (isAuthenticated) {
-                    IncomingCallMonitorService.start(this)
-                    startActivity(Intent(this, DashboardActivity::class.java))
-                    finish()
+                    if (CloudflareClient.needsProfileSetup(this@AuthActivity)) {
+                        setupUser = verifiedUser ?: UserManager.getCurrentUser(this@AuthActivity)
+                        showProfileSetup = true
+                    } else {
+                        proceedToDashboard()
+                    }
                 }
             }
         }
@@ -88,19 +104,23 @@ class AuthActivity : AppCompatActivity() {
 
         val token = uri.getQueryParameter("token")?.trim().orEmpty()
         if (token.isEmpty()) return false
+        val isNewFromOAuth = uri.getQueryParameter("is_new") == "1"
 
         isVerifyingOAuth = true
-        CloudflareClient.completeOAuthTokenLogin(this, token) { success, errMsg, user ->
+        CloudflareClient.completeOAuthTokenLogin(this, token, isNewAccount = isNewFromOAuth) { success, errMsg, user ->
             isVerifyingOAuth = false
             if (success && user != null) {
-                Toast.makeText(
-                    this,
-                    "مرحباً بك ${user.fullName.ifEmpty { user.username }}",
-                    Toast.LENGTH_SHORT
-                ).show()
-                IncomingCallMonitorService.start(this)
-                startActivity(Intent(this@AuthActivity, DashboardActivity::class.java))
-                finish()
+                if (isNewFromOAuth || CloudflareClient.needsProfileSetup(this)) {
+                    setupUser = user
+                    showProfileSetup = true
+                } else {
+                    Toast.makeText(
+                        this,
+                        "مرحباً بك ${user.fullName.ifEmpty { user.username }}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    proceedToDashboard()
+                }
             } else {
                 Toast.makeText(
                     this,
@@ -137,13 +157,30 @@ class AuthActivity : AppCompatActivity() {
         setContent {
             NetPlayTheme(darkTheme = false) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    LoginScreen(
-                        onLoginSuccess = { _ ->
-                            IncomingCallMonitorService.start(this@AuthActivity)
-                            startActivity(Intent(this@AuthActivity, DashboardActivity::class.java))
-                            finish()
-                        }
-                    )
+                    if (showProfileSetup) {
+                        ProfileSetupScreen(
+                            initialUser = setupUser,
+                            onCompleted = {
+                                showProfileSetup = false
+                                proceedToDashboard()
+                            }
+                        )
+                    } else {
+                        LoginScreen(
+                            onLoginSuccess = { loggedUser ->
+                                if (CloudflareClient.needsProfileSetup(this@AuthActivity)) {
+                                    setupUser = loggedUser
+                                    showProfileSetup = true
+                                } else {
+                                    proceedToDashboard()
+                                }
+                            },
+                            onRegisterSuccess = { newUser ->
+                                setupUser = newUser
+                                showProfileSetup = true
+                            }
+                        )
+                    }
                     if (isVerifyingOAuth) {
                         Box(
                             modifier = Modifier

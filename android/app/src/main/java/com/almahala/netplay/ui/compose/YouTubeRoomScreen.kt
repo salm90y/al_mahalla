@@ -311,7 +311,8 @@ fun YouTubeRoomScreen(
     var isMediaPrepared by remember { mutableStateOf(false) }
     var pendingNativeSeekMs by remember { mutableIntStateOf(0) }
     var pendingInitialSeekSec by remember { mutableFloatStateOf(0f) }
-    var isLocallyPausedByGuest by remember { mutableStateOf(false) }
+    var isPlayerExpanded by remember { mutableStateOf(false) }
+    var lastVolumeBeforeMute by remember { mutableFloatStateOf(1.0f) }
     var activeTextureSurface by remember { mutableStateOf<Surface?>(null) }
     var isWebViewInteractive by remember { mutableStateOf(false) }
     var isRoomDisposed by remember { mutableStateOf(false) }
@@ -665,7 +666,6 @@ fun YouTubeRoomScreen(
                     thumbnailUrl = "https://img.youtube.com/vi/$vId/hqdefault.jpg"
                 )
                 if (!alreadyLoaded) {
-                    isLocallyPausedByGuest = false
                     isPlaying = true
                     currentPositionSec = 0f
                     pendingNativeSeekMs = 0
@@ -675,7 +675,6 @@ fun YouTubeRoomScreen(
             },
             onPlaybackStateReceived = { playState, pos ->
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                val allowSyncPlayPause = hasPlaybackPermission || !isLocallyPausedByGuest
                 if (pos >= 0f && kotlin.math.abs(currentPositionSec - pos) > 1.8f) {
                     currentPositionSec = pos
                     pendingInitialSeekSec = pos
@@ -691,17 +690,15 @@ fun YouTubeRoomScreen(
                         safeEvaluateJs("if (typeof seekTo === 'function') { seekTo($pos); }")
                     }
                 }
-                if (allowSyncPlayPause) {
-                    if (playState && !isPlaying) {
-                        isPlaying = true
-                        if (useWebViewFallback) {
-                            safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-                        }
-                    } else if (!playState && isPlaying) {
-                        isPlaying = false
-                        if (useWebViewFallback) {
-                            safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
-                        }
+                if (playState && !isPlaying) {
+                    isPlaying = true
+                    if (useWebViewFallback) {
+                        safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
+                    }
+                } else if (!playState && isPlaying) {
+                    isPlaying = false
+                    if (useWebViewFallback) {
+                        safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
                     }
                 }
             },
@@ -1066,21 +1063,11 @@ fun YouTubeRoomScreen(
     }
 
     fun togglePlayback() {
-        val nextPlay = !isPlaying
         if (!hasPlaybackPermission) {
-            // Guest without room permission: pause/resume applies ONLY locally for this guest
-            isLocallyPausedByGuest = !nextPlay
-            isPlaying = nextPlay
-            if (useWebViewFallback) {
-                if (nextPlay) {
-                    safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-                } else {
-                    safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
-                }
-            }
+            Toast.makeText(context, "التحكم بتشغيل وإيقاف الفيديو متاح لصاحب الغرفة أو من لديه الإذن 🔒", Toast.LENGTH_SHORT).show()
             return
         }
-        isLocallyPausedByGuest = false
+        val nextPlay = !isPlaying
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         isPlaying = nextPlay
         if (useWebViewFallback) {
@@ -1100,7 +1087,6 @@ fun YouTubeRoomScreen(
             syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
         } else {
-            isLocallyPausedByGuest = false
             syncSocket.requestCurrentState()
             Toast.makeText(context, "جاري المزامنة مع المضيف... ⚡", Toast.LENGTH_SHORT).show()
         }
@@ -1126,7 +1112,6 @@ fun YouTubeRoomScreen(
         val cleanId = extractYouTubeVideoId(video.id) ?: video.id.trim()
         if (cleanId.isEmpty()) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        isLocallyPausedByGuest = false
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         currentVideo = video.copy(id = cleanId)
         isPlaying = true
@@ -1607,8 +1592,21 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                     fun reportState(state: Int) {
                                                         mainHandler.post {
                                                             if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 900L) return@post
-                                                            if (state == 1) isPlaying = true
-                                                            else if (state == 2) isPlaying = false
+                                                            if (!hasPlaybackPermission) {
+                                                                if (isPlaying && state == 2) {
+                                                                    safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
+                                                                } else if (!isPlaying && state == 1) {
+                                                                    safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                                                                }
+                                                                return@post
+                                                            }
+                                                            if (state == 1 && !isPlaying) {
+                                                                isPlaying = true
+                                                                syncSocket.broadcastPlaybackState(true, currentPositionSec)
+                                                            } else if (state == 2 && isPlaying) {
+                                                                isPlaying = false
+                                                                syncSocket.broadcastPlaybackState(false, currentPositionSec)
+                                                            }
                                                         }
                                                     }
 
@@ -1669,224 +1667,23 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                             )
                         }
                     }
-                }
 
-                // ====================================================
-                // 2. MODERN CIRCULAR MEDIA CONSOLE & SCRUBBER DECK (GamesRoom Blue Theme)
-                // ====================================================
-                AnimatedVisibility(visible = !isCompactChatTyping && !isCompactSearchTyping) {
-                    Column {
-                        Spacer(modifier = Modifier.height(7.dp))
-                        Surface(
-                            shape = RoundedCornerShape(22.dp),
-                            color = if (isDark) DarkSurface else Color.White,
-                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                            shadowElevation = 2.dp,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                // Top Tier: Full Timeline Slider for authorized users; Timestamps only for guests without permission
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = if (hasPlaybackPermission) Arrangement.spacedBy(8.dp) else Arrangement.SpaceBetween
+                    // Touch-shield overlay for guests without playback permission (blocks local WebView pause/seek)
+                    if (!hasPlaybackPermission) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
                                 ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.4f) else Color(0xFFEEF5FF)
-                                    ) {
-                                        Text(
-                                            text = formatTime(currentPositionSec),
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = FontFamily.SansSerif,
-                                            color = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB),
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                    if (hasPlaybackPermission) {
-                                        Slider(
-                                            value = currentPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
-                                            onValueChange = { currentPositionSec = it },
-                                            onValueChangeFinished = { performSeek(currentPositionSec) },
-                                            valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(22.dp),
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = Color(0xFF2563EB),
-                                                activeTrackColor = Color(0xFF2563EB),
-                                                inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
-                                            )
-                                        )
-                                    } else {
-                                        Text(
-                                            text = if (isLocallyPausedByGuest) "متوقف لديك مؤقتاً" else "بث متزامن مباشر ⚡",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            fontFamily = TajawalFontFamily,
-                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
-                                        )
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF)
-                                    ) {
-                                        Text(
-                                            text = formatTime(totalDurationSec),
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontFamily = FontFamily.SansSerif,
-                                            color = if (isDark) DarkTextSecondary else Color(0xFF1E3A8A),
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                        )
-                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "المشاهدة متزامنة — التحكم بالفيديو لصاحب الغرفة أو من لديه الإذن 🔒",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
-
-                                // Bottom Tier: Modern Circular Media Transport Controls (Consistent App Blue Theme)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    // Expand / Compact Cinema Player Orb
-                                    Surface(
-                                        onClick = { isPlayerExpanded = !isPlayerExpanded },
-                                        shape = CircleShape,
-                                        color = if (isPlayerExpanded) {
-                                            if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.55f) else Color(0xFFDBEAFE)
-                                        } else {
-                                            if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF)
-                                        },
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (isPlayerExpanded) Color(0xFF2563EB).copy(alpha = 0.55f) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))
-                                        ),
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = if (isPlayerExpanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                                                contentDescription = "حجم المشغل",
-                                                tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB),
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-
-                                    // Centered Circular Transport Cluster (Seek -10s/+10s hidden for guests without permission)
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                                    ) {
-                                        if (hasPlaybackPermission) {
-                                            // Rewind 10s Circular Tonal Orb
-                                            Surface(
-                                                onClick = { performSeek(currentPositionSec - 10f) },
-                                                shape = CircleShape,
-                                                color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF),
-                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                                                modifier = Modifier.size(38.dp)
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Replay10,
-                                                        contentDescription = "ترجيع 10 ثواني",
-                                                        tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                                                        modifier = Modifier.size(20.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        // Hero Play / Pause App-Blue Gradient Orb (For guests without permission, pauses locally only)
-                                        Surface(
-                                            onClick = { togglePlayback() },
-                                            shape = CircleShape,
-                                            color = Color.Transparent,
-                                            shadowElevation = 4.dp,
-                                            modifier = Modifier.size(46.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .background(
-                                                        Brush.linearGradient(
-                                                            listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
-                                                        ),
-                                                        CircleShape
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                                    contentDescription = if (isPlaying) "إيقاف" else "تشغيل",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(24.dp)
-                                                )
-                                            }
-                                        }
-
-                                        if (hasPlaybackPermission) {
-                                            // Forward 10s Circular Tonal Orb
-                                            Surface(
-                                                onClick = { performSeek(currentPositionSec + 10f) },
-                                                shape = CircleShape,
-                                                color = if (isDark) DarkSurfaceVariant else Color(0xFFEEF5FF),
-                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                                                modifier = Modifier.size(38.dp)
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Forward10,
-                                                        contentDescription = "تقديم 10 ثواني",
-                                                        tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                                                        modifier = Modifier.size(20.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Mute / Unmute Audio Circular Orb
-                                    Surface(
-                                        onClick = {
-                                            if (videoVolume > 0f) {
-                                                lastVolumeBeforeMute = videoVolume
-                                                videoVolume = 0f
-                                            } else {
-                                                videoVolume = if (lastVolumeBeforeMute > 0.05f) lastVolumeBeforeMute else 1.0f
-                                            }
-                                        },
-                                        shape = CircleShape,
-                                        color = if (videoVolume <= 0f) {
-                                            if (isDark) DarkSurfaceVariant else Color(0xFFF1F5F9)
-                                        } else {
-                                            if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEEF5FF)
-                                        },
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (videoVolume <= 0f) (if (isDark) DarkBorder else Color(0xFFCBD5E1)) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))
-                                        ),
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = if (videoVolume <= 0f) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
-                                                contentDescription = "صوت الفيديو",
-                                                tint = if (videoVolume <= 0f) (if (isDark) DarkTextSecondary else Color(0xFF64748B)) else Color(0xFF2563EB),
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        )
                     }
                 }
 
@@ -3519,58 +3316,123 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             )
                                         }
 
-                                        // Seek Slider
-                                        Slider(
-                                            value = currentPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
-                                            onValueChange = { currentPositionSec = it },
-                                            onValueChangeFinished = { performSeek(currentPositionSec) },
-                                            valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = Color(0xFFDC2626),
-                                                activeTrackColor = Color(0xFFDC2626),
-                                                inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFFEE2E2)
-                                            )
-                                        )
+                                         if (hasPlaybackPermission) {
+                                             // Seek Slider
+                                             Slider(
+                                                 value = currentPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
+                                                 onValueChange = { currentPositionSec = it },
+                                                 onValueChangeFinished = { performSeek(currentPositionSec) },
+                                                 valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
+                                                 colors = SliderDefaults.colors(
+                                                     thumbColor = Color(0xFFDC2626),
+                                                     activeTrackColor = Color(0xFFDC2626),
+                                                     inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFFEE2E2)
+                                                 )
+                                             )
 
-                                        // Playback Action Buttons Row
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceEvenly,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            // Rewind 10s
-                                            PlaybackControlButton(
-                                                icon = Icons.Default.Replay10,
-                                                label = "-10 ثوانٍ",
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF475569),
-                                                onClick = { performSeek(currentPositionSec - 10f) }
-                                            )
+                                             // Playback Action Buttons Row
+                                             Row(
+                                                 modifier = Modifier.fillMaxWidth(),
+                                                 horizontalArrangement = Arrangement.SpaceEvenly,
+                                                 verticalAlignment = Alignment.CenterVertically
+                                             ) {
+                                                 // Rewind 10s
+                                                 PlaybackControlButton(
+                                                     icon = Icons.Default.Replay10,
+                                                     label = "-10 ثوانٍ",
+                                                     color = if (isDark) DarkTextPrimary else Color(0xFF475569),
+                                                     onClick = { performSeek(currentPositionSec - 10f) }
+                                                 )
 
-                                            // Play / Pause Toggle
-                                            PlaybackControlButton(
-                                                icon = if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled,
-                                                label = if (isPlaying) "إيقاف مؤقت" else "تشغيل",
-                                                color = if (isPlaying) Color(0xFFDC2626) else Color(0xFF10B981),
-                                                isLarge = true,
-                                                onClick = { togglePlayback() }
-                                            )
+                                                 // Play / Pause Toggle
+                                                 PlaybackControlButton(
+                                                     icon = if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled,
+                                                     label = if (isPlaying) "إيقاف مؤقت" else "تشغيل",
+                                                     color = if (isPlaying) Color(0xFFDC2626) else Color(0xFF10B981),
+                                                     isLarge = true,
+                                                     onClick = { togglePlayback() }
+                                                 )
 
-                                            // Fast Forward 10s
-                                            PlaybackControlButton(
-                                                icon = Icons.Default.Forward10,
-                                                label = "+10 ثوانٍ",
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF475569),
-                                                onClick = { performSeek(currentPositionSec + 10f) }
-                                            )
+                                                 // Fast Forward 10s
+                                                 PlaybackControlButton(
+                                                     icon = Icons.Default.Forward10,
+                                                     label = "+10 ثوانٍ",
+                                                     color = if (isDark) DarkTextPrimary else Color(0xFF475569),
+                                                     onClick = { performSeek(currentPositionSec + 10f) }
+                                                 )
 
-                                            // Restart from beginning
-                                            PlaybackControlButton(
-                                                icon = Icons.Default.Replay,
-                                                label = "من البداية",
-                                                color = Color(0xFF2563EB),
-                                                onClick = { performSeek(0f) }
-                                            )
-                                        }
+                                                 // Restart from beginning
+                                                 PlaybackControlButton(
+                                                     icon = Icons.Default.Replay,
+                                                     label = "من البداية",
+                                                     color = Color(0xFF2563EB),
+                                                     onClick = { performSeek(0f) }
+                                                 )
+                                             }
+                                         } else {
+                                             Surface(
+                                                 shape = RoundedCornerShape(12.dp),
+                                                 color = if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC),
+                                                 border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0)),
+                                                 modifier = Modifier.fillMaxWidth()
+                                             ) {
+                                                 Row(
+                                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                     verticalAlignment = Alignment.CenterVertically,
+                                                     horizontalArrangement = Arrangement.SpaceBetween
+                                                 ) {
+                                                     Row(
+                                                         verticalAlignment = Alignment.CenterVertically,
+                                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                         modifier = Modifier.weight(1f)
+                                                     ) {
+                                                         Icon(
+                                                             imageVector = Icons.Default.Lock,
+                                                             contentDescription = null,
+                                                             tint = Color(0xFF64748B),
+                                                             modifier = Modifier.size(16.dp)
+                                                         )
+                                                         Text(
+                                                             text = "شريط التقديم والإيقاف متاح لصاحب الغرفة أو من يمنحه الإذن فقط",
+                                                             fontSize = 11.sp,
+                                                             fontFamily = TajawalFontFamily,
+                                                             color = if (isDark) DarkTextSecondary else Color(0xFF475569)
+                                                         )
+                                                     }
+                                                     Surface(
+                                                         onClick = { resyncRoomNow() },
+                                                         shape = RoundedCornerShape(8.dp),
+                                                         color = Color(0xFF2563EB)
+                                                     ) {
+                                                         Text(
+                                                             text = "مزامنة ⚡",
+                                                             fontSize = 11.sp,
+                                                             fontWeight = FontWeight.Bold,
+                                                             fontFamily = TajawalFontFamily,
+                                                             color = Color.White,
+                                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                         )
+                                                     }
+                                                 }
+                                             }
+                                         }
+
+                                         Row(
+                                             modifier = Modifier.fillMaxWidth(),
+                                             horizontalArrangement = Arrangement.SpaceBetween,
+                                             verticalAlignment = Alignment.CenterVertically
+                                         ) {
+                                             Text(
+                                                 text = if (isPlayerExpanded) "تصغير شاشة العرض" else "تكبير شاشة العرض",
+                                                 fontSize = 12.sp,
+                                                 fontFamily = TajawalFontFamily,
+                                                 color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                             )
+                                             Switch(
+                                                 checked = isPlayerExpanded,
+                                                 onCheckedChange = { isPlayerExpanded = it }
+                                             )
+                                         }
 
                                         // Volume Slider
                                         Column(modifier = Modifier.padding(top = 4.dp)) {

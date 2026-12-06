@@ -61,7 +61,8 @@ private const val KEY_SAVED_PASSWORD = "saved_password"
 
 @Composable
 fun LoginScreen(
-    onLoginSuccess: (UserProfile) -> Unit
+    onLoginSuccess: (UserProfile) -> Unit,
+    onRegisterSuccess: ((UserProfile) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -80,6 +81,7 @@ fun LoginScreen(
         mutableStateOf(prefs.getBoolean(KEY_REMEMBER_ME, true))
     }
     var isLoading by remember { mutableStateOf(false) }
+    var isRegisterMode by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val openOAuthUrl: (String) -> Unit = { targetUrl ->
@@ -95,7 +97,7 @@ fun LoginScreen(
         }
     }
 
-    val performLogin = {
+    val performAuth = {
         val trimmedUser = username.trim()
         val trimmedPass = password.trim()
 
@@ -124,15 +126,29 @@ fun LoginScreen(
                     .apply()
             }
 
-            CloudflareClient.login(context, trimmedUser, trimmedPass) { success, errorMsg, user ->
-                isLoading = false
-                if (success && user != null) {
-                    Toast.makeText(context, "مرحباً بك ${user.username}!", Toast.LENGTH_SHORT).show()
-                    onLoginSuccess(user)
-                } else {
-                    val msg = errorMsg ?: "بيانات الدخول غير صحيحة"
-                    errorMessage = msg
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            if (isRegisterMode) {
+                CloudflareClient.register(context, trimmedUser, trimmedPass) { success, errorMsg, user ->
+                    isLoading = false
+                    if (success && user != null) {
+                        Toast.makeText(context, "تم إنشاء حسابك بنجاح!", Toast.LENGTH_SHORT).show()
+                        (onRegisterSuccess ?: onLoginSuccess)(user)
+                    } else {
+                        val msg = errorMsg ?: "تعذر إنشاء الحساب"
+                        errorMessage = msg
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+            } else {
+                CloudflareClient.login(context, trimmedUser, trimmedPass) { success, errorMsg, user ->
+                    isLoading = false
+                    if (success && user != null) {
+                        Toast.makeText(context, "مرحباً بك ${user.username}!", Toast.LENGTH_SHORT).show()
+                        onLoginSuccess(user)
+                    } else {
+                        val msg = errorMsg ?: "بيانات الدخول غير صحيحة"
+                        errorMessage = msg
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -217,6 +233,59 @@ fun LoginScreen(
                             .fillMaxWidth()
                             .padding(22.dp)
                     ) {
+                        // Clean Mode Switcher: Sign In vs Create Account
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFFF1F5F9))
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (!isRegisterMode) Color.White else Color.Transparent)
+                                    .clickable(enabled = !isLoading) {
+                                        isRegisterMode = false
+                                        errorMessage = null
+                                    }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "تسجيل الدخول",
+                                    fontSize = 14.sp,
+                                    fontWeight = if (!isRegisterMode) FontWeight.Bold else FontWeight.Medium,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (!isRegisterMode) Color(0xFF2563EB) else Color(0xFF64748B)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isRegisterMode) Color.White else Color.Transparent)
+                                    .clickable(enabled = !isLoading) {
+                                        isRegisterMode = true
+                                        errorMessage = null
+                                    }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "إنشاء حساب",
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isRegisterMode) FontWeight.Bold else FontWeight.Medium,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (isRegisterMode) Color(0xFF2563EB) else Color(0xFF64748B)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(18.dp))
+
                         Text(
                             text = "اسم المستخدم",
                             fontSize = 14.sp,
@@ -341,7 +410,7 @@ fun LoginScreen(
                                         imeAction = ImeAction.Done
                                     ),
                                     keyboardActions = KeyboardActions(
-                                        onDone = { performLogin() }
+                                        onDone = { performAuth() }
                                     ),
                                     cursorBrush = SolidColor(Color(0xFF2563EB)),
                                     modifier = Modifier.weight(1f),
@@ -433,7 +502,7 @@ fun LoginScreen(
                         Spacer(modifier = Modifier.height(18.dp))
 
                         Button(
-                            onClick = { performLogin() },
+                            onClick = { performAuth() },
                             enabled = !isLoading,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Color(0xFF2563EB),
@@ -452,7 +521,7 @@ fun LoginScreen(
                                 )
                             } else {
                                 Text(
-                                    text = "تسجيل الدخول",
+                                    text = if (isRegisterMode) "إنشاء حساب جديد" else "تسجيل الدخول",
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,

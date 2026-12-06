@@ -536,16 +536,38 @@ fun RootAppShell() {
                     NotificationsScreen(navController = navController)
                 }
                 composable("login") {
-                    LoginScreen(
-                        onLoginSuccess = {
-                            AccountSyncManager.startSyncIfNeeded(context)
-                            com.almahala.netplay.network.HeartbeatManager.startHeartbeat(context)
-                            com.almahala.netplay.network.HeartbeatManager.forceImmediateHeartbeat(context)
-                            navController.navigate(BottomTab.Rooms.route) {
-                                popUpTo(0)
+                    var pendingSetupUser by remember { mutableStateOf<com.almahala.netplay.UserProfile?>(null) }
+                    var showSetupInShell by remember { mutableStateOf(false) }
+
+                    if (showSetupInShell) {
+                        ProfileSetupScreen(
+                            initialUser = pendingSetupUser,
+                            onCompleted = {
+                                showSetupInShell = false
+                                AccountSyncManager.startSyncIfNeeded(context)
+                                com.almahala.netplay.network.HeartbeatManager.startHeartbeat(context)
+                                com.almahala.netplay.network.HeartbeatManager.forceImmediateHeartbeat(context)
+                                navController.navigate(BottomTab.Rooms.route) {
+                                    popUpTo(0)
+                                }
                             }
-                        }
-                    )
+                        )
+                    } else {
+                        LoginScreen(
+                            onLoginSuccess = {
+                                AccountSyncManager.startSyncIfNeeded(context)
+                                com.almahala.netplay.network.HeartbeatManager.startHeartbeat(context)
+                                com.almahala.netplay.network.HeartbeatManager.forceImmediateHeartbeat(context)
+                                navController.navigate(BottomTab.Rooms.route) {
+                                    popUpTo(0)
+                                }
+                            },
+                            onRegisterSuccess = { newUser ->
+                                pendingSetupUser = newUser
+                                showSetupInShell = true
+                            }
+                        )
+                    }
                 }
             }
         }
