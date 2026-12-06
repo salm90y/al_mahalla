@@ -114,6 +114,7 @@ const val KEY_LAST_SEEN = "privacy_last_seen"
     const val KEY_GROUPS_ADD = "privacy_groups"
     const val KEY_HIDE_ONLINE = "hide_online"
     const val KEY_SCREENSHOT_BLOCK = "screenshot_block"
+    const val KEY_ROOM_SCREENSHOT_BLOCK = "room_screenshot_block"
     private const val KEY_SCREENSHOT_BLOCK_DEFAULT_V2 = "screenshot_block_default_v2"
     // Account
 const val KEY_TWO_STEP_PIN = "two_step_pin"
@@ -163,6 +164,9 @@ val statusPrivacyState = mutableStateOf("جهات اتصالي")
 val isReadReceiptsState = mutableStateOf(true)
 val isHideOnlineState = mutableStateOf(false)
 val isScreenshotBlockState = mutableStateOf(true)
+val isRoomScreenshotBlockState = mutableStateOf(true)
+@Volatile
+private var activeRoomProtectionCount = 0
 val blockedUsersState = mutableStateListOf<String>()
     // Account
     val isAppLockState = mutableStateOf(false)
@@ -227,6 +231,7 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
             p.getBoolean(KEY_SCREENSHOT_BLOCK, true)
         }
         isScreenshotBlockState.value = screenshotBlocked
+        isRoomScreenshotBlockState.value = p.getBoolean(KEY_ROOM_SCREENSHOT_BLOCK, true)
         isAppLockState.value = p.getBoolean(KEY_APP_LOCK, false)
         twoStepPinState.value = p.getString(KEY_TWO_STEP_PIN, "") ?: ""
         appLanguageState.value = p.getString(KEY_APP_LANGUAGE, "العربية (اللغة الرسمية للتطبيق)") ?: "العربية (اللغة الرسمية للتطبيق)"
@@ -534,8 +539,38 @@ fun setHideOnline(context: Context, enabled: Boolean) {
         }
     }
 
+    fun isRoomScreenshotBlock(context: Context): Boolean {
+        initIfNeeded(context)
+        return isRoomScreenshotBlockState.value
+    }
+
+    fun setRoomScreenshotBlock(context: Context, enabled: Boolean) {
+        isRoomScreenshotBlockState.value = enabled
+        getPrefs(context).edit().putBoolean(KEY_ROOM_SCREENSHOT_BLOCK, enabled).apply()
+        if (activeRoomProtectionCount > 0) {
+            val snapshot = synchronized(trackedActivities) { trackedActivities.toList() }
+            snapshot.forEach { act ->
+                if (!act.isFinishing && !act.isDestroyed) {
+                    applyScreenshotBlock(act, isScreenshotBlockState.value)
+                }
+            }
+        }
+    }
+
+    fun isEffectiveScreenshotBlocked(context: Context? = null): Boolean {
+        if (context != null) initIfNeeded(context)
+        return isScreenshotBlockState.value || (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+    }
+
     fun composeSecurePolicy(): SecureFlagPolicy =
         if (isScreenshotBlockState.value) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+
+    fun composeRoomSecurePolicy(): SecureFlagPolicy =
+        if (isScreenshotBlockState.value || isRoomScreenshotBlockState.value) {
+            SecureFlagPolicy.SecureOn
+        } else {
+            SecureFlagPolicy.Inherit
+        }
 
     fun applyScreenshotBlockToWindow(window: Window?, blocked: Boolean) {
         if (window == null) return
@@ -573,14 +608,16 @@ fun setHideOnline(context: Context, enabled: Boolean) {
         dialog.window?.decorView?.post { applyNow() }
     }
 
-    private fun findActivityWindow(context: Context): Window? {
+    private fun findActivity(context: Context): Activity? {
         var ctx: Context? = context
         while (ctx is ContextWrapper) {
-            if (ctx is Activity) return ctx.window
+            if (ctx is Activity) return ctx
             ctx = ctx.baseContext
         }
         return null
     }
+
+    private fun findActivityWindow(context: Context): Window? = findActivity(context)?.window
 
     @Composable
     fun EnforceSecureDialogWindow() {
@@ -600,29 +637,104 @@ fun setHideOnline(context: Context, enabled: Boolean) {
         }
     }
 
+    @Composable
+    fun EnforceSecureRoomDialogWindow() {
+        val blocked = isScreenshotBlockState.value || isRoomScreenshotBlockState.value
+        val view = LocalView.current
+        val context = LocalContext.current
+        DisposableEffect(view, blocked) {
+            val applyToDialogWindow = {
+                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                val targetWindow = dialogWindow ?: findActivityWindow(context)
+                applyScreenshotBlockToWindow(targetWindow, blocked)
+                applyScreenshotBlockToViewTree(view.rootView, blocked)
+            }
+            applyToDialogWindow()
+            view.post { applyToDialogWindow() }
+            onDispose {}
+        }
+    }
+
+    @Composable
+    fun EnforceRoomScreenshotProtection() {
+        val context = LocalContext.current
+        initIfNeeded(context)
+        val roomBlocked = isRoomScreenshotBlockState.value
+        val generalBlocked = isScreenshotBlockState.value
+        val effectiveBlocked = roomBlocked || generalBlocked
+        val view = LocalView.current
+
+        DisposableEffect(view, effectiveBlocked) {
+            val activity = findActivity(context)
+            activeRoomProtectionCount++
+            if (activity != null) {
+                trackedActivities.add(activity)
+                applyScreenshotBlock(activity, effectiveBlocked)
+            } else {
+                applyScreenshotBlockToWindow(findActivityWindow(context), effectiveBlocked)
+                applyScreenshotBlockToViewTree(view.rootView, effectiveBlocked)
+            }
+
+            val targetRoot = activity?.window?.decorView ?: view.rootView
+            val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                val nowBlocked = isScreenshotBlockState.value ||
+                    (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    applyScreenshotBlockToWindow(activity.window, nowBlocked)
+                    applyScreenshotBlockToViewTree(activity.window?.decorView, nowBlocked)
+                } else {
+                    applyScreenshotBlockToViewTree(targetRoot, nowBlocked)
+                }
+            }
+            try {
+                targetRoot.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+            } catch (_: Throwable) {}
+
+            onDispose {
+                activeRoomProtectionCount = (activeRoomProtectionCount - 1).coerceAtLeast(0)
+                try {
+                    if (targetRoot.viewTreeObserver.isAlive) {
+                        targetRoot.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+                    }
+                } catch (_: Throwable) {}
+                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    val restoreBlocked = isScreenshotBlockState.value ||
+                        (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                    applyScreenshotBlock(activity, restoreBlocked)
+                }
+            }
+        }
+    }
+
     fun applyScreenshotBlock(activity: Activity, blocked: Boolean) {
+        val effectiveBlocked = blocked ||
+            (activity is DashboardActivity && activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
         val applyBlock = {
             if (!activity.isFinishing && !activity.isDestroyed) {
-                applyScreenshotBlockToWindow(activity.window, blocked)
-                applyScreenshotBlockToViewTree(activity.window?.decorView, blocked)
+                applyScreenshotBlockToWindow(activity.window, effectiveBlocked)
+                applyScreenshotBlockToViewTree(activity.window?.decorView, effectiveBlocked)
                 activity.window?.decorView?.post {
                     if (!activity.isFinishing && !activity.isDestroyed) {
-                        applyScreenshotBlockToWindow(activity.window, blocked)
-                        applyScreenshotBlockToViewTree(activity.window?.decorView, blocked)
+                        val liveBlocked = effectiveBlocked ||
+                            (activity is DashboardActivity && activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                        applyScreenshotBlockToWindow(activity.window, liveBlocked)
+                        applyScreenshotBlockToViewTree(activity.window?.decorView, liveBlocked)
                     }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     try {
-                        activity.setRecentsScreenshotEnabled(!blocked)
+                        activity.setRecentsScreenshotEnabled(!effectiveBlocked)
                     } catch (_: Throwable) {}
                     try {
                         val existingCb = synchronized(screenCaptureCallbacks) {
                             screenCaptureCallbacks[activity]
                         } as? Activity.ScreenCaptureCallback
-                        if (blocked) {
+                        if (effectiveBlocked) {
                             if (existingCb == null) {
                                 val cb = Activity.ScreenCaptureCallback {
-                                    if (isScreenshotBlockState.value && !activity.isFinishing && !activity.isDestroyed) {
+                                    val stillBlocked = isScreenshotBlockState.value ||
+                                        (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                                    if (stillBlocked && !activity.isFinishing && !activity.isDestroyed) {
                                         activity.runOnUiThread {
                                             Toast.makeText(
                                                 activity,

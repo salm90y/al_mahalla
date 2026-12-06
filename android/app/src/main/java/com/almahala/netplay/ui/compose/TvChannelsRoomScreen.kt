@@ -113,6 +113,8 @@ fun TvChannelsRoomScreen(
     val haptics = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
+    com.almahala.netplay.AppSettingsManager.EnforceRoomScreenshotProtection()
+
     // Disable click sound effects globally in room
     val localView = androidx.compose.ui.platform.LocalView.current
     DisposableEffect(Unit) {
@@ -1918,10 +1920,10 @@ fun TvChannelsRoomScreen(
                     onDismissRequest = { isExitConfirmDialogOpen = false },
                     properties = DialogProperties(
                         usePlatformDefaultWidth = false,
-                        securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                        securePolicy = com.almahala.netplay.AppSettingsManager.composeRoomSecurePolicy()
                     )
                 ) {
-                    com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
+                    com.almahala.netplay.AppSettingsManager.EnforceSecureRoomDialogWindow()
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth(0.85f)

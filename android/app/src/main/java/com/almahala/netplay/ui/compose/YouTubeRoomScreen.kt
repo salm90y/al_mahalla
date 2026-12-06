@@ -162,7 +162,8 @@ data class YouTubeRoomUser(
     val canChangeVideo: Boolean = false,
     val isMutedVoice: Boolean = false,
     val isMutedChat: Boolean = false,
-    val voiceLevel: Float = 0.8f
+    val voiceLevel: Float = 0.8f,
+    val avatarUrl: String = ""
 )
 
 // Initial library (empty by default until host searches)
@@ -192,6 +193,8 @@ fun YouTubeRoomScreen(
     val haptics = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
+    AppSettingsManager.EnforceRoomScreenshotProtection()
+
     // Disable click sound effects globally in room
     val localView = androidx.compose.ui.platform.LocalView.current
     DisposableEffect(Unit) {
@@ -210,6 +213,10 @@ fun YouTubeRoomScreen(
     // Identity and Roles
     val currentUserId = remember { CloudflareClient.getCurrentUserId(context) }
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" } }
+    val currentUserAvatar = remember(currentUserId, currentUserName) {
+        com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
+            ?: CloudflareClient.getCachedUserAvatar(context, currentUserId, currentUserName)
+    }
     val isAppOwner = remember { YouTubeRoomManager.isAppOwner(context) }
     var serverRoomHostId by remember(roomId) { mutableStateOf("") }
     var serverRoomHostName by remember(roomId) { mutableStateOf("") }
@@ -500,8 +507,9 @@ fun YouTubeRoomScreen(
     var isFrontCamera by remember { mutableStateOf(true) }
     var cameraBoxSize by remember { mutableStateOf<CameraBoxSize>(CameraBoxSize.SMALL) }
     var cameraBoxShape by remember { mutableStateOf<CameraBoxShape>(CameraBoxShape.ROUNDED) }
-    var cameraLayoutMode by remember { mutableStateOf<YouTubeCameraLayoutMode>(YouTubeCameraLayoutMode.ONE_LARGE_REST_SMALL) }
+    var cameraLayoutMode by remember { mutableStateOf<YouTubeCameraLayoutMode>(YouTubeCameraLayoutMode.ALL_SMALL) }
     var isCameraSettingsDialogOpen by remember { mutableStateOf(false) }
+    var individuallyExpandedUserId by remember(roomId) { mutableStateOf<String?>(null) }
     val locallyMutedAudioIds = remember { mutableStateMapOf<String, Boolean>() }
 
     // Dialog & Permission States
@@ -528,7 +536,8 @@ fun YouTubeRoomScreen(
                         hasCameraActive = false,
                         isFrontCamera = true,
                         avatarBg = Color(0xFF2563EB),
-                        canChangeVideo = isHost || isAppOwner
+                        canChangeVideo = isHost || isAppOwner,
+                        avatarUrl = currentUserAvatar
                     )
                 )
             }
@@ -599,10 +608,21 @@ fun YouTubeRoomScreen(
         hasCam: Boolean? = null,
         isFront: Boolean? = null,
         isTalking: Boolean? = null,
-        voiceLevel: Float? = null
+        voiceLevel: Float? = null,
+        avatarUrl: String = ""
     ) {
         if (uId.isBlank() || uId.equals(currentUserId, ignoreCase = true) || uId == "server" || uId.startsWith("stealth_")) return
         val safeName = uName.ifBlank { "مشاهد" }
+        if (avatarUrl.isNotBlank()) {
+            CloudflareClient.cacheUserAvatar(context, uId, safeName, avatarUrl)
+        }
+        val friendAvatar = friendsForInvite.find {
+            it.id.equals(uId, ignoreCase = true) ||
+                (safeName != "مشاهد" && (it.name.equals(safeName, ignoreCase = true) || it.username.equals(safeName, ignoreCase = true)))
+        }?.avatarUrl.orEmpty()
+        val resolvedAvatar = avatarUrl.ifBlank { friendAvatar }.ifBlank {
+            CloudflareClient.getCachedUserAvatar(context, uId, safeName)
+        }
         val idx = roomUsers.indexOfFirst { it.id.equals(uId, ignoreCase = true) }
         val palette = listOf(Color(0xFF2563EB), Color(0xFF7C3AED), Color(0xFF059669), Color(0xFFD97706), Color(0xFFDB2777))
         val avatarColor = palette[kotlin.math.abs(uId.lowercase().hashCode()) % palette.size]
@@ -615,7 +635,8 @@ fun YouTubeRoomScreen(
                 hasCameraActive = hasCam ?: prev.hasCameraActive,
                 isFrontCamera = isFront ?: prev.isFrontCamera,
                 isSpeaking = isTalking ?: prev.isSpeaking,
-                voiceLevel = voiceLevel ?: prev.voiceLevel
+                voiceLevel = voiceLevel ?: prev.voiceLevel,
+                avatarUrl = resolvedAvatar.ifBlank { prev.avatarUrl }
             )
         } else {
             roomUsers.add(
@@ -630,7 +651,8 @@ fun YouTubeRoomScreen(
                     isFrontCamera = isFront ?: true,
                     avatarBg = avatarColor,
                     canChangeVideo = role.contains("مضيف") || role.contains("مشرف"),
-                    voiceLevel = voiceLevel ?: 0.8f
+                    voiceLevel = voiceLevel ?: 0.8f,
+                    avatarUrl = resolvedAvatar
                 )
             )
         }
@@ -710,10 +732,13 @@ fun YouTubeRoomScreen(
             onStateRequested = { client ->
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
                 val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
-                client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel)
-                if (isHost && !isStealthMode && currentVideo.id.isNotBlank()) {
-                    client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
-                    client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel, currentUserAvatar)
+                if (isHost && !isStealthMode) {
+                    client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
+                    if (currentVideo.id.isNotBlank()) {
+                        client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
+                        client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                    }
                 }
             },
             onMemberActionReceived = { targetId, action ->
@@ -793,8 +818,8 @@ fun YouTubeRoomScreen(
                     upsertRemoteUser(uId = uId, uName = uName)
                 }
             },
-            onMemberHelloReceived = { uId, uName, role, hasCam, isFront, isTalking ->
-                upsertRemoteUser(uId, uName, role, hasCam, isFront, isTalking)
+            onMemberHelloReceived = { uId, uName, role, hasCam, isFront, isTalking, avatarUrl ->
+                upsertRemoteUser(uId, uName, role, hasCam, isFront, isTalking, avatarUrl = avatarUrl)
             },
             onConnectionStateChanged = { connected ->
                 isSyncConnected = connected
@@ -806,6 +831,13 @@ fun YouTubeRoomScreen(
                         isSpeaking = isTalking,
                         voiceLevel = vLevel
                     )
+                }
+            },
+            onCameraLayoutReceived = { layoutModeStr, boxSizeStr, boxShapeStr ->
+                if (!isHost) {
+                    runCatching { YouTubeCameraLayoutMode.valueOf(layoutModeStr) }.getOrNull()?.let { cameraLayoutMode = it }
+                    runCatching { CameraBoxSize.valueOf(boxSizeStr) }.getOrNull()?.let { cameraBoxSize = it }
+                    runCatching { CameraBoxShape.valueOf(boxShapeStr) }.getOrNull()?.let { cameraBoxShape = it }
                 }
             },
             onRoomClosed = {
@@ -1022,10 +1054,13 @@ fun YouTubeRoomScreen(
             if (!isStealthMode && !isRoomDisposed) {
                 delay(350)
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
-                syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
-                if (isHost && (isMediaPrepared || currentPositionSec > 0f)) {
-                    syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
-                    syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
+                syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, avatarUrl = currentUserAvatar)
+                if (isHost) {
+                    syncSocket.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
+                    if (isMediaPrepared || currentPositionSec > 0f) {
+                        syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
+                        syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
+                    }
                 }
             }
         } catch (_: Throwable) {}
@@ -2541,7 +2576,8 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             avatarBg = Color(0xFF2563EB),
                                             canChangeVideo = hasPlaybackPermission,
                                             isMutedVoice = isMyVoiceModMuted,
-                                            voiceLevel = myLiveVoiceLevel
+                                            voiceLevel = myLiveVoiceLevel,
+                                            avatarUrl = currentUserAvatar
                                         )
                                     )
                                 }
@@ -2641,7 +2677,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     }
                                 }
 
-                                // Collapsible Camera Settings Panel (Layout Modes & Shape)
+                                // Collapsible Camera Settings Panel (Layout Modes & Shape - Host Only Arrangement)
                                 AnimatedVisibility(visible = isCameraSettingsDialogOpen) {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
@@ -2654,16 +2690,54 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             modifier = Modifier.padding(10.dp),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(
-                                                text = "تخطيط وحجم الكاميرات",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                fontFamily = TajawalFontFamily,
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "تخطيط وحجم الكاميرات",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                                )
+                                                if (!isHost) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Lock,
+                                                            contentDescription = null,
+                                                            tint = Color(0xFFD97706),
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                        Text(
+                                                            text = "لصاحب الغرفة فقط",
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = Color(0xFFD97706)
+                                                        )
+                                                    }
+                                                }
+                                            }
+
+                                            if (!isHost) {
+                                                Text(
+                                                    text = "ترتيب مربعات الكاميرات من صلاحية صاحب الغرفة فقط. يمكنك تكبير أي كاميرا بشكل فردي بالضغط على زر التكبير داخل المربع.",
+                                                    fontSize = 9.5.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                                )
+                                            }
 
                                             val layoutOptions = YouTubeCameraLayoutMode.values().toList()
-                                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                                modifier = Modifier.alpha(if (isHost) 1f else 0.55f)
+                                            ) {
                                                 layoutOptions.chunked(2).forEach { pair ->
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
@@ -2673,8 +2747,14 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                             val selected = cameraLayoutMode == mode
                                                             Surface(
                                                                 onClick = {
-                                                                    cameraLayoutMode = mode
-                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    if (isHost) {
+                                                                        cameraLayoutMode = mode
+                                                                        individuallyExpandedUserId = null
+                                                                        syncSocket.broadcastCameraLayout(mode.name, cameraBoxSize.name, cameraBoxShape.name)
+                                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    } else {
+                                                                        Toast.makeText(context, "ترتيب مربعات الكاميرات متاح لصاحب الغرفة فقط 🔒", Toast.LENGTH_SHORT).show()
+                                                                    }
                                                                 },
                                                                 shape = RoundedCornerShape(10.dp),
                                                                 color = if (selected) Color(0xFF2563EB) else (if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)),
@@ -2702,7 +2782,9 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             }
 
                                             Row(
-                                                modifier = Modifier.fillMaxWidth(),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .alpha(if (isHost) 1f else 0.55f),
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
@@ -2716,7 +2798,14 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                     CameraBoxShape.values().forEach { shape ->
                                                         val isShapeSelected = cameraBoxShape == shape
                                                         Surface(
-                                                            onClick = { cameraBoxShape = shape },
+                                                            onClick = {
+                                                                if (isHost) {
+                                                                    cameraBoxShape = shape
+                                                                    syncSocket.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, shape.name)
+                                                                } else {
+                                                                    Toast.makeText(context, "تغيير شكل الإطار متاح لصاحب الغرفة فقط 🔒", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            },
                                                             shape = RoundedCornerShape(9.dp),
                                                             color = if (isShapeSelected) Color(0xFF2563EB) else (if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)),
                                                             border = BorderStroke(
@@ -2760,6 +2849,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         } else {
                                             entry.isMutedVoice || isRemoteMutedLocally
                                         }
+                                        val isIndividuallyExpanded = individuallyExpandedUserId?.equals(entry.id, ignoreCase = true) == true
                                         YouTubeCameraTileWithVoiceBar(
                                             entry = entry,
                                             isMe = isMeEntry,
@@ -2769,6 +2859,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             isLocalFrontCamera = isFrontCamera,
                                             isMuted = isEntryMuted,
                                             isDark = isDark,
+                                            isIndividuallyExpanded = isIndividuallyExpanded,
+                                            onToggleIndividualExpand = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                individuallyExpandedUserId = if (isIndividuallyExpanded) null else entry.id
+                                            },
                                             onToggleLocalCamera = {
                                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 toggleCameraWithPermission()
@@ -2800,7 +2895,36 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         )
                                     }
 
-                                    when (cameraLayoutMode) {
+                                    val locallyFocusedEntry = individuallyExpandedUserId?.let { targetId ->
+                                        allCameraEntries.find { it.id.equals(targetId, ignoreCase = true) }
+                                    }
+
+                                    if (locallyFocusedEntry != null) {
+                                        renderCameraSlot(
+                                            locallyFocusedEntry,
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .height(206.dp),
+                                            true
+                                        )
+                                        val restLocalEntries = allCameraEntries.filterNot {
+                                            it.id.equals(locallyFocusedEntry.id, ignoreCase = true)
+                                        }
+                                        if (restLocalEntries.isNotEmpty()) {
+                                            LazyRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                items(restLocalEntries, key = { it.id.lowercase() }) { subEntry ->
+                                                    renderCameraSlot(
+                                                        subEntry,
+                                                        Modifier.size(width = 114.dp, height = 92.dp),
+                                                        false
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else when (cameraLayoutMode) {
                                         YouTubeCameraLayoutMode.ONE_LARGE_REST_SMALL -> {
                                             if (allCameraEntries.isNotEmpty()) {
                                                 renderCameraSlot(
@@ -4006,9 +4130,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                     onDismissRequest = { isSearchModalOpen = false },
                     properties = DialogProperties(
                         usePlatformDefaultWidth = false,
-                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                        securePolicy = AppSettingsManager.composeRoomSecurePolicy()
                     )
                 ) {
+                    AppSettingsManager.EnforceSecureRoomDialogWindow()
                     Surface(
                         shape = RoundedCornerShape(24.dp),
                         color = if (isModalDark) DarkSurface else Color.White,
@@ -4157,9 +4282,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                     onDismissRequest = { isExitConfirmDialogOpen = false },
                     properties = DialogProperties(
                         usePlatformDefaultWidth = false,
-                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                        securePolicy = AppSettingsManager.composeRoomSecurePolicy()
                     )
                 ) {
+                    AppSettingsManager.EnforceSecureRoomDialogWindow()
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth(0.85f)
@@ -4298,10 +4424,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                     onDismissRequest = { isInviteFriendsDialogOpen = false },
                     properties = DialogProperties(
                         usePlatformDefaultWidth = false,
-                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                        securePolicy = AppSettingsManager.composeRoomSecurePolicy()
                     )
                 ) {
-                    AppSettingsManager.EnforceSecureDialogWindow()
+                    AppSettingsManager.EnforceSecureRoomDialogWindow()
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                         Surface(
                             shape = RoundedCornerShape(24.dp),
@@ -4797,11 +4923,14 @@ private fun YouTubeCameraTileWithVoiceBar(
     isLocalFrontCamera: Boolean,
     isMuted: Boolean,
     isDark: Boolean,
+    isIndividuallyExpanded: Boolean = false,
+    onToggleIndividualExpand: () -> Unit = {},
     onToggleLocalCamera: () -> Unit,
     onFlipLocalCamera: () -> Unit,
     onToggleMute: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tileContext = LocalContext.current
     val isCamActive = if (isMe) isLocalCameraOn else entry.hasCameraActive
     val isActiveSpeaking = entry.isSpeaking && !isMuted
     val borderColor = when {
@@ -4809,6 +4938,10 @@ private fun YouTubeCameraTileWithVoiceBar(
         isCamActive -> Color(0xFF2563EB)
         else -> if (isDark) DarkBorder else Color(0xFFCBD5E1)
     }
+    val resolvedAvatarModel = remember(entry.id, entry.name, entry.avatarUrl) {
+        CloudflareClient.resolveAvatarModel(tileContext, entry.avatarUrl, entry.id, entry.name)
+    }
+    val hasProfilePhoto = resolvedAvatarModel.toString().isNotBlank()
 
     Row(
         modifier = modifier,
@@ -4863,7 +4996,20 @@ private fun YouTubeCameraTileWithVoiceBar(
                             .border(1.dp, Color.White, CircleShape)
                     )
                 } else {
-                    // Camera is OFF: press center icon to turn camera ON
+                    // Camera is OFF: show user's profile picture if available with center turn-on button
+                    if (hasProfilePhoto) {
+                        AsyncImage(
+                            model = resolvedAvatarModel,
+                            contentDescription = entry.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x45000000))
+                        )
+                    }
                     Surface(
                         onClick = onToggleLocalCamera,
                         shape = CircleShape,
@@ -4904,7 +5050,8 @@ private fun YouTubeCameraTileWithVoiceBar(
                         Box(
                             modifier = Modifier
                                 .size(if (isLarge) 54.dp else 32.dp)
-                                .background(entry.avatarBg, CircleShape)
+                                .clip(CircleShape)
+                                .background(entry.avatarBg)
                                 .border(
                                     2.dp,
                                     if (isActiveSpeaking) Color(0xFF10B981) else Color.White.copy(alpha = 0.25f),
@@ -4918,6 +5065,14 @@ private fun YouTubeCameraTileWithVoiceBar(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = if (isLarge) 20.sp else 12.sp
                             )
+                            if (hasProfilePhoto) {
+                                AsyncImage(
+                                    model = resolvedAvatarModel,
+                                    contentDescription = entry.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -4929,19 +5084,55 @@ private fun YouTubeCameraTileWithVoiceBar(
                         )
                     }
                 } else {
+                    // Friend's camera is OFF: display their profile picture filling the camera tile
                     Box(
                         modifier = Modifier
-                            .size(if (isLarge) 46.dp else 28.dp)
-                            .background(entry.avatarBg.copy(alpha = 0.2f), CircleShape),
+                            .fillMaxSize()
+                            .background(entry.avatarBg.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = entry.name.take(1),
-                            color = entry.avatarBg,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = if (isLarge) 18.sp else 11.sp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(if (isLarge) 50.dp else 30.dp)
+                                .background(entry.avatarBg.copy(alpha = 0.22f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = entry.name.take(1).ifBlank { "ص" },
+                                color = entry.avatarBg,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isLarge) 19.sp else 12.sp
+                            )
+                        }
+                        if (hasProfilePhoto) {
+                            AsyncImage(
+                                model = resolvedAvatarModel,
+                                contentDescription = entry.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
+                }
+            }
+
+            // Individual Local Enlarge / Shrink Button (does not affect other participants)
+            Surface(
+                onClick = onToggleIndividualExpand,
+                shape = CircleShape,
+                color = Color(0x90000000),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(if (isLarge) 7.dp else 4.dp)
+                    .size(if (isLarge) 26.dp else 20.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isIndividuallyExpanded) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        contentDescription = if (isIndividuallyExpanded) "تصغير الكاميرا" else "تكبير الكاميرا",
+                        tint = Color.White,
+                        modifier = Modifier.size(if (isLarge) 16.dp else 13.dp)
+                    )
                 }
             }
 

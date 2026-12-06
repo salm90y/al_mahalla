@@ -2121,7 +2121,20 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       last_active INTEGER NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS idx_media_rooms_type_priv ON media_rooms(room_type, privacy_mode, last_active DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_media_rooms_code ON media_rooms(room_code)`
+    `CREATE INDEX IF NOT EXISTS idx_media_rooms_code ON media_rooms(room_code)`,
+    `CREATE TABLE IF NOT EXISTS app_updates (
+      id TEXT PRIMARY KEY,
+      version_code INTEGER NOT NULL,
+      version_name TEXT NOT NULL,
+      release_notes TEXT DEFAULT '',
+      apk_key TEXT NOT NULL,
+      apk_url TEXT NOT NULL,
+      file_size INTEGER DEFAULT 0,
+      file_name TEXT DEFAULT 'almahala-update.apk',
+      published_by TEXT DEFAULT '',
+      created_at INTEGER NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_app_updates_created ON app_updates(created_at DESC)`
   ];
   if (!quotaHit) {
     for (const q of queries) {
@@ -4417,6 +4430,355 @@ export default {
         if (s.startsWith("/")) return `${url.origin}${s}`;
         return s.replace(/^https?:\/\/api\.ahmed1986y\.com(?=\/)/i, url.origin);
       };
+
+      // =========================================================================
+      // APP UPDATES PIPELINE (Admin App APK Upload/Publish -> R2 -> Main App OTA)
+      // =========================================================================
+      const saveAppUpdateMetadata = async (record: {
+        id: string;
+        version_code: number;
+        version_name: string;
+        release_notes: string;
+        apk_key: string;
+        apk_url: string;
+        file_size: number;
+        file_name: string;
+        published_by: string;
+        created_at: number;
+      }) => {
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              `INSERT INTO app_updates (id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              record.id,
+              record.version_code,
+              record.version_name,
+              record.release_notes,
+              record.apk_key,
+              record.apk_url,
+              record.file_size,
+              record.file_name,
+              record.published_by,
+              record.created_at
+            ).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.put("latest_app_update_v1", JSON.stringify(record));
+            const histRaw = await env.SESSIONS.get("app_updates_history_v1");
+            const hist = histRaw ? JSON.parse(histRaw) : [];
+            const nextHist = [record, ...(Array.isArray(hist) ? hist.filter((x: any) => x?.id !== record.id) : [])].slice(0, 15);
+            await env.SESSIONS.put("app_updates_history_v1", JSON.stringify(nextHist));
+          } catch (_) {}
+        }
+      };
+
+      const getLatestAppUpdate = async (): Promise<any | null> => {
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              `SELECT id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at
+               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 1`
+            ).first<any>();
+            if (row && row.apk_key) return row;
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("latest_app_update_v1");
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed && parsed.apk_key) return parsed;
+            }
+          } catch (_) {}
+        }
+        return null;
+      };
+
+      // Admin: POST /api/admin/app-update/upload - Single-request streaming APK upload to R2
+      if (url.pathname === "/api/admin/app-update/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const rawVersionCode = Number(request.headers.get("X-Version-Code") || url.searchParams.get("versionCode") || "0");
+        const versionCode = Math.floor(rawVersionCode);
+        const rawVerName = decodeURIComponent(request.headers.get("X-Version-Name") || url.searchParams.get("versionName") || "").trim();
+        const rawNotes = decodeURIComponent(request.headers.get("X-Release-Notes") || url.searchParams.get("releaseNotes") || "").trim();
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "almahala-update.apk").trim();
+
+        if (!Number.isFinite(versionCode) || versionCode < 1 || versionCode > 999999999) {
+          return json({ error: "رقم البناء (versionCode) غير صالح" }, 400);
+        }
+        if (!rawVerName) {
+          return json({ error: "يرجى إدخال رقم الإصدار (مثل 1.7.0)" }, 400);
+        }
+
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const finalFileName = safeName.toLowerCase().endsWith(".apk") ? safeName : `${safeName}.apk`;
+        const now = Date.now();
+        const updateId = `upd_${versionCode}_${now}`;
+        const apkKey = `app_updates/v${versionCode}_${now}_${finalFileName}`;
+
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        let fileSize = 0;
+
+        if (request.body && contentLength > 0) {
+          const putRes = await env.MEDIA_BUCKET.put(apkKey, request.body, {
+            httpMetadata: { contentType: "application/vnd.android.package-archive" },
+            customMetadata: {
+              uploader: auth?.id || "admin",
+              versionCode: String(versionCode),
+              versionName: rawVerName.slice(0, 40),
+              fileName: finalFileName
+            }
+          });
+          fileSize = Number(putRes?.size || contentLength);
+        } else {
+          const buf = await request.arrayBuffer();
+          if (!buf || buf.byteLength < 1024) {
+            return json({ error: "ملف الـ APK فارغ أو تالف" }, 400);
+          }
+          await env.MEDIA_BUCKET.put(apkKey, buf, {
+            httpMetadata: { contentType: "application/vnd.android.package-archive" },
+            customMetadata: {
+              uploader: auth?.id || "admin",
+              versionCode: String(versionCode),
+              versionName: rawVerName.slice(0, 40),
+              fileName: finalFileName
+            }
+          });
+          fileSize = buf.byteLength;
+        }
+
+        const apkUrl = `${url.origin}/api/app/update/download/${encodeURIComponent(apkKey)}`;
+        const record = {
+          id: updateId,
+          version_code: versionCode,
+          version_name: rawVerName.slice(0, 40),
+          release_notes: rawNotes.slice(0, 2000),
+          apk_key: apkKey,
+          apk_url: apkUrl,
+          file_size: fileSize,
+          file_name: finalFileName,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await saveAppUpdateMetadata(record);
+        return json({ success: true, update: record });
+      }
+
+      // Admin: R2 Multipart APK upload endpoints for large APKs (>80MB)
+      if (url.pathname === "/api/admin/app-update/multipart/start" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const versionCode = Math.floor(Number(body.version_code || 0));
+        const versionName = String(body.version_name || "").trim();
+        const rawFileName = String(body.file_name || "almahala-update.apk").trim();
+        if (!Number.isFinite(versionCode) || versionCode < 1 || !versionName) {
+          return json({ error: "بيانات الإصدار غير مكتملة" }, 400);
+        }
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const finalFileName = safeName.toLowerCase().endsWith(".apk") ? safeName : `${safeName}.apk`;
+        const now = Date.now();
+        const apkKey = `app_updates/v${versionCode}_${now}_${finalFileName}`;
+        const mpu = await env.MEDIA_BUCKET.createMultipartUpload(apkKey, {
+          httpMetadata: { contentType: "application/vnd.android.package-archive" },
+          customMetadata: {
+            uploader: auth?.id || "admin",
+            versionCode: String(versionCode),
+            versionName: versionName.slice(0, 40),
+            fileName: finalFileName
+          }
+        });
+        return json({ success: true, upload_id: mpu.uploadId, apk_key: apkKey, file_name: finalFileName });
+      }
+
+      if (url.pathname === "/api/admin/app-update/multipart/part" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const apkKey = String(url.searchParams.get("apkKey") || request.headers.get("X-Apk-Key") || "").trim();
+        const uploadId = String(url.searchParams.get("uploadId") || request.headers.get("X-Upload-Id") || "").trim();
+        const partNumber = Math.floor(Number(url.searchParams.get("partNumber") || request.headers.get("X-Part-Number") || "0"));
+        if (!apkKey.startsWith("app_updates/") || apkKey.includes("..") || !uploadId || partNumber < 1) {
+          return json({ error: "معاملات الجزء غير صالحة" }, 400);
+        }
+        const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(apkKey, uploadId);
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        const uploadedPart = (request.body && contentLength > 0)
+          ? await mpu.uploadPart(partNumber, request.body)
+          : await mpu.uploadPart(partNumber, await request.arrayBuffer());
+        return json({ success: true, partNumber: uploadedPart.partNumber, etag: uploadedPart.etag });
+      }
+
+      if (url.pathname === "/api/admin/app-update/multipart/complete" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const apkKey = String(body.apk_key || "").trim();
+        const uploadId = String(body.upload_id || "").trim();
+        const versionCode = Math.floor(Number(body.version_code || 0));
+        const versionName = String(body.version_name || "").trim();
+        const releaseNotes = String(body.release_notes || "").trim();
+        const fileName = String(body.file_name || "almahala-update.apk").trim();
+        const fileSize = Math.max(0, Math.floor(Number(body.file_size || 0)));
+        const parts = Array.isArray(body.parts)
+          ? body.parts.map((p: any) => ({ partNumber: Number(p.partNumber), etag: String(p.etag || "") }))
+          : [];
+        if (!apkKey.startsWith("app_updates/") || apkKey.includes("..") || !uploadId || parts.length === 0 || versionCode < 1 || !versionName) {
+          return json({ error: "بيانات إتمام الرفع غير مكتملة" }, 400);
+        }
+        const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(apkKey, uploadId);
+        const completed = await mpu.complete(parts);
+        const now = Date.now();
+        const record = {
+          id: `upd_${versionCode}_${now}`,
+          version_code: versionCode,
+          version_name: versionName.slice(0, 40),
+          release_notes: releaseNotes.slice(0, 2000),
+          apk_key: apkKey,
+          apk_url: `${url.origin}/api/app/update/download/${encodeURIComponent(apkKey)}`,
+          file_size: Number(completed?.size || fileSize),
+          file_name: fileName,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await saveAppUpdateMetadata(record);
+        return json({ success: true, update: record });
+      }
+
+      // Admin: GET /api/admin/app-update/list - View update history
+      if (url.pathname === "/api/admin/app-update/list" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+
+        let updates: any[] = [];
+        if (env.DB) {
+          try {
+            const rows = await env.DB.prepare(
+              `SELECT id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at
+               FROM app_updates ORDER BY created_at DESC LIMIT 20`
+            ).all<any>();
+            updates = rows.results || [];
+          } catch (_) {}
+        }
+        if (updates.length === 0 && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("app_updates_history_v1");
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) updates = parsed;
+            }
+          } catch (_) {}
+        }
+        const normalized = updates.map((u: any) => ({
+          ...u,
+          apk_url: `${url.origin}/api/app/update/download/${encodeURIComponent(String(u.apk_key || ""))}`
+        }));
+        return json({ success: true, updates: normalized, latest: normalized[0] || null });
+      }
+
+      // Admin: DELETE /api/admin/app-update/:id - Remove an uploaded APK release
+      if (url.pathname.startsWith("/api/admin/app-update/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        const targetId = decodeURIComponent(url.pathname.slice("/api/admin/app-update/".length)).trim();
+        if (!targetId) return json({ error: "معرف التحديث مطلوب" }, 400);
+
+        let apkKey = "";
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare("SELECT apk_key FROM app_updates WHERE id = ? LIMIT 1").bind(targetId).first<any>();
+            apkKey = String(row?.apk_key || "");
+            await env.DB.prepare("DELETE FROM app_updates WHERE id = ?").bind(targetId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            const histRaw = await env.SESSIONS.get("app_updates_history_v1");
+            const hist = histRaw ? JSON.parse(histRaw) : [];
+            const filtered = Array.isArray(hist) ? hist.filter((x: any) => {
+              if (x?.id === targetId) {
+                if (!apkKey && x?.apk_key) apkKey = String(x.apk_key);
+                return false;
+              }
+              return true;
+            }) : [];
+            await env.SESSIONS.put("app_updates_history_v1", JSON.stringify(filtered));
+            if (filtered.length > 0) {
+              await env.SESSIONS.put("latest_app_update_v1", JSON.stringify(filtered[0]));
+            } else {
+              await env.SESSIONS.delete("latest_app_update_v1");
+            }
+          } catch (_) {}
+        }
+        if (env.MEDIA_BUCKET && apkKey && apkKey.startsWith("app_updates/")) {
+          await env.MEDIA_BUCKET.delete(apkKey).catch(() => {});
+        }
+        return json({ success: true });
+      }
+
+      // Public / Main App: GET /api/app/update/latest
+      if (url.pathname === "/api/app/update/latest" && method === "GET") {
+        const latest = await getLatestAppUpdate();
+        if (!latest) {
+          return json({ success: true, has_update: false, update: null });
+        }
+        const normalizedApkUrl = `${url.origin}/api/app/update/download/${encodeURIComponent(String(latest.apk_key || ""))}`;
+        return json({
+          success: true,
+          has_update: true,
+          update: {
+            id: latest.id,
+            version_code: Number(latest.version_code || 0),
+            version_name: String(latest.version_name || ""),
+            release_notes: String(latest.release_notes || ""),
+            apk_key: String(latest.apk_key || ""),
+            apk_url: normalizedApkUrl,
+            file_size: Number(latest.file_size || 0),
+            file_name: String(latest.file_name || "almahala-update.apk"),
+            created_at: Number(latest.created_at || 0)
+          }
+        });
+      }
+
+      // Public / Main App: GET /api/app/update/download/:key - Stream APK with exact Content-Length
+      if (url.pathname.startsWith("/api/app/update/download/") && method === "GET") {
+        if (!env.MEDIA_BUCKET) return new Response("Storage unavailable", { status: 500 });
+        const rawKey = url.pathname.slice("/api/app/update/download/".length);
+        const key = decodeURIComponent(rawKey).trim();
+        if (!key.startsWith("app_updates/") || key.includes("..")) {
+          return new Response("Invalid APK key", { status: 400 });
+        }
+        const object = await env.MEDIA_BUCKET.get(key);
+        if (!object) return new Response("APK not found", { status: 404 });
+
+        const headers = new Headers();
+        object.writeHttpMetadata(headers);
+        headers.set("Content-Type", "application/vnd.android.package-archive");
+        headers.set("Content-Length", String(object.size));
+        headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
+        headers.set("Cache-Control", "no-store");
+        headers.set("etag", object.httpEtag);
+        headers.set("Access-Control-Allow-Origin", "*");
+        return new Response(object.body, { status: 200, headers });
+      }
 
       // Admin: GET /api/admin/media - List R2 objects & storage usage (normalized URLs + categorized)
       if (url.pathname === "/api/admin/media" && method === "GET") {

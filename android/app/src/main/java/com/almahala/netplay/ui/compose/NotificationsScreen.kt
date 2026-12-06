@@ -1,5 +1,6 @@
 package com.almahala.netplay.ui.compose
 
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,8 +25,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.almahala.netplay.AppUpdateActivity
 import com.almahala.netplay.model.AdminBroadcastItem
 import com.almahala.netplay.model.FriendItem
+import com.almahala.netplay.network.AppUpdateManager
 import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -51,9 +54,26 @@ fun NotificationsScreen(
     val filterTabs = listOf("الكل", "طلبات الصداقة", "المكالمات", "النظام")
 
     var notifications by remember { mutableStateOf<List<AppNotificationItem>>(emptyList()) }
+    val latestAppUpdate by AppUpdateManager.latestUpdateState
+    val hasAppUpdateAvailable by AppUpdateManager.hasUpdateAvailableState
 
     fun refreshRealNotifications() {
         val list = mutableListOf<AppNotificationItem>()
+
+        // 0. App OTA Update Notification (when newer APK is published in Admin)
+        val upd = AppUpdateManager.latestUpdateState.value
+        if (AppUpdateManager.hasUpdateAvailableState.value && upd != null) {
+            list.add(
+                AppNotificationItem(
+                    id = "app_update_${upd.versionCode}",
+                    title = "تحديث جديد للتطبيق (v${upd.versionName})",
+                    description = upd.releaseNotes.ifBlank { "يتوفر إصدار جديد من التطبيق بمزايا وتحسينات جديدة. اضغط لتنزيل التحديث الآن." },
+                    time = "تحديث متاح",
+                    type = "app_update",
+                    isRead = false
+                )
+            )
+        }
 
         // 1. Admin Broadcast Announcements (General Administrative Alerts)
         CloudflareClient.getAdminBroadcasts(context) { broadcasts: List<AdminBroadcastItem> ->
@@ -121,18 +141,24 @@ fun NotificationsScreen(
     }
 
     LaunchedEffect(Unit) {
+        AppUpdateManager.checkForUpdate(context)
         refreshRealNotifications()
         while (isActive) {
             delay(5000)
+            AppUpdateManager.checkForUpdate(context)
             refreshRealNotifications()
         }
+    }
+
+    LaunchedEffect(hasAppUpdateAvailable, latestAppUpdate) {
+        refreshRealNotifications()
     }
 
     val filteredNotifications = notifications.filter {
         when (selectedFilter) {
             1 -> it.type == "friend_request"
             2 -> it.type == "call"
-            3 -> it.type == "system"
+            3 -> it.type == "system" || it.type == "app_update"
             else -> true
         }
     }
@@ -307,8 +333,11 @@ fun NotificationsScreen(
                         },
                         onClick = {
                             notifications = notifications.map { if (it.id == item.id) it.copy(isRead = true) else it }
-                            if (item.type == "friend_request") {
-                                navController.navigate("friend_requests")
+                            when (item.type) {
+                                "friend_request" -> navController.navigate("friend_requests")
+                                "app_update" -> {
+                                    context.startActivity(Intent(context, AppUpdateActivity::class.java))
+                                }
                             }
                         }
                     )
@@ -329,6 +358,7 @@ fun NotificationCard(
         "friend_request" -> Icons.Default.PersonAdd
         "call" -> Icons.Default.PhoneMissed
         "chat" -> Icons.Default.ChatBubbleOutline
+        "app_update" -> Icons.Default.SystemUpdate
         else -> Icons.Default.Shield
     }
 
@@ -336,6 +366,7 @@ fun NotificationCard(
         "friend_request" -> Color(0xFF2563EB)
         "call" -> Color(0xFFEF4444)
         "chat" -> Color(0xFF10B981)
+        "app_update" -> Color(0xFF2563EB)
         else -> Color(0xFF7C3AED)
     }
 

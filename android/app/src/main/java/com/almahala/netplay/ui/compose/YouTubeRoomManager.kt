@@ -1017,9 +1017,10 @@ class YouTubeSyncWebSocket(
     private val onVoiceStateReceived: ((userId: String, username: String, isTalking: Boolean) -> Unit)? = null,
     private val onCameraStateReceived: ((userId: String, username: String, isCameraActive: Boolean, isFront: Boolean) -> Unit)? = null,
     private val onPresenceReceived: ((userId: String, username: String, status: String) -> Unit)? = null,
-    private val onMemberHelloReceived: ((userId: String, username: String, role: String, hasCameraActive: Boolean, isFrontCamera: Boolean, isTalking: Boolean) -> Unit)? = null,
+    private val onMemberHelloReceived: ((userId: String, username: String, role: String, hasCameraActive: Boolean, isFrontCamera: Boolean, isTalking: Boolean, avatarUrl: String) -> Unit)? = null,
     private val onConnectionStateChanged: ((isConnected: Boolean) -> Unit)? = null,
     private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null,
+    private val onCameraLayoutReceived: ((layoutMode: String, boxSize: String, boxShape: String) -> Unit)? = null,
     private val onRoomClosed: (() -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
@@ -1095,9 +1096,10 @@ class YouTubeSyncWebSocket(
                             val isFront = obj.optBoolean("isFrontCamera", true)
                             val isTalking = obj.optBoolean("isTalking", false)
                             val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.8 else 0.15).toFloat()
+                            val avatarUrl = obj.optString("avatarUrl", "")
                             if (uId.isNotEmpty() && uId != myId) {
                                 mainHandler.post {
-                                    onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking)
+                                    onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking, avatarUrl)
                                     onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
                                 }
                             }
@@ -1192,6 +1194,14 @@ class YouTubeSyncWebSocket(
                             val isFront = obj.optBoolean("isFront", true)
                             mainHandler.post { onCameraStateReceived?.invoke(uId, uName, isCam, isFront) }
                         }
+                        "yt_camera_layout" -> {
+                            val layoutMode = obj.optString("layoutMode", "")
+                            val boxSize = obj.optString("boxSize", "")
+                            val boxShape = obj.optString("boxShape", "")
+                            if (layoutMode.isNotEmpty() || boxSize.isNotEmpty() || boxShape.isNotEmpty()) {
+                                mainHandler.post { onCameraLayoutReceived?.invoke(layoutMode, boxSize, boxShape) }
+                            }
+                        }
                         "yt_room_closed" -> {
                             mainHandler.post { onRoomClosed?.invoke() }
                         }
@@ -1256,7 +1266,9 @@ class YouTubeSyncWebSocket(
         hasCameraActive: Boolean,
         isFrontCamera: Boolean,
         isTalking: Boolean,
-        voiceLevel: Float = if (isTalking) 0.85f else 0.15f
+        voiceLevel: Float = if (isTalking) 0.85f else 0.15f,
+        avatarUrl: String = com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
+            ?: CloudflareClient.getCachedUserAvatar(context, CloudflareClient.getCurrentUserId(context), CloudflareClient.getCurrentUsername(context))
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -1268,6 +1280,18 @@ class YouTubeSyncWebSocket(
             put("isFrontCamera", isFrontCamera)
             put("isTalking", isTalking)
             put("voiceLevel", voiceLevel.toDouble())
+            put("avatarUrl", avatarUrl)
+        }
+        safeSend(payload)
+    }
+
+    fun broadcastCameraLayout(layoutMode: String, boxSize: String, boxShape: String) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "yt_camera_layout")
+            put("layoutMode", layoutMode)
+            put("boxSize", boxSize)
+            put("boxShape", boxShape)
         }
         safeSend(payload)
     }

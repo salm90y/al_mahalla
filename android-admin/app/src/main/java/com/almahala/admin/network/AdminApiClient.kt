@@ -2,8 +2,10 @@ package com.almahala.admin.network
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import com.almahala.admin.model.AdminBroadcast
 import com.almahala.admin.model.AdminCallActivity
 import com.almahala.admin.model.AdminCallRecordItem
@@ -12,20 +14,25 @@ import com.almahala.admin.model.AdminMediaContentItem
 import com.almahala.admin.model.AdminMessageItem
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
+import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 object AdminApiClient {
 
@@ -45,6 +52,12 @@ object AdminApiClient {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    private val apkUploadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.MINUTES)
+        .writeTimeout(10, TimeUnit.MINUTES)
         .build()
 
     private fun getPrefs(context: Context): SharedPreferences =
@@ -444,6 +457,321 @@ object AdminApiClient {
         executeWithFallback(context, "/api/admin/broadcasts/$encoded", "DELETE") { ok, _, err ->
             callback(ok, err)
         }
+    }
+
+    fun inspectPickedApk(context: Context, uri: Uri): Triple<String, Long, Boolean> {
+        var name = "almahala-update.apk"
+        var size = -1L
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        val n = cursor.getString(nameIdx)
+                        if (!n.isNullOrBlank()) name = n
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        if (size <= 0L) {
+            try {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) size = afd.length
+                }
+            } catch (_: Exception) {}
+        }
+        var isApkZipHeader = false
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val hdr = ByteArray(2)
+                if (input.read(hdr) == 2 && hdr[0] == 0x50.toByte() && hdr[1] == 0x4B.toByte()) {
+                    isApkZipHeader = true
+                }
+            }
+        } catch (_: Exception) {}
+        return Triple(name, size, isApkZipHeader)
+    }
+
+    fun fetchAppUpdates(
+        context: Context,
+        callback: (Boolean, List<AppUpdateRelease>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/app-update/list", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("updates") ?: JSONArray()
+                val list = mutableListOf<AppUpdateRelease>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(parseAppUpdateRelease(context, o))
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر قراءة سجل التحديثات")
+            }
+        }
+    }
+
+    fun deleteAppUpdate(
+        context: Context,
+        id: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        executeWithFallback(context, "/api/admin/app-update/$encoded", "DELETE") { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun uploadAndPublishAppUpdate(
+        context: Context,
+        apkUri: Uri,
+        fileName: String,
+        fileSize: Long,
+        versionCode: Int,
+        versionName: String,
+        releaseNotes: String,
+        onProgress: (Int, Long, Long) -> Unit,
+        callback: (Boolean, AppUpdateRelease?, String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, null, "جلسة الإدارة غير صالحة") }
+            return
+        }
+        thread(name = "AdminApkUpload") {
+            val appCtx = context.applicationContext
+            val baseUrl = getBaseUrl(appCtx)
+            try {
+                val (_, detectedSize, validZip) = inspectPickedApk(appCtx, apkUri)
+                if (!validZip) {
+                    mainHandler.post { callback(false, null, "الملف المختار ليس ملف APK صالحاً") }
+                    return@thread
+                }
+                val totalSize = if (fileSize > 0L) fileSize else detectedSize.coerceAtLeast(0L)
+                if (totalSize > 80L * 1024L * 1024L) {
+                    uploadLargeApkMultipart(
+                        context = appCtx,
+                        baseUrl = baseUrl,
+                        token = token,
+                        apkUri = apkUri,
+                        fileName = fileName,
+                        totalSize = totalSize,
+                        versionCode = versionCode,
+                        versionName = versionName,
+                        releaseNotes = releaseNotes,
+                        onProgress = onProgress,
+                        callback = callback
+                    )
+                    return@thread
+                }
+
+                val streamBody = object : RequestBody() {
+                    override fun contentType(): MediaType? =
+                        "application/vnd.android.package-archive".toMediaTypeOrNull()
+
+                    override fun contentLength(): Long = if (totalSize > 0L) totalSize else -1L
+
+                    override fun writeTo(sink: BufferedSink) {
+                        val input = appCtx.contentResolver.openInputStream(apkUri)
+                            ?: throw IOException("تعذر فتح ملف التحديث")
+                        input.use { stream ->
+                            val buf = ByteArray(64 * 1024)
+                            var sent = 0L
+                            var lastUiAt = 0L
+                            while (true) {
+                                val read = stream.read(buf)
+                                if (read == -1) break
+                                sink.write(buf, 0, read)
+                                sent += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiAt >= 120L || (totalSize > 0L && sent >= totalSize)) {
+                                    lastUiAt = now
+                                    val pct = if (totalSize > 0L) ((sent * 100L) / totalSize).toInt().coerceIn(0, 99) else 0
+                                    mainHandler.post { onProgress(pct, sent, totalSize) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/app-update/upload")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-Version-Code", versionCode.toString())
+                    .addHeader("X-Version-Name", URLEncoder.encode(versionName.trim(), "UTF-8"))
+                    .addHeader("X-Release-Notes", URLEncoder.encode(releaseNotes.trim(), "UTF-8"))
+                    .addHeader("X-File-Name", URLEncoder.encode(fileName.trim(), "UTF-8"))
+                    .post(streamBody)
+                    .build()
+
+                apkUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (resp.isSuccessful) {
+                        val json = JSONObject(raw)
+                        val upd = json.optJSONObject("update")?.let { parseAppUpdateRelease(appCtx, it) }
+                        mainHandler.post {
+                            onProgress(100, totalSize, totalSize)
+                            callback(true, upd, null)
+                        }
+                    } else {
+                        val msg = try {
+                            JSONObject(raw).optString("error", "").ifBlank { "فشل رفع التحديث (${resp.code})" }
+                        } catch (_: Exception) {
+                            "فشل رفع التحديث (${resp.code})"
+                        }
+                        mainHandler.post { callback(false, null, msg) }
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { callback(false, null, "تعذر رفع التحديث: ${e.message ?: "خطأ في الشبكة"}") }
+            }
+        }
+    }
+
+    private fun uploadLargeApkMultipart(
+        context: Context,
+        baseUrl: String,
+        token: String,
+        apkUri: Uri,
+        fileName: String,
+        totalSize: Long,
+        versionCode: Int,
+        versionName: String,
+        releaseNotes: String,
+        onProgress: (Int, Long, Long) -> Unit,
+        callback: (Boolean, AppUpdateRelease?, String?) -> Unit
+    ) {
+        val startJson = JSONObject().apply {
+            put("version_code", versionCode)
+            put("version_name", versionName.trim())
+            put("file_name", fileName.trim())
+        }
+        val startReq = Request.Builder()
+            .url("$baseUrl/api/admin/app-update/multipart/start")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post(startJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        var uploadId = ""
+        var apkKey = ""
+        var resolvedFileName = fileName
+        apkUploadClient.newCall(startReq).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                    .ifBlank { "فشل بدء رفع التحديث (${resp.code})" }
+                mainHandler.post { callback(false, null, msg) }
+                return
+            }
+            val j = JSONObject(raw)
+            uploadId = j.optString("upload_id")
+            apkKey = j.optString("apk_key")
+            resolvedFileName = j.optString("file_name", fileName)
+        }
+
+        val partSize = 20 * 1024 * 1024
+        val partsArr = JSONArray()
+        var totalSent = 0L
+        val input = context.contentResolver.openInputStream(apkUri)
+            ?: throw IOException("تعذر قراءة ملف APK")
+        input.use { stream ->
+            val buf = ByteArray(partSize)
+            var partNumber = 1
+            while (true) {
+                var filled = 0
+                while (filled < partSize) {
+                    val r = stream.read(buf, filled, partSize - filled)
+                    if (r == -1) break
+                    filled += r
+                }
+                if (filled <= 0) break
+
+                val partBody = buf.toRequestBody("application/octet-stream".toMediaTypeOrNull(), 0, filled)
+                val partUrl = "$baseUrl/api/admin/app-update/multipart/part?apkKey=${URLEncoder.encode(apkKey, "UTF-8")}&uploadId=${URLEncoder.encode(uploadId, "UTF-8")}&partNumber=$partNumber"
+                val partReq = Request.Builder()
+                    .url(partUrl)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .post(partBody)
+                    .build()
+
+                apkUploadClient.newCall(partReq).execute().use { pResp ->
+                    val pRaw = pResp.body?.string() ?: "{}"
+                    if (!pResp.isSuccessful) {
+                        val msg = runCatching { JSONObject(pRaw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع الجزء $partNumber" }
+                        mainHandler.post { callback(false, null, msg) }
+                        return
+                    }
+                    val pj = JSONObject(pRaw)
+                    partsArr.put(JSONObject().apply {
+                        put("partNumber", pj.optInt("partNumber", partNumber))
+                        put("etag", pj.optString("etag"))
+                    })
+                }
+                totalSent += filled
+                val pct = if (totalSize > 0L) ((totalSent * 100L) / totalSize).toInt().coerceIn(0, 99) else 50
+                mainHandler.post { onProgress(pct, totalSent, totalSize) }
+                partNumber++
+            }
+        }
+
+        val completeJson = JSONObject().apply {
+            put("apk_key", apkKey)
+            put("upload_id", uploadId)
+            put("version_code", versionCode)
+            put("version_name", versionName.trim())
+            put("release_notes", releaseNotes.trim())
+            put("file_name", resolvedFileName)
+            put("file_size", totalSent)
+            put("parts", partsArr)
+        }
+        val completeReq = Request.Builder()
+            .url("$baseUrl/api/admin/app-update/multipart/complete")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post(completeJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        apkUploadClient.newCall(completeReq).execute().use { cResp ->
+            val raw = cResp.body?.string() ?: "{}"
+            if (cResp.isSuccessful) {
+                val upd = JSONObject(raw).optJSONObject("update")?.let { parseAppUpdateRelease(context, it) }
+                mainHandler.post {
+                    onProgress(100, totalSize, totalSize)
+                    callback(true, upd, null)
+                }
+            } else {
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                    .ifBlank { "فشل إتمام نشر التحديث (${cResp.code})" }
+                mainHandler.post { callback(false, null, msg) }
+            }
+        }
+    }
+
+    private fun parseAppUpdateRelease(context: Context, o: JSONObject): AppUpdateRelease {
+        return AppUpdateRelease(
+            id = o.optString("id"),
+            versionCode = o.optInt("version_code", 0),
+            versionName = o.optString("version_name"),
+            releaseNotes = o.optString("release_notes"),
+            apkKey = o.optString("apk_key"),
+            apkUrl = normalizeMediaUrl(context, o.optString("apk_url")),
+            fileSize = o.optLong("file_size", 0L),
+            fileName = o.optString("file_name", "almahala-update.apk"),
+            publishedBy = o.optString("published_by"),
+            createdAt = o.optLong("created_at", 0L)
+        )
     }
 
     fun fetchMediaFiles(

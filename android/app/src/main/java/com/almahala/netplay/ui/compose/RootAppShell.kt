@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,8 +49,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.AppUpdateActivity
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.network.AccountSyncManager
+import com.almahala.netplay.network.AppInfoHelper
+import com.almahala.netplay.network.AppUpdateManager
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.delay
@@ -61,11 +65,12 @@ fun RootAppShell() {
 
     val activeUserId = CloudflareClient.getCurrentUserId(context)
 
-    // Start App-wide Incoming Call Watcher, Room Invites Watcher & One-Time Per-Account Sync
+    // Start App-wide Incoming Call Watcher, Room Invites Watcher, OTA Update Check & One-Time Per-Account Sync
     LaunchedEffect(activeUserId) {
         val appCtx = context.applicationContext ?: context
         CallSignalingManager.startGlobalIncomingCallWatcher(appCtx)
         AccountSyncManager.startSyncIfNeeded(appCtx)
+        AppUpdateManager.checkForUpdate(appCtx)
     }
 
     val pendingRoomInvites = remember { mutableStateListOf<RoomInviteItem>() }
@@ -889,6 +894,133 @@ fun RootAppShell() {
                                         fontFamily = TajawalFontFamily,
                                         color = if (isInviteDark) DarkTextSecondary else Color(0xFF64748B)
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Global App Startup OTA Update Prompt Dialog
+            val availableUpdate = AppUpdateManager.latestUpdateState.value
+            val hasAppUpdate = AppUpdateManager.hasUpdateAvailableState.value
+            val updatePromptDismissed = AppUpdateManager.startupPromptDismissed.value
+            if (hasAppUpdate && availableUpdate != null && !updatePromptDismissed && activeInvite == null && !CallActivity.isCallActive) {
+                val isUpdateDark = isAppInDarkTheme()
+                val currentVer = remember { AppInfoHelper.getVersionName(context) }
+                Dialog(
+                    onDismissRequest = { AppUpdateManager.startupPromptDismissed.value = true },
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
+                ) {
+                    AppSettingsManager.EnforceSecureDialogWindow()
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = if (isUpdateDark) DarkSurface else Color.White,
+                            border = BorderStroke(1.dp, if (isUpdateDark) DarkBorder else Color(0xFFBFDBFE)),
+                            shadowElevation = 12.dp,
+                            modifier = Modifier
+                                .fillMaxWidth(0.88f)
+                                .padding(16.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isUpdateDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SystemUpdate,
+                                        contentDescription = null,
+                                        tint = Color(0xFF2563EB),
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+
+                                Text(
+                                    text = "يتوفر تحديث جديد للتطبيق",
+                                    fontSize = 16.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (isUpdateDark) DarkTextPrimary else Color(0xFF0F172A),
+                                    textAlign = TextAlign.Center
+                                )
+
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isUpdateDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+                                ) {
+                                    Text(
+                                        text = "الإصدار الجديد: v${availableUpdate.versionName} • الحالي: v$currentVer",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = if (isUpdateDark) DarkTextSecondary else Color(0xFF334155),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+
+                                Text(
+                                    text = availableUpdate.releaseNotes.ifBlank {
+                                        "يتوفر تحديث جديد يحمل تحسينات في الأداء وإصلاحات مهمة. يُنصح بالتحديث الآن."
+                                    },
+                                    fontSize = 13.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (isUpdateDark) DarkTextSecondary else Color(0xFF475569),
+                                    textAlign = TextAlign.Center
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            AppUpdateManager.startupPromptDismissed.value = true
+                                            context.startActivity(Intent(context, AppUpdateActivity::class.java))
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                        modifier = Modifier
+                                            .weight(1.3f)
+                                            .height(44.dp)
+                                    ) {
+                                        Text(
+                                            text = "تحديث الآن",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color.White
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            AppUpdateManager.startupPromptDismissed.value = true
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, if (isUpdateDark) DarkBorder else Color(0xFFCBD5E1)),
+                                        modifier = Modifier
+                                            .weight(0.9f)
+                                            .height(44.dp)
+                                    ) {
+                                        Text(
+                                            text = "لاحقاً",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (isUpdateDark) DarkTextSecondary else Color(0xFF64748B)
+                                        )
+                                    }
                                 }
                             }
                         }

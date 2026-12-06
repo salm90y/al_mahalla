@@ -167,6 +167,19 @@ data class AdminCategorizedContent(
     val videoCalls: List<AdminCallRecordItem> = emptyList()
 )
 
+data class AppUpdateRelease(
+    val id: String,
+    val versionCode: Int,
+    val versionName: String,
+    val releaseNotes: String,
+    val apkKey: String,
+    val apkUrl: String,
+    val fileSize: Long,
+    val fileName: String,
+    val publishedBy: String,
+    val createdAt: Long
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

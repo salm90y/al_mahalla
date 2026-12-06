@@ -47,9 +47,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.AppUpdateActivity
 import com.almahala.netplay.AuthActivity
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.network.AppInfoHelper
+import com.almahala.netplay.network.AppUpdateManager
 import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -121,6 +123,12 @@ fun WhatsAppSettingsScreen(
         AppSettingsManager.initIfNeeded(context)
         AppSettingsManager.isScreenshotBlockState
     }
+    val roomScreenshotBlock by remember {
+        AppSettingsManager.initIfNeeded(context)
+        AppSettingsManager.isRoomScreenshotBlockState
+    }
+    val latestAppUpdate by AppUpdateManager.latestUpdateState
+    val hasAppUpdate by AppUpdateManager.hasUpdateAvailableState
     var appLock by remember { mutableStateOf(AppSettingsManager.isAppLock(context)) }
 
     // General
@@ -145,6 +153,7 @@ fun WhatsAppSettingsScreen(
     var userAvatar by remember { mutableStateOf(currentUser?.avatar ?: "") }
 
     LaunchedEffect(Unit) {
+        AppUpdateManager.checkForUpdate(context)
         CloudflareClient.checkAuth(context) { ok, refreshed ->
             if (ok && refreshed != null) {
                 currentUser = refreshed
@@ -751,6 +760,19 @@ fun WhatsAppSettingsScreen(
                             )
 
                             SettingsSwitchSubItem(
+                                title = "منع تصوير الشاشة وتسجيل الفيديو للغرف",
+                                checked = roomScreenshotBlock,
+                                onCheckedChange = {
+                                    AppSettingsManager.setRoomScreenshotBlock(context, it)
+                                    Toast.makeText(
+                                        context,
+                                        if (it) "تم تفعيل حماية الغرف: يُمنع تصوير الشاشة أو تسجيل الفيديو داخل جميع الغرف" else "تم إيقاف منع التصوير داخل الغرف",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+
+                            SettingsSwitchSubItem(
                                 title = "قفل التطبيق برمز PIN / البصمة",
                                 checked = appLock,
                                 onCheckedChange = {
@@ -923,6 +945,101 @@ fun WhatsAppSettingsScreen(
                     }
                 }
 
+                // 9.5 تحديث التطبيق (Standalone App Update Entry)
+                item {
+                    Card(
+                        onClick = {
+                            context.startActivity(Intent(context, AppUpdateActivity::class.java))
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (hasAppUpdate) Color(0xFF93C5FD) else Color(0xFFE2E8F0),
+                                RoundedCornerShape(16.dp)
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .background(
+                                            if (hasAppUpdate) Color(0xFFDBEAFE) else Color(0xFFEEF4FB),
+                                            RoundedCornerShape(10.dp)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SystemUpdate,
+                                        contentDescription = "تحديث التطبيق",
+                                        tint = Color(0xFF2563EB),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Column {
+                                    Text(
+                                        text = "تحديث التطبيق",
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = Color(0xFF0F172A)
+                                    )
+                                    Text(
+                                        text = if (hasAppUpdate && latestAppUpdate != null) {
+                                            "يتوفر إصدار جديد v${latestAppUpdate!!.versionName} • اضغط للتنزيل"
+                                        } else {
+                                            "الإصدار الحالي v$appVersionName • التحقق من التحديثات"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = if (hasAppUpdate) Color(0xFF2563EB) else Color(0xFF64748B)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (hasAppUpdate) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xFF2563EB)
+                                    ) {
+                                        Text(
+                                            text = "جديد",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronLeft,
+                                    contentDescription = "فتح",
+                                    tint = Color(0xFF94A3B8),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // 10. معلومات التطبيق (App Info)
                 item {
                     val isExpanded = expandedItems.contains("about") || searchQuery.isNotEmpty()
@@ -934,6 +1051,19 @@ fun WhatsAppSettingsScreen(
                         onToggle = { toggleExpand("about") }
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SettingsSubItem(
+                                title = "تحديث التطبيق",
+                                subtitle = if (hasAppUpdate && latestAppUpdate != null) {
+                                    "يتوفر إصدار جديد v${latestAppUpdate!!.versionName}"
+                                } else {
+                                    "التحقق من توفر تحديث جديد (v$appVersionName)"
+                                },
+                                titleColor = if (hasAppUpdate) Color(0xFF2563EB) else Color(0xFF0F172A),
+                                onClick = {
+                                    context.startActivity(Intent(context, AppUpdateActivity::class.java))
+                                }
+                            )
+
                             SettingsSubItem(
                                 title = "اسم التطبيق",
                                 subtitle = appName,

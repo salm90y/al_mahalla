@@ -1,6 +1,9 @@
 package com.almahala.admin.ui.compose
 
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
@@ -70,6 +75,7 @@ import com.almahala.admin.model.AdminCallActivity
 import com.almahala.admin.model.AdminCategorizedContent
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
+import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
 import com.almahala.admin.model.formatByteSize
@@ -98,6 +104,7 @@ fun AdminDashboardRoot(
     var liveRooms by remember { mutableStateOf<List<LiveRoomItem>>(emptyList()) }
     var recentCalls by remember { mutableStateOf<List<AdminCallActivity>>(emptyList()) }
     var categorizedContent by remember { mutableStateOf(AdminCategorizedContent()) }
+    var appUpdates by remember { mutableStateOf<List<AppUpdateRelease>>(emptyList()) }
     var contentFilterUser by remember { mutableStateOf<AdminUser?>(null) }
     var isLoadingContent by remember { mutableStateOf(false) }
 
@@ -141,6 +148,9 @@ fun AdminDashboardRoot(
         }
         AdminApiClient.fetchRecentCalls(context) { ok, list, _ ->
             if (ok) recentCalls = list
+        }
+        AdminApiClient.fetchAppUpdates(context) { ok, list, _ ->
+            if (ok) appUpdates = list
         }
         isLoadingContent = true
         val uidFilter = contentFilterUser?.let { it.id.ifBlank { it.username } }
@@ -310,6 +320,7 @@ fun AdminDashboardRoot(
                                 Triple(1, "الحسابات", Icons.Default.People),
                                 Triple(2, "الإشعارات", Icons.Default.Campaign),
                                 Triple(3, "البيانات", Icons.Default.Dns),
+                                Triple(5, "التحديث", Icons.Default.SystemUpdate),
                                 Triple(4, "النظام", Icons.Default.Settings)
                             )
                             navItems.forEach { (idx, label, icon) ->
@@ -332,11 +343,11 @@ fun AdminDashboardRoot(
                                             imageVector = icon,
                                             contentDescription = label,
                                             tint = if (selected) primaryAccent else textMuted,
-                                            modifier = Modifier.size(20.dp)
+                                            modifier = Modifier.size(19.dp)
                                         )
                                         Text(
                                             text = label,
-                                            fontSize = 11.sp,
+                                            fontSize = 10.sp,
                                             fontFamily = TajawalFontFamily,
                                             fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
                                             color = if (selected) primaryAccent else textMuted,
@@ -411,8 +422,14 @@ fun AdminDashboardRoot(
                         stats = stats,
                         isDark = isDark,
                         onToggleTheme = onToggleTheme,
+                        onOpenAppUpdates = { selectedTab = 5 },
                         onRefresh = { refreshAllData() },
                         onSignOut = onSignOut
+                    )
+                    5 -> AppUpdatesConsoleTab(
+                        updates = appUpdates,
+                        isDark = isDark,
+                        onRefresh = { refreshAllData() }
                     )
                 }
             }
@@ -1581,11 +1598,399 @@ private fun NotificationsConsoleTab(
 }
 
 @Composable
+private fun AppUpdatesConsoleTab(
+    updates: List<AppUpdateRelease>,
+    isDark: Boolean,
+    onRefresh: () -> Unit
+) {
+    val context = LocalContext.current
+    val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
+    val elevated = if (isDark) ConsoleElevatedDark else ConsoleElevatedLight
+    val border = if (isDark) ConsoleBorderDark else ConsoleBorderLight
+    val textPrimary = if (isDark) ConsoleTextPrimaryDark else ConsoleTextPrimaryLight
+    val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
+    val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
+
+    val latestCode = updates.maxOfOrNull { it.versionCode } ?: 16
+    var selectedApkUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedFileName by remember { mutableStateOf("") }
+    var selectedFileSize by remember { mutableStateOf(0L) }
+    var versionCodeStr by remember(latestCode) { mutableStateOf((latestCode + 1).toString()) }
+    var versionName by remember(latestCode) { mutableStateOf("1.${latestCode + 1}.0") }
+    var releaseNotes by remember { mutableStateOf("") }
+
+    var isUploading by remember { mutableStateOf(false) }
+    var uploadProgress by remember { mutableStateOf(0) }
+    var uploadedBytes by remember { mutableStateOf(0L) }
+    var totalUploadBytes by remember { mutableStateOf(0L) }
+
+    val apkPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val (name, size, isValidZip) = AdminApiClient.inspectPickedApk(context, uri)
+            if (!isValidZip) {
+                Toast.makeText(context, "يرجى اختيار ملف APK صالح (.apk)", Toast.LENGTH_LONG).show()
+                return@rememberLauncherForActivityResult
+            }
+            selectedApkUri = uri
+            selectedFileName = name
+            selectedFileSize = size.coerceAtLeast(0L)
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = panel,
+                border = BorderStroke(1.dp, border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = primaryAccent)
+                        Column {
+                            Text(
+                                text = "رفع ونشر تحديث جديد للتطبيق الرئيسي",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "سيظهر التحديث فوراً لجميع المستخدمين عند فتح التطبيق وفي الإشعارات والإعدادات",
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = elevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selectedApkUri != null) primaryAccent else border
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !isUploading) {
+                                apkPickerLauncher.launch(
+                                    arrayOf(
+                                        "application/vnd.android.package-archive",
+                                        "application/octet-stream",
+                                        "*/*"
+                                    )
+                                )
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudUpload,
+                                contentDescription = null,
+                                tint = primaryAccent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (selectedApkUri != null) selectedFileName else "اختر ملف التحديث (.apk) من جهازك",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (selectedApkUri != null) {
+                                        "الحجم: ${formatByteSize(selectedFileSize)} • اضغط للتغيير"
+                                    } else {
+                                        "يدعم ملفات APK بجميع الأحجام"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textMuted
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = versionName,
+                            onValueChange = { if (!isUploading) versionName = it },
+                            label = { Text("رقم الإصدار (مثال 1.7.0)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            singleLine = true,
+                            enabled = !isUploading,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = versionCodeStr,
+                            onValueChange = { txt ->
+                                if (!isUploading && txt.all { it.isDigit() }) versionCodeStr = txt
+                            },
+                            label = { Text("رقم البناء (Code)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            enabled = !isUploading,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = releaseNotes,
+                        onValueChange = { if (!isUploading) releaseNotes = it },
+                        label = { Text("ما الجديد في هذا التحديث؟ (اختياري)", fontFamily = TajawalFontFamily) },
+                        minLines = 2,
+                        maxLines = 4,
+                        enabled = !isUploading,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (isUploading) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "جاري رفع ملف التحديث...",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = primaryAccent
+                                )
+                                Text(
+                                    text = "$uploadProgress% (${formatByteSize(uploadedBytes)} / ${formatByteSize(totalUploadBytes)})",
+                                    fontSize = 11.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textMuted
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = (uploadProgress / 100f).coerceIn(0f, 1f),
+                                color = primaryAccent,
+                                trackColor = elevated,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                    }
+
+                    Button(
+                        enabled = !isUploading && selectedApkUri != null,
+                        onClick = {
+                            val uri = selectedApkUri ?: return@Button
+                            val vCode = versionCodeStr.trim().toIntOrNull() ?: 0
+                            if (vCode <= 0) {
+                                Toast.makeText(context, "يرجى إدخال رقم بناء صحيح أكبر من 0", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            if (versionName.isBlank()) {
+                                Toast.makeText(context, "يرجى إدخال رقم الإصدار", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            isUploading = true
+                            uploadProgress = 0
+                            uploadedBytes = 0L
+                            totalUploadBytes = selectedFileSize
+                            AdminApiClient.uploadAndPublishAppUpdate(
+                                context = context,
+                                apkUri = uri,
+                                fileName = selectedFileName.ifBlank { "almahala-v$versionName.apk" },
+                                fileSize = selectedFileSize,
+                                versionCode = vCode,
+                                versionName = versionName.trim(),
+                                releaseNotes = releaseNotes.trim(),
+                                onProgress = { pct, sent, total ->
+                                    uploadProgress = pct
+                                    uploadedBytes = sent
+                                    totalUploadBytes = total
+                                }
+                            ) { ok, _, err ->
+                                isUploading = false
+                                if (ok) {
+                                    selectedApkUri = null
+                                    selectedFileName = ""
+                                    selectedFileSize = 0L
+                                    releaseNotes = ""
+                                    Toast.makeText(context, "تم رفع ونشر التحديث لجميع المستخدمين بنجاح ✅", Toast.LENGTH_LONG).show()
+                                    onRefresh()
+                                } else {
+                                    Toast.makeText(context, err ?: "فشل رفع التحديث", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = primaryAccent, contentColor = Color(0xFF042F2E)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isUploading) "جاري الرفع ($uploadProgress%)..." else "رفع ونشر التحديث الآن",
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "النسخ المنشورة (${updates.size})",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = textPrimary
+            )
+        }
+
+        if (updates.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = panel,
+                    border = BorderStroke(1.dp, border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "لم يتم نشر أي تحديثات بعد عبر لوحة الإدارة.",
+                        fontSize = 12.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = textMuted,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        } else {
+            items(updates, key = { it.id }) { upd ->
+                val isLatest = updates.firstOrNull()?.id == upd.id
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = panel,
+                    border = BorderStroke(1.dp, if (isLatest) primaryAccent.copy(alpha = 0.7f) else border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .fillMaxHeight()
+                                .background(if (isLatest) primaryAccent else border)
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "الإصدار v${upd.versionName} (Build ${upd.versionCode})",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textPrimary
+                                    )
+                                    if (isLatest) {
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp),
+                                            color = primaryAccent.copy(alpha = 0.16f)
+                                        ) {
+                                            Text(
+                                                text = "الأحدث",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = primaryAccent,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        AdminApiClient.deleteAppUpdate(context, upd.id) { ok, err ->
+                                            if (ok) {
+                                                Toast.makeText(context, "تم حذف التحديث", Toast.LENGTH_SHORT).show()
+                                                onRefresh()
+                                            } else {
+                                                Toast.makeText(context, err ?: "تعذر الحذف", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "حذف", tint = CommandRose, modifier = Modifier.size(17.dp))
+                                }
+                            }
+                            if (upd.releaseNotes.isNotBlank()) {
+                                Text(
+                                    text = upd.releaseNotes,
+                                    fontSize = 12.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary
+                                )
+                            }
+                            Text(
+                                text = "${upd.fileName} • ${formatByteSize(upd.fileSize)} • ${formatTimestampArabic(upd.createdAt)}",
+                                fontSize = 10.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SystemSettingsTab(
     manager: AdminUser,
     stats: AdminStats?,
     isDark: Boolean,
     onToggleTheme: (Boolean) -> Unit,
+    onOpenAppUpdates: () -> Unit,
     onRefresh: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -1660,6 +2065,34 @@ private fun SystemSettingsTab(
                         Text("الوضع الداكن لمركز العمليات", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                     }
                     Switch(checked = isDark, onCheckedChange = onToggleTheme)
+                }
+            }
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenAppUpdates() }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = primaryAccent)
+                        Column {
+                            Text("إدارة تحديثات التطبيق (رفع APK)", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            Text("إرسال نسخة محدثة للتطبيق الرئيسي مباشرة", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                        }
+                    }
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, tint = primaryAccent)
                 }
             }
         }
