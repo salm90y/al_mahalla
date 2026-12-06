@@ -85,6 +85,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.model.FriendItem
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
@@ -212,6 +213,11 @@ fun YouTubeRoomScreen(
     val isAppOwner = remember { YouTubeRoomManager.isAppOwner(context) }
     var serverRoomHostId by remember(roomId) { mutableStateOf("") }
     var serverRoomHostName by remember(roomId) { mutableStateOf("") }
+    var serverRoomPrivacyMode by remember(roomId) {
+        val localMatch = YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }
+            ?: YouTubeRoomManager.loadRoomsLocally(context).find { it.roomId == roomId }
+        mutableStateOf(localMatch?.privacyMode ?: RoomPrivacyMode.PUBLIC)
+    }
     val isHost = remember(roomId, currentUserId, currentUserName, serverRoomHostId, serverRoomHostName) {
         val inMemoryMatch = YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }?.let {
             it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
@@ -500,6 +506,12 @@ fun YouTubeRoomScreen(
 
     // Dialog & Permission States
     var selectedUserForPermissions by remember { mutableStateOf<YouTubeRoomUser?>(null) }
+    var isInviteFriendsDialogOpen by remember { mutableStateOf(false) }
+    var friendsForInvite by remember { mutableStateOf<List<FriendItem>>(CloudflareClient.getLocalFriends(context).filter { !it.isBlocked }) }
+    var isLoadingInviteFriends by remember { mutableStateOf(false) }
+    var inviteSearchQuery by remember { mutableStateOf("") }
+    val invitedFriendIds = remember(roomId) { mutableStateListOf<String>() }
+    var sendingInviteFriendId by remember { mutableStateOf<String?>(null) }
 
     // Room Participants state (Real authentic users only)
     val roomUsers = remember {
@@ -795,6 +807,17 @@ fun YouTubeRoomScreen(
                         voiceLevel = vLevel
                     )
                 }
+            },
+            onRoomClosed = {
+                if (!isRoomDisposed) {
+                    isRoomDisposed = true
+                    Toast.makeText(context, "تم حذف وإغلاق الغرفة من قبل الإدارة أو المضيف", Toast.LENGTH_LONG).show()
+                    try {
+                        ZegoCallManager.stopPublishingAudio()
+                        ZegoCallManager.endCall(context.applicationContext, "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}")
+                    } catch (_: Throwable) {}
+                    onBack()
+                }
             }
         )
     }
@@ -960,11 +983,24 @@ fun YouTubeRoomScreen(
                 isWebViewMounted = true
             }
             syncSocket.connect()
+            YouTubeRoomManager.recordVisitedRoom(
+                context = context.applicationContext,
+                roomId = roomId,
+                roomCode = roomCode,
+                title = roomTitle,
+                hostName = serverRoomHostName,
+                hostId = serverRoomHostId,
+                videoId = initialVideoId,
+                currentVideoTitle = currentVideo.title,
+                privacyMode = serverRoomPrivacyMode
+            )
             YouTubeRoomManager.getRoomLatest(context.applicationContext, roomId) { latestRoom ->
                 if (isRoomDisposed) return@getRoomLatest
                 if (latestRoom != null) {
                     if (latestRoom.hostId.isNotBlank()) serverRoomHostId = latestRoom.hostId
                     if (latestRoom.hostName.isNotBlank()) serverRoomHostName = latestRoom.hostName
+                    serverRoomPrivacyMode = latestRoom.privacyMode
+                    YouTubeRoomManager.recordVisitedRoom(context.applicationContext, latestRoom)
                     if (latestRoom.videoId.isNotBlank()) {
                         val changed = latestRoom.videoId != currentVideo.id
                         currentVideo = YouTubeVideoItem(
@@ -3814,6 +3850,72 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     isDark = isDark
                                 )
 
+                                // 4. Add Friend / Invite Friends to Room Card
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isDark) DarkSurface else Color.White,
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Icon(
+                                                imageVector = Icons.Default.PersonAdd,
+                                                contentDescription = null,
+                                                tint = Color(0xFF2563EB),
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                            Text(
+                                                text = "دعوة وإضافة أصدقاء للغرفة",
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                            )
+                                        }
+                                        Text(
+                                            text = "أضف أي صديق من قائمة أصدقائك ليظهر له إشعار دعوة فوري وتظهر الغرفة لديه حتى لو كانت خاصة.",
+                                            fontSize = 10.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                        )
+                                        Button(
+                                            onClick = {
+                                                inviteSearchQuery = ""
+                                                isLoadingInviteFriends = true
+                                                isInviteFriendsDialogOpen = true
+                                                CloudflareClient.getFriendsList(context) { loaded ->
+                                                    friendsForInvite = loaded.filter { !it.isBlocked }
+                                                    isLoadingInviteFriends = false
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(13.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(44.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.GroupAdd,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "إضافة صديق",
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+
                                 // 5. Exit Room Action Card (زر مغادرة / إنهاء الغرفة في حاوية الضبط)
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
@@ -4164,6 +4266,340 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = TajawalFontFamily
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ====================================================
+            // INVITE FRIENDS DIALOG (إضافة صديق للغرفة مع بحث)
+            // ====================================================
+            if (isInviteFriendsDialogOpen) {
+                val isDialogDark = isAppInDarkTheme()
+                val modalBg = if (isDialogDark) DarkSurface else Color.White
+                val modalBorder = if (isDialogDark) DarkBorder else Color(0xFFE2E8F0)
+                val modalTextPrimary = if (isDialogDark) DarkTextPrimary else Color(0xFF0F172A)
+                val modalTextSecondary = if (isDialogDark) DarkTextSecondary else Color(0xFF64748B)
+                val searchContainerBg = if (isDialogDark) DarkBg else Color(0xFFF1F5F9)
+
+                val filteredFriends = remember(inviteSearchQuery, friendsForInvite, currentUserId) {
+                    val q = inviteSearchQuery.trim()
+                    friendsForInvite.filter { friend ->
+                        !friend.id.equals(currentUserId, ignoreCase = true) &&
+                            (q.isEmpty() ||
+                                friend.name.contains(q, ignoreCase = true) ||
+                                friend.username.contains(q, ignoreCase = true))
+                    }
+                }
+
+                Dialog(
+                    onDismissRequest = { isInviteFriendsDialogOpen = false },
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
+                ) {
+                    AppSettingsManager.EnforceSecureDialogWindow()
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = modalBg,
+                            border = BorderStroke(1.dp, modalBorder),
+                            shadowElevation = 12.dp,
+                            modifier = Modifier
+                                .fillMaxWidth(0.92f)
+                                .fillMaxHeight(0.76f)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                // Header
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (isDialogDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.PersonAdd,
+                                                contentDescription = null,
+                                                tint = Color(0xFF2563EB),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Column {
+                                            Text(
+                                                text = "إضافة صديق إلى الغرفة",
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = modalTextPrimary
+                                            )
+                                            Text(
+                                                text = roomTitle,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = modalTextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = { isInviteFriendsDialogOpen = false },
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .background(searchContainerBg, CircleShape)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "إغلاق",
+                                            tint = modalTextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+
+                                // Top Search Bar
+                                OutlinedTextField(
+                                    value = inviteSearchQuery,
+                                    onValueChange = { inviteSearchQuery = it },
+                                    placeholder = {
+                                        Text(
+                                            text = "ابحث عن صديق بالاسم أو المعرّف...",
+                                            fontSize = 12.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            color = modalTextSecondary
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Search,
+                                            contentDescription = "بحث",
+                                            tint = Color(0xFF2563EB),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        if (inviteSearchQuery.isNotEmpty()) {
+                                            IconButton(onClick = { inviteSearchQuery = "" }) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "مسح",
+                                                    tint = modalTextSecondary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = modalTextPrimary,
+                                        unfocusedTextColor = modalTextPrimary,
+                                        focusedBorderColor = Color(0xFF2563EB),
+                                        unfocusedBorderColor = modalBorder,
+                                        focusedContainerColor = searchContainerBg,
+                                        unfocusedContainerColor = searchContainerBg
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                // Friends List
+                                if (isLoadingInviteFriends && friendsForInvite.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(color = Color(0xFF2563EB), modifier = Modifier.size(30.dp))
+                                    }
+                                } else if (filteredFriends.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Group,
+                                                contentDescription = null,
+                                                tint = modalTextSecondary,
+                                                modifier = Modifier.size(38.dp)
+                                            )
+                                            Text(
+                                                text = if (inviteSearchQuery.isBlank()) "لا يوجد أصدقاء في قائمتك حالياً" else "لا توجد نتائج مطابقة للبحث",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                fontFamily = TajawalFontFamily,
+                                                color = modalTextSecondary
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        items(filteredFriends, key = { it.id }) { friend ->
+                                            val isAlreadyInvited = invitedFriendIds.contains(friend.id)
+                                            val isSendingThis = sendingInviteFriendId == friend.id
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = if (isDialogDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
+                                                border = BorderStroke(1.dp, modalBorder),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    // Friend Avatar
+                                                    Box(modifier = Modifier.size(42.dp)) {
+                                                        val avatarModel = CloudflareClient.resolveAvatarModel(
+                                                            context,
+                                                            friend.avatarUrl,
+                                                            friend.id,
+                                                            friend.name
+                                                        )
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .fillMaxSize()
+                                                                .clip(CircleShape)
+                                                                .background(Color(0xFFDBEAFE)),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            if (avatarModel.toString().isNotBlank()) {
+                                                                AsyncImage(
+                                                                    model = avatarModel,
+                                                                    contentDescription = friend.name,
+                                                                    contentScale = ContentScale.Crop,
+                                                                    modifier = Modifier.fillMaxSize()
+                                                                )
+                                                            } else {
+                                                                Text(
+                                                                    text = friend.name.take(1).uppercase().ifBlank { "ص" },
+                                                                    fontSize = 15.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = Color(0xFF2563EB)
+                                                                )
+                                                            }
+                                                        }
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(11.dp)
+                                                                .align(Alignment.BottomEnd)
+                                                                .background(
+                                                                    if (friend.isOnline) Color(0xFF10B981) else Color(0xFF94A3B8),
+                                                                    CircleShape
+                                                                )
+                                                                .border(1.5.dp, modalBg, CircleShape)
+                                                        )
+                                                    }
+
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = friend.name,
+                                                            fontSize = 13.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = modalTextPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        if (friend.username.isNotBlank()) {
+                                                            Text(
+                                                                text = "@${friend.username}",
+                                                                fontSize = 11.sp,
+                                                                fontFamily = TajawalFontFamily,
+                                                                color = modalTextSecondary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
+
+                                                    Button(
+                                                        onClick = {
+                                                            if (isSendingThis || isAlreadyInvited) return@Button
+                                                            sendingInviteFriendId = friend.id
+                                                            YouTubeRoomManager.inviteFriendToRoom(
+                                                                context = context,
+                                                                roomId = roomId,
+                                                                roomTitle = roomTitle,
+                                                                roomCode = roomCode,
+                                                                privacyMode = serverRoomPrivacyMode,
+                                                                friendId = friend.id
+                                                            ) { ok, msg ->
+                                                                sendingInviteFriendId = null
+                                                                if (ok) {
+                                                                    if (!invitedFriendIds.contains(friend.id)) {
+                                                                        invitedFriendIds.add(friend.id)
+                                                                    }
+                                                                    Toast.makeText(
+                                                                        context,
+                                                                        "تم إرسال دعوة الغرفة إلى ${friend.name}",
+                                                                        Toast.LENGTH_SHORT
+                                                                    ).show()
+                                                                } else {
+                                                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            }
+                                                        },
+                                                        enabled = !isSendingThis,
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                        colors = ButtonDefaults.buttonColors(
+                                                            containerColor = if (isAlreadyInvited) Color(0xFF10B981) else Color(0xFF2563EB)
+                                                        ),
+                                                        modifier = Modifier.height(34.dp)
+                                                    ) {
+                                                        if (isSendingThis) {
+                                                            CircularProgressIndicator(
+                                                                color = Color.White,
+                                                                strokeWidth = 2.dp,
+                                                                modifier = Modifier.size(14.dp)
+                                                            )
+                                                        } else {
+                                                            Text(
+                                                                text = if (isAlreadyInvited) "تمت الإضافة ✓" else "إضافة",
+                                                                fontSize = 11.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontFamily = TajawalFontFamily,
+                                                                color = Color.White
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

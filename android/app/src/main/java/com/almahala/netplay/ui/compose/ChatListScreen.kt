@@ -1316,7 +1316,7 @@ fun ChatListScreen(
                                         Text(
                                             text = conv.name,
                                             fontSize = 16.sp,
-                                            fontWeight = if (hasUnread) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontWeight = FontWeight.Normal,
                                             color = Color(0xFF0F172A),
                                             fontFamily = TajawalFontFamily,
                                             maxLines = 1,
@@ -1344,8 +1344,8 @@ fun ChatListScreen(
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = conv.lastMsg,
-                                        fontSize = 14.sp,
-                                        fontWeight = if (hasUnread) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Light,
                                         color = if (hasUnread) Color(0xFF0F172A) else Color(0xFF64748B),
                                         fontFamily = TajawalFontFamily,
                                         maxLines = 1,
@@ -1363,7 +1363,7 @@ fun ChatListScreen(
                                     text = conv.time,
                                     fontSize = 12.sp,
                                     color = if (hasUnread) Color(0xFF006AFF) else Color(0xFF94A3B8),
-                                    fontWeight = if (hasUnread) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontWeight = FontWeight.Light,
                                     fontFamily = TajawalFontFamily
                                 )
                                 if (hasUnread) {

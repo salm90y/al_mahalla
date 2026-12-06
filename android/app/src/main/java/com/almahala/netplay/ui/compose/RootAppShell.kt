@@ -13,14 +13,22 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,17 +37,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.CallActivity
 import com.almahala.netplay.network.AccountSyncManager
 import com.almahala.netplay.network.CallSignalingManager
 import com.almahala.netplay.network.CloudflareClient
+import kotlinx.coroutines.delay
 
 @Composable
 fun RootAppShell() {
@@ -48,11 +61,32 @@ fun RootAppShell() {
 
     val activeUserId = CloudflareClient.getCurrentUserId(context)
 
-    // Start App-wide Incoming Call Watcher & One-Time Per-Account Sync
+    // Start App-wide Incoming Call Watcher, Room Invites Watcher & One-Time Per-Account Sync
     LaunchedEffect(activeUserId) {
         val appCtx = context.applicationContext ?: context
         CallSignalingManager.startGlobalIncomingCallWatcher(appCtx)
         AccountSyncManager.startSyncIfNeeded(appCtx)
+    }
+
+    val pendingRoomInvites = remember { mutableStateListOf<RoomInviteItem>() }
+    val dismissedRoomInviteIds = remember(activeUserId) { mutableStateListOf<String>() }
+
+    LaunchedEffect(activeUserId) {
+        val appCtx = context.applicationContext ?: context
+        if (activeUserId.isBlank() || activeUserId == "user_me") return@LaunchedEffect
+        while (true) {
+            YouTubeRoomManager.fetchPendingRoomInvites(appCtx) { fetchedInvites ->
+                val liveRoute = navController.currentBackStackEntry?.destination?.route.orEmpty()
+                val activeInRoom = liveRoute.startsWith("youtube_room")
+                val filtered = fetchedInvites.filter { inv ->
+                    !dismissedRoomInviteIds.contains(inv.id) &&
+                        !(activeInRoom && RoomNavState.activeRoomId == inv.roomId)
+                }
+                pendingRoomInvites.clear()
+                pendingRoomInvites.addAll(filtered)
+            }
+            delay(5000)
+        }
     }
 
     val pendingOpenChat = com.almahala.netplay.DashboardActivity.pendingOpenChat
@@ -259,6 +293,13 @@ fun RootAppShell() {
                             }
                         },
                         onEnterRoom = { roomId, videoId, roomTitle, roomCode, isStealth ->
+                            YouTubeRoomManager.recordVisitedRoom(
+                                context = context.applicationContext,
+                                roomId = roomId,
+                                roomCode = roomCode,
+                                title = roomTitle,
+                                videoId = videoId
+                            )
                             RoomNavState.setRoom(
                                 roomId = roomId,
                                 videoId = videoId,
@@ -280,6 +321,7 @@ fun RootAppShell() {
                     YouTubeCreateRoomScreen(
                         onBack = { navController.popBackStack() },
                         onRoomCreated = { createdRoom, isStealth ->
+                            YouTubeRoomManager.recordVisitedRoom(context.applicationContext, createdRoom)
                             RoomNavState.setRoom(
                                 roomId = createdRoom.roomId,
                                 videoId = createdRoom.videoId,
@@ -668,6 +710,189 @@ fun RootAppShell() {
                             )
                         }
                     )
+                }
+            }
+
+            // Global Real-Time YouTube Room Invite Modal ("نعم / لا / تجاهل")
+            val activeInvite = pendingRoomInvites.firstOrNull()
+            if (activeInvite != null && !CallActivity.isCallActive) {
+                val isInviteDark = isAppInDarkTheme()
+                Dialog(
+                    onDismissRequest = {
+                        dismissedRoomInviteIds.add(activeInvite.id)
+                        pendingRoomInvites.removeAll { it.id == activeInvite.id }
+                        YouTubeRoomManager.respondToRoomInvite(context, activeInvite.id, "ignored")
+                    },
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
+                ) {
+                    AppSettingsManager.EnforceSecureDialogWindow()
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = if (isInviteDark) DarkSurface else Color.White,
+                            border = BorderStroke(1.dp, if (isInviteDark) DarkBorder else Color(0xFFBFDBFE)),
+                            shadowElevation = 12.dp,
+                            modifier = Modifier
+                                .fillMaxWidth(0.88f)
+                                .padding(16.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isInviteDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.LiveTv,
+                                        contentDescription = null,
+                                        tint = Color(0xFF2563EB),
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+
+                                Text(
+                                    text = "دعوة إلى غرفة مشاهدة يوتيوب",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color(0xFF2563EB)
+                                )
+
+                                Text(
+                                    text = "${activeInvite.inviterName} يطلب منك الانضمام إلى غرفته",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (isInviteDark) DarkTextPrimary else Color(0xFF0F172A),
+                                    textAlign = TextAlign.Center
+                                )
+
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isInviteDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
+                                    border = BorderStroke(1.dp, if (isInviteDark) DarkBorder else Color(0xFFE2E8F0))
+                                ) {
+                                    val privLabel = when (activeInvite.privacyMode) {
+                                        RoomPrivacyMode.PUBLIC -> "غرفة عامة"
+                                        RoomPrivacyMode.FRIENDS -> "غرفة أصدقاء"
+                                        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "غرفة خاصة"
+                                    }
+                                    Text(
+                                        text = "${activeInvite.roomTitle} • $privLabel",
+                                        fontSize = 11.5.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = if (isInviteDark) DarkTextSecondary else Color(0xFF475569),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            val inv = activeInvite
+                                            dismissedRoomInviteIds.add(inv.id)
+                                            pendingRoomInvites.removeAll { it.id == inv.id }
+                                            YouTubeRoomManager.respondToRoomInvite(context, inv.id, "accepted")
+                                            YouTubeRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                                                val vId = latest?.videoId.orEmpty()
+                                                val title = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle
+                                                val code = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode
+                                                YouTubeRoomManager.recordVisitedRoom(
+                                                    context = context.applicationContext,
+                                                    roomId = inv.roomId,
+                                                    roomCode = code,
+                                                    title = title,
+                                                    hostName = latest?.hostName ?: inv.inviterName,
+                                                    hostId = latest?.hostId ?: inv.inviterId,
+                                                    videoId = vId,
+                                                    currentVideoTitle = latest?.currentVideoTitle.orEmpty(),
+                                                    privacyMode = latest?.privacyMode ?: inv.privacyMode
+                                                )
+                                                RoomNavState.setRoom(
+                                                    roomId = inv.roomId,
+                                                    videoId = vId,
+                                                    roomTitle = title,
+                                                    roomCode = code,
+                                                    isStealth = false
+                                                )
+                                                try {
+                                                    navController.navigate("youtube_room") {
+                                                        launchSingleTop = true
+                                                    }
+                                                } catch (_: Throwable) {}
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp)
+                                    ) {
+                                        Text(
+                                            text = "نعم",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color.White
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            dismissedRoomInviteIds.add(activeInvite.id)
+                                            pendingRoomInvites.removeAll { it.id == activeInvite.id }
+                                            YouTubeRoomManager.respondToRoomInvite(context, activeInvite.id, "declined")
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = if (isInviteDark) Color(0xFF450A0A).copy(alpha = 0.45f) else Color(0xFFFEF2F2),
+                                            contentColor = Color(0xFFDC2626)
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp)
+                                    ) {
+                                        Text(
+                                            text = "لا",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily
+                                        )
+                                    }
+                                }
+
+                                TextButton(
+                                    onClick = {
+                                        dismissedRoomInviteIds.add(activeInvite.id)
+                                        pendingRoomInvites.removeAll { it.id == activeInvite.id }
+                                        YouTubeRoomManager.respondToRoomInvite(context, activeInvite.id, "ignored")
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "تجاهل الرسالة",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFamily = TajawalFontFamily,
+                                        color = if (isInviteDark) DarkTextSecondary else Color(0xFF64748B)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -57,6 +57,7 @@ fun YouTubeCreateRoomScreen(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val isDark = isAppInDarkTheme()
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" } }
 
     var roomTitle by remember { mutableStateOf("غرفة $currentUserName") }
@@ -92,35 +93,41 @@ fun YouTubeCreateRoomScreen(
             PrivacyOptionUi(
                 mode = RoomPrivacyMode.INVITE_ONLY,
                 title = "بدعوة خاصة",
-                subtitle = "الدخول عبر الكود فقط",
+                subtitle = "بالكود أو دعوة صديق",
                 icon = Icons.Default.VpnKey
             ),
             PrivacyOptionUi(
                 mode = RoomPrivacyMode.ONLY_ME,
                 title = "خاصة لي",
-                subtitle = "مشاهدة منفردة أو تجربة",
+                subtitle = "خاصة وبإمكانك دعوة أصدقاء",
                 icon = Icons.Default.Lock
             )
         )
     }
 
-    val accentRed = Color(0xFFDC2626)
-    val accentRedSoft = Color(0xFFFEF2F2)
-    val accentRedBorder = Color(0xFFFECACA)
-    val textPrimary = Color(0xFF0F172A)
-    val textSecondary = Color(0xFF64748B)
-    val cardBorder = Color(0xFFE2E8F0)
+    // Unified App Theme Tokens (Blue Primary matching Messenger / ChatListScreen + Dark/Light Support)
+    val screenBg = getAppScreenBackground()
+    val surfaceBg = if (isDark) DarkSurface else Color.White
+    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
+    val inputContainerBg = if (isDark) DarkBg else Color(0xFFF4F7FB)
+    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
+    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
+    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
+    val primarySoftBorder = if (isDark) Color(0xFF3B82F6).copy(alpha = 0.55f) else Color(0xFFBFDBFE)
+    val textPrimary = if (isDark) DarkTextPrimary else TextPrimary
+    val textSecondary = if (isDark) DarkTextSecondary else TextSecondary
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Scaffold(
             modifier = Modifier
                 .fillMaxSize()
-                .background(getAppScreenBackground()),
-            containerColor = Color.Transparent,
+                .background(screenBg),
+            containerColor = screenBg,
             topBar = {
                 Surface(
-                    color = Color.White,
-                    shadowElevation = 1.dp,
+                    color = surfaceBg,
+                    shadowElevation = 2.dp,
+                    border = BorderStroke(0.6.dp, borderColor),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -134,16 +141,16 @@ fun YouTubeCreateRoomScreen(
                         Surface(
                             onClick = { if (!isCreating) onBack() },
                             shape = CircleShape,
-                            color = Color(0xFFF8FAFC),
-                            border = BorderStroke(1.dp, cardBorder),
-                            modifier = Modifier.size(40.dp)
+                            color = subtleBg,
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier.size(38.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.ArrowForward,
                                     contentDescription = "رجوع",
-                                    tint = textPrimary,
-                                    modifier = Modifier.size(20.dp)
+                                    tint = primaryBlue,
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                         }
@@ -151,13 +158,13 @@ fun YouTubeCreateRoomScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "إنشاء غرفة يوتيوب",
-                                fontSize = 18.sp,
+                                fontSize = 17.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = textPrimary
                             )
                             Text(
-                                text = "جهّز غرفتك وشارك الكود مع أصدقائك للمشاهدة معاً",
+                                text = "مشاهدة جماعية متزامنة بجودة عالية",
                                 fontSize = 11.5.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = textSecondary,
@@ -170,14 +177,18 @@ fun YouTubeCreateRoomScreen(
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(accentRedSoft),
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(Color(0xFF1D4ED8), Color(0xFF2563EB), Color(0xFF0EA5E9))
+                                    )
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.SmartDisplay,
                                 contentDescription = null,
-                                tint = accentRed,
-                                modifier = Modifier.size(22.dp)
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -185,17 +196,42 @@ fun YouTubeCreateRoomScreen(
             },
             bottomBar = {
                 Surface(
-                    color = Color.White,
+                    color = surfaceBg,
                     shadowElevation = 8.dp,
-                    border = BorderStroke(0.8.dp, cardBorder),
+                    border = BorderStroke(0.75.dp, borderColor),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        OutlinedButton(
+                            onClick = { if (!isCreating) onBack() },
+                            enabled = !isCreating,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, borderColor),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = subtleBg,
+                                contentColor = textPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(0.42f)
+                                .height(48.dp)
+                        ) {
+                            Text(
+                                text = "إلغاء",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = TajawalFontFamily,
+                                maxLines = 1
+                            )
+                        }
+
                         Button(
                             onClick = {
                                 if (isCreating) return@Button
@@ -243,42 +279,46 @@ fun YouTubeCreateRoomScreen(
                             },
                             enabled = !isCreating,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(54.dp),
-                            shape = RoundedCornerShape(16.dp),
+                                .weight(1f)
+                                .height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = accentRed,
-                                disabledContainerColor = accentRed.copy(alpha = 0.65f)
+                                containerColor = primaryBlue,
+                                disabledContainerColor = primaryBlue.copy(alpha = 0.6f)
                             )
                         ) {
                             if (isCreating) {
                                 CircularProgressIndicator(
                                     color = Color.White,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(22.dp)
+                                    strokeWidth = 2.2.dp,
+                                    modifier = Modifier.size(19.dp)
                                 )
-                                Spacer(modifier = Modifier.width(10.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "جاري تجهيز الغرفة...",
-                                    fontSize = 14.sp,
+                                    text = "جاري الإنشاء...",
+                                    fontSize = 13.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color.White
+                                    color = Color.White,
+                                    maxLines = 1
                                 )
                             } else {
                                 Icon(
                                     imageVector = Icons.Default.PlayArrow,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "إنشاء الغرفة وبدء المشاهدة",
-                                    fontSize = 15.sp,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color.White
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -291,20 +331,64 @@ fun YouTubeCreateRoomScreen(
                     .fillMaxSize()
                     .padding(innerPadding)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // Card 1: Room Details & Quick Suggestions
+                // Sleek Unified Summary Banner matching Messenger-Blue Theme
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = Color.White,
-                    border = BorderStroke(1.dp, cardBorder),
+                    shape = RoundedCornerShape(18.dp),
+                    color = primarySoft,
+                    border = BorderStroke(1.dp, primarySoftBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(primaryBlue),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LiveTv,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "غرفة متزامنة مع الصوت والكاميرا",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "يمكنك دعوة أصدقائك من إعدادات الغرفة بعد الدخول مباشرة.",
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textSecondary
+                            )
+                        }
+                    }
+                }
+
+                // Card 1: Room Name
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = surfaceBg,
+                    border = BorderStroke(1.dp, borderColor),
                     shadowElevation = 1.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -314,19 +398,19 @@ fun YouTubeCreateRoomScreen(
                                 modifier = Modifier
                                     .size(30.dp)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(accentRedSoft),
+                                    .background(primarySoft),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Edit,
                                     contentDescription = null,
-                                    tint = accentRed,
+                                    tint = primaryBlue,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
                             Text(
                                 text = "اسم الغرفة",
-                                fontSize = 14.5.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = textPrimary
@@ -341,7 +425,7 @@ fun YouTubeCreateRoomScreen(
                                     text = "مثال: سهرة أفلام الأصدقاء",
                                     fontSize = 12.5.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color(0xFF94A3B8)
+                                    color = textSecondary
                                 )
                             },
                             trailingIcon = {
@@ -350,7 +434,7 @@ fun YouTubeCreateRoomScreen(
                                         Icon(
                                             imageVector = Icons.Default.Close,
                                             contentDescription = "مسح",
-                                            tint = Color(0xFF94A3B8),
+                                            tint = textSecondary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
@@ -361,27 +445,29 @@ fun YouTubeCreateRoomScreen(
                             singleLine = true,
                             enabled = !isCreating,
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = accentRed,
-                                unfocusedBorderColor = cardBorder,
-                                focusedContainerColor = Color(0xFFFAFAFA),
-                                unfocusedContainerColor = Color(0xFFFAFAFA),
-                                cursorColor = accentRed
+                                focusedTextColor = textPrimary,
+                                unfocusedTextColor = textPrimary,
+                                focusedBorderColor = primaryBlue,
+                                unfocusedBorderColor = borderColor,
+                                focusedContainerColor = inputContainerBg,
+                                unfocusedContainerColor = inputContainerBg,
+                                cursorColor = primaryBlue
                             )
                         )
                     }
                 }
 
-                // Card 2: Privacy Mode (Organized 2x2 Grid with Icon + Title + Subtitle)
+                // Card 2: Privacy Mode (Balanced 2x2 Grid)
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = Color.White,
-                    border = BorderStroke(1.dp, cardBorder),
+                    shape = RoundedCornerShape(20.dp),
+                    color = surfaceBg,
+                    border = BorderStroke(1.dp, borderColor),
                     shadowElevation = 1.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -391,19 +477,19 @@ fun YouTubeCreateRoomScreen(
                                 modifier = Modifier
                                     .size(30.dp)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(accentRedSoft),
+                                    .background(primarySoft),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Shield,
                                     contentDescription = null,
-                                    tint = accentRed,
+                                    tint = primaryBlue,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
                             Text(
                                 text = "خصوصية الغرفة",
-                                fontSize = 14.5.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = textPrimary
@@ -413,7 +499,9 @@ fun YouTubeCreateRoomScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             privacyOptions.chunked(2).forEach { rowItems ->
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Max),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     rowItems.forEach { option ->
@@ -425,13 +513,15 @@ fun YouTubeCreateRoomScreen(
                                                     selectedPrivacy = option.mode
                                                 }
                                             },
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = if (isSelected) accentRedSoft else Color(0xFFF8FAFC),
+                                            shape = RoundedCornerShape(15.dp),
+                                            color = if (isSelected) primarySoft else subtleBg,
                                             border = BorderStroke(
                                                 width = if (isSelected) 1.5.dp else 1.dp,
-                                                color = if (isSelected) accentRed else cardBorder
+                                                color = if (isSelected) primaryBlue else borderColor
                                             ),
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
                                         ) {
                                             Column(
                                                 modifier = Modifier.padding(12.dp),
@@ -444,10 +534,10 @@ fun YouTubeCreateRoomScreen(
                                                 ) {
                                                     Box(
                                                         modifier = Modifier
-                                                            .size(34.dp)
-                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .size(32.dp)
+                                                            .clip(RoundedCornerShape(9.dp))
                                                             .background(
-                                                                if (isSelected) accentRed else Color.White
+                                                                if (isSelected) primaryBlue else surfaceBg
                                                             ),
                                                         contentAlignment = Alignment.Center
                                                     ) {
@@ -455,15 +545,15 @@ fun YouTubeCreateRoomScreen(
                                                             imageVector = option.icon,
                                                             contentDescription = option.title,
                                                             tint = if (isSelected) Color.White else textSecondary,
-                                                            modifier = Modifier.size(18.dp)
+                                                            modifier = Modifier.size(17.dp)
                                                         )
                                                     }
                                                     if (isSelected) {
                                                         Icon(
                                                             imageVector = Icons.Default.CheckCircle,
                                                             contentDescription = null,
-                                                            tint = accentRed,
-                                                            modifier = Modifier.size(18.dp)
+                                                            tint = primaryBlue,
+                                                            modifier = Modifier.size(17.dp)
                                                         )
                                                     }
                                                 }
@@ -472,7 +562,9 @@ fun YouTubeCreateRoomScreen(
                                                     fontSize = 13.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     fontFamily = TajawalFontFamily,
-                                                    color = if (isSelected) Color(0xFF991B1B) else textPrimary
+                                                    color = if (isSelected) primaryBlue else textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
                                                     text = option.subtitle,
@@ -493,14 +585,14 @@ fun YouTubeCreateRoomScreen(
 
                 // Card 3: Optional Initial YouTube Link
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = Color.White,
-                    border = BorderStroke(1.dp, cardBorder),
+                    shape = RoundedCornerShape(20.dp),
+                    color = surfaceBg,
+                    border = BorderStroke(1.dp, borderColor),
                     shadowElevation = 1.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
+                        modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
@@ -511,13 +603,13 @@ fun YouTubeCreateRoomScreen(
                                 modifier = Modifier
                                     .size(30.dp)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(accentRedSoft),
+                                    .background(primarySoft),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Link,
                                     contentDescription = null,
-                                    tint = accentRed,
+                                    tint = primaryBlue,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -530,7 +622,7 @@ fun YouTubeCreateRoomScreen(
                                     color = textPrimary
                                 )
                                 Text(
-                                    text = "يمكنك لصق رابط يوتيوب الآن أو البحث داخل الغرفة لاحقاً",
+                                    text = "ألصق رابط يوتيوب الآن أو ابحث داخل الغرفة لاحقاً",
                                     fontSize = 10.5.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = textSecondary
@@ -546,7 +638,7 @@ fun YouTubeCreateRoomScreen(
                                     text = "https://youtu.be/... أو معرّف الفيديو",
                                     fontSize = 12.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color(0xFF94A3B8)
+                                    color = textSecondary
                                 )
                             },
                             trailingIcon = {
@@ -564,7 +656,7 @@ fun YouTubeCreateRoomScreen(
                                     Icon(
                                         imageVector = Icons.Default.ContentPaste,
                                         contentDescription = "لصق",
-                                        tint = accentRed,
+                                        tint = primaryBlue,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -574,19 +666,21 @@ fun YouTubeCreateRoomScreen(
                             singleLine = true,
                             enabled = !isCreating,
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = accentRed,
-                                unfocusedBorderColor = cardBorder,
-                                focusedContainerColor = Color(0xFFFAFAFA),
-                                unfocusedContainerColor = Color(0xFFFAFAFA),
-                                cursorColor = accentRed
+                                focusedTextColor = textPrimary,
+                                unfocusedTextColor = textPrimary,
+                                focusedBorderColor = primaryBlue,
+                                unfocusedBorderColor = borderColor,
+                                focusedContainerColor = inputContainerBg,
+                                unfocusedContainerColor = inputContainerBg,
+                                cursorColor = primaryBlue
                             )
                         )
 
                         if (extractedVideoId != null) {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, accentRedBorder),
+                                color = subtleBg,
+                                border = BorderStroke(1.dp, primarySoftBorder),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -609,7 +703,7 @@ fun YouTubeCreateRoomScreen(
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
-                                            color = accentRed
+                                            color = primaryBlue
                                         )
                                         Text(
                                             text = "المعرّف: $extractedVideoId",
@@ -623,7 +717,7 @@ fun YouTubeCreateRoomScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(8.dp))
             }
         }
     }

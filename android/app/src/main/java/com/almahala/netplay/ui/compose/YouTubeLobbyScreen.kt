@@ -73,8 +73,12 @@ fun YouTubeLobbyScreen(
     val isAppOwner = remember { YouTubeRoomManager.isAppOwner(context) }
     var isStealthModeActive by remember { mutableStateOf(false) }
 
-    // Real active public rooms state (NO fake items)
+    // Real active public & invited/friends rooms state
     val publicRooms = remember { mutableStateListOf<PublicYouTubeRoom>() }
+    val visitedRooms = remember { mutableStateListOf<VisitedYouTubeRoom>() }
+    var showVisitedRoomsTab by remember { mutableStateOf(false) }
+    var roomToDeleteConfirm by remember { mutableStateOf<PublicYouTubeRoom?>(null) }
+    var isDeletingRoom by remember { mutableStateOf(false) }
     var isLoadingRooms by remember { mutableStateOf(true) }
 
     // Join Dialog States
@@ -87,16 +91,28 @@ fun YouTubeLobbyScreen(
     var searchQuery by remember { mutableStateOf("") }
     var isSearchActive by remember { mutableStateOf(false) }
 
+    fun refreshVisitedRooms() {
+        val loaded = YouTubeRoomManager.getVisitedRooms(context)
+        visitedRooms.clear()
+        visitedRooms.addAll(loaded)
+    }
+
     // Refresh real rooms from backend & local storage
     fun refreshRooms() {
         isLoadingRooms = true
+        refreshVisitedRooms()
         YouTubeRoomManager.fetchRealPublicRooms(context) { rooms ->
             val myRooms = YouTubeRoomManager.loadRoomsLocally(context).filter {
-                val isMine = it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
-                isAppOwner || (isMine && it.privacyMode == RoomPrivacyMode.PUBLIC)
+                val isMine = it.hostId.equals(currentUserId, ignoreCase = true) ||
+                    (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+                isAppOwner || it.isInvited || it.isFriendRoom || isMine || it.privacyMode == RoomPrivacyMode.PUBLIC
             }
             val combined = (rooms + myRooms).distinctBy { it.roomId }.let { list ->
-                if (isAppOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                if (isAppOwner) list else list.filter { r ->
+                    val isMine = r.hostId.equals(currentUserId, ignoreCase = true) ||
+                        (currentUserName.isNotBlank() && r.hostName.equals(currentUserName, ignoreCase = true))
+                    r.privacyMode == RoomPrivacyMode.PUBLIC || r.isInvited || r.isFriendRoom || isMine
+                }
             }
             publicRooms.clear()
             publicRooms.addAll(combined)
@@ -125,6 +141,19 @@ fun YouTubeLobbyScreen(
             publicRooms.toList()
         } else {
             publicRooms.filter {
+                it.title.contains(searchQuery.trim(), ignoreCase = true) ||
+                it.currentVideoTitle.contains(searchQuery.trim(), ignoreCase = true) ||
+                it.hostName.contains(searchQuery.trim(), ignoreCase = true) ||
+                it.roomCode.contains(searchQuery.trim(), ignoreCase = true)
+            }
+        }
+    }
+
+    val filteredVisitedRooms = remember(searchQuery, visitedRooms.toList()) {
+        if (searchQuery.trim().isEmpty()) {
+            visitedRooms.toList()
+        } else {
+            visitedRooms.filter {
                 it.title.contains(searchQuery.trim(), ignoreCase = true) ||
                 it.currentVideoTitle.contains(searchQuery.trim(), ignoreCase = true) ||
                 it.hostName.contains(searchQuery.trim(), ignoreCase = true) ||
@@ -429,38 +458,255 @@ fun YouTubeLobbyScreen(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // ====================================================
-                // 3. LIST OF REAL PUBLIC ROOMS (الغرف العامة النشطة أونلاين حالياً)
+                // 3. FILTER TABS: ACTIVE ROOMS VS VISITED ROOMS (الغرف التي تمت زيارتها)
                 // ====================================================
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .padding(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        onClick = { showVisitedRoomsTab = false },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (!showVisitedRoomsTab) Color(0xFF2563EB) else Color.White,
+                        border = BorderStroke(1.dp, if (!showVisitedRoomsTab) Color(0xFF2563EB) else Color(0xFFE2E8F0)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .background(Color(0xFFDC2626), CircleShape)
-                        )
-                        Text(
-                            text = if (isAppOwner) "جميع الغرف (العامة والخاصة) (${filteredRooms.size})" else "الغرف العامة النشطة (${filteredRooms.size})",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = TajawalFontFamily,
-                            color = Color(0xFF0F172A)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(if (!showVisitedRoomsTab) Color.White else Color(0xFFDC2626), CircleShape)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isAppOwner) "كل الغرف (${filteredRooms.size})" else "الغرف النشطة (${filteredRooms.size})",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (!showVisitedRoomsTab) Color.White else Color(0xFF0F172A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            refreshVisitedRooms()
+                            showVisitedRoomsTab = true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (showVisitedRoomsTab) Color(0xFF2563EB) else Color.White,
+                        border = BorderStroke(1.dp, if (showVisitedRoomsTab) Color(0xFF2563EB) else Color(0xFFE2E8F0)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = "الغرف التي تمت زيارتها",
+                                tint = if (showVisitedRoomsTab) Color.White else Color(0xFF2563EB),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "تمت زيارتها (${filteredVisitedRooms.size})",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (showVisitedRoomsTab) Color.White else Color(0xFF0F172A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                // Online Rooms List or Empty State
-                if (isLoadingRooms) {
+                // Online Rooms List, Visited Rooms List, or Empty State
+                if (showVisitedRoomsTab) {
+                    if (filteredVisitedRooms.isEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 16.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 34.dp, horizontal = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .background(Color(0xFFEFF6FF), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.History,
+                                        contentDescription = null,
+                                        tint = Color(0xFF2563EB),
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "لا توجد غرف قمت بزيارتها بعد",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color(0xFF0F172A)
+                                )
+                                Text(
+                                    text = "عند دخولك إلى أي غرفة يوتيوب، ستُحفظ هنا للوصول السريع مع إمكانية حذفها في أي وقت.",
+                                    fontSize = 12.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color(0xFF64748B),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(filteredVisitedRooms, key = { it.roomId }) { vRoom ->
+                                Surface(
+                                    onClick = {
+                                        YouTubeRoomManager.recordVisitedRoom(
+                                            context = context,
+                                            roomId = vRoom.roomId,
+                                            roomCode = vRoom.roomCode,
+                                            title = vRoom.title,
+                                            hostName = vRoom.hostName,
+                                            hostId = vRoom.hostId,
+                                            videoId = vRoom.videoId,
+                                            currentVideoTitle = vRoom.currentVideoTitle,
+                                            privacyMode = vRoom.privacyMode
+                                        )
+                                        onEnterRoom(
+                                            vRoom.roomId,
+                                            vRoom.videoId,
+                                            vRoom.title,
+                                            vRoom.roomCode,
+                                            isAppOwner && isStealthModeActive
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = Color.White,
+                                    border = BorderStroke(1.dp, Color(0xFFE2EAFD)),
+                                    shadowElevation = 1.dp,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = 92.dp, height = 64.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0xFF0F172A)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (vRoom.thumbnailUrl.isNotBlank()) {
+                                                AsyncImage(
+                                                    model = vRoom.thumbnailUrl,
+                                                    contentDescription = vRoom.title,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.History,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFF94A3B8),
+                                                    modifier = Modifier.size(24.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = vRoom.title,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color(0xFF0F172A),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = "المضيف: ${vRoom.hostName} • ${vRoom.roomCode}",
+                                                fontSize = 11.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color(0xFF64748B),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (vRoom.currentVideoTitle.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = vRoom.currentVideoTitle,
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = Color(0xFF2563EB),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+
+                                        IconButton(
+                                            onClick = {
+                                                YouTubeRoomManager.removeVisitedRoom(context, vRoom.roomId)
+                                                visitedRooms.removeAll { it.roomId == vRoom.roomId }
+                                                Toast.makeText(context, "تم حذف الغرفة من سجل الزيارات", Toast.LENGTH_SHORT).show()
+                                            },
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .background(Color(0xFFFEF2F2), CircleShape)
+                                                .border(1.dp, Color(0xFFFECACA), CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.DeleteOutline,
+                                                contentDescription = "حذف من الزيارات",
+                                                tint = Color(0xFFDC2626),
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (isLoadingRooms) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -526,13 +772,17 @@ fun YouTubeLobbyScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(filteredRooms, key = { it.roomId }) { room ->
+                            val isMineRoom = room.hostId.equals(currentUserId, ignoreCase = true) ||
+                                (currentUserName.isNotBlank() && room.hostName.equals(currentUserName, ignoreCase = true))
+                            val canDeleteAndEnd = isAppOwner || isMineRoom
                             Surface(
                                 onClick = {
+                                    YouTubeRoomManager.recordVisitedRoom(context, room)
                                     onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isAppOwner && isStealthModeActive)
                                 },
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.White,
-                                border = BorderStroke(1.dp, Color(0xFFE2EAFD)),
+                                border = BorderStroke(1.dp, if (room.isInvited) Color(0xFF93C5FD) else Color(0xFFE2EAFD)),
                                 shadowElevation = 1.dp,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -634,7 +884,23 @@ fun YouTubeLobbyScreen(
                                                     color = Color(0xFF475569)
                                                 )
 
-                                                if (isAppOwner && room.privacyMode != RoomPrivacyMode.PUBLIC) {
+                                                if (room.isInvited) {
+                                                    Text(
+                                                        text = "• 💌 بدعوة خاصة",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = Color(0xFF2563EB)
+                                                    )
+                                                } else if (room.isFriendRoom) {
+                                                    Text(
+                                                        text = "• 👥 للأصدقاء",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = Color(0xFF059669)
+                                                    )
+                                                } else if ((isAppOwner || isMineRoom) && room.privacyMode != RoomPrivacyMode.PUBLIC) {
                                                     Text(
                                                         text = "• 🔒 خاصة",
                                                         fontSize = 10.sp,
@@ -725,21 +991,47 @@ fun YouTubeLobbyScreen(
                                             }
                                         }
 
-                                        // Enter Room Icon Button
-                                        IconButton(
-                                            onClick = {
-                                                onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isAppOwner && isStealthModeActive)
-                                            },
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .background(Color(0xFFDC2626), CircleShape)
+                                        // Right Action Buttons: Delete & End Room (Admin / Host) + Enter Room
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Default.ArrowBack,
-                                                contentDescription = "دخول الغرفة",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(16.dp)
-                                            )
+                                            if (canDeleteAndEnd) {
+                                                IconButton(
+                                                    onClick = {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        roomToDeleteConfirm = room
+                                                    },
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .background(Color(0xFFFEF2F2), CircleShape)
+                                                        .border(1.dp, Color(0xFFFECACA), CircleShape)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DeleteForever,
+                                                        contentDescription = "حذف وإنهاء الغرفة",
+                                                        tint = Color(0xFFDC2626),
+                                                        modifier = Modifier.size(17.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            IconButton(
+                                                onClick = {
+                                                    YouTubeRoomManager.recordVisitedRoom(context, room)
+                                                    onEnterRoom(room.roomId, room.videoId, room.title, room.roomCode, isAppOwner && isStealthModeActive)
+                                                },
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .background(Color(0xFF2563EB), CircleShape)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.ArrowBack,
+                                                    contentDescription = "دخول الغرفة",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -853,6 +1145,7 @@ fun YouTubeLobbyScreen(
                                     isVerifyingJoin = false
                                     result.onSuccess { matchedRoom ->
                                         isJoinRoomDialogOpen = false
+                                        YouTubeRoomManager.recordVisitedRoom(context, matchedRoom)
                                         Toast.makeText(context, "تم الانضمام للغرفة بنجاح! 🎬", Toast.LENGTH_SHORT).show()
                                         onEnterRoom(matchedRoom.roomId, matchedRoom.videoId, matchedRoom.title, matchedRoom.roomCode, isAppOwner && isStealthModeActive)
                                     }.onFailure { error ->
@@ -863,7 +1156,7 @@ fun YouTubeLobbyScreen(
                             },
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                             enabled = !isVerifyingJoin
                         ) {
                             if (isVerifyingJoin) {
@@ -876,6 +1169,115 @@ fun YouTubeLobbyScreen(
                                     fontFamily = TajawalFontFamily,
                                     color = Color.White
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ====================================================
+        // 6. CONFIRM DELETE & END ROOM DIALOG (Admin / Host)
+        // ====================================================
+        roomToDeleteConfirm?.let { targetRoom ->
+            Dialog(
+                onDismissRequest = { if (!isDeletingRoom) roomToDeleteConfirm = null },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
+                )
+            ) {
+                com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .padding(16.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .background(Color(0xFFFEF2F2), CircleShape)
+                                .border(1.dp, Color(0xFFFECACA), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteForever,
+                                contentDescription = null,
+                                tint = Color(0xFFDC2626),
+                                modifier = Modifier.size(25.dp)
+                            )
+                        }
+                        Text(
+                            text = "حذف وإنهاء الغرفة نهائياً",
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFF0F172A),
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "هل أنت متأكد من حذف وإنهاء غرفة \"${targetRoom.title}\"؟ سيتم إغلاق الغرفة وإخراج جميع المتصلين فيها فوراً.",
+                            fontSize = 12.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFF64748B),
+                            textAlign = TextAlign.Center
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { roomToDeleteConfirm = null },
+                                enabled = !isDeletingRoom,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, Color(0xFFCBD5E1)),
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            ) {
+                                Text(
+                                    text = "إلغاء",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color(0xFF334155)
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    isDeletingRoom = true
+                                    YouTubeRoomManager.deleteRoomAsHostOrOwner(context, targetRoom.roomId) { ok, msg ->
+                                        isDeletingRoom = false
+                                        roomToDeleteConfirm = null
+                                        if (ok) {
+                                            publicRooms.removeAll { it.roomId == targetRoom.roomId }
+                                            visitedRooms.removeAll { it.roomId == targetRoom.roomId }
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                enabled = !isDeletingRoom,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            ) {
+                                if (isDeletingRoom) {
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                } else {
+                                    Text(
+                                        text = "حذف وإنهاء",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = Color.White
+                                    )
+                                }
                             }
                         }
                     }

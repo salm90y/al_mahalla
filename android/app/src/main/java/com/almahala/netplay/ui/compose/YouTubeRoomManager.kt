@@ -45,6 +45,35 @@ data class PublicYouTubeRoom(
     val isLive: Boolean = true,
     val durationText: String = "مباشر",
     val privacyMode: RoomPrivacyMode = RoomPrivacyMode.PUBLIC,
+    val createdAt: Long = System.currentTimeMillis(),
+    val isInvited: Boolean = false,
+    val invitedByName: String = "",
+    val isFriendRoom: Boolean = false
+)
+
+data class VisitedYouTubeRoom(
+    val roomId: String,
+    val roomCode: String,
+    val title: String,
+    val hostName: String,
+    val hostId: String = "",
+    val currentVideoTitle: String = "",
+    val videoId: String = "",
+    val thumbnailUrl: String = "",
+    val privacyMode: RoomPrivacyMode = RoomPrivacyMode.PUBLIC,
+    val visitedAt: Long = System.currentTimeMillis()
+)
+
+data class RoomInviteItem(
+    val id: String,
+    val roomId: String,
+    val roomCode: String,
+    val roomTitle: String,
+    val inviterId: String,
+    val inviterName: String,
+    val inviteeId: String,
+    val privacyMode: RoomPrivacyMode = RoomPrivacyMode.PUBLIC,
+    val status: String = "pending",
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -104,6 +133,22 @@ object YouTubeRoomManager {
 
     private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private fun Request.Builder.withAuthHeaders(context: Context): Request.Builder {
+        val token = CloudflareClient.getAuthToken(context)
+        val uid = CloudflareClient.getCurrentUserId(context)
+        val uname = CloudflareClient.getCurrentUsername(context)
+        if (!token.isNullOrBlank()) {
+            addHeader("Authorization", "Bearer $token")
+        }
+        if (uid.isNotBlank()) {
+            addHeader("X-User-Id", uid)
+        }
+        if (uname.isNotBlank()) {
+            addHeader("X-User-Name", uname)
+        }
+        return this
     }
 
     /**
@@ -302,7 +347,7 @@ object YouTubeRoomManager {
     }
 
     /**
-     * Fetch all REAL active rooms (App owner sees all rooms including private)
+     * Fetch all REAL active rooms (App owner sees all; regular users see public + invited + friends rooms)
      */
     fun fetchRealPublicRooms(
         context: Context,
@@ -310,14 +355,30 @@ object YouTubeRoomManager {
     ) {
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val isOwner = isAppOwner(context)
-        val endpoint = if (isOwner) "$baseUrl/api/youtube/rooms/all" else "$baseUrl/api/youtube/rooms/public"
+        val currentUid = CloudflareClient.getCurrentUserId(context)
+        val currentUname = CloudflareClient.getCurrentUsername(context)
+        val encodedUid = Uri.encode(currentUid)
+        val endpoint = if (isOwner) "$baseUrl/api/youtube/rooms/all" else "$baseUrl/api/youtube/rooms/public?userId=$encodedUid"
 
-        val request = Request.Builder().url(endpoint).get().build()
+        val request = Request.Builder()
+            .url(endpoint)
+            .withAuthHeaders(context)
+            .get()
+            .build()
+
+        fun isVisibleLocalRoom(room: PublicYouTubeRoom): Boolean {
+            if (isOwner) return true
+            if (room.privacyMode == RoomPrivacyMode.PUBLIC) return true
+            if (room.isInvited || room.isFriendRoom) return true
+            val isMine = (currentUid.isNotBlank() && room.hostId.equals(currentUid, ignoreCase = true)) ||
+                (currentUname.isNotBlank() && room.hostName.equals(currentUname, ignoreCase = true))
+            return isMine
+        }
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context).filter { isOwner || it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val local = loadRoomsLocally(context).filter { isVisibleLocalRoom(it) }
                     onComplete(local)
                 }
             }
@@ -353,25 +414,34 @@ object YouTubeRoomManager {
                                         isLive = rObj.optBoolean("isLive", true),
                                         durationText = "مباشر",
                                         privacyMode = pMode,
-                                        createdAt = rObj.optLong("createdAt", System.currentTimeMillis())
+                                        createdAt = rObj.optLong("createdAt", System.currentTimeMillis()),
+                                        isInvited = rObj.optBoolean("isInvited", false),
+                                        invitedByName = rObj.optString("invitedByName", ""),
+                                        isFriendRoom = rObj.optBoolean("isFriendRoom", false)
                                     )
                                 )
                             }
                         }
                     } catch (_: Exception) {}
 
-                    val local = loadRoomsLocally(context).filter { isOwner || it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    // Clean up local cache if authoritative server succeeded with empty or updated list:
+                    // Keep only local rooms visible to user that aren't stale deleted rooms if network returned cleanly
+                    val local = loadRoomsLocally(context).filter { isVisibleLocalRoom(it) }
                     for (loc in local) {
                         val existingIdx = resultList.indexOfFirst { it.roomId == loc.roomId || it.roomCode == loc.roomCode }
-                        if (existingIdx < 0) {
+                        if (existingIdx < 0 && !resp.isSuccessful) {
                             resultList.add(loc)
                         }
                     }
 
-                    val finalRooms = if (isOwner) resultList else resultList.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val finalRooms = if (isOwner) resultList else resultList.filter { isVisibleLocalRoom(it) }
 
                     // Save verified authoritative rooms from server locally
-                    finalRooms.forEach { saveRoomLocally(context, it) }
+                    if (resp.isSuccessful) {
+                        saveRoomsListLocally(context, finalRooms)
+                    } else {
+                        finalRooms.forEach { saveRoomLocally(context, it) }
+                    }
 
                     mainHandler.post {
                         synchronized(roomsLock) {
@@ -552,6 +622,9 @@ object YouTubeRoomManager {
                         put("viewersCount", r.viewersCount)
                         put("privacyMode", r.privacyMode.name)
                         put("createdAt", r.createdAt)
+                        put("isInvited", r.isInvited)
+                        put("invitedByName", r.invitedByName)
+                        put("isFriendRoom", r.isFriendRoom)
                     }
                     arr.put(o)
                 }
@@ -599,7 +672,10 @@ object YouTubeRoomManager {
                             isLive = true,
                             durationText = "مباشر",
                             privacyMode = pMode,
-                            createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                            createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                            isInvited = o.optBoolean("isInvited", false),
+                            invitedByName = o.optString("invitedByName", ""),
+                            isFriendRoom = o.optBoolean("isFriendRoom", false)
                         )
                     )
                 }
@@ -608,10 +684,273 @@ object YouTubeRoomManager {
         }
     }
 
+    // ====================================================
+    // VISITED ROOMS HISTORY (Per-Account Storage)
+    // ====================================================
+    private fun visitedRoomsKey(context: Context): String {
+        val uid = CloudflareClient.getCurrentUserId(context).ifBlank { "default_user" }
+        return "visited_rooms_$uid"
+    }
+
+    fun recordVisitedRoom(
+        context: Context,
+        roomId: String,
+        roomCode: String,
+        title: String,
+        hostName: String = "",
+        hostId: String = "",
+        videoId: String = "",
+        currentVideoTitle: String = "",
+        privacyMode: RoomPrivacyMode = RoomPrivacyMode.PUBLIC
+    ) {
+        if (roomId.isBlank() || roomId == "yt_room_default") return
+        synchronized(roomsLock) {
+            try {
+                val list = getVisitedRooms(context).toMutableList()
+                list.removeAll { it.roomId == roomId }
+                val thumb = if (videoId.isNotBlank()) "https://img.youtube.com/vi/$videoId/hqdefault.jpg" else ""
+                list.add(
+                    0,
+                    VisitedYouTubeRoom(
+                        roomId = roomId,
+                        roomCode = roomCode,
+                        title = title.ifBlank { "غرفة يوتيوب" },
+                        hostName = hostName.ifBlank { "مضيف" },
+                        hostId = hostId,
+                        currentVideoTitle = currentVideoTitle,
+                        videoId = videoId,
+                        thumbnailUrl = thumb,
+                        privacyMode = privacyMode,
+                        visitedAt = System.currentTimeMillis()
+                    )
+                )
+                saveVisitedRooms(context, list.take(40))
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun recordVisitedRoom(context: Context, room: PublicYouTubeRoom) {
+        recordVisitedRoom(
+            context = context,
+            roomId = room.roomId,
+            roomCode = room.roomCode,
+            title = room.title,
+            hostName = room.hostName,
+            hostId = room.hostId,
+            videoId = room.videoId,
+            currentVideoTitle = room.currentVideoTitle,
+            privacyMode = room.privacyMode
+        )
+    }
+
+    private fun saveVisitedRooms(context: Context, list: List<VisitedYouTubeRoom>) {
+        val arr = JSONArray()
+        list.forEach { v ->
+            arr.put(
+                JSONObject().apply {
+                    put("roomId", v.roomId)
+                    put("roomCode", v.roomCode)
+                    put("title", v.title)
+                    put("hostName", v.hostName)
+                    put("hostId", v.hostId)
+                    put("currentVideoTitle", v.currentVideoTitle)
+                    put("videoId", v.videoId)
+                    put("thumbnailUrl", v.thumbnailUrl)
+                    put("privacyMode", v.privacyMode.name)
+                    put("visitedAt", v.visitedAt)
+                }
+            )
+        }
+        getPrefs(context).edit().putString(visitedRoomsKey(context), arr.toString()).apply()
+    }
+
+    fun getVisitedRooms(context: Context): List<VisitedYouTubeRoom> {
+        return synchronized(roomsLock) {
+            val result = mutableListOf<VisitedYouTubeRoom>()
+            try {
+                val raw = getPrefs(context).getString(visitedRoomsKey(context), null) ?: return@synchronized emptyList()
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val pMode = try {
+                        RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC"))
+                    } catch (_: Exception) {
+                        RoomPrivacyMode.PUBLIC
+                    }
+                    result.add(
+                        VisitedYouTubeRoom(
+                            roomId = o.optString("roomId"),
+                            roomCode = o.optString("roomCode"),
+                            title = o.optString("title"),
+                            hostName = o.optString("hostName"),
+                            hostId = o.optString("hostId"),
+                            currentVideoTitle = o.optString("currentVideoTitle"),
+                            videoId = o.optString("videoId"),
+                            thumbnailUrl = o.optString("thumbnailUrl"),
+                            privacyMode = pMode,
+                            visitedAt = o.optLong("visitedAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+            result
+        }
+    }
+
+    fun removeVisitedRoom(context: Context, roomId: String) {
+        synchronized(roomsLock) {
+            try {
+                val updated = getVisitedRooms(context).filterNot { it.roomId == roomId }
+                saveVisitedRooms(context, updated)
+            } catch (_: Exception) {}
+        }
+    }
+
+    // ====================================================
+    // ROOM INVITATIONS (Send, Fetch Pending, Respond)
+    // ====================================================
+    fun inviteFriendToRoom(
+        context: Context,
+        roomId: String,
+        roomTitle: String,
+        roomCode: String,
+        privacyMode: RoomPrivacyMode,
+        friendId: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val inviterName = CloudflareClient.getCurrentUsername(context).ifBlank { "صديق" }
+        val jsonBody = JSONObject().apply {
+            put("roomId", roomId)
+            put("roomTitle", roomTitle)
+            put("roomCode", roomCode)
+            put("privacyMode", privacyMode.name)
+            put("inviteeId", friendId)
+            put("inviterName", inviterName)
+        }
+        val request = Request.Builder()
+            .url("$baseUrl/api/youtube/rooms/invite")
+            .withAuthHeaders(context)
+            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(false, "تعذر إرسال الدعوة حالياً") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val ok = resp.isSuccessful
+                    mainHandler.post {
+                        if (ok) {
+                            onComplete(true, "تم إرسال الدعوة بنجاح")
+                        } else {
+                            onComplete(false, "تعذر إرسال الدعوة")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fun fetchPendingRoomInvites(
+        context: Context,
+        onComplete: (List<RoomInviteItem>) -> Unit
+    ) {
+        val uid = CloudflareClient.getCurrentUserId(context)
+        if (uid.isBlank() || uid == "user_me") {
+            mainHandler.post { onComplete(emptyList()) }
+            return
+        }
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val request = Request.Builder()
+            .url("$baseUrl/api/youtube/rooms/invites")
+            .withAuthHeaders(context)
+            .get()
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(emptyList()) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val list = mutableListOf<RoomInviteItem>()
+                    try {
+                        val body = resp.body?.string().orEmpty()
+                        val obj = JSONObject(body)
+                        if (obj.optBoolean("success", false)) {
+                            val arr = obj.optJSONArray("invites") ?: JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val item = arr.getJSONObject(i)
+                                val pMode = try {
+                                    RoomPrivacyMode.valueOf(item.optString("privacyMode", "PUBLIC"))
+                                } catch (_: Exception) {
+                                    RoomPrivacyMode.PUBLIC
+                                }
+                                list.add(
+                                    RoomInviteItem(
+                                        id = item.optString("id"),
+                                        roomId = item.optString("roomId"),
+                                        roomCode = item.optString("roomCode"),
+                                        roomTitle = item.optString("roomTitle", "غرفة يوتيوب"),
+                                        inviterId = item.optString("inviterId"),
+                                        inviterName = item.optString("inviterName", "صديق"),
+                                        inviteeId = item.optString("inviteeId"),
+                                        privacyMode = pMode,
+                                        status = item.optString("status", "pending"),
+                                        createdAt = item.optLong("createdAt", System.currentTimeMillis())
+                                    )
+                                )
+                            }
+                        }
+                    } catch (_: Exception) {}
+                    mainHandler.post { onComplete(list) }
+                }
+            }
+        })
+    }
+
+    fun respondToRoomInvite(
+        context: Context,
+        inviteId: String,
+        action: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val jsonBody = JSONObject().apply {
+            put("inviteId", inviteId)
+            put("action", action)
+        }
+        val request = Request.Builder()
+            .url("$baseUrl/api/youtube/rooms/invites/respond")
+            .withAuthHeaders(context)
+            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete?.invoke(false) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    mainHandler.post { onComplete?.invoke(resp.isSuccessful) }
+                }
+            }
+        })
+    }
+
     /**
-     * Delete room locally and inform backend
+     * Delete room locally and terminate on backend (Host or Admin / App Owner)
      */
-    fun deleteRoomLocally(context: Context, roomId: String) {
+    fun deleteRoomAsHostOrOwner(
+        context: Context,
+        roomId: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
         try {
             synchronized(roomsLock) {
                 removeMatchingActiveRooms { it.roomId == roomId }
@@ -619,22 +958,45 @@ object YouTubeRoomManager {
                 list.removeAll { it.roomId == roomId }
                 saveRoomsListLocally(context, list)
             }
+            removeVisitedRoom(context, roomId)
 
-            // Delete remotely on Cloudflare Worker if connected
             val baseUrl = CloudflareClient.getBaseUrl(context)
             val jsonBody = JSONObject().apply {
                 put("roomId", roomId)
             }
             val request = Request.Builder()
                 .url("$baseUrl/api/youtube/rooms/delete")
+                .withAuthHeaders(context)
                 .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
                 .build()
 
             httpClient.newCall(request).enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {}
-                override fun onResponse(call: Call, response: Response) { response.close() }
+                override fun onFailure(call: Call, e: IOException) {
+                    mainHandler.post { onComplete(false, "تعذر الاتصال بالخادم لحذف الغرفة") }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        mainHandler.post {
+                            if (resp.isSuccessful) {
+                                onComplete(true, "تم حذف وإنهاء الغرفة للجميع")
+                            } else {
+                                onComplete(false, "فشل حذف الغرفة (${resp.code})")
+                            }
+                        }
+                    }
+                }
             })
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+            mainHandler.post { onComplete(false, "حدث خطأ غير متوقع") }
+        }
+    }
+
+    /**
+     * Delete room locally and inform backend
+     */
+    fun deleteRoomLocally(context: Context, roomId: String) {
+        deleteRoomAsHostOrOwner(context, roomId) { _, _ -> }
     }
 }
 
@@ -657,7 +1019,8 @@ class YouTubeSyncWebSocket(
     private val onPresenceReceived: ((userId: String, username: String, status: String) -> Unit)? = null,
     private val onMemberHelloReceived: ((userId: String, username: String, role: String, hasCameraActive: Boolean, isFrontCamera: Boolean, isTalking: Boolean) -> Unit)? = null,
     private val onConnectionStateChanged: ((isConnected: Boolean) -> Unit)? = null,
-    private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null
+    private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null,
+    private val onRoomClosed: (() -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -828,6 +1191,9 @@ class YouTubeSyncWebSocket(
                             val isCam = obj.optBoolean("isCameraActive", false)
                             val isFront = obj.optBoolean("isFront", true)
                             mainHandler.post { onCameraStateReceived?.invoke(uId, uName, isCam, isFront) }
+                        }
+                        "yt_room_closed" -> {
+                            mainHandler.post { onRoomClosed?.invoke() }
                         }
                     }
                 } catch (e: Exception) {

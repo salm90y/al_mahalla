@@ -51,6 +51,16 @@ export class ChatRoomDO {
 
   async fetch(request: Request) {
     const url = new URL(request.url);
+    if (url.pathname === "/room-closed") {
+      this.currentVideo = null;
+      this.currentMovie = null;
+      this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
+      for (const [ws] of this.sessions) {
+        try { ws.close(1000, "Room closed"); } catch {}
+      }
+      this.sessions.clear();
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
     if (url.pathname === "/websocket") {
       const upgradeHeader = request.headers.get("Upgrade");
       if (!upgradeHeader || upgradeHeader !== "websocket") {
@@ -1860,26 +1870,50 @@ async function upsertVerifiedOAuthUser(
 }
 
 let isolateMediaRoomsReady = false;
+let isolateRoomInvitesReady = false;
 async function ensureMediaRoomsTable(db: any) {
-  if (!db || isolateMediaRoomsReady) return;
-  try {
-    await db.prepare(`CREATE TABLE IF NOT EXISTS media_rooms (
-      room_id TEXT PRIMARY KEY,
-      room_type TEXT NOT NULL,
-      room_code TEXT NOT NULL,
-      title TEXT NOT NULL,
-      host_id TEXT DEFAULT '',
-      host_name TEXT DEFAULT '',
-      privacy_mode TEXT DEFAULT 'PUBLIC',
-      payload_json TEXT NOT NULL,
-      is_live INTEGER DEFAULT 1,
-      created_at INTEGER NOT NULL,
-      last_active INTEGER NOT NULL
-    )`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_media_rooms_type_priv ON media_rooms(room_type, privacy_mode, last_active DESC)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_media_rooms_code ON media_rooms(room_code)`).run();
-    isolateMediaRoomsReady = true;
-  } catch (_) {}
+  if (!db) return;
+  if (!isolateMediaRoomsReady) {
+    try {
+      await db.prepare(`CREATE TABLE IF NOT EXISTS media_rooms (
+        room_id TEXT PRIMARY KEY,
+        room_type TEXT NOT NULL,
+        room_code TEXT NOT NULL,
+        title TEXT NOT NULL,
+        host_id TEXT DEFAULT '',
+        host_name TEXT DEFAULT '',
+        privacy_mode TEXT DEFAULT 'PUBLIC',
+        payload_json TEXT NOT NULL,
+        is_live INTEGER DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        last_active INTEGER NOT NULL
+      )`).run();
+      await db.prepare(`CREATE INDEX IF NOT EXISTS idx_media_rooms_type_priv ON media_rooms(room_type, privacy_mode, last_active DESC)`).run();
+      await db.prepare(`CREATE INDEX IF NOT EXISTS idx_media_rooms_code ON media_rooms(room_code)`).run();
+      isolateMediaRoomsReady = true;
+    } catch (_) {}
+  }
+  if (!isolateRoomInvitesReady) {
+    try {
+      await db.prepare(`CREATE TABLE IF NOT EXISTS room_invites (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        room_type TEXT NOT NULL DEFAULT 'youtube',
+        room_code TEXT NOT NULL DEFAULT '',
+        room_title TEXT NOT NULL DEFAULT '',
+        inviter_id TEXT NOT NULL,
+        inviter_name TEXT NOT NULL DEFAULT '',
+        invitee_id TEXT NOT NULL,
+        privacy_mode TEXT NOT NULL DEFAULT 'PUBLIC',
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`).run();
+      await db.prepare(`CREATE INDEX IF NOT EXISTS idx_room_invites_invitee ON room_invites(invitee_id, status, created_at DESC)`).run();
+      await db.prepare(`CREATE INDEX IF NOT EXISTS idx_room_invites_room ON room_invites(room_id, invitee_id)`).run();
+      isolateRoomInvitesReady = true;
+    } catch (_) {}
+  }
 }
 
 async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
@@ -7317,9 +7351,12 @@ export default {
         return json({ success: true, room: roomData });
       }
 
-      // 2. Get public active rooms (ONLY real public active rooms, strictly consistent via D1 + KV merge)
+      // 2. Get public active rooms + invited private/friends rooms for the requesting user
       if ((url.pathname === "/api/youtube/rooms/public" || url.pathname === "/youtube/rooms/public") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser().catch(() => null);
+        const requesterId = (auth?.id || url.searchParams.get("userId") || "").trim();
+        const requesterAliases = auth ? getIdentityAliases(auth) : (requesterId ? [requesterId] : []);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
@@ -7338,6 +7375,82 @@ export default {
               } catch (_) {}
             }
           } catch (_) {}
+
+          // Also include private / friends rooms where the current user was explicitly invited, hosted, or is a confirmed friend
+          if (requesterAliases.length > 0) {
+            for (const alias of requesterAliases.slice(0, 4)) {
+              try {
+                const invRes = await env.DB.prepare(
+                  `SELECT mr.payload_json, ri.inviter_name FROM media_rooms mr
+                   INNER JOIN room_invites ri ON mr.room_id = ri.room_id
+                   WHERE mr.room_type = 'youtube'
+                     AND LOWER(ri.invitee_id) = LOWER(?)
+                     AND ri.status IN ('pending', 'accepted', 'ignored')
+                     AND mr.last_active > ?
+                   ORDER BY ri.updated_at DESC LIMIT 40`
+                ).bind(alias, cutoff).all();
+                for (const row of (invRes.results || []) as any[]) {
+                  try {
+                    const parsed = JSON.parse(row.payload_json);
+                    if (parsed?.roomId && !seenIds.has(parsed.roomId)) {
+                      seenIds.add(parsed.roomId);
+                      parsed.isInvited = true;
+                      if (row.inviter_name) parsed.invitedByName = String(row.inviter_name);
+                      rooms.push(parsed);
+                    }
+                  } catch (_) {}
+                }
+              } catch (_) {}
+
+              // Host's own active rooms
+              try {
+                const ownRes = await env.DB.prepare(
+                  `SELECT payload_json FROM media_rooms
+                   WHERE room_type = 'youtube' AND LOWER(host_id) = LOWER(?) AND last_active > ?
+                   ORDER BY last_active DESC LIMIT 20`
+                ).bind(alias, cutoff).all();
+                for (const row of (ownRes.results || []) as any[]) {
+                  try {
+                    const parsed = JSON.parse(row.payload_json);
+                    if (parsed?.roomId && !seenIds.has(parsed.roomId)) {
+                      seenIds.add(parsed.roomId);
+                      rooms.push(parsed);
+                    }
+                  } catch (_) {}
+                }
+              } catch (_) {}
+
+              // Friends-only rooms created by confirmed friends
+              try {
+                const friendsRoomsRes = await env.DB.prepare(
+                  `SELECT mr.payload_json FROM media_rooms mr
+                   WHERE mr.room_type = 'youtube'
+                     AND UPPER(mr.privacy_mode) = 'FRIENDS'
+                     AND mr.last_active > ?
+                     AND EXISTS (
+                       SELECT 1 FROM friendships f
+                       WHERE f.status = 'accepted'
+                         AND COALESCE(f.is_blocked, 0) = 0
+                         AND (
+                           (LOWER(f.user1_id) = LOWER(?) AND LOWER(f.user2_id) = LOWER(mr.host_id))
+                           OR (LOWER(f.user2_id) = LOWER(?) AND LOWER(f.user1_id) = LOWER(mr.host_id))
+                         )
+                     )
+                   ORDER BY mr.last_active DESC LIMIT 30`
+                ).bind(cutoff, alias, alias).all();
+                for (const row of (friendsRoomsRes.results || []) as any[]) {
+                  try {
+                    const parsed = JSON.parse(row.payload_json);
+                    if (parsed?.roomId && !seenIds.has(parsed.roomId)) {
+                      seenIds.add(parsed.roomId);
+                      parsed.isFriendRoom = true;
+                      rooms.push(parsed);
+                    }
+                  } catch (_) {}
+                }
+              } catch (_) {}
+            }
+          }
         }
         if (env.SESSIONS) {
           try {
@@ -7350,6 +7463,22 @@ export default {
                 const parsed = JSON.parse(rRaw);
                 if (!parsed.privacyMode || String(parsed.privacyMode).toUpperCase() === "PUBLIC") {
                   seenIds.add(parsed.roomId || rId);
+                  rooms.push(parsed);
+                }
+              }
+            }
+            for (const alias of requesterAliases.slice(0, 4)) {
+              const invListRaw = await env.SESSIONS.get(`yt_user_invites:${alias.toLowerCase()}`);
+              const invList: any[] = invListRaw ? JSON.parse(invListRaw) : [];
+              for (const inv of invList) {
+                if (!inv?.roomId || seenIds.has(inv.roomId)) continue;
+                if (inv.status !== "pending" && inv.status !== "accepted" && inv.status !== "ignored") continue;
+                const rRaw = await env.SESSIONS.get(`yt_room:${inv.roomId}`);
+                if (rRaw) {
+                  const parsed = JSON.parse(rRaw);
+                  seenIds.add(parsed.roomId || inv.roomId);
+                  parsed.isInvited = true;
+                  if (inv.inviterName) parsed.invitedByName = inv.inviterName;
                   rooms.push(parsed);
                 }
               }
@@ -7444,32 +7573,290 @@ export default {
         return json({ success: true });
       }
 
-      // 4b. Delete/Close room
+      // 4b. Delete/Close room (Authorized for Room Host OR App Owner / Admin; terminates active WS session)
       if ((url.pathname === "/api/youtube/rooms/delete" || url.pathname === "/youtube/rooms/delete") && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) {
+          return json({ success: false, error: "Unauthorized" }, 401);
+        }
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
-        if (roomId) {
-          if (env.DB) {
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) {
+          return json({ success: false, error: "roomId is required" }, 400);
+        }
+
+        const isAdminCaller =
+          normalizeUserRole(auth.role, auth.email, auth.username) === "admin" ||
+          (await checkAdminManager(auth)).allowed;
+
+        let roomHostId = "";
+        let roomHostName = "";
+        if (env.DB) {
+          try {
+            const existingRow = await env.DB.prepare(
+              `SELECT host_id, host_name FROM media_rooms WHERE room_id = ? LIMIT 1`
+            ).bind(roomId).first<any>();
+            if (existingRow) {
+              roomHostId = String(existingRow.host_id || "");
+              roomHostName = String(existingRow.host_name || "");
+            }
+          } catch (_) {}
+        }
+        if (!roomHostId && env.SESSIONS) {
+          try {
+            const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
+            if (rRaw) {
+              const rObj = JSON.parse(rRaw);
+              roomHostId = String(rObj?.hostId || "");
+              roomHostName = String(rObj?.hostName || "");
+            }
+          } catch (_) {}
+        }
+
+        const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
+        const isHostCaller =
+          (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
+          (roomHostId === "" && roomHostName === "");
+
+        if (!isAdminCaller && !isHostCaller) {
+          return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
+        }
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
+            await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.delete(`yt_room:${roomId}`);
+            for (const key of ["yt_public_rooms", "yt_all_rooms"]) {
+              const currentListRaw = await env.SESSIONS.get(key);
+              if (currentListRaw) {
+                const currentList: string[] = JSON.parse(currentListRaw);
+                const updatedList = currentList.filter((id: string) => id !== roomId);
+                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+              }
+            }
+          } catch (e) {}
+        }
+
+        // Immediately notify active Durable Object room session to disconnect all connected viewers
+        try {
+          const doId = env.CHAT_ROOM.idFromName(roomId);
+          const doStub = env.CHAT_ROOM.get(doId);
+          await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
+        } catch (_) {}
+
+        return json({ success: true, roomId });
+      }
+
+      // 4c. Invite a friend to a YouTube room (works for Public, Friends, and Private rooms)
+      if ((url.pathname === "/api/youtube/rooms/invite" || url.pathname === "/youtube/rooms/invite") && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) {
+          return json({ success: false, error: "Unauthorized" }, 401);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const roomId = String(body.roomId || "").trim();
+        const inviteeId = String(body.inviteeId || "").trim();
+        if (!roomId || !inviteeId) {
+          return json({ success: false, error: "roomId and inviteeId are required" }, 400);
+        }
+        if (inviteeId.toLowerCase() === auth.id.toLowerCase()) {
+          return json({ success: false, error: "Cannot invite yourself" }, 400);
+        }
+
+        let roomTitle = String(body.roomTitle || "غرفة يوتيوب").trim();
+        let roomCode = String(body.roomCode || "").trim();
+        let privacyMode = String(body.privacyMode || "PUBLIC").trim().toUpperCase();
+        const inviterName = String(body.inviterName || auth.username || "صديق").trim();
+
+        // Hydrate authoritative room details if present in D1/KV
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              `SELECT title, room_code, privacy_mode FROM media_rooms WHERE room_id = ? LIMIT 1`
+            ).bind(roomId).first<any>();
+            if (row) {
+              if (row.title) roomTitle = String(row.title);
+              if (row.room_code) roomCode = String(row.room_code);
+              if (row.privacy_mode) privacyMode = String(row.privacy_mode).toUpperCase();
+            }
+          } catch (_) {}
+        }
+        if (!roomCode && env.SESSIONS) {
+          try {
+            const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
+            if (rRaw) {
+              const rObj = JSON.parse(rRaw);
+              if (rObj?.title) roomTitle = String(rObj.title);
+              if (rObj?.roomCode) roomCode = String(rObj.roomCode);
+              if (rObj?.privacyMode) privacyMode = String(rObj.privacyMode).toUpperCase();
+            }
+          } catch (_) {}
+        }
+
+        const now = Date.now();
+        const inviteId = `inv_${roomId}_${inviteeId.toLowerCase().replace(/[^a-z0-9_@-]/g, "")}`;
+        const invitePayload = {
+          id: inviteId,
+          roomId,
+          roomType: "youtube",
+          roomCode,
+          roomTitle,
+          inviterId: auth.id,
+          inviterName,
+          inviteeId,
+          privacyMode,
+          status: "pending",
+          createdAt: now,
+          updatedAt: now
+        };
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO room_invites
+               (id, room_id, room_type, room_code, room_title, inviter_id, inviter_name, invitee_id, privacy_mode, status, created_at, updated_at)
+               VALUES (?, ?, 'youtube', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+            ).bind(
+              inviteId,
+              roomId,
+              roomCode,
+              roomTitle,
+              auth.id,
+              inviterName,
+              inviteeId,
+              privacyMode,
+              now,
+              now
+            ).run();
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS) {
+          try {
+            const kvKey = `yt_user_invites:${inviteeId.toLowerCase()}`;
+            const existingRaw = await env.SESSIONS.get(kvKey);
+            const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
+            const filtered = existing.filter((i: any) => i?.id !== inviteId);
+            filtered.unshift(invitePayload);
+            await env.SESSIONS.put(kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 86400 });
+          } catch (_) {}
+        }
+
+        return json({ success: true, invite: invitePayload });
+      }
+
+      // 4d. Get pending YouTube room invites for current user
+      if ((url.pathname === "/api/youtube/rooms/invites" || url.pathname === "/youtube/rooms/invites") && method === "GET") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) {
+          return json({ success: false, error: "Unauthorized" }, 401);
+        }
+        const aliases = getIdentityAliases(auth);
+        const cutoff = Date.now() - 86400000;
+        const invites: any[] = [];
+        const seenInvIds = new Set<string>();
+
+        if (env.DB) {
+          for (const alias of aliases.slice(0, 4)) {
             try {
-              await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
+              const res = await env.DB.prepare(
+                `SELECT ri.* FROM room_invites ri
+                 LEFT JOIN media_rooms mr ON ri.room_id = mr.room_id
+                 WHERE LOWER(ri.invitee_id) = LOWER(?)
+                   AND ri.status = 'pending'
+                   AND ri.created_at > ?
+                   AND (mr.room_id IS NULL OR mr.last_active > ?)
+                 ORDER BY ri.updated_at DESC LIMIT 20`
+              ).bind(alias, cutoff, cutoff).all();
+              for (const row of (res.results || []) as any[]) {
+                const invId = String(row.id || "");
+                if (!invId || seenInvIds.has(invId)) continue;
+                seenInvIds.add(invId);
+                invites.push({
+                  id: invId,
+                  roomId: String(row.room_id || ""),
+                  roomCode: String(row.room_code || ""),
+                  roomTitle: String(row.room_title || "غرفة يوتيوب"),
+                  inviterId: String(row.inviter_id || ""),
+                  inviterName: String(row.inviter_name || "صديق"),
+                  inviteeId: String(row.invitee_id || ""),
+                  privacyMode: String(row.privacy_mode || "PUBLIC"),
+                  status: String(row.status || "pending"),
+                  createdAt: Number(row.created_at || Date.now())
+                });
+              }
             } catch (_) {}
           }
-          if (env.SESSIONS) {
+        }
+
+        if (env.SESSIONS && invites.length === 0) {
+          for (const alias of aliases.slice(0, 4)) {
             try {
-              await env.SESSIONS.delete(`yt_room:${roomId}`);
-              for (const key of ["yt_public_rooms", "yt_all_rooms"]) {
-                const currentListRaw = await env.SESSIONS.get(key);
-                if (currentListRaw) {
-                  const currentList: string[] = JSON.parse(currentListRaw);
-                  const updatedList = currentList.filter((id: string) => id !== roomId);
-                  await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+              const raw = await env.SESSIONS.get(`yt_user_invites:${alias.toLowerCase()}`);
+              const arr: any[] = raw ? JSON.parse(raw) : [];
+              for (const item of arr) {
+                if (item?.id && item?.status === "pending" && !seenInvIds.has(item.id) && Number(item.createdAt || 0) > cutoff) {
+                  seenInvIds.add(item.id);
+                  invites.push(item);
                 }
               }
-            } catch (e) {}
+            } catch (_) {}
           }
         }
-        return json({ success: true });
+
+        return json({ success: true, invites });
+      }
+
+      // 4e. Respond to a YouTube room invite (accepted | declined | ignored)
+      if ((url.pathname === "/api/youtube/rooms/invites/respond" || url.pathname === "/youtube/rooms/invites/respond") && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) {
+          return json({ success: false, error: "Unauthorized" }, 401);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const inviteId = String(body.inviteId || "").trim();
+        const action = String(body.action || "").trim().toLowerCase();
+        if (!inviteId || !["accepted", "declined", "ignored"].includes(action)) {
+          return json({ success: false, error: "Valid inviteId and action (accepted|declined|ignored) required" }, 400);
+        }
+        const now = Date.now();
+        const aliases = getIdentityAliases(auth);
+
+        if (env.DB) {
+          for (const alias of aliases.slice(0, 4)) {
+            try {
+              await env.DB.prepare(
+                `UPDATE room_invites SET status = ?, updated_at = ? WHERE id = ? AND LOWER(invitee_id) = LOWER(?)`
+              ).bind(action, now, inviteId, alias).run();
+            } catch (_) {}
+          }
+        }
+
+        if (env.SESSIONS) {
+          for (const alias of aliases.slice(0, 4)) {
+            try {
+              const kvKey = `yt_user_invites:${alias.toLowerCase()}`;
+              const raw = await env.SESSIONS.get(kvKey);
+              if (raw) {
+                const arr: any[] = JSON.parse(raw);
+                const updated = arr.map((item: any) => item?.id === inviteId ? { ...item, status: action, updatedAt: now } : item);
+                await env.SESSIONS.put(kvKey, JSON.stringify(updated), { expirationTtl: 86400 });
+              }
+            } catch (_) {}
+          }
+        }
+
+        return json({ success: true, inviteId, status: action });
       }
 
       // 5. Get all rooms (including private & public for App Owner / Admin)
