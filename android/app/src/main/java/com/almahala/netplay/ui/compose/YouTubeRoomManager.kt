@@ -174,8 +174,8 @@ object YouTubeRoomManager {
         context: Context,
         title: String,
         privacyMode: RoomPrivacyMode,
-        initialVideoId: String = "dQw4w9WgXcQ",
-        initialVideoTitle: String = "فيديو يوتيوب",
+        initialVideoId: String = "",
+        initialVideoTitle: String = "بانتظار اختيار فيديو",
         onComplete: (Result<PublicYouTubeRoom>) -> Unit
     ) {
         val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" }
@@ -195,7 +195,7 @@ object YouTubeRoomManager {
             hostAvatarBg = Color(0xFF2563EB),
             currentVideoTitle = initialVideoTitle,
             videoId = initialVideoId,
-            thumbnailUrl = "https://img.youtube.com/vi/$initialVideoId/hqdefault.jpg",
+            thumbnailUrl = if (initialVideoId.isNotBlank()) "https://img.youtube.com/vi/$initialVideoId/hqdefault.jpg" else "",
             viewersCount = 1,
             isLive = true,
             durationText = "مباشر",
@@ -262,7 +262,7 @@ object YouTubeRoomManager {
                                     hostAvatarBg = Color(0xFFDC2626),
                                     currentVideoTitle = rObj.optString("currentVideoTitle", room.currentVideoTitle),
                                     videoId = resolvedVid,
-                                    thumbnailUrl = "https://img.youtube.com/vi/$resolvedVid/hqdefault.jpg",
+                                    thumbnailUrl = if (resolvedVid.isNotBlank()) "https://img.youtube.com/vi/$resolvedVid/hqdefault.jpg" else "",
                                     viewersCount = rObj.optInt("viewersCount", 1),
                                     isLive = true,
                                     durationText = "مباشر",
@@ -337,7 +337,7 @@ object YouTubeRoomManager {
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
-                                val vId = rObj.optString("videoId", "dQw4w9WgXcQ")
+                                val vId = rObj.optString("videoId", "")
                                 resultList.add(
                                     PublicYouTubeRoom(
                                         roomId = rObj.optString("roomId"),
@@ -348,7 +348,7 @@ object YouTubeRoomManager {
                                         hostAvatarBg = Color(0xFF2563EB),
                                         currentVideoTitle = rObj.optString("currentVideoTitle"),
                                         videoId = vId,
-                                        thumbnailUrl = "https://img.youtube.com/vi/$vId/hqdefault.jpg",
+                                        thumbnailUrl = if (vId.isNotBlank()) "https://img.youtube.com/vi/$vId/hqdefault.jpg" else "",
                                         viewersCount = rObj.optInt("viewersCount", 1),
                                         isLive = rObj.optBoolean("isLive", true),
                                         durationText = "مباشر",
@@ -504,7 +504,7 @@ object YouTubeRoomManager {
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
-                                val vId = rObj.optString("videoId", "dQw4w9WgXcQ")
+                                val vId = rObj.optString("videoId", "")
                                 val room = PublicYouTubeRoom(
                                     roomId = rObj.optString("roomId"),
                                     roomCode = rObj.optString("roomCode"),
@@ -514,7 +514,7 @@ object YouTubeRoomManager {
                                     hostAvatarBg = Color(0xFF2563EB),
                                     currentVideoTitle = rObj.optString("currentVideoTitle"),
                                     videoId = vId,
-                                    thumbnailUrl = "https://img.youtube.com/vi/$vId/hqdefault.jpg",
+                                    thumbnailUrl = if (vId.isNotBlank()) "https://img.youtube.com/vi/$vId/hqdefault.jpg" else "",
                                     viewersCount = rObj.optInt("viewersCount", 1),
                                     isLive = rObj.optBoolean("isLive", true),
                                     durationText = "مباشر",
@@ -656,7 +656,8 @@ class YouTubeSyncWebSocket(
     private val onCameraStateReceived: ((userId: String, username: String, isCameraActive: Boolean, isFront: Boolean) -> Unit)? = null,
     private val onPresenceReceived: ((userId: String, username: String, status: String) -> Unit)? = null,
     private val onMemberHelloReceived: ((userId: String, username: String, role: String, hasCameraActive: Boolean, isFrontCamera: Boolean, isTalking: Boolean) -> Unit)? = null,
-    private val onConnectionStateChanged: ((isConnected: Boolean) -> Unit)? = null
+    private val onConnectionStateChanged: ((isConnected: Boolean) -> Unit)? = null,
+    private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -730,9 +731,11 @@ class YouTubeSyncWebSocket(
                             val hasCam = obj.optBoolean("hasCameraActive", false)
                             val isFront = obj.optBoolean("isFrontCamera", true)
                             val isTalking = obj.optBoolean("isTalking", false)
+                            val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.8 else 0.15).toFloat()
                             if (uId.isNotEmpty() && uId != myId) {
                                 mainHandler.post {
                                     onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking)
+                                    onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
                                 }
                             }
                         }
@@ -811,7 +814,13 @@ class YouTubeSyncWebSocket(
                             val uId = obj.optString("userId")
                             val uName = obj.optString("username")
                             val isTalking = obj.optBoolean("isTalking", false)
-                            mainHandler.post { onVoiceStateReceived?.invoke(uId, uName, isTalking) }
+                            val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.85 else 0.15).toFloat()
+                            mainHandler.post {
+                                onVoiceStateReceived?.invoke(uId, uName, isTalking)
+                                if (uId.isNotEmpty()) {
+                                    onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
+                                }
+                            }
                         }
                         "yt_camera_state" -> {
                             val uId = obj.optString("userId")
@@ -880,7 +889,8 @@ class YouTubeSyncWebSocket(
         role: String,
         hasCameraActive: Boolean,
         isFrontCamera: Boolean,
-        isTalking: Boolean
+        isTalking: Boolean,
+        voiceLevel: Float = if (isTalking) 0.85f else 0.15f
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -891,6 +901,7 @@ class YouTubeSyncWebSocket(
             put("hasCameraActive", hasCameraActive)
             put("isFrontCamera", isFrontCamera)
             put("isTalking", isTalking)
+            put("voiceLevel", voiceLevel.toDouble())
         }
         safeSend(payload)
     }
@@ -956,10 +967,11 @@ class YouTubeSyncWebSocket(
         safeSend(payload)
     }
 
-    fun broadcastVoiceState(isTalking: Boolean) {
+    fun broadcastVoiceState(isTalking: Boolean, voiceLevel: Float = if (isTalking) 0.85f else 0.15f) {
         val payload = JSONObject().apply {
             put("type", "yt_voice_state")
             put("isTalking", isTalking)
+            put("voiceLevel", voiceLevel.toDouble())
             put("userId", CloudflareClient.getCurrentUserId(context))
             put("username", CloudflareClient.getCurrentUsername(context))
         }

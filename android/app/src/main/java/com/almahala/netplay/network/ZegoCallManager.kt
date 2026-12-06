@@ -60,6 +60,8 @@ object ZegoCallManager {
     private var remoteVideoView: TextureView? = null
     @Volatile
     private var activeRemoteStreamId: String? = null
+    private val remoteUserStreams = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val mutedRemoteUsers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -332,6 +334,8 @@ object ZegoCallManager {
                                     if (updateType == ZegoUpdateType.ADD) {
                                         Log.d(TAG, "Remote Zego stream added: $streamId from $remoteUserId")
                                         activeRemoteStreamId = streamId
+                                        remoteUserStreams[remoteUserId.lowercase()] = streamId
+                                        val isUserMuted = mutedRemoteUsers.contains(remoteUserId.lowercase())
                                         try {
                                             val eg = zegoEngine
                                             if (eg != null) {
@@ -342,8 +346,8 @@ object ZegoCallManager {
                                                 } else {
                                                     eg.startPlayingStream(streamId)
                                                 }
-                                                eg.mutePlayStreamAudio(streamId, false)
-                                                eg.setPlayVolume(streamId, 100)
+                                                eg.mutePlayStreamAudio(streamId, isUserMuted)
+                                                eg.setPlayVolume(streamId, if (isUserMuted) 0 else 100)
                                             }
                                         } catch (_: Throwable) {}
                                         try { onRemoteStreamActiveChanged?.invoke(true) } catch (_: Throwable) {}
@@ -353,6 +357,7 @@ object ZegoCallManager {
                                         if (activeRemoteStreamId == streamId) {
                                             activeRemoteStreamId = null
                                         }
+                                        remoteUserStreams.remove(remoteUserId.lowercase())
                                         try {
                                             zegoEngine?.stopPlayingStream(streamId)
                                         } catch (_: Throwable) {}
@@ -832,6 +837,45 @@ object ZegoCallManager {
         }
     }
 
+    fun setAudioProcessingOptions(ans: Boolean, aec: Boolean, agc: Boolean) {
+        runOnMain {
+            try {
+                val engine = zegoEngine ?: return@runOnMain
+                engine.enableANS(ans)
+                engine.enableAEC(aec)
+                engine.enableAGC(agc)
+            } catch (e: Throwable) {
+                Log.w(TAG, "setAudioProcessingOptions error: ${e.message}")
+            }
+        }
+    }
+
+    fun setRemoteUserAudioMuted(userId: String, muted: Boolean) {
+        val cleanKey = sanitizeId(userId, "u").lowercase()
+        val rawKey = userId.trim().lowercase()
+        if (muted) {
+            if (cleanKey.isNotEmpty()) mutedRemoteUsers.add(cleanKey)
+            if (rawKey.isNotEmpty()) mutedRemoteUsers.add(rawKey)
+        } else {
+            mutedRemoteUsers.remove(cleanKey)
+            mutedRemoteUsers.remove(rawKey)
+        }
+        runOnMain {
+            try {
+                val engine = zegoEngine ?: return@runOnMain
+                val streamId = remoteUserStreams[cleanKey]
+                    ?: remoteUserStreams[rawKey]
+                    ?: if (currentRoomId.isNotEmpty() && cleanKey.isNotEmpty()) "s_${currentRoomId}_${cleanKey}" else null
+                if (streamId != null) {
+                    engine.mutePlayStreamAudio(streamId, muted)
+                    engine.setPlayVolume(streamId, if (muted) 0 else 100)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "setRemoteUserAudioMuted error: ${e.message}")
+            }
+        }
+    }
+
     /**
      * Leave call and clean up all room session resources (Idempotent & non-blocking)
      */
@@ -859,6 +903,8 @@ object ZegoCallManager {
         isCameraOn.set(false)
         isSpeakerOn.set(false)
         activeRemoteStreamId = null
+        remoteUserStreams.clear()
+        mutedRemoteUsers.clear()
         localVideoView = null
         remoteVideoView = null
         currentRoomId = ""

@@ -75,16 +75,6 @@ fun YouTubeCreateRoomScreen(
         extractCreateRoomVideoId(videoUrlInput)
     }
 
-    val quickTitles = remember {
-        listOf(
-            "سهرة أفلام",
-            "مباريات ورياضة",
-            "تلاوات هادئة",
-            "بث وموسيقى",
-            "شروحات وتقنية"
-        )
-    }
-
     val privacyOptions = remember {
         listOf(
             PrivacyOptionUi(
@@ -214,11 +204,11 @@ fun YouTubeCreateRoomScreen(
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 } catch (_: Throwable) {}
                                 val appCtx = context.applicationContext
-                                val initialVideoId = extractedVideoId ?: "jfKfPfyJRdk"
+                                val initialVideoId = extractedVideoId ?: ""
                                 val initialVideoTitle = if (extractedVideoId != null) {
                                     "فيديو يوتيوب مختار"
                                 } else {
-                                    "بث يوتيوب تفاعلي مباشر"
+                                    "بانتظار اختيار فيديو"
                                 }
                                 YouTubeRoomManager.createRealRoom(
                                     context = appCtx,
@@ -378,69 +368,6 @@ fun YouTubeCreateRoomScreen(
                                 cursorColor = accentRed
                             )
                         )
-
-                        Text(
-                            text = "اقتراحات سريعة:",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFamily = TajawalFontFamily,
-                            color = textSecondary
-                        )
-
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                quickTitles.take(3).forEach { suggestion ->
-                                    val selected = roomTitle.trim() == suggestion
-                                    Surface(
-                                        onClick = { if (!isCreating) roomTitle = suggestion },
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (selected) accentRedSoft else Color(0xFFF8FAFC),
-                                        border = BorderStroke(1.dp, if (selected) accentRed else cardBorder),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text(
-                                            text = suggestion,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            fontFamily = TajawalFontFamily,
-                                            color = if (selected) accentRed else Color(0xFF334155),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                quickTitles.drop(3).forEach { suggestion ->
-                                    val selected = roomTitle.trim() == suggestion
-                                    Surface(
-                                        onClick = { if (!isCreating) roomTitle = suggestion },
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (selected) accentRedSoft else Color(0xFFF8FAFC),
-                                        border = BorderStroke(1.dp, if (selected) accentRed else cardBorder),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text(
-                                            text = suggestion,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            fontFamily = TajawalFontFamily,
-                                            color = if (selected) accentRed else Color(0xFF334155),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 

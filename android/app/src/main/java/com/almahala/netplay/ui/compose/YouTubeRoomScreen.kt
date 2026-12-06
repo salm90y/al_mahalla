@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -117,6 +118,13 @@ enum class CameraBoxShape(val label: String) {
     CIRCLE("دائري")
 }
 
+enum class YouTubeCameraLayoutMode(val label: String) {
+    ONE_LARGE_REST_SMALL("كاميرا كبيرة والبقية صغار"),
+    TWO_LARGE_REST_SMALL("كاميرتان كبار والبقية صغار"),
+    ALL_LARGE("كل الكاميرات كبار"),
+    ALL_SMALL("كل الكاميرات صغار")
+}
+
 data class YouTubeVideoItem(
     val id: String,
     val title: String,
@@ -152,56 +160,12 @@ data class YouTubeRoomUser(
     val avatarBg: Color = Color(0xFF2563EB),
     val canChangeVideo: Boolean = false,
     val isMutedVoice: Boolean = false,
-    val isMutedChat: Boolean = false
+    val isMutedChat: Boolean = false,
+    val voiceLevel: Float = 0.8f
 )
 
-// Initial library
-val INITIAL_YOUTUBE_CATALOG = listOf(
-    YouTubeVideoItem(
-        id = "X2YnP50cwNU",
-        title = "تلاوة سورة البقرة كاملة بصوت القارئ مشاري راشد العفاسي",
-        channelTitle = "تلاوات القرآن الكريم المباركة",
-        duration = "01:49:10",
-        viewCount = "14.2M مشاهدة",
-        publishedTime = "منذ 3 أشهر",
-        thumbnailUrl = "https://img.youtube.com/vi/X2YnP50cwNU/hqdefault.jpg",
-        category = "يوتيوب",
-        isLive = false
-    ),
-    YouTubeVideoItem(
-        id = "o50N3-OaGdM",
-        title = "أفريقيا 4K - رحلة مذهلة في عالم الطبيعة والحياة البرية",
-        channelTitle = "BBC Earth Explorations",
-        duration = "10:15",
-        viewCount = "8.4M مشاهدة",
-        publishedTime = "منذ 4 أشهر",
-        thumbnailUrl = "https://img.youtube.com/vi/o50N3-OaGdM/hqdefault.jpg",
-        category = "يوتيوب",
-        isLive = false
-    ),
-    YouTubeVideoItem(
-        id = "wnhvanMdx4s",
-        title = "الأرض من الفضاء 4K - مشاهد مذهلة من محطة الفضاء الدولية",
-        channelTitle = "NASA Ultra HD",
-        duration = "22:30",
-        viewCount = "6.1M مشاهدة",
-        publishedTime = "منذ شهرين",
-        thumbnailUrl = "https://img.youtube.com/vi/wnhvanMdx4s/hqdefault.jpg",
-        category = "يوتيوب",
-        isLive = false
-    ),
-    YouTubeVideoItem(
-        id = "dQw4w9WgXcQ",
-        title = "كلاسيكيات وموسيقى عالمية شهيرة بجودة عالية HD",
-        channelTitle = "Global Classics HD",
-        duration = "03:33",
-        viewCount = "1.5B مشاهدة",
-        publishedTime = "كلاسيكي",
-        thumbnailUrl = "https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-        category = "يوتيوب",
-        isLive = false
-    )
-)
+// Initial library (empty by default until host searches)
+val INITIAL_YOUTUBE_CATALOG: List<YouTubeVideoItem> = emptyList()
 
 private fun formatTime(seconds: Float): String {
     val totalSec = seconds.toInt().coerceAtLeast(0)
@@ -217,7 +181,7 @@ private fun formatTime(seconds: Float): String {
 @Composable
 fun YouTubeRoomScreen(
     roomId: String = "yt_room_default",
-    initialVideoId: String = "dQw4w9WgXcQ",
+    initialVideoId: String = "",
     roomTitle: String = "سينما اليوتيوب",
     roomCode: String = "#YT-9024",
     isStealthMode: Boolean = false,
@@ -273,25 +237,24 @@ fun YouTubeRoomScreen(
         }
     }
 
-    // Video Catalog state
+    // Video Catalog state (starts empty until user searches)
     val videoCatalog = remember {
-        mutableStateListOf<YouTubeVideoItem>().apply {
-            addAll(INITIAL_YOUTUBE_CATALOG)
-        }
+        mutableStateListOf<YouTubeVideoItem>()
     }
 
     // Active currently playing video
     var currentVideo by remember(initialVideoId) {
-        val found = videoCatalog.find { it.id == initialVideoId }
+        val cleanInitId = initialVideoId.trim()
+        val found = if (cleanInitId.isNotEmpty()) videoCatalog.find { it.id == cleanInitId } else null
         mutableStateOf(
             found ?: YouTubeVideoItem(
-                id = initialVideoId.ifBlank { "dQw4w9WgXcQ" },
-                title = roomTitle.ifBlank { "فيديو يوتيوب متزامن" },
-                channelTitle = "سحابة Cloudflare",
-                duration = "مباشر",
-                viewCount = "متزامن",
-                publishedTime = "الآن",
-                thumbnailUrl = "https://img.youtube.com/vi/${initialVideoId.ifBlank { "dQw4w9WgXcQ" }}/hqdefault.jpg"
+                id = cleanInitId,
+                title = if (cleanInitId.isNotEmpty()) roomTitle.ifBlank { "فيديو يوتيوب متزامن" } else "بانتظار اختيار فيديو",
+                channelTitle = if (cleanInitId.isNotEmpty()) "سحابة Cloudflare" else "الغرفة فارغة",
+                duration = if (cleanInitId.isNotEmpty()) "مباشر" else "",
+                viewCount = if (cleanInitId.isNotEmpty()) "متزامن" else "",
+                publishedTime = if (cleanInitId.isNotEmpty()) "الآن" else "",
+                thumbnailUrl = if (cleanInitId.isNotEmpty()) "https://img.youtube.com/vi/$cleanInitId/hqdefault.jpg" else ""
             )
         )
     }
@@ -526,11 +489,14 @@ fun YouTubeRoomScreen(
     var isPushToTalkMode by remember { mutableStateOf(false) }
     var hasRequestedBtConnectThisSession by remember { mutableStateOf(false) }
 
-    // Cameras Configuration & State: Small by default as requested!
+    // Cameras Configuration & State
     var isCameraActive by remember { mutableStateOf(false) }
     var isFrontCamera by remember { mutableStateOf(true) }
     var cameraBoxSize by remember { mutableStateOf<CameraBoxSize>(CameraBoxSize.SMALL) }
     var cameraBoxShape by remember { mutableStateOf<CameraBoxShape>(CameraBoxShape.ROUNDED) }
+    var cameraLayoutMode by remember { mutableStateOf<YouTubeCameraLayoutMode>(YouTubeCameraLayoutMode.ONE_LARGE_REST_SMALL) }
+    var isCameraSettingsDialogOpen by remember { mutableStateOf(false) }
+    val locallyMutedAudioIds = remember { mutableStateMapOf<String, Boolean>() }
 
     // Dialog & Permission States
     var selectedUserForPermissions by remember { mutableStateOf<YouTubeRoomUser?>(null) }
@@ -561,15 +527,25 @@ fun YouTubeRoomScreen(
     val hasPlaybackPermission = isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true)
 
     // Keep local user's voice/camera flags synced in roomUsers
-    LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking) {
+    LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking, micSensitivity) {
+        val currentVoiceLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
         val idx = roomUsers.indexOfFirst { it.id == currentUserId }
         if (idx >= 0) {
             roomUsers[idx] = roomUsers[idx].copy(
                 hasCameraActive = isCameraActive,
                 isFrontCamera = isFrontCamera,
-                isSpeaking = isIntercomTalking
+                isSpeaking = isIntercomTalking,
+                voiceLevel = currentVoiceLevel
             )
         }
+    }
+
+    LaunchedEffect(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled) {
+        ZegoCallManager.setAudioProcessingOptions(
+            ans = isNoiseSuppressionEnabled,
+            aec = isEchoCancellationEnabled,
+            agc = isAutoGainControlEnabled
+        )
     }
 
     // Live Room Chat Messages State
@@ -610,7 +586,8 @@ fun YouTubeRoomScreen(
         role: String = "مشاهد",
         hasCam: Boolean? = null,
         isFront: Boolean? = null,
-        isTalking: Boolean? = null
+        isTalking: Boolean? = null,
+        voiceLevel: Float? = null
     ) {
         if (uId.isBlank() || uId.equals(currentUserId, ignoreCase = true) || uId == "server" || uId.startsWith("stealth_")) return
         val safeName = uName.ifBlank { "مشاهد" }
@@ -625,7 +602,8 @@ fun YouTubeRoomScreen(
                 isOnline = true,
                 hasCameraActive = hasCam ?: prev.hasCameraActive,
                 isFrontCamera = isFront ?: prev.isFrontCamera,
-                isSpeaking = isTalking ?: prev.isSpeaking
+                isSpeaking = isTalking ?: prev.isSpeaking,
+                voiceLevel = voiceLevel ?: prev.voiceLevel
             )
         } else {
             roomUsers.add(
@@ -639,7 +617,8 @@ fun YouTubeRoomScreen(
                     hasCameraActive = hasCam ?: false,
                     isFrontCamera = isFront ?: true,
                     avatarBg = avatarColor,
-                    canChangeVideo = role.contains("مضيف") || role.contains("مشرف")
+                    canChangeVideo = role.contains("مضيف") || role.contains("مشرف"),
+                    voiceLevel = voiceLevel ?: 0.8f
                 )
             )
         }
@@ -652,23 +631,25 @@ fun YouTubeRoomScreen(
             roomId = roomId,
             isStealthMode = isStealthMode,
             onVideoChangeReceived = { vId, vTitle ->
+                val cleanVid = vId.trim()
+                if (cleanVid.isBlank()) return@YouTubeSyncWebSocket
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                val alreadyLoaded = currentVideo.id == vId
+                val alreadyLoaded = currentVideo.id == cleanVid
                 currentVideo = YouTubeVideoItem(
-                    id = vId,
+                    id = cleanVid,
                     title = vTitle.ifBlank { currentVideo.title.ifBlank { "فيديو يوتيوب متزامن" } },
                     channelTitle = "مشاهدة متزامنة",
                     duration = "مباشر",
                     viewCount = "متزامن",
                     publishedTime = "الآن",
-                    thumbnailUrl = "https://img.youtube.com/vi/$vId/hqdefault.jpg"
+                    thumbnailUrl = "https://img.youtube.com/vi/$cleanVid/hqdefault.jpg"
                 )
                 if (!alreadyLoaded) {
                     isPlaying = true
                     currentPositionSec = 0f
                     pendingNativeSeekMs = 0
                     pendingInitialSeekSec = 0f
-                    applyVideoInWebView(vId, autoPlay = true, seekSec = 0f)
+                    applyVideoInWebView(cleanVid, autoPlay = true, seekSec = 0f)
                 }
             },
             onPlaybackStateReceived = { playState, pos ->
@@ -716,8 +697,9 @@ fun YouTubeRoomScreen(
             },
             onStateRequested = { client ->
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
-                client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
-                if (isHost && !isStealthMode) {
+                val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
+                client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel)
+                if (isHost && !isStealthMode && currentVideo.id.isNotBlank()) {
                     client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
                     client.broadcastPlaybackState(isPlaying, currentPositionSec)
                 }
@@ -804,6 +786,15 @@ fun YouTubeRoomScreen(
             },
             onConnectionStateChanged = { connected ->
                 isSyncConnected = connected
+            },
+            onVoiceLevelReceived = { uId, isTalking, vLevel ->
+                val idx = roomUsers.indexOfFirst { it.id.equals(uId, ignoreCase = true) }
+                if (idx >= 0) {
+                    roomUsers[idx] = roomUsers[idx].copy(
+                        isSpeaking = isTalking,
+                        voiceLevel = vLevel
+                    )
+                }
             }
         )
     }
@@ -839,7 +830,8 @@ fun YouTubeRoomScreen(
                     ZegoCallManager.setSpeakerEnabled(context.applicationContext, isIntercomLoudspeaker)
                     ZegoCallManager.startPublishingAudio(context.applicationContext, zegoAudioRoomId, currentUserId)
                 } catch (_: Throwable) {}
-                syncSocket.broadcastVoiceState(true)
+                val level = ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)
+                syncSocket.broadcastVoiceState(true, level)
                 Toast.makeText(context, "تم تفعيل الميكروفون 🎙️", Toast.LENGTH_SHORT).show()
             }
         } else {
@@ -939,9 +931,11 @@ fun YouTubeRoomScreen(
             } catch (_: Throwable) {}
             try {
                 ZegoCallManager.setSpeakerEnabled(context.applicationContext, isIntercomLoudspeaker)
+                ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled)
                 ZegoCallManager.startPublishingAudio(context.applicationContext, zegoAudioRoomId, currentUserId)
             } catch (_: Throwable) {}
-            syncSocket.broadcastVoiceState(true)
+            val level = ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)
+            syncSocket.broadcastVoiceState(true, level)
         } else {
             isIntercomTalking = false
             if (hasJoinedZegoAudio) {
@@ -949,7 +943,7 @@ fun YouTubeRoomScreen(
                     ZegoCallManager.stopPublishingAudio()
                 } catch (_: Throwable) {}
             }
-            syncSocket.broadcastVoiceState(false)
+            syncSocket.broadcastVoiceState(false, 0.15f)
         }
     }
 
@@ -1081,6 +1075,10 @@ fun YouTubeRoomScreen(
     fun resyncRoomNow() {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         if (hasPlaybackPermission && !isStealthMode) {
+            if (currentVideo.id.isBlank()) {
+                Toast.makeText(context, "ابحث عن فيديو أولاً لبدء المشاهدة", Toast.LENGTH_SHORT).show()
+                return
+            }
             syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
             syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
@@ -1190,8 +1188,8 @@ fun YouTubeRoomScreen(
 
     // Camera box shape converter
     val activeBoxShape = when (cameraBoxShape) {
-        CameraBoxShape.ROUNDED -> RoundedCornerShape(12.dp)
-        CameraBoxShape.SQUARE -> RoundedCornerShape(2.dp)
+        CameraBoxShape.ROUNDED -> RoundedCornerShape(16.dp)
+        CameraBoxShape.SQUARE -> RoundedCornerShape(4.dp)
         CameraBoxShape.CIRCLE -> CircleShape
     }
 
@@ -1220,14 +1218,8 @@ fun YouTubeRoomScreen(
         val density = LocalDensity.current
         val isKeyboardOpen = WindowInsets.ime.getBottom(density) > 0
         val isCompactChatTyping = isKeyboardOpen && activeSubTab == YouTubeRoomSubTab.CHAT
-        val isCompactSearchTyping = isKeyboardOpen && activeSubTab == YouTubeRoomSubTab.PLAYER
         val playerHeight by animateDpAsState(
-            targetValue = when {
-                isCompactChatTyping -> 108.dp
-                isCompactSearchTyping -> 124.dp
-                isPlayerExpanded -> 286.dp
-                else -> 212.dp
-            },
+            targetValue = if (isPlayerExpanded && !isKeyboardOpen) 286.dp else 212.dp,
             animationSpec = tween(220),
             label = "player_height"
         )
@@ -1321,7 +1313,42 @@ fun YouTubeRoomScreen(
                         .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (webViewCrashFallback) {
+                    if (currentVideo.id.isBlank()) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(20.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF1E293B)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SmartDisplay,
+                                    contentDescription = null,
+                                    tint = Color(0xFF60A5FA),
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                            Text(
+                                text = "بانتظار اختيار فيديو",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color.White
+                            )
+                            Text(
+                                text = if (hasPlaybackPermission) "ابحث عن أي فيديو في الأسفل لبدء المشاهدة مع أصدقائك" else "بانتظار قيام صاحب الغرفة باختيار فيديو...",
+                                fontSize = 11.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFF94A3B8),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else if (webViewCrashFallback) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1686,9 +1713,9 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                 }
 
                 // ====================================================
-                // 3. FLOATING MODERN SEGMENTED DOCK (Hidden while keyboard is open in Chat)
+                // 3. FLOATING MODERN SEGMENTED DOCK (Hidden while keyboard is open)
                 // ====================================================
-                AnimatedVisibility(visible = !isCompactChatTyping) {
+                AnimatedVisibility(visible = !isKeyboardOpen) {
                     Column {
                         Spacer(modifier = Modifier.height(7.dp))
                         Surface(
@@ -1895,41 +1922,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     }
                                 }
 
-                                // Quick Topic Discovery Pills (Modern Rounded Capsules)
-                                if (liveSearchSuggestions.isEmpty()) {
-                                    val quickTopics = listOf("قرآن كريم", "وثائقيات", "كرة قدم", "تقنية", "ألعاب", "طبيعة 4K")
-                                    LazyRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
-                                    ) {
-                                        items(quickTopics) { topic ->
-                                            val isSelectedTopic = searchQuery.trim() == topic
-                                            Surface(
-                                                onClick = { executeSearch(topic) },
-                                                shape = RoundedCornerShape(50),
-                                                color = if (isSelectedTopic) {
-                                                    Color(0xFF2563EB)
-                                                } else if (isDark) DarkSurface else Color.White,
-                                                border = BorderStroke(
-                                                    1.dp,
-                                                    if (isSelectedTopic) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))
-                                                ),
-                                                shadowElevation = 0.5.dp
-                                            ) {
-                                                Text(
-                                                    text = topic,
-                                                    fontSize = 10.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = if (isSelectedTopic) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF1E3A8A)),
-                                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Live Suggestions Chips (if user is typing)
+                                // Live Suggestions Chips (only while user is typing)
                                 if (liveSearchSuggestions.isNotEmpty()) {
                                     LazyRow(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1966,13 +1959,59 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     )
                                 }
 
-                                // Modern Video Suggestion Cards
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                                ) {
+                                if (videoCatalog.isEmpty() && !isSearchingRealYouTube) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .verticalScroll(rememberScrollState()),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(54.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isDark) DarkSurface else Color(0xFFEFF6FF))
+                                                    .border(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), CircleShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Search,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFF2563EB),
+                                                    modifier = Modifier.size(26.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = "بانتظار البحث عن فيديو",
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                textAlign = TextAlign.Center
+                                            )
+                                            Text(
+                                                text = if (hasPlaybackPermission) "اكتب اسم الفيديو أو الصق رابط يوتيوب في شريط البحث أعلاه للبدء" else "سيظهر الفيديو هنا فور اختياره من قبل صاحب الغرفة",
+                                                fontSize = 12.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    // Search Results Video Cards
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
                                     itemsIndexed(
                                         items = videoCatalog,
                                         key = { index, video -> "${video.id}_$index" }
@@ -2068,6 +2107,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                 }
                             }
                         }
+                        }
 
                         // ----------------------------------------------------
                         // 4B. CHAT SUB-VIEW (Keyboard-Safe above IME)
@@ -2081,37 +2121,39 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     items(chatMessages.distinctBy { it.id }, key = { it.id }) { msg ->
                                         if (msg.sender == "النظام") {
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(vertical = 3.dp),
+                                                    .padding(vertical = 2.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Surface(
-                                                    shape = RoundedCornerShape(10.dp),
+                                                    shape = RoundedCornerShape(8.dp),
                                                     color = if (isDark) Color(0xFF131B2E) else Color(0xFFEEF5FF),
-                                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE))
+                                                    border = BorderStroke(0.75.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE))
                                                 ) {
                                                     Row(
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                     ) {
                                                         Icon(
                                                             imageVector = Icons.Default.Info,
                                                             contentDescription = null,
                                                             tint = if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB),
-                                                            modifier = Modifier.size(12.dp)
+                                                            modifier = Modifier.size(10.dp)
                                                         )
                                                         Text(
                                                             text = msg.text,
-                                                            fontSize = 10.sp,
+                                                            fontSize = 9.5.sp,
+                                                            lineHeight = 12.sp,
                                                             fontFamily = TajawalFontFamily,
-                                                            color = if (isDark) DarkTextSecondary else Color(0xFF1E3A8A)
+                                                            color = if (isDark) DarkTextSecondary else Color(0xFF1E3A8A),
+                                                            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
                                                         )
                                                     }
                                                 }
@@ -2120,45 +2162,46 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                                    .padding(horizontal = 3.dp, vertical = 1.dp),
                                                 // In RTL: Arrangement.Start is RIGHT (Current user), Arrangement.End is LEFT (Other users)
                                                 horizontalArrangement = if (msg.isMe) Arrangement.Start else Arrangement.End
                                             ) {
                                                 Surface(
                                                     shape = RoundedCornerShape(
-                                                        topStart = 14.dp,
-                                                        topEnd = 14.dp,
-                                                        bottomStart = if (msg.isMe) 14.dp else 3.dp,
-                                                        bottomEnd = if (msg.isMe) 3.dp else 14.dp
+                                                        topStart = 10.dp,
+                                                        topEnd = 10.dp,
+                                                        bottomStart = if (msg.isMe) 10.dp else 2.dp,
+                                                        bottomEnd = if (msg.isMe) 2.dp else 10.dp
                                                     ),
                                                     color = if (msg.isMe) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color.White),
                                                     border = BorderStroke(
-                                                        width = if (msg.imageUrl != null) 0.5.dp else 1.dp,
+                                                        width = 0.75.dp,
                                                         color = if (msg.isMe) {
                                                             if (msg.imageUrl != null) Color(0xFF60A5FA).copy(alpha = 0.35f) else Color(0xFF1D4ED8)
                                                         } else {
                                                             if (isDark) DarkBorder else Color(0xFFDBEAFE)
                                                         }
                                                     ),
-                                                    shadowElevation = 0.5.dp,
-                                                    modifier = Modifier.widthIn(max = 280.dp)
+                                                    shadowElevation = 0.dp,
+                                                    modifier = Modifier.widthIn(max = 250.dp)
                                                 ) {
                                                     Column(
                                                         modifier = Modifier.padding(
-                                                            horizontal = if (msg.imageUrl != null) 3.dp else 10.dp,
-                                                            vertical = if (msg.imageUrl != null) 3.dp else 6.dp
+                                                            horizontal = if (msg.imageUrl != null) 2.dp else 6.dp,
+                                                            vertical = if (msg.imageUrl != null) 2.dp else 2.dp
                                                         )
                                                     ) {
                                                         if (!msg.isMe) {
                                                             Text(
                                                                 text = msg.sender,
-                                                                fontSize = 10.sp,
+                                                                fontSize = 8.5.sp,
+                                                                lineHeight = 10.sp,
                                                                 fontWeight = FontWeight.Bold,
                                                                 color = if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB),
                                                                 fontFamily = TajawalFontFamily,
-                                                                modifier = if (msg.imageUrl != null) Modifier.padding(horizontal = 4.dp, vertical = 2.dp) else Modifier
+                                                                style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                                                                modifier = if (msg.imageUrl != null) Modifier.padding(horizontal = 3.dp, vertical = 1.dp) else Modifier
                                                             )
-                                                            Spacer(modifier = Modifier.height(2.dp))
                                                         }
                                                         if (msg.imageUrl != null) {
                                                             AsyncImage(
@@ -2167,31 +2210,57 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                                 contentScale = ContentScale.Crop,
                                                                 modifier = Modifier
                                                                     .fillMaxWidth()
-                                                                    .heightIn(max = 180.dp)
+                                                                    .heightIn(max = 160.dp)
                                                                     .clip(RoundedCornerShape(8.dp))
                                                             )
-                                                            Spacer(modifier = Modifier.height(3.dp))
-                                                        }
-                                                        if (msg.text.isNotBlank() && msg.text != "📷 صورة") {
+                                                            if (msg.text.isNotBlank() && msg.text != "📷 صورة") {
+                                                                Text(
+                                                                    text = msg.text,
+                                                                    fontSize = 11.sp,
+                                                                    lineHeight = 13.5.sp,
+                                                                    fontFamily = TajawalFontFamily,
+                                                                    color = if (msg.isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A)),
+                                                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                                                                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp)
+                                                                )
+                                                            }
                                                             Text(
-                                                                text = msg.text,
-                                                                fontSize = 12.sp,
+                                                                text = msg.time,
+                                                                fontSize = 7.5.sp,
+                                                                lineHeight = 9.sp,
                                                                 fontFamily = TajawalFontFamily,
-                                                                color = if (msg.isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A)),
-                                                                lineHeight = 16.sp,
-                                                                modifier = if (msg.imageUrl != null) Modifier.padding(horizontal = 4.dp) else Modifier
+                                                                color = if (msg.isMe) Color(0xCCFFFFFF) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
+                                                                style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                                                                modifier = Modifier
+                                                                    .align(if (msg.isMe) Alignment.Start else Alignment.End)
+                                                                    .padding(horizontal = 3.dp, vertical = 1.dp)
                                                             )
-                                                            Spacer(modifier = Modifier.height(2.dp))
+                                                        } else {
+                                                            Row(
+                                                                verticalAlignment = Alignment.Bottom,
+                                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                            ) {
+                                                                if (msg.text.isNotBlank() && msg.text != "📷 صورة") {
+                                                                    Text(
+                                                                        text = msg.text,
+                                                                        fontSize = 11.sp,
+                                                                        lineHeight = 13.5.sp,
+                                                                        fontFamily = TajawalFontFamily,
+                                                                        color = if (msg.isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A)),
+                                                                        style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                                                                        modifier = Modifier.weight(1f, fill = false)
+                                                                    )
+                                                                }
+                                                                Text(
+                                                                    text = msg.time,
+                                                                    fontSize = 7.5.sp,
+                                                                    lineHeight = 9.sp,
+                                                                    fontFamily = TajawalFontFamily,
+                                                                    color = if (msg.isMe) Color(0xCCFFFFFF) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
+                                                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
+                                                                )
+                                                            }
                                                         }
-                                                        Text(
-                                                            text = msg.time,
-                                                            fontSize = 8.sp,
-                                                            fontFamily = TajawalFontFamily,
-                                                            color = if (msg.isMe) Color(0xCCFFFFFF) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
-                                                            modifier = Modifier
-                                                                .align(if (msg.isMe) Alignment.Start else Alignment.End)
-                                                                .then(if (msg.imageUrl != null) Modifier.padding(horizontal = 4.dp, vertical = 1.dp) else Modifier)
-                                                        )
                                                     }
                                                 }
                                             }
@@ -2407,265 +2476,387 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                         }
 
                         // ----------------------------------------------------
-                        // 4C. CAMERAS SUB-VIEW (حاوية الكاميرات المستقلة الحرة لمربعات الكاميرات فقط بدون أي أشرطة أو عناوين)
+                        // 4C. CAMERAS SUB-VIEW (واجهة الكاميرات الاحترافية مع شريط الصوت العمودي وأزرار التحكم العلوية)
                         // ----------------------------------------------------
                         YouTubeRoomSubTab.CAMERAS -> {
-                            Box(
+                            val myRoomRecord = roomUsers.find { it.id == currentUserId }
+                            val isMyVoiceModMuted = myRoomRecord?.isMutedVoice == true
+                            val myLiveVoiceLevel = if (isIntercomTalking && !isMyVoiceModMuted) {
+                                ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)
+                            } else 0.15f
+
+                            val remoteParticipants = roomUsers
+                                .filter { !it.id.equals(currentUserId, ignoreCase = true) }
+                                .distinctBy { it.id.lowercase() }
+                                .sortedWith(compareByDescending<YouTubeRoomUser> { it.hasCameraActive }.thenByDescending { it.isSpeaking })
+
+                            val allCameraEntries = buildList<YouTubeRoomUser> {
+                                if (!isStealthMode) {
+                                    add(
+                                        YouTubeRoomUser(
+                                            id = currentUserId,
+                                            name = "أنت",
+                                            role = myRoomRecord?.role ?: if (isHost) "مضيف" else "مشاهد",
+                                            isHost = isHost,
+                                            isOnline = true,
+                                            isSpeaking = isIntercomTalking && !isMyVoiceModMuted,
+                                            hasCameraActive = isCameraActive,
+                                            isFrontCamera = isFrontCamera,
+                                            avatarBg = Color(0xFF2563EB),
+                                            canChangeVideo = hasPlaybackPermission,
+                                            isMutedVoice = isMyVoiceModMuted,
+                                            voiceLevel = myLiveVoiceLevel
+                                        )
+                                    )
+                                }
+                                addAll(remoteParticipants)
+                            }
+
+                            Column(
                                 modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.TopStart
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                // Side-by-side Free Cameras Grid / Row (كامرة بجانب كامرة بدون عزل أو شروحات)
-                                LazyRow(
+                                // Top bar: 3 small icon-only buttons with NO text
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        .padding(top = 2.dp),
+                                    horizontalArrangement = Arrangement.Start,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    // 1. Local User's Camera Box (Small 92dp)
-                                    item {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(cameraBoxSize.sizeDp)
-                                                .clip(activeBoxShape)
-                                                .background(if (isCameraActive) Color.Black else (if (isDark) DarkSurface else Color(0xFFF1F5F9)))
-                                                .border(
-                                                    2.dp,
-                                                    if (isCameraActive) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)),
-                                                    activeBoxShape
-                                                )
-                                                .clickable {
-                                                    if (isCameraActive) {
-                                                        // Clicking camera flips between front and back camera
-                                                        isFrontCamera = !isFrontCamera
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        syncSocket.broadcastCameraState(true, isFrontCamera)
-                                                        Toast.makeText(
-                                                            context,
-                                                            if (isFrontCamera) "تحويل إلى الكاميرا الأمامية 🤳" else "تحويل إلى الكاميرا الخلفية 📸",
-                                                            Toast.LENGTH_SHORT
-                                                        ).show()
-                                                    } else {
-                                                        toggleCameraWithPermission()
-                                                    }
-                                                },
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                                    // 1. Camera Settings icon button (no text)
+                                    Surface(
+                                        onClick = {
+                                            isCameraSettingsDialogOpen = !isCameraSettingsDialogOpen
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        },
+                                        shape = CircleShape,
+                                        color = if (isCameraSettingsDialogOpen) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color.White),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isCameraSettingsDialogOpen) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))
+                                        ),
+                                        shadowElevation = 2.dp,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.Settings,
+                                                contentDescription = "إعدادات الكاميرا",
+                                                tint = if (isCameraSettingsDialogOpen) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF1E3A8A)),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(6.dp))
+
+                                    // 2. Camera On/Off icon button (no text)
+                                    Surface(
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            toggleCameraWithPermission()
+                                        },
+                                        shape = CircleShape,
+                                        color = if (isCameraActive) Color(0xFFDC2626) else Color(0xFF10B981),
+                                        shadowElevation = 2.dp,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (isCameraActive) Icons.Default.VideocamOff else Icons.Default.Videocam,
+                                                contentDescription = "تشغيل وإطفاء الكاميرا",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(6.dp))
+
+                                    // 3. Switch Front/Back Camera icon button (no text)
+                                    Surface(
+                                        onClick = {
+                                            isFrontCamera = !isFrontCamera
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                             if (isCameraActive) {
-                                                key(isFrontCamera) {
-                                                    AndroidView(
-                                                        factory = { ctx ->
-                                                            TextureView(ctx).apply {
-                                                                val camHelper = RoomCameraHelper(ctx)
-                                                                camHelper.startCamera(this, front = isFrontCamera)
-                                                                this.tag = camHelper
-                                                            }
-                                                        },
-                                                        onRelease = { view ->
-                                                            (view.tag as? RoomCameraHelper)?.closeCamera()
-                                                        },
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                }
+                                                syncSocket.broadcastCameraState(true, isFrontCamera)
+                                            }
+                                            Toast.makeText(
+                                                context,
+                                                if (isFrontCamera) "كاميرا أمامية 🤳" else "كاميرا خلفية 📸",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        shape = CircleShape,
+                                        color = if (isDark) DarkSurface else Color.White,
+                                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                        shadowElevation = 2.dp,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.FlipCameraAndroid,
+                                                contentDescription = "تحويل الكاميرا",
+                                                tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
 
-                                                // Top-Start: Direct ON/OFF Button inside the box (زر إطفاء وتشغيل داخل المربع)
-                                                IconButton(
-                                                    onClick = {
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        toggleCameraWithPermission()
-                                                    },
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopStart)
-                                                        .padding(3.dp)
-                                                        .size(24.dp)
-                                                        .background(Color(0xD9DC2626), CircleShape)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.VideocamOff,
-                                                        contentDescription = "إطفاء الكاميرا",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(13.dp)
-                                                    )
-                                                }
+                                // Collapsible Camera Settings Panel (Layout Modes & Shape)
+                                AnimatedVisibility(visible = isCameraSettingsDialogOpen) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (isDark) DarkSurface else Color.White,
+                                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                        shadowElevation = 2.dp,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "تخطيط وحجم الكاميرات",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                            )
 
-                                                // Top-End: Flip indicator/button (تبديل أمامية / خلفية)
-                                                IconButton(
-                                                    onClick = {
-                                                        isFrontCamera = !isFrontCamera
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        syncSocket.broadcastCameraState(true, isFrontCamera)
-                                                        Toast.makeText(
-                                                            context,
-                                                            if (isFrontCamera) "تحويل إلى الكاميرا الأمامية 🤳" else "تحويل إلى الكاميرا الخلفية 📸",
-                                                            Toast.LENGTH_SHORT
-                                                        ).show()
-                                                    },
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopEnd)
-                                                        .padding(3.dp)
-                                                        .size(24.dp)
-                                                        .background(Color(0xB3000000), CircleShape)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.FlipCameraAndroid,
-                                                        contentDescription = "تبديل الكاميرا",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(13.dp)
-                                                    )
-                                                }
-
-                                                // Bottom name tag
-                                                Surface(
-                                                    shape = RoundedCornerShape(4.dp),
-                                                    color = Color(0xCC000000),
-                                                    modifier = Modifier
-                                                        .align(Alignment.BottomCenter)
-                                                        .padding(bottom = 3.dp)
-                                                ) {
-                                                    Text(
-                                                        text = if (isFrontCamera) "أنت (أمامي) 🤳" else "أنت (خلفي) 📸",
-                                                        fontSize = 8.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color.White,
-                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                                    )
-                                                }
-                                            } else {
-                                                // When Camera is OFF: Sleek ON Button right inside the box
-                                                Column(
-                                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                                                    modifier = Modifier.padding(4.dp)
-                                                ) {
-                                                    Surface(
-                                                        onClick = { toggleCameraWithPermission() },
-                                                        shape = CircleShape,
-                                                        color = Color.Transparent,
-                                                        shadowElevation = 4.dp,
-                                                        modifier = Modifier.size(34.dp)
+                                            val layoutOptions = YouTubeCameraLayoutMode.values().toList()
+                                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                layoutOptions.chunked(2).forEach { pair ->
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                     ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .fillMaxSize()
-                                                                .background(
-                                                                    Brush.linearGradient(listOf(Color(0xFF10B981), Color(0xFF059669))),
-                                                                    CircleShape
+                                                        pair.forEach { mode ->
+                                                            val selected = cameraLayoutMode == mode
+                                                            Surface(
+                                                                onClick = {
+                                                                    cameraLayoutMode = mode
+                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                },
+                                                                shape = RoundedCornerShape(10.dp),
+                                                                color = if (selected) Color(0xFF2563EB) else (if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)),
+                                                                border = BorderStroke(
+                                                                    1.dp,
+                                                                    if (selected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2E8F0))
                                                                 ),
-                                                            contentAlignment = Alignment.Center
+                                                                modifier = Modifier.weight(1f)
+                                                            ) {
+                                                                Text(
+                                                                    text = mode.label,
+                                                                    fontSize = 9.5.sp,
+                                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                                    fontFamily = TajawalFontFamily,
+                                                                    color = if (selected) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
+                                                                    textAlign = TextAlign.Center,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "شكل الإطار:",
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    CameraBoxShape.values().forEach { shape ->
+                                                        val isShapeSelected = cameraBoxShape == shape
+                                                        Surface(
+                                                            onClick = { cameraBoxShape = shape },
+                                                            shape = RoundedCornerShape(9.dp),
+                                                            color = if (isShapeSelected) Color(0xFF2563EB) else (if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)),
+                                                            border = BorderStroke(
+                                                                1.dp,
+                                                                if (isShapeSelected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2E8F0))
+                                                            )
                                                         ) {
-                                                            Icon(
-                                                                imageVector = Icons.Default.Videocam,
-                                                                contentDescription = "تشغيل الكاميرا",
-                                                                tint = Color.White,
-                                                                modifier = Modifier.size(17.dp)
+                                                            Text(
+                                                                text = when (shape) {
+                                                                    CameraBoxShape.ROUNDED -> "حواف ناعمة"
+                                                                    CameraBoxShape.SQUARE -> "مربع"
+                                                                    CameraBoxShape.CIRCLE -> "دائري"
+                                                                },
+                                                                fontSize = 9.5.sp,
+                                                                fontWeight = if (isShapeSelected) FontWeight.Bold else FontWeight.Medium,
+                                                                fontFamily = TajawalFontFamily,
+                                                                color = if (isShapeSelected) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
+                                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                                             )
                                                         }
                                                     }
-                                                    Text(
-                                                        text = "تشغيل الكاميرا",
-                                                        fontSize = 9.sp,
-                                                        fontFamily = TajawalFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (isDark) DarkTextPrimary else Color(0xFF334155)
-                                                    )
                                                 }
                                             }
                                         }
                                     }
+                                }
 
-                                    // 2. All Other Room Participants' Cameras Side-by-Side (Free Row)
-                                    items(
-                                        roomUsers.filter { !it.id.equals(currentUserId, ignoreCase = true) }.distinctBy { it.id.lowercase() },
-                                        key = { it.id.lowercase() }
-                                    ) { participant ->
-                                        Box(
-                                            modifier = Modifier
-                                                .size(cameraBoxSize.sizeDp)
-                                                .clip(activeBoxShape)
-                                                .background(if (participant.hasCameraActive) Color(0xFF0F172A) else Color(0xFFF8FAFC))
-                                                .border(
-                                                    2.dp,
-                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (participant.hasCameraActive) Color(0xFF38BDF8) else Color(0xFFE2E8F0),
-                                                    activeBoxShape
-                                                ),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            if (participant.hasCameraActive) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .background(
-                                                            Brush.linearGradient(
-                                                                listOf(Color(0xFF1E293B), Color(0xFF0F172A))
-                                                            )
-                                                        ),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(34.dp)
-                                                            .background(participant.avatarBg, CircleShape),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = participant.name.take(1),
-                                                            color = Color.White,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 13.sp
-                                                        )
-                                                    }
-                                                    // Live dot
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(7.dp)
-                                                            .align(Alignment.TopEnd)
-                                                            .padding(2.dp)
-                                                            .background(Color(0xFF10B981), CircleShape)
-                                                    )
+                                // Cameras Layout Grid
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val renderCameraSlot: @Composable (YouTubeRoomUser, Modifier, Boolean) -> Unit = { entry, tileModifier, isLarge ->
+                                        val isMeEntry = entry.id.equals(currentUserId, ignoreCase = true)
+                                        val isRemoteMutedLocally = !isMeEntry && (locallyMutedAudioIds[entry.id.lowercase()] == true)
+                                        val isEntryMuted = if (isMeEntry) {
+                                            !isIntercomTalking || isMyVoiceModMuted
+                                        } else {
+                                            entry.isMutedVoice || isRemoteMutedLocally
+                                        }
+                                        YouTubeCameraTileWithVoiceBar(
+                                            entry = entry,
+                                            isMe = isMeEntry,
+                                            isLarge = isLarge,
+                                            boxShape = activeBoxShape,
+                                            isLocalCameraOn = isCameraActive,
+                                            isLocalFrontCamera = isFrontCamera,
+                                            isMuted = isEntryMuted,
+                                            isDark = isDark,
+                                            onToggleLocalCamera = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                toggleCameraWithPermission()
+                                            },
+                                            onFlipLocalCamera = {
+                                                isFrontCamera = !isFrontCamera
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                if (isCameraActive) {
+                                                    syncSocket.broadcastCameraState(true, isFrontCamera)
                                                 }
-                                            } else {
-                                                Column(
-                                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            },
+                                            onToggleMute = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                if (isMeEntry) {
+                                                    toggleIntercomWithPermission()
+                                                } else {
+                                                    val key = entry.id.lowercase()
+                                                    val nextMuted = !(locallyMutedAudioIds[key] == true)
+                                                    locallyMutedAudioIds[key] = nextMuted
+                                                    ZegoCallManager.setRemoteUserAudioMuted(entry.id, nextMuted)
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (nextMuted) "تم كتم صوت ${entry.name} 🔇" else "تم تفعيل صوت ${entry.name} 🔊",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            },
+                                            modifier = tileModifier
+                                        )
+                                    }
+
+                                    when (cameraLayoutMode) {
+                                        YouTubeCameraLayoutMode.ONE_LARGE_REST_SMALL -> {
+                                            if (allCameraEntries.isNotEmpty()) {
+                                                renderCameraSlot(
+                                                    allCameraEntries[0],
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .height(184.dp),
+                                                    true
+                                                )
+                                            }
+                                            if (allCameraEntries.size > 1) {
+                                                LazyRow(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                 ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(28.dp)
-                                                            .background(participant.avatarBg.copy(alpha = 0.2f), CircleShape),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = participant.name.take(1),
-                                                            color = participant.avatarBg,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 11.sp
+                                                    items(allCameraEntries.drop(1), key = { it.id.lowercase() }) { subEntry ->
+                                                        renderCameraSlot(
+                                                            subEntry,
+                                                            Modifier.size(width = 116.dp, height = 94.dp),
+                                                            false
                                                         )
                                                     }
-                                                    Text(
-                                                        text = "مغلقة",
-                                                        fontSize = 8.sp,
-                                                        color = Color(0xFF94A3B8),
-                                                        fontFamily = TajawalFontFamily
-                                                    )
                                                 }
                                             }
-
-                                            // Name Tag at bottom
-                                            Surface(
-                                                shape = RoundedCornerShape(4.dp),
-                                                color = Color(0xCC000000),
-                                                modifier = Modifier
-                                                    .align(Alignment.BottomCenter)
-                                                    .padding(bottom = 3.dp)
-                                            ) {
-                                                Text(
-                                                    text = participant.name,
-                                                    fontSize = 8.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = Color.White,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                        }
+                                        YouTubeCameraLayoutMode.TWO_LARGE_REST_SMALL -> {
+                                            val topPair = allCameraEntries.take(2)
+                                            val restEntries = allCameraEntries.drop(2)
+                                            if (topPair.isNotEmpty()) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    topPair.forEach { topEntry ->
+                                                        renderCameraSlot(
+                                                            topEntry,
+                                                            Modifier
+                                                                .weight(1f)
+                                                                .height(158.dp),
+                                                            true
+                                                        )
+                                                    }
+                                                    if (topPair.size == 1) {
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                    }
+                                                }
+                                            }
+                                            if (restEntries.isNotEmpty()) {
+                                                LazyRow(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    items(restEntries, key = { it.id.lowercase() }) { subEntry ->
+                                                        renderCameraSlot(
+                                                            subEntry,
+                                                            Modifier.size(width = 114.dp, height = 92.dp),
+                                                            false
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        YouTubeCameraLayoutMode.ALL_LARGE -> {
+                                            allCameraEntries.forEach { entry ->
+                                                renderCameraSlot(
+                                                    entry,
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .height(172.dp),
+                                                    true
                                                 )
+                                            }
+                                        }
+                                        YouTubeCameraLayoutMode.ALL_SMALL -> {
+                                            allCameraEntries.chunked(3).forEach { rowChunk ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    rowChunk.forEach { smallEntry ->
+                                                        renderCameraSlot(
+                                                            smallEntry,
+                                                            Modifier
+                                                                .weight(1f)
+                                                                .height(104.dp),
+                                                            false
+                                                        )
+                                                    }
+                                                    repeat(3 - rowChunk.size) {
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2983,6 +3174,111 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
                                         fontFamily = TajawalFontFamily
                                     )
+                                }
+
+                                // Shared Mic Volume / Sensitivity Bar in Voice Tab
+                                MicrophoneSensitivitySliderCard(
+                                    micSensitivity = micSensitivity,
+                                    onSensitivityChange = { newVal ->
+                                        micSensitivity = newVal
+                                        if (isIntercomTalking) {
+                                            val level = ((newVal - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)
+                                            syncSocket.broadcastVoiceState(true, level)
+                                        }
+                                    },
+                                    isDark = isDark
+                                )
+
+                                // Moved Audio Settings Card into Voice Tab
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isDark) DarkSurface else Color.White,
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Icon(
+                                                imageVector = Icons.Default.RecordVoiceOver,
+                                                contentDescription = null,
+                                                tint = Color(0xFF10B981),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Text(
+                                                text = "إعدادات الصوت الاحترافية 🎙️",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                            )
+                                        }
+
+                                        SettingsSwitchRow(
+                                            title = "إلغاء الضوضاء الذكي (AI Noise Suppression)",
+                                            subtitle = "تصفية صوت الرياح والتشويش المحيط بالميكروفون",
+                                            checked = isNoiseSuppressionEnabled,
+                                            isDark = isDark,
+                                            onCheckedChange = {
+                                                isNoiseSuppressionEnabled = it
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                Toast.makeText(context, if (it) "تم تفعيل إلغاء الضوضاء" else "تم تعطيل إلغاء الضوضاء", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+
+                                        SettingsSwitchRow(
+                                            title = "مانع الصدى الصوتي (Echo Cancellation - AEC)",
+                                            subtitle = "منع ارتداد صوت الفيديو داخل الميكروفون",
+                                            checked = isEchoCancellationEnabled,
+                                            isDark = isDark,
+                                            onCheckedChange = {
+                                                isEchoCancellationEnabled = it
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                Toast.makeText(context, if (it) "تم تفعيل مانع الصدى" else "تم تعطيل مانع الصدى", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+
+                                        SettingsSwitchRow(
+                                            title = "التحكم التلقائي بمستوى الصوت (Auto Gain Control)",
+                                            subtitle = "موازنة علو وانخفاض صوت المتحدثين تلقائياً",
+                                            checked = isAutoGainControlEnabled,
+                                            isDark = isDark,
+                                            onCheckedChange = {
+                                                isAutoGainControlEnabled = it
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
+                                        )
+
+                                        SettingsSwitchRow(
+                                            title = "إخراج الصوت عبر مكبر الصوت الخارجي",
+                                            subtitle = "صوت الهوكي توكي يخرج من مكبر الصوت الرئيسي",
+                                            checked = isIntercomLoudspeaker,
+                                            isDark = isDark,
+                                            onCheckedChange = {
+                                                isIntercomLoudspeaker = it
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                ZegoCallManager.setSpeakerEnabled(context, it)
+                                                RealVoipEngine.setSpeaker(context, it)
+                                                Toast.makeText(context, if (it) "مكبر الصوت الخارجي نشط" else "سماعة الأذن نشطة", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+
+                                        SettingsSwitchRow(
+                                            title = "وضع الضغط للتحدث (Push-To-Talk)",
+                                            subtitle = "التحدث فقط عند الاستمرار بالضغط، أو المايك المفتوح بنقرة واحدة",
+                                            checked = isPushToTalkMode,
+                                            isDark = isDark,
+                                            onCheckedChange = {
+                                                isPushToTalkMode = it
+                                                if (isPushToTalkMode && isIntercomTalking) {
+                                                    setIntercomTalkingState(false)
+                                                }
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -3505,290 +3801,18 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     }
                                 }
 
-                                // 3. Professional Walkie-Talkie Audio Settings Card (إعدادات صوت الهوكي توكي الاحترافية)
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Icon(
-                                                imageVector = Icons.Default.RecordVoiceOver,
-                                                contentDescription = null,
-                                                tint = Color(0xFF10B981),
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Text(
-                                                text = "إعدادات صوت الهوكي توكي الاحترافية 🎙️",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                fontFamily = TajawalFontFamily,
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                            )
+                                // 3. Microphone Sensitivity Bar Only (باقي إعدادات الصوت والكاميرا نُقلت إلى واجهاتهما الخاصة)
+                                MicrophoneSensitivitySliderCard(
+                                    micSensitivity = micSensitivity,
+                                    onSensitivityChange = { newVal ->
+                                        micSensitivity = newVal
+                                        if (isIntercomTalking) {
+                                            val level = ((newVal - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)
+                                            syncSocket.broadcastVoiceState(true, level)
                                         }
-
-                                        // AI Noise Suppression Switch
-                                        SettingsSwitchRow(
-                                            title = "إلغاء الضوضاء الذكي (AI Noise Suppression)",
-                                            subtitle = "تصفية صوت الرياح والتشويش المحيط بالميكروفون",
-                                            checked = isNoiseSuppressionEnabled,
-                                            isDark = isDark,
-                                            onCheckedChange = {
-                                                isNoiseSuppressionEnabled = it
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                Toast.makeText(context, if (it) "تم تفعيل إلغاء الضوضاء" else "تم تعطيل إلغاء الضوضاء", Toast.LENGTH_SHORT).show()
-                                            }
-                                        )
-
-                                        // Echo Cancellation Switch
-                                        SettingsSwitchRow(
-                                            title = "مانع الصدى الصوتي (Echo Cancellation - AEC)",
-                                            subtitle = "منع ارتداد صوت الفيديو داخل الميكروفون",
-                                            checked = isEchoCancellationEnabled,
-                                            isDark = isDark,
-                                            onCheckedChange = {
-                                                isEchoCancellationEnabled = it
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                Toast.makeText(context, if (it) "تم تفعيل مانع الصدى" else "تم تعطيل مانع الصدى", Toast.LENGTH_SHORT).show()
-                                            }
-                                        )
-
-                                        // Auto Gain Control Switch
-                                        SettingsSwitchRow(
-                                            title = "التحكم التلقائي بمستوى الصوت (Auto Gain Control)",
-                                            subtitle = "موازنة علو وانخفاض صوت المتحدثين تلقائياً",
-                                            checked = isAutoGainControlEnabled,
-                                            isDark = isDark,
-                                            onCheckedChange = {
-                                                isAutoGainControlEnabled = it
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            }
-                                        )
-
-                                        // Loudspeaker Routing Switch
-                                        SettingsSwitchRow(
-                                            title = "إخراج الصوت عبر مكبر الصوت الخارجي",
-                                            subtitle = "صوت الهوكي توكي يخرج من مكبر الصوت الرئيسي",
-                                            checked = isIntercomLoudspeaker,
-                                            isDark = isDark,
-                                            onCheckedChange = {
-                                                isIntercomLoudspeaker = it
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                ZegoCallManager.setSpeakerEnabled(context, it)
-                                                RealVoipEngine.setSpeaker(context, it)
-                                                Toast.makeText(context, if (it) "مكبر الصوت الخارجي نشط" else "سماعة الأذن نشطة", Toast.LENGTH_SHORT).show()
-                                            }
-                                        )
-
-                                        // Push-To-Talk vs Open Mic
-                                        SettingsSwitchRow(
-                                            title = "وضع الضغط للتحدث (Push-To-Talk)",
-                                            subtitle = "التحدث فقط عند الاستمرار بالضغط، أو المايك المفتوح بنقرة واحدة",
-                                            checked = isPushToTalkMode,
-                                            isDark = isDark,
-                                            onCheckedChange = {
-                                                isPushToTalkMode = it
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            }
-                                        )
-
-                                        // Mic Sensitivity Slider
-                                        Column(modifier = Modifier.padding(top = 2.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = "حساسية وقوة التقاط الميكروفون",
-                                                    fontSize = 11.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                                )
-                                                Text(
-                                                    text = "${(micSensitivity * 100).toInt()}%",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = Color(0xFF10B981)
-                                                )
-                                            }
-                                            Slider(
-                                                value = micSensitivity,
-                                                onValueChange = { micSensitivity = it },
-                                                valueRange = 0.5f..1.5f,
-                                                colors = SliderDefaults.colors(
-                                                    thumbColor = Color(0xFF10B981),
-                                                    activeTrackColor = Color(0xFF10B981),
-                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFD1FAE5)
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // 4. Camera Settings Card (ضبط الكاميرات والبث المرئي)
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Icon(
-                                                imageVector = Icons.Default.Videocam,
-                                                contentDescription = null,
-                                                tint = Color(0xFF2563EB),
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Text(
-                                                text = "إعدادات الكاميرات والبث المرئي 📷",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                fontFamily = TajawalFontFamily,
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                            )
-                                        }
-
-                                        // Camera toggle & flip buttons
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Surface(
-                                                onClick = {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    toggleCameraWithPermission()
-                                                },
-                                                shape = RoundedCornerShape(13.dp),
-                                                color = Color.Transparent,
-                                                shadowElevation = 2.dp,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(42.dp)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .background(
-                                                            Brush.horizontalGradient(
-                                                                if (isCameraActive) listOf(Color(0xFFEF4444), Color(0xFFDC2626))
-                                                                else listOf(Color(0xFF10B981), Color(0xFF059669))
-                                                            ),
-                                                            RoundedCornerShape(13.dp)
-                                                        ),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Row(
-                                                        horizontalArrangement = Arrangement.Center,
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = if (isCameraActive) Icons.Default.VideocamOff else Icons.Default.Videocam,
-                                                            contentDescription = null,
-                                                            tint = Color.White,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
-                                                        Spacer(modifier = Modifier.width(6.dp))
-                                                        Text(
-                                                            text = if (isCameraActive) "إيقاف كاميرتي" else "فتح كاميرتي",
-                                                            fontSize = 11.5.sp,
-                                                            fontFamily = TajawalFontFamily,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = Color.White
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            Surface(
-                                                onClick = {
-                                                    if (isCameraActive) {
-                                                        isFrontCamera = !isFrontCamera
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        syncSocket.broadcastCameraState(true, isFrontCamera)
-                                                        Toast.makeText(context, if (isFrontCamera) "كاميرا أمامية 🤳" else "كاميرا خلفية 📸", Toast.LENGTH_SHORT).show()
-                                                    } else {
-                                                        Toast.makeText(context, "يرجى فتح الكاميرا أولاً", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                },
-                                                shape = RoundedCornerShape(13.dp),
-                                                color = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
-                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0)),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(42.dp)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxSize(),
-                                                    horizontalArrangement = Arrangement.Center,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.FlipCameraAndroid,
-                                                        contentDescription = null,
-                                                        tint = if (isDark) DarkTextPrimary else Color(0xFF334155),
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Text(
-                                                        text = if (isFrontCamera) "أمامية 🤳" else "خلفية 📸",
-                                                        fontSize = 11.5.sp,
-                                                        fontFamily = TajawalFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (isDark) DarkTextPrimary else Color(0xFF334155)
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        // Camera box shape switcher
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "شكل إطار الكاميرات:",
-                                                fontSize = 11.sp,
-                                                fontFamily = TajawalFontFamily,
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                CameraBoxShape.values().forEach { shape ->
-                                                    val isShapeSelected = cameraBoxShape == shape
-                                                    Surface(
-                                                        onClick = { cameraBoxShape = shape },
-                                                        shape = RoundedCornerShape(10.dp),
-                                                        color = if (isShapeSelected) Color(0xFF2563EB) else (if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)),
-                                                        border = BorderStroke(1.dp, if (isShapeSelected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2E8F0)))
-                                                    ) {
-                                                        Text(
-                                                            text = when (shape) {
-                                                                CameraBoxShape.ROUNDED -> "حواف ناعمة"
-                                                                CameraBoxShape.SQUARE -> "مربع"
-                                                                CameraBoxShape.CIRCLE -> "دائري"
-                                                            },
-                                                            fontSize = 10.sp,
-                                                            fontWeight = if (isShapeSelected) FontWeight.Bold else FontWeight.Medium,
-                                                            fontFamily = TajawalFontFamily,
-                                                            color = if (isShapeSelected) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
-                                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                    },
+                                    isDark = isDark
+                                )
 
                                 // 5. Exit Room Action Card (زر مغادرة / إنهاء الغرفة في حاوية الضبط)
                                 Surface(
@@ -4324,6 +4348,355 @@ private fun PlaybackControlButton(
             fontFamily = TajawalFontFamily,
             color = if (isDark) DarkTextSecondary else Color(0xFF475569)
         )
+    }
+}
+
+@Composable
+private fun YouTubeCameraTileWithVoiceBar(
+    entry: YouTubeRoomUser,
+    isMe: Boolean,
+    isLarge: Boolean,
+    boxShape: Shape,
+    isLocalCameraOn: Boolean,
+    isLocalFrontCamera: Boolean,
+    isMuted: Boolean,
+    isDark: Boolean,
+    onToggleLocalCamera: () -> Unit,
+    onFlipLocalCamera: () -> Unit,
+    onToggleMute: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isCamActive = if (isMe) isLocalCameraOn else entry.hasCameraActive
+    val isActiveSpeaking = entry.isSpeaking && !isMuted
+    val borderColor = when {
+        isActiveSpeaking -> Color(0xFF10B981)
+        isCamActive -> Color(0xFF2563EB)
+        else -> if (isDark) DarkBorder else Color(0xFFCBD5E1)
+    }
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Main Camera Frame
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .shadow(if (isCamActive) 4.dp else 1.dp, boxShape)
+                .clip(boxShape)
+                .background(
+                    if (isCamActive) Color(0xFF090E1A)
+                    else if (isDark) DarkSurface else Color(0xFFF1F5F9)
+                )
+                .border(if (isActiveSpeaking || isCamActive) 2.dp else 1.dp, borderColor, boxShape)
+                .clickable(enabled = isMe) {
+                    if (isLocalCameraOn) {
+                        onFlipLocalCamera()
+                    } else {
+                        onToggleLocalCamera()
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (isMe) {
+                if (isLocalCameraOn) {
+                    key(isLocalFrontCamera) {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    val camHelper = RoomCameraHelper(ctx)
+                                    camHelper.startCamera(this, front = isLocalFrontCamera)
+                                    this.tag = camHelper
+                                }
+                            },
+                            onRelease = { view ->
+                                (view.tag as? RoomCameraHelper)?.closeCamera()
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    // Subtle live indicator dot
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(if (isLarge) 8.dp else 5.dp)
+                            .size(if (isLarge) 9.dp else 7.dp)
+                            .background(Color(0xFF10B981), CircleShape)
+                            .border(1.dp, Color.White, CircleShape)
+                    )
+                } else {
+                    // Camera is OFF: press center icon to turn camera ON
+                    Surface(
+                        onClick = onToggleLocalCamera,
+                        shape = CircleShape,
+                        color = Color.Transparent,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.size(if (isLarge) 48.dp else 34.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.linearGradient(listOf(Color(0xFF10B981), Color(0xFF059669))),
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Videocam,
+                                contentDescription = "تشغيل الكاميرا",
+                                tint = Color.White,
+                                modifier = Modifier.size(if (isLarge) 24.dp else 17.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                if (entry.hasCameraActive) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(Color(0xFF1E293B), Color(0xFF0B1120))
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (isLarge) 54.dp else 32.dp)
+                                .background(entry.avatarBg, CircleShape)
+                                .border(
+                                    2.dp,
+                                    if (isActiveSpeaking) Color(0xFF10B981) else Color.White.copy(alpha = 0.25f),
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = entry.name.take(1),
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isLarge) 20.sp else 12.sp
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(if (isLarge) 8.dp else 5.dp)
+                                .size(if (isLarge) 9.dp else 7.dp)
+                                .background(Color(0xFF10B981), CircleShape)
+                                .border(1.dp, Color.White, CircleShape)
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(if (isLarge) 46.dp else 28.dp)
+                            .background(entry.avatarBg.copy(alpha = 0.2f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = entry.name.take(1),
+                            color = entry.avatarBg,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = if (isLarge) 18.sp else 11.sp
+                        )
+                    }
+                }
+            }
+
+            // Sleek Glass Name Badge at Bottom
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = Color(0xB8000000),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (isLarge) 6.dp else 3.dp)
+            ) {
+                Text(
+                    text = if (isMe) "أنت" else entry.name,
+                    fontSize = if (isLarge) 10.sp else 8.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = if (isLarge) 8.dp else 4.dp, vertical = 1.dp)
+                )
+            }
+        }
+
+        // Side Vertical Voice Meter + Mute Button directly beneath it
+        Column(
+            modifier = Modifier
+                .width(if (isLarge) 24.dp else 20.dp)
+                .fillMaxHeight(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            YouTubeVerticalVoiceMeter(
+                isSpeaking = isActiveSpeaking,
+                level = entry.voiceLevel,
+                isDark = isDark,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+
+            Surface(
+                onClick = onToggleMute,
+                shape = CircleShape,
+                color = if (isMuted) Color(0xFFDC2626) else if (isActiveSpeaking) Color(0xFF10B981) else (if (isDark) DarkSurfaceVariant else Color(0xFFE2E8F0)),
+                shadowElevation = 1.dp,
+                modifier = Modifier.size(if (isLarge) 24.dp else 20.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isMuted) {
+                            if (isMe) Icons.Default.MicOff else Icons.Default.VolumeOff
+                        } else {
+                            if (isMe) Icons.Default.Mic else Icons.Default.VolumeUp
+                        },
+                        contentDescription = if (isMuted) "مكتوم" else "صوت",
+                        tint = if (isMuted || isActiveSpeaking) Color.White else (if (isDark) DarkTextSecondary else Color(0xFF475569)),
+                        modifier = Modifier.size(if (isLarge) 13.dp else 11.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun YouTubeVerticalVoiceMeter(
+    isSpeaking: Boolean,
+    level: Float,
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val activeTransition = rememberInfiniteTransition(label = "yt_voice_bars")
+    val waveA by activeTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(260, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bar_a"
+    )
+    val waveB by activeTransition.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 0.2f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(210, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bar_b"
+    )
+    val clampedLevel = level.coerceIn(0.3f, 1.0f)
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isDark) Color(0xFF0F172A) else Color(0xFFE2E8F0).copy(alpha = 0.65f))
+            .border(
+                0.75.dp,
+                if (isSpeaking) Color(0xFF10B981).copy(alpha = 0.5f) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)),
+                RoundedCornerShape(8.dp)
+            )
+            .padding(horizontal = 3.dp, vertical = 4.dp),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            val fractions = if (isSpeaking) {
+                listOf(
+                    (waveA * clampedLevel).coerceIn(0.18f, 1f),
+                    (waveB * clampedLevel).coerceIn(0.22f, 1f),
+                    (((waveA + waveB) * 0.5f) * clampedLevel).coerceIn(0.18f, 1f)
+                )
+            } else {
+                listOf(0.14f, 0.14f, 0.14f)
+            }
+            fractions.forEach { frac ->
+                val barColor = when {
+                    !isSpeaking -> Color(0xFF64748B)
+                    frac > 0.75f -> Color(0xFFFFD700)
+                    else -> Color(0xFF10B981)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(frac)
+                        .clip(RoundedCornerShape(50))
+                        .background(barColor)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MicrophoneSensitivitySliderCard(
+    micSensitivity: Float,
+    onSensitivityChange: (Float) -> Unit,
+    isDark: Boolean
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isDark) DarkSurface else Color.White,
+        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = null,
+                        tint = Color(0xFF10B981),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "حساسية وقوة التقاط الميكروفون",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                    )
+                }
+                Text(
+                    text = "${(micSensitivity * 100).toInt()}%",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF10B981)
+                )
+            }
+            Slider(
+                value = micSensitivity,
+                onValueChange = onSensitivityChange,
+                valueRange = 0.5f..1.5f,
+                colors = SliderDefaults.colors(
+                    thumbColor = Color(0xFF10B981),
+                    activeTrackColor = Color(0xFF10B981),
+                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFD1FAE5)
+                )
+            )
+        }
     }
 }
 

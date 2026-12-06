@@ -551,12 +551,23 @@ fun YouTubeLobbyScreen(
                                                 .clip(RoundedCornerShape(14.dp))
                                                 .background(Color(0xFF0F172A))
                                         ) {
-                                            AsyncImage(
-                                                model = room.thumbnailUrl,
-                                                contentDescription = room.title,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
+                                            if (room.thumbnailUrl.isNotBlank()) {
+                                                AsyncImage(
+                                                    model = room.thumbnailUrl,
+                                                    contentDescription = room.title,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.SmartDisplay,
+                                                    contentDescription = room.title,
+                                                    tint = Color(0xFF64748B),
+                                                    modifier = Modifier
+                                                        .align(Alignment.Center)
+                                                        .size(28.dp)
+                                                )
+                                            }
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomEnd)

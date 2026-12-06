@@ -312,7 +312,7 @@ fun RootAppShell() {
                     )
                 ) { backStackEntry ->
                     val rId = backStackEntry.arguments?.getString("roomId") ?: "yt_room_default"
-                    val vId = backStackEntry.arguments?.getString("videoId") ?: "dQw4w9WgXcQ"
+                    val vId = backStackEntry.arguments?.getString("videoId") ?: ""
                     val rawTitle = backStackEntry.arguments?.getString("roomTitle") ?: "غرفة اليوتيوب"
                     val rawCode = backStackEntry.arguments?.getString("roomCode") ?: "#YT-9024"
                     val isStealth = backStackEntry.arguments?.getBoolean("stealth") ?: false
@@ -337,7 +337,7 @@ fun RootAppShell() {
                     )
                 ) { backStackEntry ->
                     val rId = backStackEntry.arguments?.getString("roomId") ?: "yt_room_default"
-                    val vId = backStackEntry.arguments?.getString("videoId") ?: "dQw4w9WgXcQ"
+                    val vId = backStackEntry.arguments?.getString("videoId") ?: ""
                     val rawTitle = backStackEntry.arguments?.getString("roomTitle") ?: "غرفة اليوتيوب"
                     val rawCode = backStackEntry.arguments?.getString("roomCode") ?: "#YT-9024"
                     val rTitle = try { java.net.URLDecoder.decode(rawTitle, "UTF-8") } catch (_: Exception) { rawTitle }
@@ -354,7 +354,7 @@ fun RootAppShell() {
                 composable("youtube_room") {
                     YouTubeRoomScreen(
                         roomId = RoomNavState.activeRoomId.ifBlank { "yt_room_default" },
-                        initialVideoId = RoomNavState.activeVideoId.ifBlank { "jfKfPfyJRdk" },
+                        initialVideoId = RoomNavState.activeVideoId,
                         roomTitle = RoomNavState.activeRoomTitle.ifBlank { "غرفة مشاهدة يوتيوب" },
                         roomCode = RoomNavState.activeRoomCode.ifBlank { "#YT-9024" },
                         isStealthMode = RoomNavState.isStealthMode,

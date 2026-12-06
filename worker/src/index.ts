@@ -7258,8 +7258,8 @@ export default {
         const title = (body.title || "غرفة سينما").trim();
         const hostName = (body.hostName || "المضيف").trim();
         const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
-        const videoId = body.videoId || "dQw4w9WgXcQ";
-        const videoTitle = body.videoTitle || "فيديو يوتيوب";
+        const videoId = String(body.videoId || "").trim();
+        const videoTitle = String(body.videoTitle || "").trim() || (videoId ? "فيديو يوتيوب" : "بانتظار اختيار فيديو");
         const privacyMode = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
 
         const codeNum = Math.floor(100000 + Math.random() * 900000);
@@ -7276,7 +7276,7 @@ export default {
           hostId,
           videoId,
           currentVideoTitle: videoTitle,
-          thumbnailUrl: `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`,
+          thumbnailUrl: videoId ? `https://img.youtube.com/vi/${videoId}/hqdefault.jpg` : "",
           viewersCount: 1,
           isLive: true,
           privacyMode,
