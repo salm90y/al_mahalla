@@ -1923,7 +1923,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v9");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v10");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -2239,7 +2239,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v9", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v10", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
@@ -4434,6 +4434,66 @@ export default {
       // =========================================================================
       // APP UPDATES PIPELINE (Admin App APK Upload/Publish -> R2 -> Main App OTA)
       // =========================================================================
+      const ensureAppUpdatesTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS app_updates (
+              id TEXT PRIMARY KEY,
+              version_code INTEGER NOT NULL,
+              version_name TEXT NOT NULL,
+              release_notes TEXT DEFAULT '',
+              apk_key TEXT NOT NULL,
+              apk_url TEXT NOT NULL,
+              file_size INTEGER DEFAULT 0,
+              file_name TEXT DEFAULT 'almahala-update.apk',
+              published_by TEXT DEFAULT '',
+              created_at INTEGER NOT NULL
+            )`
+          ).run();
+          await env.DB.prepare(
+            `CREATE INDEX IF NOT EXISTS idx_app_updates_created ON app_updates(created_at DESC)`
+          ).run();
+        } catch (_) {}
+      };
+
+      const buildApkDownloadUrl = (origin: string, apkKey: string) =>
+        `${origin}/api/app/update/download?key=${encodeURIComponent(String(apkKey || ""))}`;
+
+      const formatAppUpdatePayload = (u: any, origin: string) => {
+        const apkKey = String(u?.apk_key || "");
+        const apkUrl = buildApkDownloadUrl(origin, apkKey);
+        const versionCode = Number(u?.version_code || 0);
+        const versionName = String(u?.version_name || "");
+        const releaseNotes = String(u?.release_notes || "");
+        const fileSize = Number(u?.file_size || 0);
+        const fileName = String(u?.file_name || "almahala-update.apk");
+        const publishedBy = String(u?.published_by || "");
+        const createdAt = Number(u?.created_at || 0);
+        return {
+          id: String(u?.id || ""),
+          version_code: versionCode,
+          version_name: versionName,
+          release_notes: releaseNotes,
+          apk_key: apkKey,
+          apk_url: apkUrl,
+          file_size: fileSize,
+          file_name: fileName,
+          published_by: publishedBy,
+          created_at: createdAt,
+          // CamelCase aliases for full backward compatibility across all installed app versions
+          versionCode,
+          versionName,
+          releaseNotes,
+          apkKey,
+          apkUrl,
+          fileSize,
+          fileName,
+          publishedBy,
+          createdAt
+        };
+      };
+
       const saveAppUpdateMetadata = async (record: {
         id: string;
         version_code: number;
@@ -4447,9 +4507,9 @@ export default {
         created_at: number;
       }) => {
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT INTO app_updates (id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at)
+          const insertToDb = async () => {
+            await env.DB!.prepare(
+              `INSERT OR REPLACE INTO app_updates (id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             ).bind(
               record.id,
@@ -4463,39 +4523,96 @@ export default {
               record.published_by,
               record.created_at
             ).run();
-          } catch (_) {}
+          };
+          try {
+            await insertToDb();
+          } catch (_) {
+            await ensureAppUpdatesTable();
+            await insertToDb().catch(() => {});
+          }
         }
         if (env.SESSIONS) {
           try {
-            await env.SESSIONS.put("latest_app_update_v1", JSON.stringify(record));
             const histRaw = await env.SESSIONS.get("app_updates_history_v1");
             const hist = histRaw ? JSON.parse(histRaw) : [];
-            const nextHist = [record, ...(Array.isArray(hist) ? hist.filter((x: any) => x?.id !== record.id) : [])].slice(0, 15);
+            const nextHist = [record, ...(Array.isArray(hist) ? hist.filter((x: any) => x?.id !== record.id) : [])]
+              .sort((a: any, b: any) => {
+                const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
+                return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
+              })
+              .slice(0, 15);
             await env.SESSIONS.put("app_updates_history_v1", JSON.stringify(nextHist));
+            await env.SESSIONS.put("latest_app_update_v1", JSON.stringify(nextHist[0] || record));
           } catch (_) {}
         }
       };
 
       const getLatestAppUpdate = async (): Promise<any | null> => {
+        const candidates = new Map<string, any>();
         if (env.DB) {
-          try {
-            const row = await env.DB.prepare(
+          const queryLatest = async () => {
+            const rows = await env.DB!.prepare(
               `SELECT id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at
-               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 1`
-            ).first<any>();
-            if (row && row.apk_key) return row;
-          } catch (_) {}
+               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 10`
+            ).all<any>();
+            for (const row of (rows?.results || []) as any[]) {
+              if (row && row.apk_key && row.id) {
+                candidates.set(String(row.id), row);
+              }
+            }
+          };
+          try {
+            await queryLatest();
+          } catch (_) {
+            await ensureAppUpdatesTable();
+            await queryLatest().catch(() => {});
+          }
         }
         if (env.SESSIONS) {
           try {
-            const raw = await env.SESSIONS.get("latest_app_update_v1");
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (parsed && parsed.apk_key) return parsed;
+            const rawLatest = await env.SESSIONS.get("latest_app_update_v1");
+            if (rawLatest) {
+              const p = JSON.parse(rawLatest);
+              if (p && p.apk_key && p.id && !candidates.has(String(p.id))) {
+                candidates.set(String(p.id), p);
+              }
+            }
+            const rawHist = await env.SESSIONS.get("app_updates_history_v1");
+            if (rawHist) {
+              const arr = JSON.parse(rawHist);
+              if (Array.isArray(arr)) {
+                for (const item of arr) {
+                  if (item && item.apk_key && item.id && !candidates.has(String(item.id))) {
+                    candidates.set(String(item.id), item);
+                  }
+                }
+              }
             }
           } catch (_) {}
         }
-        return null;
+
+        const sorted = Array.from(candidates.values()).sort((a: any, b: any) => {
+          const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
+          return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        });
+
+        for (const item of sorted) {
+          const key = String(item?.apk_key || "").trim();
+          if (!key) continue;
+          if (env.MEDIA_BUCKET) {
+            try {
+              const head = await env.MEDIA_BUCKET.head(key);
+              if (!head) continue;
+              if (head.size && Number(item.file_size || 0) <= 0) {
+                item.file_size = head.size;
+              }
+            } catch (_) {
+              continue;
+            }
+          }
+          return item;
+        }
+        return sorted[0] || null;
       };
 
       // Admin: POST /api/admin/app-update/upload - Single-request streaming APK upload to R2
@@ -4555,7 +4672,7 @@ export default {
           fileSize = buf.byteLength;
         }
 
-        const apkUrl = `${url.origin}/api/app/update/download/${encodeURIComponent(apkKey)}`;
+        const apkUrl = buildApkDownloadUrl(url.origin, apkKey);
         const record = {
           id: updateId,
           version_code: versionCode,
@@ -4569,10 +4686,10 @@ export default {
           created_at: now
         };
         await saveAppUpdateMetadata(record);
-        return json({ success: true, update: record });
+        return json({ success: true, update: formatAppUpdatePayload(record, url.origin) });
       }
 
-      // Admin: R2 Multipart APK upload endpoints for large APKs (>80MB)
+      // Admin: R2 Multipart APK upload endpoints for large APKs (>45MB)
       if (url.pathname === "/api/admin/app-update/multipart/start" && method === "POST") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
@@ -4651,14 +4768,14 @@ export default {
           version_name: versionName.slice(0, 40),
           release_notes: releaseNotes.slice(0, 2000),
           apk_key: apkKey,
-          apk_url: `${url.origin}/api/app/update/download/${encodeURIComponent(apkKey)}`,
+          apk_url: buildApkDownloadUrl(url.origin, apkKey),
           file_size: Number(completed?.size || fileSize),
           file_name: fileName,
           published_by: adminCheck.resolvedEmail || auth?.username || "admin",
           created_at: now
         };
         await saveAppUpdateMetadata(record);
-        return json({ success: true, update: record });
+        return json({ success: true, update: formatAppUpdatePayload(record, url.origin) });
       }
 
       // Admin: GET /api/admin/app-update/list - View update history
@@ -4667,29 +4784,44 @@ export default {
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
 
-        let updates: any[] = [];
+        const byId = new Map<string, any>();
         if (env.DB) {
-          try {
-            const rows = await env.DB.prepare(
+          const listQuery = async () => {
+            const rows = await env.DB!.prepare(
               `SELECT id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at
-               FROM app_updates ORDER BY created_at DESC LIMIT 20`
+               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 20`
             ).all<any>();
-            updates = rows.results || [];
-          } catch (_) {}
+            for (const row of (rows?.results || []) as any[]) {
+              if (row?.id) byId.set(String(row.id), row);
+            }
+          };
+          try {
+            await listQuery();
+          } catch (_) {
+            await ensureAppUpdatesTable();
+            await listQuery().catch(() => {});
+          }
         }
-        if (updates.length === 0 && env.SESSIONS) {
+        if (env.SESSIONS) {
           try {
             const raw = await env.SESSIONS.get("app_updates_history_v1");
             if (raw) {
               const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) updates = parsed;
+              if (Array.isArray(parsed)) {
+                for (const item of parsed) {
+                  if (item?.id && !byId.has(String(item.id))) {
+                    byId.set(String(item.id), item);
+                  }
+                }
+              }
             }
           } catch (_) {}
         }
-        const normalized = updates.map((u: any) => ({
-          ...u,
-          apk_url: `${url.origin}/api/app/update/download/${encodeURIComponent(String(u.apk_key || ""))}`
-        }));
+        const updates = Array.from(byId.values()).sort((a: any, b: any) => {
+          const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
+          return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        });
+        const normalized = updates.map((u: any) => formatAppUpdatePayload(u, url.origin));
         return json({ success: true, updates: normalized, latest: normalized[0] || null });
       }
 
@@ -4740,32 +4872,78 @@ export default {
         if (!latest) {
           return json({ success: true, has_update: false, update: null });
         }
-        const normalizedApkUrl = `${url.origin}/api/app/update/download/${encodeURIComponent(String(latest.apk_key || ""))}`;
         return json({
           success: true,
           has_update: true,
-          update: {
-            id: latest.id,
-            version_code: Number(latest.version_code || 0),
-            version_name: String(latest.version_name || ""),
-            release_notes: String(latest.release_notes || ""),
-            apk_key: String(latest.apk_key || ""),
-            apk_url: normalizedApkUrl,
-            file_size: Number(latest.file_size || 0),
-            file_name: String(latest.file_name || "almahala-update.apk"),
-            created_at: Number(latest.created_at || 0)
-          }
+          update: formatAppUpdatePayload(latest, url.origin)
         });
       }
 
-      // Public / Main App: GET /api/app/update/download/:key - Stream APK with exact Content-Length
-      if (url.pathname.startsWith("/api/app/update/download/") && method === "GET") {
+      // Public / Main App: GET / HEAD /api/app/update/download?key=... OR /api/app/update/download/:key
+      if (
+        (url.pathname === "/api/app/update/download" || url.pathname.startsWith("/api/app/update/download/")) &&
+        (method === "GET" || method === "HEAD")
+      ) {
         if (!env.MEDIA_BUCKET) return new Response("Storage unavailable", { status: 500 });
-        const rawKey = url.pathname.slice("/api/app/update/download/".length);
-        const key = decodeURIComponent(rawKey).trim();
+        const queryKey = url.searchParams.get("key") || "";
+        const pathKey = url.pathname.startsWith("/api/app/update/download/")
+          ? url.pathname.slice("/api/app/update/download/".length)
+          : "";
+        let key = String(queryKey || pathKey || "").trim();
+        try {
+          key = decodeURIComponent(key).trim();
+        } catch (_) {}
         if (!key.startsWith("app_updates/") || key.includes("..")) {
           return new Response("Invalid APK key", { status: 400 });
         }
+
+        const rangeHeader = request.headers.get("Range");
+        if (method === "HEAD") {
+          const headObj = await env.MEDIA_BUCKET.head(key);
+          if (!headObj) return new Response("APK not found", { status: 404 });
+          const headers = new Headers();
+          headObj.writeHttpMetadata(headers);
+          headers.set("Content-Type", "application/vnd.android.package-archive");
+          headers.set("Content-Length", String(headObj.size));
+          headers.set("Accept-Ranges", "bytes");
+          headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
+          headers.set("Cache-Control", "no-store, no-transform");
+          headers.set("etag", headObj.httpEtag);
+          headers.set("Access-Control-Allow-Origin", "*");
+          return new Response(null, { status: 200, headers });
+        }
+
+        if (rangeHeader) {
+          const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+          if (m) {
+            const headObj = await env.MEDIA_BUCKET.head(key);
+            if (!headObj) return new Response("APK not found", { status: 404 });
+            const totalSize = headObj.size;
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(Number(m[2]), totalSize - 1) : (totalSize - 1);
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+              return new Response("Range Not Satisfiable", {
+                status: 416,
+                headers: { "Content-Range": `bytes */${totalSize}`, "Access-Control-Allow-Origin": "*" }
+              });
+            }
+            const length = end - start + 1;
+            const rangedObj = await env.MEDIA_BUCKET.get(key, { range: { offset: start, length } });
+            if (!rangedObj) return new Response("APK not found", { status: 404 });
+            const headers = new Headers();
+            rangedObj.writeHttpMetadata(headers);
+            headers.set("Content-Type", "application/vnd.android.package-archive");
+            headers.set("Content-Length", String(length));
+            headers.set("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+            headers.set("Accept-Ranges", "bytes");
+            headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
+            headers.set("Cache-Control", "no-store, no-transform");
+            headers.set("etag", rangedObj.httpEtag);
+            headers.set("Access-Control-Allow-Origin", "*");
+            return new Response(rangedObj.body, { status: 206, headers });
+          }
+        }
+
         const object = await env.MEDIA_BUCKET.get(key);
         if (!object) return new Response("APK not found", { status: 404 });
 
@@ -4773,8 +4951,9 @@ export default {
         object.writeHttpMetadata(headers);
         headers.set("Content-Type", "application/vnd.android.package-archive");
         headers.set("Content-Length", String(object.size));
+        headers.set("Accept-Ranges", "bytes");
         headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
-        headers.set("Cache-Control", "no-store");
+        headers.set("Cache-Control", "no-store, no-transform");
         headers.set("etag", object.httpEtag);
         headers.set("Access-Control-Allow-Origin", "*");
         return new Response(object.body, { status: 200, headers });

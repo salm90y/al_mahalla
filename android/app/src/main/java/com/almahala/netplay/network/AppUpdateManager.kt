@@ -1,5 +1,6 @@
 package com.almahala.netplay.network
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -19,6 +20,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class AppUpdateInfo(
@@ -29,7 +31,8 @@ data class AppUpdateInfo(
     val apkUrl: String,
     val fileSize: Long,
     val fileName: String,
-    val createdAt: Long
+    val createdAt: Long,
+    val apkKey: String = ""
 )
 
 object AppUpdateManager {
@@ -91,15 +94,68 @@ object AppUpdateManager {
         }
     }
 
-    private fun resolveAbsoluteApkUrl(rawUrl: String, respondingBaseUrl: String, context: Context): String {
+    private fun resolveAbsoluteApkUrl(
+        rawUrl: String,
+        apkKey: String,
+        respondingBaseUrl: String,
+        context: Context
+    ): String {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return ""
-        val candidate = if (trimmed.startsWith("/")) {
-            "${respondingBaseUrl.trimEnd('/')}$trimmed"
-        } else {
-            trimmed
+        val candidate = when {
+            trimmed.startsWith("/") -> "${respondingBaseUrl.trimEnd('/')}$trimmed"
+            trimmed.isNotBlank() -> trimmed
+            apkKey.isNotBlank() -> "${respondingBaseUrl.trimEnd('/')}/api/app/update/download?key=${URLEncoder.encode(apkKey, "UTF-8")}"
+            else -> ""
         }
-        return if (isTrustedApkUrl(candidate, context)) candidate else ""
+        if (candidate.isNotBlank() && isTrustedApkUrl(candidate, context)) {
+            return candidate
+        }
+        if (apkKey.isNotBlank()) {
+            val fallback = "${respondingBaseUrl.trimEnd('/')}/api/app/update/download?key=${URLEncoder.encode(apkKey, "UTF-8")}"
+            if (isTrustedApkUrl(fallback, context)) return fallback
+        }
+        return ""
+    }
+
+    private fun JSONObject.optStringAny(vararg keys: String): String {
+        for (k in keys) {
+            val v = optString(k, "").trim()
+            if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) return v
+        }
+        return ""
+    }
+
+    private fun JSONObject.optLongAny(defaultValue: Long, vararg keys: String): Long {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                val parsed = optLong(k, Long.MIN_VALUE)
+                if (parsed != Long.MIN_VALUE) return parsed
+            }
+        }
+        return defaultValue
+    }
+
+    private fun compareSemanticVersions(remoteName: String, localName: String): Int {
+        val rParts = remoteName.trim().trimStart('v', 'V').split(".", "-", "_").mapNotNull { it.toIntOrNull() }
+        val lParts = localName.trim().trimStart('v', 'V').split(".", "-", "_").mapNotNull { it.toIntOrNull() }
+        if (rParts.isEmpty() || lParts.isEmpty()) return 0
+        val maxLen = maxOf(rParts.size, lParts.size)
+        for (i in 0 until maxLen) {
+            val r = rParts.getOrElse(i) { 0 }
+            val l = lParts.getOrElse(i) { 0 }
+            if (r != l) return r.compareTo(l)
+        }
+        return 0
+    }
+
+    private fun isUpdateNewerThanInstalled(context: Context, info: AppUpdateInfo): Boolean {
+        val installedCode = AppInfoHelper.getVersionCode(context)
+        val installedName = AppInfoHelper.getVersionName(context)
+        if (info.versionCode > installedCode) return true
+        if (info.versionCode == installedCode || info.versionCode <= 0L) {
+            return compareSemanticVersions(info.versionName, installedName) > 0
+        }
+        return false
     }
 
     fun checkForUpdate(
@@ -111,8 +167,7 @@ object AppUpdateManager {
         val now = System.currentTimeMillis()
         if (!force && latestUpdateState.value != null && now - lastCheckAtMs < 60_000L) {
             val cached = latestUpdateState.value
-            val installedCode = AppInfoHelper.getVersionCode(appCtx)
-            val hasNew = cached != null && cached.versionCode > installedCode
+            val hasNew = cached != null && isUpdateNewerThanInstalled(appCtx, cached)
             hasUpdateAvailableState.value = hasNew
             mainHandler.post { onResult?.invoke(cached, hasNew, null) }
             return
@@ -169,26 +224,27 @@ object AppUpdateManager {
                                 return
                             }
 
-                            val rawApkUrl = updObj.optString("apkUrl", "")
-                            val resolvedApkUrl = resolveAbsoluteApkUrl(rawApkUrl, base, appCtx)
+                            val apkKey = updObj.optStringAny("apk_key", "apkKey")
+                            val rawApkUrl = updObj.optStringAny("apk_url", "apkUrl")
+                            val resolvedApkUrl = resolveAbsoluteApkUrl(rawApkUrl, apkKey, base, appCtx)
                             if (resolvedApkUrl.isBlank()) {
                                 tryBase(index + 1, "رابط التحديث غير صالح")
                                 return
                             }
 
                             val info = AppUpdateInfo(
-                                id = updObj.optString("id", ""),
-                                versionCode = updObj.optLong("versionCode", 0L),
-                                versionName = updObj.optString("versionName", "1.0.0"),
-                                releaseNotes = updObj.optString("releaseNotes", ""),
+                                id = updObj.optStringAny("id"),
+                                versionCode = updObj.optLongAny(0L, "version_code", "versionCode"),
+                                versionName = updObj.optStringAny("version_name", "versionName").ifBlank { "1.0.0" },
+                                releaseNotes = updObj.optStringAny("release_notes", "releaseNotes"),
                                 apkUrl = resolvedApkUrl,
-                                fileSize = updObj.optLong("fileSize", 0L),
-                                fileName = updObj.optString("fileName", "almahala-update.apk"),
-                                createdAt = updObj.optLong("createdAt", 0L)
+                                fileSize = updObj.optLongAny(0L, "file_size", "fileSize"),
+                                fileName = updObj.optStringAny("file_name", "fileName").ifBlank { "almahala-update.apk" },
+                                createdAt = updObj.optLongAny(0L, "created_at", "createdAt"),
+                                apkKey = apkKey
                             )
 
-                            val installedCode = AppInfoHelper.getVersionCode(appCtx)
-                            val hasNew = info.versionCode > installedCode
+                            val hasNew = isUpdateNewerThanInstalled(appCtx, info)
                             lastCheckAtMs = System.currentTimeMillis()
 
                             mainHandler.post {
@@ -209,10 +265,15 @@ object AppUpdateManager {
         tryBase(0, null)
     }
 
+    private fun cacheApkFileName(update: AppUpdateInfo): String {
+        val stamp = if (update.createdAt > 0L) "_${update.createdAt}" else ""
+        return "almahala_v${update.versionCode}$stamp.apk"
+    }
+
     fun getDownloadedApkIfValid(context: Context, update: AppUpdateInfo): File? {
         return try {
             val dir = File(context.cacheDir, "app_updates")
-            val target = File(dir, "almahala_v${update.versionCode}.apk")
+            val target = File(dir, cacheApkFileName(update))
             if (!target.exists() || target.length() < 1024L) return null
             if (update.fileSize > 0L && target.length() != update.fileSize) return null
             if (!hasZipMagicHeader(target)) return null
@@ -234,6 +295,39 @@ object AppUpdateManager {
         }
     }
 
+    private fun buildDownloadUrlCandidates(context: Context, update: AppUpdateInfo): List<String> {
+        val urls = linkedSetOf<String>()
+        val bases = buildCandidateBaseUrls(context)
+        if (update.apkKey.isNotBlank()) {
+            val encodedKey = URLEncoder.encode(update.apkKey, "UTF-8")
+            for (b in bases) {
+                val u = "${b.trimEnd('/')}/api/app/update/download?key=$encodedKey"
+                if (isTrustedApkUrl(u, context)) urls.add(u)
+            }
+        }
+        if (update.apkUrl.isNotBlank() && isTrustedApkUrl(update.apkUrl, context)) {
+            urls.add(update.apkUrl)
+            try {
+                val parsed = Uri.parse(update.apkUrl)
+                val suffix = buildString {
+                    append(parsed.encodedPath.orEmpty())
+                    val q = parsed.encodedQuery
+                    if (!q.isNullOrBlank()) {
+                        append("?")
+                        append(q)
+                    }
+                }
+                if (suffix.startsWith("/")) {
+                    for (b in bases) {
+                        val alt = "${b.trimEnd('/')}$suffix"
+                        if (isTrustedApkUrl(alt, context)) urls.add(alt)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return urls.toList()
+    }
+
     fun downloadUpdateApk(
         context: Context,
         update: AppUpdateInfo,
@@ -241,7 +335,8 @@ object AppUpdateManager {
         onComplete: (success: Boolean, file: File?, error: String?) -> Unit
     ) {
         val appCtx = context.applicationContext ?: context
-        if (!isTrustedApkUrl(update.apkUrl, appCtx)) {
+        val downloadUrls = buildDownloadUrlCandidates(appCtx, update)
+        if (downloadUrls.isEmpty()) {
             mainHandler.post { onComplete(false, null, "مصدر رابط التحديث غير موثوق") }
             return
         }
@@ -255,110 +350,123 @@ object AppUpdateManager {
             return
         }
 
-        val req = Request.Builder()
-            .url(update.apkUrl)
-            .get()
-            .build()
+        val targetName = cacheApkFileName(update)
 
-        apkDownloadClient.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
+        fun tryDownload(index: Int, lastErr: String?) {
+            if (index >= downloadUrls.size) {
                 mainHandler.post {
-                    onComplete(false, null, "فشل تنزيل التحديث: ${e.message ?: "خطأ في الشبكة"}")
+                    onComplete(false, null, lastErr ?: "تعذر تنزيل ملف التحديث من الخادم")
                 }
+                return
             }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (!resp.isSuccessful) {
-                        mainHandler.post {
-                            onComplete(false, null, "فشل تنزيل التحديث (رمز ${resp.code})")
+            val targetUrl = downloadUrls[index]
+            val req = Request.Builder()
+                .url(targetUrl)
+                .addHeader("Accept-Encoding", "identity")
+                .get()
+                .build()
+
+            apkDownloadClient.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    tryDownload(index + 1, "فشل تنزيل التحديث: ${e.message ?: "خطأ في الشبكة"}")
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            tryDownload(index + 1, "فشل تنزيل التحديث (رمز ${resp.code})")
+                            return
                         }
-                        return
-                    }
-                    val body = resp.body
-                    if (body == null) {
-                        mainHandler.post {
-                            onComplete(false, null, "ملف التحديث فارغ")
-                        }
-                        return
-                    }
-
-                    val dir = File(appCtx.cacheDir, "app_updates")
-                    if (!dir.exists()) {
-                        dir.mkdirs()
-                    } else {
-                        dir.listFiles()?.forEach { old ->
-                            try {
-                                if (old.name != "almahala_v${update.versionCode}.apk") {
-                                    old.delete()
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    }
-
-                    val partFile = File(dir, "almahala_v${update.versionCode}.apk.part")
-                    val finalFile = File(dir, "almahala_v${update.versionCode}.apk")
-                    if (partFile.exists()) partFile.delete()
-                    if (finalFile.exists()) finalFile.delete()
-
-                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: update.fileSize
-                    var downloaded = 0L
-                    var lastPercent = -1
-                    var lastEmitAt = 0L
-
-                    try {
-                        body.byteStream().use { input ->
-                            FileOutputStream(partFile).use { output ->
-                                val buffer = ByteArray(16 * 1024)
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                    downloaded += read
-                                    val now = System.currentTimeMillis()
-                                    val pct = if (totalBytes > 0L) {
-                                        ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                    } else {
-                                        0
-                                    }
-                                    if (pct != lastPercent || now - lastEmitAt > 120L) {
-                                        lastPercent = pct
-                                        lastEmitAt = now
-                                        val snapDl = downloaded
-                                        val snapTot = totalBytes
-                                        mainHandler.post { onProgress(pct, snapDl, snapTot) }
-                                    }
-                                }
-                                output.flush()
-                            }
-                        }
-
-                        if (partFile.length() < 1024L || !hasZipMagicHeader(partFile)) {
-                            partFile.delete()
-                            mainHandler.post {
-                                onComplete(false, null, "الملف المنزّل ليس حزمة APK صالحة")
-                            }
+                        val body = resp.body
+                        if (body == null) {
+                            tryDownload(index + 1, "ملف التحديث فارغ")
                             return
                         }
 
-                        if (!partFile.renameTo(finalFile)) {
-                            partFile.copyTo(finalFile, overwrite = true)
-                            partFile.delete()
+                        val dir = File(appCtx.cacheDir, "app_updates")
+                        if (!dir.exists()) {
+                            dir.mkdirs()
+                        } else {
+                            dir.listFiles()?.forEach { old ->
+                                try {
+                                    if (old.name != targetName) {
+                                        old.delete()
+                                    }
+                                } catch (_: Exception) {}
+                            }
                         }
 
-                        mainHandler.post {
-                            onProgress(100, finalFile.length(), finalFile.length())
-                            onComplete(true, finalFile, null)
-                        }
-                    } catch (e: Exception) {
-                        try { partFile.delete() } catch (_: Exception) {}
-                        mainHandler.post {
-                            onComplete(false, null, "حدث خطأ أثناء حفظ ملف التحديث: ${e.message}")
+                        val partFile = File(dir, "$targetName.part")
+                        val finalFile = File(dir, targetName)
+                        if (partFile.exists()) partFile.delete()
+                        if (finalFile.exists()) finalFile.delete()
+
+                        val headerTotal = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                            ?: body.contentLength().takeIf { it > 0L }
+                            ?: update.fileSize
+                        var downloaded = 0L
+                        var lastPercent = -1
+                        var lastEmitAt = 0L
+
+                        try {
+                            body.byteStream().use { input ->
+                                FileOutputStream(partFile).use { output ->
+                                    val buffer = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        output.write(buffer, 0, read)
+                                        downloaded += read
+                                        val now = System.currentTimeMillis()
+                                        val pct = if (headerTotal > 0L) {
+                                            ((downloaded * 100L) / headerTotal).toInt().coerceIn(0, 99)
+                                        } else {
+                                            0
+                                        }
+                                        if (pct != lastPercent || now - lastEmitAt > 120L) {
+                                            lastPercent = pct
+                                            lastEmitAt = now
+                                            val snapDl = downloaded
+                                            val snapTot = headerTotal
+                                            mainHandler.post { onProgress(pct, snapDl, snapTot) }
+                                        }
+                                    }
+                                    output.flush()
+                                }
+                            }
+
+                            val actualLen = partFile.length()
+                            if (actualLen < 1024L || !hasZipMagicHeader(partFile)) {
+                                partFile.delete()
+                                tryDownload(index + 1, "الملف المنزّل ليس حزمة APK صالحة")
+                                return
+                            }
+                            if (update.fileSize > 0L && actualLen != update.fileSize) {
+                                partFile.delete()
+                                tryDownload(index + 1, "اكتمل التنزيل بشكل غير مكتمل ($actualLen / ${update.fileSize})")
+                                return
+                            }
+
+                            if (!partFile.renameTo(finalFile)) {
+                                partFile.copyTo(finalFile, overwrite = true)
+                                partFile.delete()
+                            }
+
+                            mainHandler.post {
+                                onProgress(100, finalFile.length(), finalFile.length())
+                                onComplete(true, finalFile, null)
+                            }
+                        } catch (e: Exception) {
+                            try { partFile.delete() } catch (_: Exception) {}
+                            tryDownload(index + 1, "حدث خطأ أثناء حفظ ملف التحديث: ${e.message}")
                         }
                     }
                 }
-            }
-        })
+            })
+        }
+
+        tryDownload(0, null)
     }
 
     fun canInstallPackages(context: Context): Boolean {
@@ -375,7 +483,7 @@ object AppUpdateManager {
             try {
                 val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                     data = Uri.parse("package:${context.packageName}")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
             } catch (e: Exception) {
@@ -396,13 +504,24 @@ object AppUpdateManager {
                 "${context.packageName}.fileprovider",
                 apkFile
             )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(intent)
-            true
+            try {
+                context.startActivity(viewIntent)
+                true
+            } catch (_: Exception) {
+                @Suppress("DEPRECATION")
+                val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                    data = apkUri
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(installIntent)
+                true
+            }
         } catch (e: Exception) {
             Log.e(TAG, "installApk error: ${e.message}", e)
             false

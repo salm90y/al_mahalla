@@ -81,7 +81,10 @@ import com.almahala.admin.model.R2MediaFile
 import com.almahala.admin.model.formatByteSize
 import com.almahala.admin.model.formatTimestampArabic
 import com.almahala.admin.network.AdminApiClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AdminDashboardRoot(
@@ -1611,10 +1614,13 @@ private fun AppUpdatesConsoleTab(
     val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
     val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
 
+    val scope = rememberCoroutineScope()
     val latestCode = updates.maxOfOrNull { it.versionCode } ?: 16
     var selectedApkUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFileName by remember { mutableStateOf("") }
     var selectedFileSize by remember { mutableStateOf(0L) }
+    var selectedApkPkg by remember { mutableStateOf("") }
+    var isInspectingApk by remember { mutableStateOf(false) }
     var versionCodeStr by remember(latestCode) { mutableStateOf((latestCode + 1).toString()) }
     var versionName by remember(latestCode) { mutableStateOf("1.${latestCode + 1}.0") }
     var releaseNotes by remember { mutableStateOf("") }
@@ -1628,14 +1634,34 @@ private fun AppUpdatesConsoleTab(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val (name, size, isValidZip) = AdminApiClient.inspectPickedApk(context, uri)
-            if (!isValidZip) {
-                Toast.makeText(context, "يرجى اختيار ملف APK صالح (.apk)", Toast.LENGTH_LONG).show()
-                return@rememberLauncherForActivityResult
+            isInspectingApk = true
+            scope.launch {
+                val details = withContext(Dispatchers.IO) {
+                    AdminApiClient.inspectPickedApkDetails(context, uri)
+                }
+                isInspectingApk = false
+                if (!details.isValidZip) {
+                    Toast.makeText(context, "يرجى اختيار ملف APK صالح (.apk)", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                if (details.packageName.isNotBlank() && details.packageName != "com.almahala.netplay") {
+                    Toast.makeText(
+                        context,
+                        "تنبيه: هذا الملف يخص حزمة (${details.packageName}) وليس التطبيق الرئيسي com.almahala.netplay",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                selectedApkUri = uri
+                selectedFileName = details.fileName
+                selectedFileSize = details.fileSize.coerceAtLeast(0L)
+                selectedApkPkg = details.packageName
+                if (details.versionCode > 0L) {
+                    versionCodeStr = details.versionCode.toString()
+                }
+                if (details.versionName.isNotBlank()) {
+                    versionName = details.versionName
+                }
             }
-            selectedApkUri = uri
-            selectedFileName = name
-            selectedFileSize = size.coerceAtLeast(0L)
         }
     }
 
@@ -1687,7 +1713,7 @@ private fun AppUpdatesConsoleTab(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable(enabled = !isUploading) {
+                            .clickable(enabled = !isUploading && !isInspectingApk) {
                                 apkPickerLauncher.launch(
                                     arrayOf(
                                         "application/vnd.android.package-archive",
@@ -1710,7 +1736,11 @@ private fun AppUpdatesConsoleTab(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (selectedApkUri != null) selectedFileName else "اختر ملف التحديث (.apk) من جهازك",
+                                    text = when {
+                                        isInspectingApk -> "جاري قراءة بيانات ملف التحديث..."
+                                        selectedApkUri != null -> selectedFileName
+                                        else -> "اختر ملف التحديث (.apk) من جهازك"
+                                    },
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -1719,10 +1749,13 @@ private fun AppUpdatesConsoleTab(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (selectedApkUri != null) {
-                                        "الحجم: ${formatByteSize(selectedFileSize)} • اضغط للتغيير"
-                                    } else {
-                                        "يدعم ملفات APK بجميع الأحجام"
+                                    text = when {
+                                        isInspectingApk -> "يرجى الانتظار لحظة لاستخراج رقم الإصدار"
+                                        selectedApkUri != null -> {
+                                            val pkgHint = if (selectedApkPkg.isNotBlank()) " • $selectedApkPkg" else ""
+                                            "الحجم: ${formatByteSize(selectedFileSize)}$pkgHint • اضغط للتغيير"
+                                        }
+                                        else -> "يدعم ملفات APK بجميع الأحجام"
                                     },
                                     fontSize = 11.sp,
                                     fontFamily = TajawalFontFamily,
@@ -1803,7 +1836,7 @@ private fun AppUpdatesConsoleTab(
                     }
 
                     Button(
-                        enabled = !isUploading && selectedApkUri != null,
+                        enabled = !isUploading && !isInspectingApk && selectedApkUri != null,
                         onClick = {
                             val uri = selectedApkUri ?: return@Button
                             val vCode = versionCodeStr.trim().toIntOrNull() ?: 0
@@ -1838,6 +1871,7 @@ private fun AppUpdatesConsoleTab(
                                     selectedApkUri = null
                                     selectedFileName = ""
                                     selectedFileSize = 0L
+                                    selectedApkPkg = ""
                                     releaseNotes = ""
                                     Toast.makeText(context, "تم رفع ونشر التحديث لجميع المستخدمين بنجاح ✅", Toast.LENGTH_LONG).show()
                                     onRefresh()

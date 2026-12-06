@@ -62,19 +62,17 @@ fun AppUpdateScreen(
 
     LaunchedEffect(Unit) {
         AppUpdateManager.checkForUpdate(context, force = true) { info, _, err ->
-            if (err != null && info == null) {
-                errorMessage = err
-            } else {
-                errorMessage = null
-            }
+            errorMessage = if (err != null && info == null) err else null
             if (info != null) {
                 val cachedFile = AppUpdateManager.getDownloadedApkIfValid(context, info)
+                downloadedApkFile = cachedFile
                 if (cachedFile != null) {
-                    downloadedApkFile = cachedFile
                     downloadPercent = 100
                     downloadedBytes = cachedFile.length()
                     totalBytes = cachedFile.length()
                 }
+            } else {
+                downloadedApkFile = null
             }
         }
     }
@@ -83,12 +81,14 @@ fun AppUpdateScreen(
         val info = latestUpdate
         if (info != null) {
             val cachedFile = AppUpdateManager.getDownloadedApkIfValid(context, info)
+            downloadedApkFile = cachedFile
             if (cachedFile != null) {
-                downloadedApkFile = cachedFile
                 downloadPercent = 100
                 downloadedBytes = cachedFile.length()
                 totalBytes = cachedFile.length()
             }
+        } else {
+            downloadedApkFile = null
         }
     }
 
@@ -337,7 +337,7 @@ fun AppUpdateScreen(
                 }
 
                 // Download Progress Card
-                if (isDownloading || (downloadedApkFile != null && hasUpdate)) {
+                if (isDownloading || downloadedApkFile != null) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
@@ -411,7 +411,7 @@ fun AppUpdateScreen(
                 }
 
                 // Primary Update / Install Action
-                if (hasUpdate && latestUpdate != null) {
+                if (latestUpdate != null) {
                     val readyFile = downloadedApkFile
                     Button(
                         onClick = {
@@ -426,7 +426,11 @@ fun AppUpdateScreen(
                         enabled = !isDownloading,
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (readyFile != null) Color(0xFF059669) else Color(0xFF2563EB)
+                            containerColor = when {
+                                readyFile != null -> Color(0xFF059669)
+                                hasUpdate -> Color(0xFF2563EB)
+                                else -> Color(0xFF0F172A)
+                            }
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -460,8 +464,12 @@ fun AppUpdateScreen(
                             Icon(Icons.Default.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "تنزيل وتثبيت التحديث (v${latestUpdate!!.versionName})",
-                                fontSize = 15.sp,
+                                text = if (hasUpdate) {
+                                    "تنزيل وتثبيت التحديث (v${latestUpdate!!.versionName})"
+                                } else {
+                                    "تنزيل وتثبيت النسخة المنشورة (v${latestUpdate!!.versionName})"
+                                },
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = Color.White
