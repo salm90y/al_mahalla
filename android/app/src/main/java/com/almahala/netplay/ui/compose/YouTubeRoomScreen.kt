@@ -311,8 +311,6 @@ fun YouTubeRoomScreen(
     var isMediaPrepared by remember { mutableStateOf(false) }
     var pendingNativeSeekMs by remember { mutableIntStateOf(0) }
     var pendingInitialSeekSec by remember { mutableFloatStateOf(0f) }
-    var isPlayerExpanded by remember { mutableStateOf(false) }
-    var lastVolumeBeforeMute by remember { mutableFloatStateOf(1.0f) }
     var activeTextureSurface by remember { mutableStateOf<Surface?>(null) }
     var isWebViewInteractive by remember { mutableStateOf(false) }
     var isRoomDisposed by remember { mutableStateOf(false) }
