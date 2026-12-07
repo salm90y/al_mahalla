@@ -88,6 +88,8 @@ object CallSignalingManager {
     private val handledCallActions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val launchedIncomingActivityRooms = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val endedCallRooms = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var consecutiveEmptyIncomingCount: Int = 0
+    @Volatile private var lastIncomingDetectedAtMs: Long = 0L
 
     private var toneGenerator: ToneGenerator? = null
     private val toneLock = Any()
@@ -125,11 +127,18 @@ object CallSignalingManager {
         }
     }
 
+    fun markIncomingHandledFromRemote(context: Context, roomId: String?) {
+        if (roomId.isNullOrBlank()) return
+        markRoomEnded(roomId)
+        stopAllSounds(context)
+        dismissCallNotification(context)
+    }
+
     fun presentIncomingCallFromChat(context: Context, incData: IncomingCallData) {
         val appCtx = context.applicationContext ?: context
         val roomId = incData.callRoomId
         val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
-        if (roomId.isBlank() || activeConnected || isCallDismissed(roomId)) return
+        if (roomId.isBlank() || activeConnected || isCallDismissed(roomId) || currentSession?.roomId == roomId) return
         val rawAgeMs = CloudflareClient.estimatedServerNowMs() - incData.timestamp
         val ageMs = if (rawAgeMs < -30_000L) 0L else rawAgeMs
         if (ageMs > 60_000L) return
@@ -139,13 +148,22 @@ object CallSignalingManager {
     private fun handleIncomingCallDetected(appCtx: Context, incData: IncomingCallData) {
         val roomId = incData.callRoomId
         val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
-        if (roomId.isBlank() || activeConnected || isCallDismissed(roomId)) return
+        if (roomId.isBlank() || activeConnected || isCallDismissed(roomId) || currentSession?.roomId == roomId) return
+        val myId = CloudflareClient.getCurrentUserId(appCtx)
+        val myUsername = CloudflareClient.getCurrentUsername(appCtx)
+        if ((myId.isNotBlank() && myId != "user_me" && incData.callerId.equals(myId, ignoreCase = true)) ||
+            (myUsername.isNotBlank() && myUsername != "أنا" && incData.callerId.equals(myUsername, ignoreCase = true))
+        ) {
+            return
+        }
+        consecutiveEmptyIncomingCount = 0
         val normalizedInitial = CloudflareClient.normalizeAvatarUrl(appCtx, incData.callerAvatar)
             .ifBlank { CloudflareClient.getCachedUserAvatar(appCtx, incData.callerId, incData.callerName) }
         val enrichedData = if (normalizedInitial != incData.callerAvatar) {
             incData.copy(callerAvatar = normalizedInitial)
         } else incData
         if (globalIncomingCall?.callRoomId != roomId) {
+            lastIncomingDetectedAtMs = System.currentTimeMillis()
             globalIncomingCall = enrichedData
             if (normalizedInitial.isBlank() && (incData.callerId.isNotBlank() || incData.callerName.isNotBlank())) {
                 CloudflareClient.fetchUserAvatarAndStatus(appCtx, incData.callerId, incData.callerName) { fetchedAvatar, _ ->
@@ -212,6 +230,7 @@ object CallSignalingManager {
             CloudflareClient.checkIncomingCallDetailed(appCtx) { callObj, confirmedEmpty ->
                 isCheckingIncoming.set(false)
                 if (callObj != null) {
+                    consecutiveEmptyIncomingCount = 0
                     val roomId = callObj.optString("room_id", "")
                     val callerId = callObj.optString("caller_id", "")
                     val callerName = callObj.optString("caller_name", callerId).ifBlank { "مستخدم" }
@@ -233,10 +252,27 @@ object CallSignalingManager {
                         handleIncomingCallDetected(appCtx, incData)
                     }
                 } else if (confirmedEmpty) {
-                    if (globalIncomingCall != null && (!CallActivity.isCallActive || CallActivity.isRingingOnly)) {
-                        globalIncomingCall = null
-                        stopAllSounds(appCtx)
-                        dismissCallNotification(appCtx)
+                    val activeInc = globalIncomingCall
+                    if (activeInc != null && (!CallActivity.isCallActive || CallActivity.isRingingOnly)) {
+                        consecutiveEmptyIncomingCount++
+                        val elapsedSinceShown = System.currentTimeMillis() - lastIncomingDetectedAtMs
+                        if (consecutiveEmptyIncomingCount >= 3 && elapsedSinceShown > 3_500L) {
+                            CloudflareClient.getCallStatus(appCtx, activeInc.callRoomId) { st ->
+                                if (st == "ended" || st == "declined" || st == "connected") {
+                                    markRoomEnded(activeInc.callRoomId)
+                                    stopAllSounds(appCtx)
+                                    dismissCallNotification(appCtx)
+                                    consecutiveEmptyIncomingCount = 0
+                                } else if (consecutiveEmptyIncomingCount >= 6) {
+                                    globalIncomingCall = null
+                                    stopAllSounds(appCtx)
+                                    dismissCallNotification(appCtx)
+                                    consecutiveEmptyIncomingCount = 0
+                                }
+                            }
+                        }
+                    } else {
+                        consecutiveEmptyIncomingCount = 0
                     }
                 }
             }
@@ -412,15 +448,10 @@ object CallSignalingManager {
             scope.launch(Dispatchers.Main) {
                 if (callState != CallState.CONNECTED && !isEndingCall.get()) {
                     timeoutJob?.cancel()
+                    reinforcementJob?.cancel()
                     stopAllSounds(appCtx)
                     callState = CallState.CONNECTED
                     startLiveCallTimer()
-                    RealVoipEngine.startVoipSession(
-                        context = appCtx,
-                        roomId = roomId,
-                        isOutgoing = true,
-                        speakerOn = isSpeakerOn
-                    )
                     ZegoCallManager.setSpeakerEnabled(appCtx, isSpeakerOn)
                 }
             }
@@ -544,6 +575,14 @@ object CallSignalingManager {
             }
         }
 
+        // Start Real VoIP Audio Engine BEFORE ZegoCallManager joins room
+        RealVoipEngine.startVoipSession(
+            context = context,
+            roomId = roomId,
+            isOutgoing = false,
+            speakerOn = isVideo
+        )
+
         val myUserId = CloudflareClient.getCurrentUserId(context)
         val myUserName = UserManager.getCurrentUser(context)?.username ?: CloudflareClient.getCurrentUsername(context)
         ZegoCallManager.startCall(
@@ -565,14 +604,6 @@ object CallSignalingManager {
                     ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
                 }
             }
-        )
-
-        // Start Real VoIP Audio Engine safely
-        RealVoipEngine.startVoipSession(
-            context = context,
-            roomId = roomId,
-            isOutgoing = false,
-            speakerOn = isVideo
         )
 
         // Send acceptance signal to caller
@@ -637,20 +668,10 @@ object CallSignalingManager {
     }
 
     /**
-     * Acknowledge incoming call and notify caller that device is ringing
+     * Acknowledge incoming call and notify caller that device is ringing (via /calls/respond only, never creating an incoming_call loop)
      */
     fun sendRingingAck(context: Context, callerId: String, roomId: String, isVideo: Boolean) {
         CloudflareClient.respondToCall(context, roomId, "ringing")
-        CloudflareClient.sendCallSignal(
-            context = context,
-            callerId = CloudflareClient.getCurrentUserId(context),
-            callerName = UserManager.getCurrentUser(context)?.username ?: "user",
-            callerAvatar = "",
-            receiverId = callerId,
-            roomId = roomId,
-            isVideo = isVideo,
-            signalType = "call_ringing"
-        )
     }
 
     /**
@@ -1030,15 +1051,11 @@ object CallSignalingManager {
                             "connected", "accept" -> {
                                 if (callState != CallState.CONNECTED) {
                                     timeoutJob?.cancel()
+                                    reinforcementJob?.cancel()
                                     stopAllSounds(context)
                                     callState = CallState.CONNECTED
                                     startLiveCallTimer()
-                                    RealVoipEngine.startVoipSession(
-                                        context = context,
-                                        roomId = roomId,
-                                        isOutgoing = isOutgoing,
-                                        speakerOn = isSpeakerOn
-                                    )
+                                    ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
                                 }
                             }
                             "declined" -> {

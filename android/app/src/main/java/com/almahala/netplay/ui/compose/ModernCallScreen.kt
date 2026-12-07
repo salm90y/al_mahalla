@@ -7,6 +7,7 @@ import android.view.TextureView
 import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,7 +24,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -737,7 +740,7 @@ private fun MessengerDockButton(
 }
 
 /**
- * Clean Voice-Only Call Layout
+ * WhatsApp + Instagram Hybrid Dark Frosted-Glass Voice Call Interface
  */
 @Composable
 private fun VoiceCallStage(
@@ -760,12 +763,55 @@ private fun VoiceCallStage(
     onOpenKeypad: () -> Unit,
     onOpenMore: () -> Unit
 ) {
-    val statusColor = when (callState) {
-        CallState.IDLE, CallState.OUTGOING, CallState.CONNECTING -> Color(0xFF3B82F6)
-        CallState.RINGING, CallState.CONNECTED -> Color(0xFF10B981)
+    val accentColor = when (callState) {
+        CallState.CONNECTED, CallState.RINGING -> Color(0xFF25D366)
         CallState.RECONNECTING -> Color(0xFFF59E0B)
         CallState.BUSY, CallState.TIMEOUT, CallState.REJECTED, CallState.FAILED, CallState.ENDED -> Color(0xFFEF4444)
+        else -> Color(0xFF38BDF8)
     }
+
+    val isLivePulse = callState == CallState.OUTGOING ||
+        callState == CallState.CONNECTING ||
+        callState == CallState.RINGING ||
+        callState == CallState.CONNECTED
+
+    val voiceTransition = rememberInfiniteTransition(label = "voiceCallPulse")
+    val ring1Scale by voiceTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.32f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring1Scale"
+    )
+    val ring1Alpha by voiceTransition.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring1Alpha"
+    )
+    val ring2Scale by voiceTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.20f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1900, delayMillis = 650, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring2Scale"
+    )
+    val ring2Alpha by voiceTransition.animateFloat(
+        initialValue = 0.34f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1900, delayMillis = 650, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring2Alpha"
+    )
 
     Box(
         modifier = Modifier
@@ -773,88 +819,145 @@ private fun VoiceCallStage(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFFF7FBFE),
-                        Color(0xFFEFF5FA),
-                        Color(0xFFE4F0F9)
+                        Color(0xFF071014),
+                        Color(0xFF0C1A22),
+                        Color(0xFF071117)
                     )
                 )
             )
     ) {
+        // Subtle Instagram-style ambient radial glow behind profile
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 120.dp)
+                .size(320.dp)
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.16f),
+                            Color(0xFF0E7490).copy(alpha = 0.06f),
+                            Color.Transparent
+                        )
+                    )
+                )
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 12.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Top Bar
+            // 1. Top WhatsApp + Instagram Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 8.dp),
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.85f))
-                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                        .clickable { onOpenMore() },
-                    contentAlignment = Alignment.Center
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "خيارات",
-                        tint = Color(0xFF3B82F6),
-                        modifier = Modifier.size(20.dp)
+                    VoiceTopGlassButton(
+                        icon = Icons.Default.MoreVert,
+                        contentDescription = "المزيد",
+                        onClick = onOpenMore
+                    )
+                    VoiceTopGlassButton(
+                        icon = Icons.Default.PersonAdd,
+                        contentDescription = "إضافة شخص",
+                        onClick = onOpenAddPerson
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.85f))
-                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                        .clickable { onMinimize() },
-                    contentAlignment = Alignment.Center
+                // Encrypted Voice Call Pill
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.White.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.ChevronRight,
-                        contentDescription = "رجوع",
-                        tint = Color(0xFF3B82F6),
-                        modifier = Modifier.size(24.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = Color(0xFF25D366),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "مكالمة صوتية مشفرة",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White.copy(alpha = 0.86f)
+                        )
+                    }
                 }
+
+                VoiceTopGlassButton(
+                    icon = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "تصغير المكالمة",
+                    onClick = onMinimize
+                )
             }
 
-            // Center Profile
+            // 2. Center Profile Showcase with Concentric Pulsing Halos
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(vertical = 12.dp)
+                modifier = Modifier.padding(vertical = 8.dp)
             ) {
                 Box(
-                    modifier = Modifier.size(150.dp),
+                    modifier = Modifier.size(196.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(150.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.6f))
-                            .border(2.dp, Color(0xFFDCEBFA), CircleShape)
-                    )
+                    if (isLivePulse) {
+                        Box(
+                            modifier = Modifier
+                                .size(144.dp)
+                                .scale(ring1Scale)
+                                .alpha(ring1Alpha)
+                                .clip(CircleShape)
+                                .border(2.dp, accentColor, CircleShape)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(144.dp)
+                                .scale(ring2Scale)
+                                .alpha(ring2Alpha)
+                                .clip(CircleShape)
+                                .background(accentColor.copy(alpha = 0.22f))
+                        )
+                    }
 
+                    // Crisp outer border ring
                     Box(
                         modifier = Modifier
-                            .size(126.dp)
+                            .size(146.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFFD6E8FA)),
+                            .background(Color(0xFF102029))
+                            .border(
+                                width = 2.5.dp,
+                                brush = Brush.linearGradient(
+                                    colors = listOf(
+                                        accentColor,
+                                        Color(0xFF38BDF8)
+                                    )
+                                ),
+                                shape = CircleShape
+                            )
+                            .padding(4.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF162733)),
                         contentAlignment = Alignment.Center
                     ) {
                         CallTargetAvatarImage(
@@ -862,154 +965,245 @@ private fun VoiceCallStage(
                             liveAvatarUrl = liveAvatarUrl,
                             effectiveTargetId = effectiveTargetId,
                             callerName = callerName,
-                            iconSizeDp = 72
+                            iconSizeDp = 74
                         )
                     }
 
+                    // Active status badge at bottom-end
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 14.dp, bottom = 12.dp)
+                            .padding(end = 26.dp, bottom = 22.dp)
                             .size(22.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (callState == CallState.CONNECTED || callState == CallState.RINGING) Color(0xFF10B981) else Color(0xFFEF4444)
-                            )
-                            .border(3.dp, Color.White, CircleShape)
+                            .background(accentColor)
+                            .border(3.dp, Color(0xFF0C1A22), CircleShape)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
                     text = callerName.ifBlank { "مستخدم" },
                     fontSize = 28.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF0F2942),
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Text(
-                    text = statusText,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = TajawalFontFamily,
-                    color = statusColor,
-                    textAlign = TextAlign.Center
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Text(
-                    text = if (callState == CallState.CONNECTED || callState == CallState.ENDED) timeFormatted else "00:00",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = Color(0xFF1E3A5F),
-                    textAlign = TextAlign.Center
-                )
-            }
-
-            // Control Panel Card
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .shadow(8.dp, RoundedCornerShape(32.dp), spotColor = Color(0x1A0F2942)),
-                shape = RoundedCornerShape(32.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp)
+                // Live status / duration badge
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = accentColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceAround,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        CallActionButton(
-                            icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                            label = "كتم الصوت",
-                            isActive = isMuted,
-                            activeBgColor = Color(0xFFFEE2E2),
-                            activeIconColor = Color(0xFFEF4444),
-                            onClick = { onToggleMute(!isMuted) }
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(accentColor)
                         )
-
-                        CallActionButton(
-                            icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
-                            label = "مكبر الصوت",
-                            isActive = isSpeakerOn,
-                            activeBgColor = Color(0xFFEFF6FF),
-                            activeIconColor = Color(0xFF2563EB),
-                            onClick = { onToggleSpeaker(!isSpeakerOn) }
-                        )
-
-                        CallActionButton(
-                            icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
-                            label = "الكاميرا",
-                            isActive = isCameraOn,
-                            activeBgColor = Color(0xFF3B82F6),
-                            activeIconColor = Color.White,
-                            onClick = { onToggleCamera(!isCameraOn) }
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceAround,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CallActionButton(
-                            icon = Icons.Default.PersonAdd,
-                            label = "إضافة شخص",
-                            isActive = false,
-                            onClick = onOpenAddPerson
-                        )
-
-                        CallActionButton(
-                            icon = Icons.Default.Dialpad,
-                            label = "لوحة الأرقام",
-                            isActive = false,
-                            onClick = onOpenKeypad
-                        )
-
-                        CallActionButton(
-                            icon = Icons.Default.MoreVert,
-                            label = "المزيد",
-                            isActive = false,
-                            onClick = onOpenMore
+                        Text(
+                            text = if (callState == CallState.CONNECTED) {
+                                "$statusText  •  $timeFormatted"
+                            } else if (callState == CallState.ENDED) {
+                                "$statusText ($timeFormatted)"
+                            } else {
+                                statusText.ifBlank { "جاري الاتصال..." }
+                            },
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White
                         )
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
-            // Single-tap Red End-Call Button
-            Box(
-                modifier = Modifier
-                    .padding(bottom = 12.dp)
-                    .size(72.dp)
-                    .shadow(12.dp, CircleShape, spotColor = Color(0x4DEF4444))
-                    .clip(CircleShape)
-                    .background(Color(0xFFEF4444))
-                    .clickable { onEndCall() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.CallEnd,
-                    contentDescription = "إنهاء المكالمة",
-                    tint = Color.White,
-                    modifier = Modifier.size(36.dp)
+                Text(
+                    text = if (isMuted) "الميكروفون مكتوم" else if (isSpeakerOn) "مكبر الصوت نشط • HD" else "سماعة المكالمات • HD",
+                    fontSize = 12.5.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = Color.White.copy(alpha = 0.58f)
                 )
             }
+
+            // 3. Bottom WhatsApp + Instagram Dark Frosted Dock & Hang-Up Orb
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(32.dp),
+                    color = Color(0xCC13222B),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    shadowElevation = 18.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 18.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VoiceDockActionButton(
+                            icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
+                            label = "مكبر الصوت",
+                            isActive = isSpeakerOn,
+                            activeBgColor = Color.White,
+                            activeIconColor = Color(0xFF0B141A),
+                            onClick = { onToggleSpeaker(!isSpeakerOn) }
+                        )
+
+                        VoiceDockActionButton(
+                            icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                            label = "فيديو",
+                            isActive = isCameraOn,
+                            activeBgColor = Color(0xFF25D366),
+                            activeIconColor = Color.White,
+                            onClick = { onToggleCamera(!isCameraOn) }
+                        )
+
+                        VoiceDockActionButton(
+                            icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                            label = "كتم",
+                            isActive = isMuted,
+                            activeBgColor = Color(0xFFEF4444),
+                            activeIconColor = Color.White,
+                            onClick = { onToggleMute(!isMuted) }
+                        )
+
+                        VoiceDockActionButton(
+                            icon = Icons.Default.Dialpad,
+                            label = "الأرقام",
+                            isActive = false,
+                            onClick = onOpenKeypad
+                        )
+                    }
+                }
+
+                // Prominent Red End Call Button
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .shadow(16.dp, CircleShape, spotColor = Color(0x66EF4444))
+                            .clip(CircleShape)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0xFFFF453A), Color(0xFFDC2626))
+                                )
+                            )
+                            .border(1.5.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                            .clickable { onEndCall() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CallEnd,
+                            contentDescription = "إنهاء المكالمة",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                    Text(
+                        text = "إنهاء",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White.copy(alpha = 0.78f)
+                    )
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun VoiceTopGlassButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.10f))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = Color.White,
+            modifier = Modifier.size(21.dp)
+        )
+    }
+}
+
+@Composable
+private fun VoiceDockActionButton(
+    icon: ImageVector,
+    label: String,
+    isActive: Boolean = false,
+    activeBgColor: Color = Color.White,
+    activeIconColor: Color = Color(0xFF0B141A),
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+        modifier = Modifier.width(72.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .background(if (isActive) activeBgColor else Color.White.copy(alpha = 0.12f))
+                .border(
+                    width = 1.dp,
+                    color = if (isActive) activeBgColor else Color.White.copy(alpha = 0.14f),
+                    shape = CircleShape
+                )
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (isActive) activeIconColor else Color.White,
+                modifier = Modifier.size(25.dp)
+            )
+        }
+
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontFamily = TajawalFontFamily,
+            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+            color = if (isActive) Color.White else Color.White.copy(alpha = 0.78f),
+            textAlign = TextAlign.Center,
+            maxLines = 1
+        )
     }
 }
 

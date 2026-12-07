@@ -37,9 +37,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -52,8 +55,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -61,13 +66,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1070,12 +1078,10 @@ data class IncomingCallData(
 )
 
 /**
- * High-end real-time Incoming Call Alert matching screenshot 100%:
- * - Pure white & soft icy-blue gradient background
- * - Top-right circular back/dismiss button
- * - Avatar halo with green online badge at 4:30 o'clock
- * - Caller name in deep navy bold typography with "متصل الآن" and call type
- * - Bottom floating card with dual "اسحب للرد" (Green) and "اسحب للرفض" (Red) swipe sliders & tap support
+ * WhatsApp + Instagram Hybrid Dark Frosted-Glass Incoming Call Screen:
+ * - Obsidian-teal gradient backdrop with concentric pulsing caller halos
+ * - Call-type encrypted badge & real-time online indicator
+ * - Dual vertical swipe-up tracks (Swipe up to Answer / Swipe up to Decline) + tap fallback & haptics
  */
 @Composable
 fun IncomingCallAlertModal(
@@ -1084,7 +1090,8 @@ fun IncomingCallAlertModal(
     onDecline: () -> Unit
 ) {
     val context = LocalContext.current
-    
+    val haptics = LocalHapticFeedback.current
+
     // Ensure shared CallSignalingManager ringtone & vibration are active without competing instances
     LaunchedEffect(callData.callRoomId) {
         CallSignalingManager.ensureRecipientRingtonePlaying(context)
@@ -1096,23 +1103,77 @@ fun IncomingCallAlertModal(
         onDecline()
     }
 
-    // Subtle breathing halo for avatar
-    val infiniteTransition = rememberInfiniteTransition(label = "halo")
-    val haloPulse by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.05f,
+    val incomingTransition = rememberInfiniteTransition(label = "incomingCallAnim")
+    val ring1Scale by incomingTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.38f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = FastOutSlowInEasing),
+            animation = tween(1800, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "inRing1Scale"
+    )
+    val ring1Alpha by incomingTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "inRing1Alpha"
+    )
+    val ring2Scale by incomingTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.24f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1800, delayMillis = 600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "inRing2Scale"
+    )
+    val ring2Alpha by incomingTransition.animateFloat(
+        initialValue = 0.36f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1800, delayMillis = 600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "inRing2Alpha"
+    )
+    val bounceUpY by incomingTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = -14f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(720, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "haloPulse"
+        label = "bounceUpY"
+    )
+    val chevronPulse by incomingTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(720, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "chevronPulse"
     )
 
-    // Swipe Slider drag states
-    var answerDragOffset by remember { mutableFloatStateOf(0f) }
-    var declineDragOffset by remember { mutableFloatStateOf(0f) }
+    var answerDragY by remember { mutableFloatStateOf(0f) }
+    var declineDragY by remember { mutableFloatStateOf(0f) }
     var isAnswerTriggered by remember { mutableStateOf(false) }
     var isDeclineTriggered by remember { mutableStateOf(false) }
+
+    val animatedAnswerY by animateFloatAsState(
+        targetValue = if (answerDragY != 0f) answerDragY else bounceUpY,
+        animationSpec = tween(110),
+        label = "animatedAnswerY"
+    )
+    val animatedDeclineY by animateFloatAsState(
+        targetValue = declineDragY,
+        animationSpec = tween(110),
+        label = "animatedDeclineY"
+    )
 
     // Real-Time Caller Presence & Avatar Check
     var isCallerOnline by remember { mutableStateOf(false) }
@@ -1134,17 +1195,7 @@ fun IncomingCallAlertModal(
         }
     }
 
-    val animatedAnswerOffset by animateFloatAsState(
-        targetValue = answerDragOffset,
-        animationSpec = tween(140),
-        label = "animatedAnswerOffset"
-    )
-
-    val animatedDeclineOffset by animateFloatAsState(
-        targetValue = declineDragOffset,
-        animationSpec = tween(140),
-        label = "animatedDeclineOffset"
-    )
+    val accentColor = if (callData.isVideo) Color(0xFF38BDF8) else Color(0xFF25D366)
 
     Dialog(
         onDismissRequest = onDecline,
@@ -1152,22 +1203,42 @@ fun IncomingCallAlertModal(
             dismissOnBackPress = true,
             dismissOnClickOutside = false,
             usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
             securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
         )
     ) {
+        com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFFF3F8FC),
-                            Color(0xFFF7FAFD),
-                            Color(0xFFFFFFFF)
+                            Color(0xFF071015),
+                            Color(0xFF0D1D25),
+                            Color(0xFF081217)
                         )
                     )
                 )
         ) {
+            // Subtle radial spotlight behind caller
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 115.dp)
+                    .size(340.dp)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                accentColor.copy(alpha = 0.20f),
+                                Color(0xFF0F766E).copy(alpha = 0.06f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1177,59 +1248,105 @@ fun IncomingCallAlertModal(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // 1. TOP RIGHT BACK BUTTON (Circular button with blue arrow matching screenshot)
+                // 1. TOP CALL BADGE & DISMISS ICON
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.End,
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.White.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (callData.isVideo) Icons.Default.Videocam else Icons.Default.Call,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (callData.isVideo) "مكالمة فيديو واردة" else "مكالمة صوتية واردة",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color.White
+                            )
+                        }
+                    }
+
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
-                            .shadow(6.dp, CircleShape, spotColor = Color(0x1A0F2942))
+                            .size(42.dp)
                             .clip(CircleShape)
-                            .background(Color.White)
-                            .border(1.dp, Color(0xFFE2EBF5), CircleShape)
-                            .clickable { onDecline() },
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .border(1.dp, Color.White.copy(alpha = 0.15f), CircleShape)
+                            .clickable {
+                                if (!isDeclineTriggered) {
+                                    isDeclineTriggered = true
+                                    onDecline()
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ArrowForward,
-                            contentDescription = "رجوع",
-                            tint = Color(0xFF3B82F6),
-                            modifier = Modifier.size(22.dp)
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "رفض",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
 
-                // 2. CENTER PROFILE SECTION (Avatar with halo, green online badge, name, status, call type)
+                // 2. CENTER CALLER AVATAR & IDENTITY
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(bottom = 16.dp)
+                    modifier = Modifier.padding(bottom = 12.dp)
                 ) {
-                    // Avatar Container with Glowing Halo & Online Dot
                     Box(
-                        modifier = Modifier.size(165.dp),
+                        modifier = Modifier.size(204.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        // Outer Halo Ring
                         Box(
                             modifier = Modifier
-                                .size((154 * haloPulse).dp)
+                                .size(146.dp)
+                                .scale(ring1Scale)
+                                .alpha(ring1Alpha)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.9f))
-                                .border(2.5.dp, Color(0xFFDCEBFA), CircleShape)
+                                .border(2.dp, accentColor, CircleShape)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(146.dp)
+                                .scale(ring2Scale)
+                                .alpha(ring2Alpha)
+                                .clip(CircleShape)
+                                .background(accentColor.copy(alpha = 0.24f))
                         )
 
-                        // Inner Avatar Background Circle
                         Box(
                             modifier = Modifier
-                                .size(130.dp)
+                                .size(148.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFFD6E8FA)),
+                                .background(Color(0xFF10222C))
+                                .border(
+                                    width = 2.5.dp,
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(Color(0xFF25D366), Color(0xFF38BDF8))
+                                    ),
+                                    shape = CircleShape
+                                )
+                                .padding(4.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF162A36)),
                             contentAlignment = Alignment.Center
                         ) {
                             val avatarModel = remember(resolvedCallerAvatar, callData.callerId, callData.callerName) {
@@ -1257,8 +1374,8 @@ fun IncomingCallAlertModal(
                                             Icon(
                                                 imageVector = Icons.Default.Person,
                                                 contentDescription = null,
-                                                tint = Color(0xFF3B82F6),
-                                                modifier = Modifier.size(76.dp)
+                                                tint = accentColor,
+                                                modifier = Modifier.size(72.dp)
                                             )
                                         }
                                     },
@@ -1267,8 +1384,8 @@ fun IncomingCallAlertModal(
                                             Icon(
                                                 imageVector = Icons.Default.Person,
                                                 contentDescription = null,
-                                                tint = Color(0xFF3B82F6),
-                                                modifier = Modifier.size(76.dp)
+                                                tint = accentColor,
+                                                modifier = Modifier.size(72.dp)
                                             )
                                         }
                                     }
@@ -1277,275 +1394,283 @@ fun IncomingCallAlertModal(
                                 Icon(
                                     imageVector = Icons.Default.Person,
                                     contentDescription = null,
-                                    tint = Color(0xFF3B82F6),
-                                    modifier = Modifier.size(76.dp)
+                                    tint = accentColor,
+                                    modifier = Modifier.size(72.dp)
                                 )
                             }
                         }
 
-                        // Online Status Badge at 4:30 o'clock position (Green if online, Red if offline)
+                        // Online status badge
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(end = 12.dp, bottom = 10.dp)
-                                .size(24.dp)
+                                .padding(end = 28.dp, bottom = 24.dp)
+                                .size(22.dp)
                                 .clip(CircleShape)
-                                .background(if (isCallerOnline) Color(0xFF22C55E) else Color(0xFFEF4444))
-                                .border(3.5.dp, Color.White, CircleShape)
+                                .background(if (isCallerOnline) Color(0xFF25D366) else Color(0xFF38BDF8))
+                                .border(3.dp, Color(0xFF0D1D25), CircleShape)
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(26.dp))
+                    Spacer(modifier = Modifier.height(18.dp))
 
-                    // Caller Name in Bold Deep Navy Typography
                     Text(
-                        text = callData.callerName.ifEmpty { "أحمد محمد" },
-                        fontSize = 32.sp,
+                        text = callData.callerName.ifBlank { "مستخدم" },
+                        fontSize = 30.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0B3B60),
-                        textAlign = TextAlign.Center
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                    // Online Subtitle: Green Dot + "متصل الآن" or Red Dot + "غير متصل"
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (isCallerOnline) Color(0xFF22C55E) else Color(0xFFEF4444))
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = Color(0xFF25D366),
+                            modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = if (isCallerOnline) "متصل الآن" else "غير متصل",
-                            fontSize = 16.sp,
+                            text = if (isCallerOnline) "متصل الآن  •  مكالمة مشفرة" else "يرن الآن  •  مكالمة مشفرة",
+                            fontSize = 14.5.sp,
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Medium,
-                            color = if (isCallerOnline) Color(0xFF5D7F9E) else Color(0xFFEF4444)
+                            color = Color.White.copy(alpha = 0.78f)
                         )
                     }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Call Type: "مكالمة صوتية واردة" or "مكالمة فيديو واردة"
-                    Text(
-                        text = if (callData.isVideo) "مكالمة فيديو واردة" else "مكالمة صوتية واردة",
-                        fontSize = 18.sp,
-                        fontFamily = TajawalFontFamily,
-                        fontWeight = FontWeight.Medium,
-                        color = Color(0xFF739ABF),
-                        textAlign = TextAlign.Center
-                    )
                 }
 
-                // 3. BOTTOM FLOATING CARD WITH TWO SWIPE SLIDERS
-                Card(
+                // 3. BOTTOM WHATSAPP + INSTAGRAM SWIPE-UP ACTION TRACKS
+                Surface(
                     modifier = Modifier
-                        .fillMaxWidth(0.94f)
-                        .padding(bottom = 20.dp)
-                        .shadow(16.dp, RoundedCornerShape(36.dp), spotColor = Color(0x180F3658)),
-                    shape = RoundedCornerShape(36.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    border = BorderStroke(1.dp, Color(0xFFF1F5F9))
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    shape = RoundedCornerShape(34.dp),
+                    color = Color(0xBA12212A),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    shadowElevation = 20.dp
                 ) {
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 22.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                            .padding(horizontal = 24.dp, vertical = 22.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
                     ) {
-                        // Top Slider: اسحب للرد (Green Answer Slider)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(64.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(Color(0xFFE8F8F0)),
-                            contentAlignment = Alignment.CenterStart
+                        // Answer Vertical Swipe-Up Track
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.width(116.dp)
                         ) {
-                            // Green Gradient Pill & Text (Aligns to right where knob rests)
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(0.72f)
-                                    .fillMaxHeight()
-                                    .align(Alignment.CenterEnd)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(
-                                                Color(0xFF34D399),
-                                                Color(0xFF22C55E),
-                                                Color(0xFF16A34A)
+                                    .width(86.dp)
+                                    .height(152.dp)
+                                    .clip(RoundedCornerShape(44.dp))
+                                    .background(Color(0xFF25D366).copy(alpha = 0.12f))
+                                    .border(1.dp, Color(0xFF25D366).copy(alpha = 0.30f), RoundedCornerShape(44.dp))
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.BottomCenter
+                            ) {
+                                // Animated upward guidance chevrons
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 6.dp)
+                                        .alpha(chevronPulse),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowUp,
+                                        contentDescription = null,
+                                        tint = Color(0xFF4ADE80),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowUp,
+                                        contentDescription = null,
+                                        tint = Color(0xFF4ADE80).copy(alpha = 0.65f),
+                                        modifier = Modifier
+                                            .offset(y = (-8).dp)
+                                            .size(20.dp)
+                                    )
+                                }
+
+                                // Draggable & Tappable Green Answer Orb
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(0, animatedAnswerY.roundToInt()) }
+                                        .size(66.dp)
+                                        .shadow(14.dp, CircleShape, spotColor = Color(0x8025D366))
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                colors = listOf(Color(0xFF34D399), Color(0xFF16A34A))
                                             )
                                         )
-                                    )
-                                    .padding(end = 64.dp, start = 16.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
+                                        .border(2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                        .draggable(
+                                            orientation = Orientation.Vertical,
+                                            state = rememberDraggableState { delta ->
+                                                answerDragY = (answerDragY + delta).coerceIn(-185f, 0f)
+                                                if (answerDragY < -95f && !isAnswerTriggered) {
+                                                    isAnswerTriggered = true
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onAccept()
+                                                }
+                                            },
+                                            onDragStopped = {
+                                                if (answerDragY < -95f && !isAnswerTriggered) {
+                                                    isAnswerTriggered = true
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onAccept()
+                                                }
+                                                answerDragY = 0f
+                                            }
+                                        )
+                                        .clickable {
+                                            if (!isAnswerTriggered) {
+                                                isAnswerTriggered = true
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onAccept()
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
-                                        text = "اسحب للرد",
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = TajawalFontFamily
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
                                     Icon(
-                                        imageVector = Icons.Default.ArrowForward,
-                                        contentDescription = null,
+                                        imageVector = if (callData.isVideo) Icons.Default.Videocam else Icons.Default.Call,
+                                        contentDescription = "رد",
                                         tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(30.dp)
                                     )
                                 }
                             }
 
-                            // Circular Green Call Knob (Draggable left, or clickable)
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .offset { IntOffset(animatedAnswerOffset.roundToInt(), 0) }
-                                    .size(64.dp)
-                                    .shadow(8.dp, CircleShape, spotColor = Color(0x4016A34A))
-                                    .clip(CircleShape)
-                                    .background(Color.White)
-                                    .border(2.dp, Color(0xFF4ADE80), CircleShape)
-                                    .pointerInput(Unit) {
-                                        detectHorizontalDragGestures(
-                                            onDragEnd = {
-                                                if (answerDragOffset < -120f) {
-                                                    if (!isAnswerTriggered) {
-                                                        isAnswerTriggered = true
-                                                        onAccept()
-                                                    }
-                                                }
-                                                answerDragOffset = 0f
-                                            },
-                                            onDragCancel = {
-                                                answerDragOffset = 0f
-                                            },
-                                            onHorizontalDrag = { _, dragAmount ->
-                                                answerDragOffset = (answerDragOffset + dragAmount).coerceIn(-240f, 0f)
-                                            }
-                                        )
-                                    }
-                                    .clickable {
-                                        if (!isAnswerTriggered) {
-                                            isAnswerTriggered = true
-                                            onAccept()
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Call,
-                                    contentDescription = "رد",
-                                    tint = Color(0xFF16A34A),
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
+                            Text(
+                                text = "اسحب للرد",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFF4ADE80),
+                                textAlign = TextAlign.Center
+                            )
                         }
 
-                        // Bottom Slider: اسحب للرفض (Red Decline Slider)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(64.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(Color(0xFFFDE8E8)),
-                            contentAlignment = Alignment.CenterStart
+                        // Center subtle hint
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(bottom = 52.dp)
                         ) {
-                            // Red Gradient Pill & Text (Aligns to left where knob rests)
+                            Icon(
+                                imageVector = Icons.Default.SwipeUp,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.40f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "اسحب\nللأعلى",
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = Color.White.copy(alpha = 0.45f),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+
+                        // Decline Vertical Swipe-Up Track
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.width(116.dp)
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(0.72f)
-                                    .fillMaxHeight()
-                                    .align(Alignment.CenterStart)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(
-                                                Color(0xFFDC2626),
-                                                Color(0xFFEF4444),
-                                                Color(0xFFF87171)
+                                    .width(86.dp)
+                                    .height(152.dp)
+                                    .clip(RoundedCornerShape(44.dp))
+                                    .background(Color(0xFFEF4444).copy(alpha = 0.12f))
+                                    .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.30f), RoundedCornerShape(44.dp))
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.BottomCenter
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowUp,
+                                    contentDescription = null,
+                                    tint = Color(0xFFFCA5A5).copy(alpha = 0.65f),
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 8.dp)
+                                        .size(20.dp)
+                                )
+
+                                // Draggable & Tappable Red Decline Orb
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(0, animatedDeclineY.roundToInt()) }
+                                        .size(66.dp)
+                                        .shadow(14.dp, CircleShape, spotColor = Color(0x80EF4444))
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                colors = listOf(Color(0xFFFF453A), Color(0xFFDC2626))
                                             )
                                         )
-                                    )
-                                    .padding(start = 64.dp, end = 16.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
+                                        .border(2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                        .draggable(
+                                            orientation = Orientation.Vertical,
+                                            state = rememberDraggableState { delta ->
+                                                declineDragY = (declineDragY + delta).coerceIn(-185f, 0f)
+                                                if (declineDragY < -95f && !isDeclineTriggered) {
+                                                    isDeclineTriggered = true
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onDecline()
+                                                }
+                                            },
+                                            onDragStopped = {
+                                                if (declineDragY < -95f && !isDeclineTriggered) {
+                                                    isDeclineTriggered = true
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onDecline()
+                                                }
+                                                declineDragY = 0f
+                                            }
+                                        )
+                                        .clickable {
+                                            if (!isDeclineTriggered) {
+                                                isDeclineTriggered = true
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onDecline()
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.ArrowBack,
-                                        contentDescription = null,
+                                        imageVector = Icons.Default.CallEnd,
+                                        contentDescription = "رفض",
                                         tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "اسحب للرفض",
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = TajawalFontFamily
+                                        modifier = Modifier.size(30.dp)
                                     )
                                 }
                             }
 
-                            // Circular Red CallEnd Knob (Draggable right, or clickable)
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .offset { IntOffset(animatedDeclineOffset.roundToInt(), 0) }
-                                    .size(64.dp)
-                                    .shadow(8.dp, CircleShape, spotColor = Color(0x40DC2626))
-                                    .clip(CircleShape)
-                                    .background(Color.White)
-                                    .border(2.dp, Color(0xFFF87171), CircleShape)
-                                    .pointerInput(Unit) {
-                                        detectHorizontalDragGestures(
-                                            onDragEnd = {
-                                                if (declineDragOffset > 120f) {
-                                                    if (!isDeclineTriggered) {
-                                                        isDeclineTriggered = true
-                                                        onDecline()
-                                                    }
-                                                }
-                                                declineDragOffset = 0f
-                                            },
-                                            onDragCancel = {
-                                                declineDragOffset = 0f
-                                            },
-                                            onHorizontalDrag = { _, dragAmount ->
-                                                declineDragOffset = (declineDragOffset + dragAmount).coerceIn(0f, 240f)
-                                            }
-                                        )
-                                    }
-                                    .clickable {
-                                        if (!isDeclineTriggered) {
-                                            isDeclineTriggered = true
-                                            onDecline()
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CallEnd,
-                                    contentDescription = "رفض",
-                                    tint = Color(0xFFDC2626),
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
+                            Text(
+                                text = "اسحب للرفض",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFFFCA5A5),
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 }

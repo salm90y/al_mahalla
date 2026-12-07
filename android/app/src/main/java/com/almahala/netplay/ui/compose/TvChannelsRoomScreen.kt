@@ -3,9 +3,14 @@ package com.almahala.netplay.ui.compose
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
 import android.view.TextureView
 import android.view.ViewGroup
+import java.io.File
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -42,6 +47,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -55,9 +62,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
-import com.almahala.netplay.ui.RoomCameraHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ----------------------------------------------------
 // 1. DATA MODELS & ENUMS FOR TV CHANNELS ROOM (100% Identical to Movies & Series)
@@ -78,7 +88,9 @@ data class TvRoomChatMessage(
     val time: String,
     val isMe: Boolean = false,
     val avatarColor: Color = Color(0xFF0284C7),
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    val audioUrl: String? = null,
+    val audioDurationSec: Int = 0
 )
 
 data class TvRoomUserItem(
@@ -154,6 +166,11 @@ fun TvChannelsRoomScreen(
 
     // Sub-tab selection (PLAYER default)
     var activeSubTab by remember { mutableStateOf(TvRoomSubTab.PLAYER) }
+    var isSendingAudioNote by remember { mutableStateOf(false) }
+    var isRecordingAudioNote by remember { mutableStateOf(false) }
+    var audioRecordSeconds by remember { mutableIntStateOf(0) }
+    var roomMediaRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var roomAudioFile by remember { mutableStateOf<File?>(null) }
 
     // Channel Catalog populated from authentic M3U playlist
     val channelsCatalog = remember {
@@ -246,11 +263,23 @@ fun TvChannelsRoomScreen(
     }
 
     // Keep camera status in roomUsers updated for local user
-    LaunchedEffect(isCameraActive, isFrontCamera) {
+    LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking) {
         val idx = roomUsers.indexOfFirst { it.id == currentUserId }
         if (idx >= 0) {
-            roomUsers[idx] = roomUsers[idx].copy(hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera)
+            roomUsers[idx] = roomUsers[idx].copy(
+                hasCameraActive = isCameraActive,
+                isFrontCamera = isFrontCamera,
+                isSpeaking = isIntercomTalking
+            )
         }
+    }
+
+    LaunchedEffect(isNoiseSuppressionEnabled, isEchoCancellationEnabled) {
+        ZegoCallManager.setAudioProcessingOptions(
+            ans = isNoiseSuppressionEnabled,
+            aec = isEchoCancellationEnabled,
+            agc = true
+        )
     }
 
     // Live Room Chat Messages State
@@ -316,7 +345,24 @@ fun TvChannelsRoomScreen(
             onChatMessageReceived = { newMsg ->
                 if (newMsg.text.startsWith("[IMAGE]:")) {
                     val imgUri = newMsg.text.removePrefix("[IMAGE]:")
-                    chatMessages.add(TvRoomChatMessage(newMsg.id, newMsg.sender, "📷 صورة", newMsg.time, newMsg.isMe, newMsg.avatarColor, imgUri))
+                    chatMessages.add(TvRoomChatMessage(newMsg.id, newMsg.sender, "📷 صورة", newMsg.time, newMsg.isMe, newMsg.avatarColor, imageUrl = imgUri))
+                } else if (newMsg.text.startsWith("[AUDIO]:")) {
+                    val rawAudio = newMsg.text.removePrefix("[AUDIO]:")
+                    val parts = rawAudio.split("|")
+                    val aUrl = parts.getOrNull(0).orEmpty()
+                    val aDur = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    chatMessages.add(
+                        TvRoomChatMessage(
+                            id = newMsg.id,
+                            sender = newMsg.sender,
+                            text = "🎤 رسالة صوتية",
+                            time = newMsg.time,
+                            isMe = newMsg.isMe,
+                            avatarColor = newMsg.avatarColor,
+                            audioUrl = aUrl,
+                            audioDurationSec = aDur
+                        )
+                    )
                 } else {
                     chatMessages.add(TvRoomChatMessage(newMsg.id, newMsg.sender, newMsg.text, newMsg.time, newMsg.isMe, newMsg.avatarColor))
                 }
@@ -342,7 +388,16 @@ fun TvChannelsRoomScreen(
                         "MUTE_VOICE" -> {
                             isIntercomTalking = false
                             ZegoCallManager.stopPublishingAudio()
+                            ZegoCallManager.setMicrophoneMute(true)
+                            RealVoipEngine.setMute(true)
+                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
                             Toast.makeText(context, "تم كتم صوت المايكروفون الخاص بك من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
+                        }
+                        "UNMUTE_VOICE" -> {
+                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
+                            Toast.makeText(context, "تم رفع الكتم عن المايكروفون الخاص بك 🎙️", Toast.LENGTH_SHORT).show()
                         }
                         "ALLOW_VIDEO" -> {
                             val idx = roomUsers.indexOfFirst { it.id == currentUserId }
@@ -447,6 +502,7 @@ fun TvChannelsRoomScreen(
         }
         if (isGranted) {
             isCameraActive = true
+            ZegoCallManager.startWatchPartyCamera(context.applicationContext, zegoAudioRoomId, currentUserId, isFrontCamera)
             syncSocket.broadcastCameraState(true, isFrontCamera)
             Toast.makeText(context, "تم تفعيل الكاميرا 📹", Toast.LENGTH_SHORT).show()
         } else {
@@ -463,12 +519,131 @@ fun TvChannelsRoomScreen(
         }
         if (isGranted) {
             isIntercomTalking = true
-            ZegoCallManager.startPublishingAudio(context, zegoAudioRoomId, currentUserId)
-            ZegoCallManager.setSpeakerEnabled(context, true)
+            ZegoCallManager.setSpeakerEnabled(context.applicationContext, isIntercomLoudspeaker)
+            ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, true)
+            ZegoCallManager.startPublishingAudio(context.applicationContext, zegoAudioRoomId, currentUserId)
             syncSocket.broadcastVoiceState(true)
             Toast.makeText(context, "تم تشغيل المايكروفون 🎙️", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(context, "يرجى منح إذن المايكروفون للتحدث 🔒", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(isRecordingAudioNote) {
+        if (isRecordingAudioNote) {
+            while (isRecordingAudioNote) {
+                delay(1000L)
+                if (isRecordingAudioNote) audioRecordSeconds++
+            }
+        }
+    }
+
+    fun stopRoomAudioNoteRecording(send: Boolean) {
+        val rec = roomMediaRecorder
+        val outFile = roomAudioFile
+        val dur = audioRecordSeconds.coerceAtLeast(1)
+        roomMediaRecorder = null
+        isRecordingAudioNote = false
+        audioRecordSeconds = 0
+        try { rec?.stop() } catch (_: Exception) {}
+        try {
+            rec?.reset()
+            rec?.release()
+        } catch (_: Exception) {}
+
+        if (send && outFile != null && outFile.exists() && outFile.length() > 512L) {
+            isSendingAudioNote = true
+            coroutineScope.launch(Dispatchers.IO) {
+                try {
+                    val bytes = outFile.readBytes()
+                    val fileName = "tv_voice_${System.currentTimeMillis()}.m4a"
+                    CloudflareClient.uploadMediaFile(context, bytes, fileName, "audio/mp4") { ok, r2Url ->
+                        coroutineScope.launch(Dispatchers.Main) {
+                            isSendingAudioNote = false
+                            if (ok && !r2Url.isNullOrBlank()) {
+                                chatMessages.add(
+                                    TvRoomChatMessage(
+                                        id = "tvm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}",
+                                        sender = currentUserName,
+                                        text = "🎤 رسالة صوتية",
+                                        time = "الآن",
+                                        isMe = true,
+                                        avatarColor = Color(0xFF0284C7),
+                                        audioUrl = r2Url,
+                                        audioDurationSec = dur
+                                    )
+                                )
+                                syncSocket.broadcastChatMessage("[AUDIO]:$r2Url|$dur")
+                            } else {
+                                Toast.makeText(context, "تعذر رفع البصمة الصوتية", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    withContext(Dispatchers.Main) {
+                        isSendingAudioNote = false
+                        Toast.makeText(context, "تعذر إرسال البصمة الصوتية", Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    try { outFile.delete() } catch (_: Exception) {}
+                }
+            }
+        } else {
+            try { outFile?.delete() } catch (_: Exception) {}
+            if (send) {
+                Toast.makeText(context, "التسجيل الصوتي قصير جداً", Toast.LENGTH_SHORT).show()
+            }
+        }
+        roomAudioFile = null
+    }
+
+    fun startRoomAudioNoteRecording() {
+        if (isRecordingAudioNote || isStealthMode) return
+        if (isIntercomTalking) {
+            isIntercomTalking = false
+            try { ZegoCallManager.stopPublishingAudio() } catch (_: Throwable) {}
+            syncSocket.broadcastVoiceState(false)
+        }
+        try {
+            val dir = File(context.cacheDir, "room_voice_notes").apply { mkdirs() }
+            val outFile = File(dir, "tv_voice_${System.currentTimeMillis()}.m4a")
+            @Suppress("DEPRECATION")
+            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                MediaRecorder()
+            }
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(96000)
+                setAudioSamplingRate(44100)
+                setOutputFile(outFile.absolutePath)
+                prepare()
+                start()
+            }
+            roomMediaRecorder = recorder
+            roomAudioFile = outFile
+            audioRecordSeconds = 0
+            isRecordingAudioNote = true
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        } catch (_: Exception) {
+            try { roomMediaRecorder?.release() } catch (_: Exception) {}
+            roomMediaRecorder = null
+            roomAudioFile = null
+            isRecordingAudioNote = false
+            Toast.makeText(context, "تعذر تشغيل الميكروفون للتسجيل", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val voiceNotePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startRoomAudioNoteRecording()
+        } else {
+            Toast.makeText(context, "يرجى منح إذن الميكروفون لتسجيل البصمة 🔒", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -480,11 +655,13 @@ fun TvChannelsRoomScreen(
         }
         if (isCameraActive) {
             isCameraActive = false
+            ZegoCallManager.stopWatchPartyCamera()
             syncSocket.broadcastCameraState(false, isFrontCamera)
         } else {
             val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             if (hasPerm) {
                 isCameraActive = true
+                ZegoCallManager.startWatchPartyCamera(context.applicationContext, zegoAudioRoomId, currentUserId, isFrontCamera)
                 syncSocket.broadcastCameraState(true, isFrontCamera)
             } else {
                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
@@ -498,6 +675,11 @@ fun TvChannelsRoomScreen(
             Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
             return
         }
+        val myUser = roomUsers.find { it.id == currentUserId }
+        if (myUser?.isMutedVoice == true && !isIntercomTalking) {
+            Toast.makeText(context, "المايكروفون مكتوم من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isIntercomTalking) {
             isIntercomTalking = false
             ZegoCallManager.stopPublishingAudio()
@@ -506,8 +688,9 @@ fun TvChannelsRoomScreen(
             val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (hasPerm) {
                 isIntercomTalking = true
-                ZegoCallManager.startPublishingAudio(context, zegoAudioRoomId, currentUserId)
-                ZegoCallManager.setSpeakerEnabled(context, true)
+                ZegoCallManager.setSpeakerEnabled(context.applicationContext, isIntercomLoudspeaker)
+                ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, true)
+                ZegoCallManager.startPublishingAudio(context.applicationContext, zegoAudioRoomId, currentUserId)
                 syncSocket.broadcastVoiceState(true)
             } else {
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -521,32 +704,49 @@ fun TvChannelsRoomScreen(
     ) { uri: Uri? ->
         if (isStealthMode) return@rememberLauncherForActivityResult
         if (uri != null) {
-            val imgMsg = TvRoomChatMessage(
-                id = System.currentTimeMillis().toString(),
-                sender = currentUserName,
-                text = "📷 صورة",
-                time = "الآن",
-                isMe = true,
-                avatarColor = Color(0xFF0284C7),
-                imageUrl = uri.toString()
-            )
-            chatMessages.add(imgMsg)
-            syncSocket.broadcastChatMessage("[IMAGE]:$uri")
+            coroutineScope.launch(Dispatchers.IO) {
+                try {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        CloudflareClient.uploadMediaFile(context, bytes, "tv_img_${System.currentTimeMillis()}.jpg", "image/jpeg") { ok, r2Url ->
+                            coroutineScope.launch(Dispatchers.Main) {
+                                if (ok && !r2Url.isNullOrBlank()) {
+                                    val imgMsg = TvRoomChatMessage(
+                                        id = System.currentTimeMillis().toString(),
+                                        sender = currentUserName,
+                                        text = "📷 صورة",
+                                        time = "الآن",
+                                        isMe = true,
+                                        avatarColor = Color(0xFF0284C7),
+                                        imageUrl = r2Url
+                                    )
+                                    chatMessages.add(imgMsg)
+                                    syncSocket.broadcastChatMessage("[IMAGE]:$r2Url")
+                                } else {
+                                    Toast.makeText(context, "تعذر رفع الصورة", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
         }
     }
 
-    // Initialize Zego audio room
-    DisposableEffect(Unit) {
-        try {
-            ZegoCallManager.initEngine(context)
-            ZegoCallManager.setSpeakerEnabled(context, true)
-        } catch (_: Throwable) {}
+    // Teardown Zego + WebSocket cleanly when leaving TV Room
+    DisposableEffect(roomId, zegoAudioRoomId) {
         onDispose {
             try {
                 remoteProtectedRoomUsers.clear()
                 com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, false)
-                ZegoCallManager.stopPublishingAudio()
+                try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
+                try { roomMediaRecorder?.release() } catch (_: Throwable) {}
+                roomMediaRecorder = null
                 syncSocket.disconnect()
+                ZegoCallManager.stopWatchPartyCamera()
+                ZegoCallManager.stopPublishingAudio()
+                ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                RealVoipEngine.stopVoipSession(context.applicationContext)
             } catch (_: Throwable) {}
         }
     }
@@ -1364,19 +1564,33 @@ fun TvChannelsRoomScreen(
                                                                     .height(160.dp)
                                                                     .clip(RoundedCornerShape(10.dp))
                                                             )
+                                                            Text(
+                                                                text = msg.time,
+                                                                fontSize = 8.sp,
+                                                                color = if (msg.isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
+                                                                modifier = Modifier.align(Alignment.End).padding(top = 2.dp)
+                                                            )
+                                                        } else if (!msg.audioUrl.isNullOrBlank()) {
+                                                            TvRoomVoiceBubble(
+                                                                audioUrl = msg.audioUrl,
+                                                                durationSec = msg.audioDurationSec,
+                                                                isMe = msg.isMe,
+                                                                timeStr = msg.time,
+                                                                isDark = isDark
+                                                            )
                                                         } else {
                                                             Text(
                                                                 text = msg.text,
                                                                 fontSize = 12.sp,
                                                                 color = if (msg.isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
                                                             )
+                                                            Text(
+                                                                text = msg.time,
+                                                                fontSize = 8.sp,
+                                                                color = if (msg.isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
+                                                                modifier = Modifier.align(Alignment.End).padding(top = 2.dp)
+                                                            )
                                                         }
-                                                        Text(
-                                                            text = msg.time,
-                                                            fontSize = 8.sp,
-                                                            color = if (msg.isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
-                                                            modifier = Modifier.align(Alignment.End).padding(top = 2.dp)
-                                                        )
                                                     }
                                                 }
                                             }
@@ -1392,81 +1606,177 @@ fun TvChannelsRoomScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    IconButton(
-                                        onClick = {
-                                            if (isStealthMode) {
-                                                Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك إرسال صور 👻", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                imagePickerLauncher.launch("image/*")
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .background(if (isDark) DarkSurface else Color.White, CircleShape)
-                                            .border(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0), CircleShape)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Image,
-                                            contentDescription = "إرسال صورة",
-                                            tint = Color(0xFF0284C7),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
+                                    val myChatUser = roomUsers.find { it.id == currentUserId }
+                                    val isChatMuted = isStealthMode || (myChatUser?.isMutedChat == true)
 
-                                    OutlinedTextField(
-                                        value = chatInputText,
-                                        onValueChange = { chatInputText = it },
-                                        enabled = !isStealthMode,
-                                        placeholder = {
-                                            Text(
-                                                if (isStealthMode) "وضع التخفي: المشاهدة فقط 👻" else "اكتب رسالة للمتواجدين...",
-                                                fontSize = 11.sp,
-                                                color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8)
-                                            )
-                                        },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(20.dp),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedContainerColor = if (isDark) DarkSurface else Color.White,
-                                            unfocusedContainerColor = if (isDark) DarkSurface else Color.White,
-                                            focusedBorderColor = Color(0xFF0284C7),
-                                            unfocusedBorderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0),
-                                            focusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
-                                            unfocusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                        ),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(42.dp)
-                                    )
-
-                                    if (!isStealthMode) {
+                                    if (isRecordingAudioNote) {
                                         IconButton(
-                                            onClick = {
-                                                val t = chatInputText.trim()
-                                                if (t.isNotEmpty() && !isStealthMode) {
-                                                    val m = TvRoomChatMessage(
-                                                        id = System.currentTimeMillis().toString(),
-                                                        sender = currentUserName,
-                                                        text = t,
-                                                        time = "الآن",
-                                                        isMe = true,
-                                                        avatarColor = Color(0xFF0284C7)
-                                                    )
-                                                    chatMessages.add(m)
-                                                    syncSocket.broadcastChatMessage(t)
-                                                    chatInputText = ""
-                                                }
-                                            },
+                                            onClick = { stopRoomAudioNoteRecording(false) },
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .background(Color(0xFFFEE2E2), CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "إلغاء البصمة",
+                                                tint = Color(0xFFDC2626),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(horizontal = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(9.dp)
+                                                    .background(Color(0xFFEF4444), CircleShape)
+                                            )
+                                            val recMin = audioRecordSeconds / 60
+                                            val recSec = audioRecordSeconds % 60
+                                            Text(
+                                                text = "تسجيل بصمة... %02d:%02d".format(recMin, recSec),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFFDC2626)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { stopRoomAudioNoteRecording(true) },
                                             modifier = Modifier
                                                 .size(40.dp)
                                                 .background(Color(0xFF0284C7), CircleShape)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Send,
-                                                contentDescription = "إرسال",
+                                                contentDescription = "إرسال البصمة",
                                                 tint = Color.White,
                                                 modifier = Modifier.size(18.dp)
                                             )
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = {
+                                                if (isStealthMode) {
+                                                    Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك إرسال صور 👻", Toast.LENGTH_SHORT).show()
+                                                } else if (isChatMuted) {
+                                                    Toast.makeText(context, "تم تقييد الدردشة لك 🔇", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    imagePickerLauncher.launch("image/*")
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .background(if (isDark) DarkSurface else Color.White, CircleShape)
+                                                .border(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0), CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Image,
+                                                contentDescription = "إرسال صورة",
+                                                tint = Color(0xFF0284C7),
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+
+                                        if (isSendingAudioNote) {
+                                            Box(
+                                                modifier = Modifier.size(38.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(18.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = Color(0xFF10B981)
+                                                )
+                                            }
+                                        } else {
+                                            IconButton(
+                                                onClick = {
+                                                    if (isStealthMode) {
+                                                        Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك التسجيل 👻", Toast.LENGTH_SHORT).show()
+                                                    } else if (isChatMuted) {
+                                                        Toast.makeText(context, "تم تقييد الدردشة لك 🔇", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                                        if (hasMic) {
+                                                            startRoomAudioNoteRecording()
+                                                        } else {
+                                                            voiceNotePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(38.dp)
+                                                    .background(if (isDark) DarkSurface else Color(0xFFECFDF5), CircleShape)
+                                                    .border(1.dp, if (isDark) DarkBorder else Color(0xFFA7F3D0), CircleShape)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.GraphicEq,
+                                                    contentDescription = "بصمة صوتية",
+                                                    tint = Color(0xFF10B981),
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                        }
+
+                                        OutlinedTextField(
+                                            value = chatInputText,
+                                            onValueChange = { chatInputText = it },
+                                            enabled = !isChatMuted,
+                                            placeholder = {
+                                                Text(
+                                                    if (isStealthMode) "وضع التخفي: المشاهدة فقط 👻" else if (isChatMuted) "تم تقييد الدردشة لك 🔇" else "اكتب رسالة للمتواجدين...",
+                                                    fontSize = 11.sp,
+                                                    color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8)
+                                                )
+                                            },
+                                            singleLine = true,
+                                            shape = RoundedCornerShape(20.dp),
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedContainerColor = if (isDark) DarkSurface else Color.White,
+                                                unfocusedContainerColor = if (isDark) DarkSurface else Color.White,
+                                                focusedBorderColor = Color(0xFF0284C7),
+                                                unfocusedBorderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0),
+                                                focusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                unfocusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(42.dp)
+                                        )
+
+                                        if (!isChatMuted) {
+                                            IconButton(
+                                                onClick = {
+                                                    val t = chatInputText.trim()
+                                                    if (t.isNotEmpty() && !isChatMuted) {
+                                                        val m = TvRoomChatMessage(
+                                                            id = System.currentTimeMillis().toString(),
+                                                            sender = currentUserName,
+                                                            text = t,
+                                                            time = "الآن",
+                                                            isMe = true,
+                                                            avatarColor = Color(0xFF0284C7)
+                                                        )
+                                                        chatMessages.add(m)
+                                                        syncSocket.broadcastChatMessage(t)
+                                                        chatInputText = ""
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(38.dp)
+                                                    .background(Color(0xFF0284C7), CircleShape)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Send,
+                                                    contentDescription = "إرسال",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1522,6 +1832,7 @@ fun TvChannelsRoomScreen(
                                                 IconButton(
                                                     onClick = {
                                                         isFrontCamera = !isFrontCamera
+                                                        ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
                                                         syncSocket.broadcastCameraState(true, isFrontCamera)
                                                     },
                                                     modifier = Modifier.size(32.dp)
@@ -1562,14 +1873,15 @@ fun TvChannelsRoomScreen(
                                             if (isCameraActive) {
                                                 AndroidView(
                                                     factory = { ctx ->
-                                                        TextureView(ctx).apply {
-                                                            val helper = RoomCameraHelper(ctx)
-                                                            helper.startCamera(this, front = isFrontCamera)
-                                                            this.tag = helper
+                                                        TextureView(ctx).also { tv ->
+                                                            ZegoCallManager.attachWatchPartyLocalView(tv)
                                                         }
                                                     },
-                                                    onRelease = { view ->
-                                                        (view.tag as? RoomCameraHelper)?.closeCamera()
+                                                    update = { tv ->
+                                                        ZegoCallManager.attachWatchPartyLocalView(tv)
+                                                    },
+                                                    onRelease = {
+                                                        ZegoCallManager.attachWatchPartyLocalView(null)
                                                     },
                                                     modifier = Modifier.fillMaxSize()
                                                 )
@@ -1618,29 +1930,88 @@ fun TvChannelsRoomScreen(
                                                 .border(2.dp, if (participant.isSpeaking) Color(0xFF10B981) else if (participant.hasCameraActive) Color(0xFF38BDF8) else (if (isDark) DarkBorder else Color(0xFFE2E8F0)), activeBoxShape),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
+                                            if (participant.hasCameraActive) {
                                                 Box(
-                                                    modifier = Modifier
-                                                        .size(32.dp)
-                                                        .background(participant.avatarBg, CircleShape),
+                                                    modifier = Modifier.fillMaxSize(),
                                                     contentAlignment = Alignment.Center
                                                 ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(32.dp)
+                                                            .background(participant.avatarBg, CircleShape),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Text(
+                                                            text = participant.name.take(1),
+                                                            color = Color.White,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                    key(participant.id) {
+                                                        AndroidView(
+                                                            factory = { ctx ->
+                                                                TextureView(ctx).also { tv ->
+                                                                    ZegoCallManager.attachWatchPartyRemoteView(participant.id, tv)
+                                                                }
+                                                            },
+                                                            update = { tv ->
+                                                                ZegoCallManager.attachWatchPartyRemoteView(participant.id, tv)
+                                                            },
+                                                            onRelease = {
+                                                                ZegoCallManager.attachWatchPartyRemoteView(participant.id, null)
+                                                            },
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+                                                    }
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .align(Alignment.TopEnd)
+                                                            .padding(2.dp)
+                                                            .background(Color(0xFF10B981), CircleShape)
+                                                    )
+                                                    Surface(
+                                                        shape = RoundedCornerShape(4.dp),
+                                                        color = Color(0xCC000000),
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomCenter)
+                                                            .padding(bottom = 3.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = participant.name,
+                                                            fontSize = 8.sp,
+                                                            color = Color.White,
+                                                            maxLines = 1,
+                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(32.dp)
+                                                            .background(participant.avatarBg, CircleShape),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Text(
+                                                            text = participant.name.take(1),
+                                                            color = Color.White,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
                                                     Text(
-                                                        text = participant.name.take(1),
-                                                        color = Color.White,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 12.sp
+                                                        text = participant.name,
+                                                        fontSize = 8.sp,
+                                                        color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                        maxLines = 1
                                                     )
                                                 }
-                                                Text(
-                                                    text = participant.name,
-                                                    fontSize = 8.sp,
-                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
-                                                    maxLines = 1
-                                                )
                                             }
                                         }
                                     }
@@ -2116,7 +2487,10 @@ fun TvChannelsRoomScreen(
                                         isExitConfirmDialogOpen = false
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         syncSocket.disconnect()
-                                        ZegoCallManager.endCall(context, zegoAudioRoomId)
+                                        ZegoCallManager.stopWatchPartyCamera()
+                                        ZegoCallManager.stopPublishingAudio()
+                                        ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                                        RealVoipEngine.stopVoipSession(context.applicationContext)
                                         onBack()
                                     },
                                     modifier = Modifier
@@ -2253,3 +2627,156 @@ private fun TvSettingsSwitchRow(
         )
     }
 }
+
+@Composable
+private fun TvRoomVoiceBubble(
+    audioUrl: String,
+    durationSec: Int,
+    isMe: Boolean,
+    timeStr: String,
+    isDark: Boolean
+) {
+    val context = LocalContext.current
+    var isPlayingVoice by remember(audioUrl) { mutableStateOf(false) }
+    var progress by remember(audioUrl) { mutableFloatStateOf(0f) }
+    var elapsedSec by remember(audioUrl) { mutableIntStateOf(0) }
+    var totalSec by remember(audioUrl) { mutableIntStateOf(durationSec.coerceAtLeast(1)) }
+    val playerRef = remember(audioUrl) { java.util.concurrent.atomic.AtomicReference<MediaPlayer?>(null) }
+
+    DisposableEffect(audioUrl) {
+        onDispose {
+            try { playerRef.get()?.stop() } catch (_: Exception) {}
+            try { playerRef.get()?.release() } catch (_: Exception) {}
+            playerRef.set(null)
+        }
+    }
+
+    LaunchedEffect(isPlayingVoice) {
+        while (isPlayingVoice) {
+            delay(200)
+            val mp = playerRef.get()
+            if (mp != null && mp.isPlaying) {
+                val dur = mp.duration
+                val pos = mp.currentPosition
+                if (dur > 0) {
+                    progress = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    elapsedSec = (pos / 1000).coerceAtLeast(0)
+                    totalSec = (dur / 1000).coerceAtLeast(1)
+                }
+            }
+        }
+    }
+
+    fun togglePlay() {
+        val current = playerRef.get()
+        if (current != null) {
+            try {
+                if (current.isPlaying) {
+                    current.pause()
+                    isPlayingVoice = false
+                } else {
+                    current.start()
+                    isPlayingVoice = true
+                }
+                return
+            } catch (_: Exception) {
+                try { current.release() } catch (_: Exception) {}
+                playerRef.set(null)
+            }
+        }
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .build()
+                )
+                setDataSource(context.applicationContext, Uri.parse(audioUrl))
+                setOnPreparedListener {
+                    totalSec = (it.duration / 1000).coerceAtLeast(1)
+                    it.start()
+                    isPlayingVoice = true
+                }
+                setOnCompletionListener {
+                    isPlayingVoice = false
+                    progress = 0f
+                    elapsedSec = 0
+                }
+                setOnErrorListener { _, _, _ ->
+                    isPlayingVoice = false
+                    true
+                }
+                prepareAsync()
+            }
+            playerRef.set(mp)
+        } catch (_: Exception) {
+            isPlayingVoice = false
+            Toast.makeText(context, "تعذر تشغيل البصمة الصوتية", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val fgColor = if (isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+    val subColor = if (isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF64748B))
+    val accentBg = if (isMe) Color.White.copy(alpha = 0.22f) else Color(0xFF0284C7).copy(alpha = 0.14f)
+    val accentTint = if (isMe) Color.White else Color(0xFF0284C7)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        modifier = Modifier
+            .widthIn(min = 160.dp, max = 220.dp)
+            .padding(vertical = 2.dp)
+    ) {
+        Surface(
+            onClick = { togglePlay() },
+            shape = CircleShape,
+            color = accentBg,
+            modifier = Modifier.size(32.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (isPlayingVoice) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = if (isPlayingVoice) "إيقاف" else "تشغيل",
+                    tint = accentTint,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(3.dp)),
+                color = accentTint,
+                trackColor = if (isMe) Color.White.copy(alpha = 0.25f) else Color(0xFFCBD5E1)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val showSec = if (isPlayingVoice || elapsedSec > 0) elapsedSec else totalSec
+                Text(
+                    text = String.format(java.util.Locale.US, "%02d:%02d", showSec / 60, showSec % 60),
+                    fontSize = 9.sp,
+                    color = fgColor,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
+                )
+                Text(
+                    text = timeStr,
+                    fontSize = 8.sp,
+                    color = subColor,
+                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
+                )
+            }
+        }
+    }
+}
+

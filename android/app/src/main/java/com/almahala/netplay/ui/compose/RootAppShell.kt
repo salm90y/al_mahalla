@@ -703,6 +703,9 @@ fun RootAppShell() {
                     IncomingCallAlertModal(
                         callData = incCall,
                         onAccept = {
+                            CallSignalingManager.stopAllSounds(context)
+                            CallSignalingManager.dismissCallNotification(context)
+                            CallSignalingManager.globalIncomingCall = null
                             val intent = Intent(context, CallActivity::class.java).apply {
                                 putExtra("callID", incCall.callRoomId)
                                 putExtra("isVideo", incCall.isVideo)

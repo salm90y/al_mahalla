@@ -688,6 +688,7 @@ fun ChatDetailScreen(
                         val callAgeMs = CloudflareClient.estimatedServerNowMs() - message.createdAt
                         val callRoomCandidate = message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
                         if (isCallType && !message.isMe && !CallActivity.isCallActive &&
+                            CallSignalingManager.currentSession?.roomId != callRoomCandidate &&
                             (callAgeMs < 55_000L) &&
                             !CallSignalingManager.isCallDismissed(message.id) &&
                             !CallSignalingManager.isCallDismissed(callRoomCandidate)
@@ -705,6 +706,10 @@ fun ChatDetailScreen(
                                 )
                             )
                         } else if (message.type == "call_ended" || message.type == "call_declined") {
+                            if (message.mediaUrl.isNotBlank()) {
+                                CallSignalingManager.markIncomingHandledFromRemote(context, message.mediaUrl)
+                            }
+                        } else if (message.type == "call_accepted") {
                             if (message.mediaUrl.isNotBlank() && CallSignalingManager.globalIncomingCall?.callRoomId == message.mediaUrl) {
                                 CallSignalingManager.globalIncomingCall = null
                                 CallSignalingManager.stopAllSounds(context)
@@ -1078,6 +1083,7 @@ fun ChatDetailScreen(
                                             m.senderId != myId &&
                                             m.senderId != myUsername &&
                                             !m.senderId.startsWith("user_me") &&
+                                            CallSignalingManager.currentSession?.roomId != candidateRoom &&
                                             (estNow - m.createdAt < 55_000L) &&
                                             !endedOrHandledRooms.contains(candidateRoom) &&
                                             !CallSignalingManager.isCallDismissed(m.id) &&

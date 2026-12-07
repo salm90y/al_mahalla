@@ -11,14 +11,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * RealVoipEngine: Audio device coordinator for voice and video calling.
- * Cooperates with Zego Express Calling Engine for hardware AEC, NS, and ultra-low latency audio.
+ * Cooperates cleanly with Zego Express Calling Engine without resetting AudioManager mid-stream.
  */
 object RealVoipEngine {
     private const val TAG = "RealVoipEngine"
 
     private val isMuted = AtomicBoolean(false)
     private val isSpeaker = AtomicBoolean(false)
-    private var currentRoomId: String = ""
+    private val hasActiveSession = AtomicBoolean(false)
+    @Volatile private var currentRoomId: String = ""
     private var audioFocusRequest: Any? = null
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { _ -> }
 
@@ -67,16 +68,16 @@ object RealVoipEngine {
     private fun applyCommunicationRouting(audioManager: AudioManager?, speaker: Boolean) {
         if (audioManager == null) return
         try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devices = audioManager.availableCommunicationDevices
                 val targetType = if (speaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                 val preferred = devices.firstOrNull { it.type == targetType }
                     ?: if (speaker) devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } else devices.firstOrNull()
-                if (preferred != null) {
+                if (preferred != null && audioManager.communicationDevice?.id != preferred.id) {
                     audioManager.setCommunicationDevice(preferred)
-                } else {
-                    audioManager.clearCommunicationDevice()
                 }
             }
             @Suppress("DEPRECATION")
@@ -87,7 +88,7 @@ object RealVoipEngine {
     }
 
     /**
-     * Start voice session: configure AudioManager and coordinate with Zego
+     * Start voice session once per roomId: avoids resetting AudioManager mid-call.
      */
     fun startVoipSession(
         context: Context,
@@ -95,7 +96,11 @@ object RealVoipEngine {
         isOutgoing: Boolean,
         speakerOn: Boolean = true
     ) {
+        if (hasActiveSession.get() && currentRoomId == roomId && roomId.isNotEmpty()) {
+            return
+        }
         currentRoomId = roomId
+        hasActiveSession.set(true)
         isSpeaker.set(speakerOn)
         isMuted.set(false)
 
@@ -110,7 +115,7 @@ object RealVoipEngine {
     }
 
     /**
-     * Re-check audio state
+     * Re-check audio state cleanly after RECORD_AUDIO permission grant
      */
     fun ensureAudioCaptureStarted(context: Context) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -147,6 +152,7 @@ object RealVoipEngine {
      * Stop and release audio device settings
      */
     fun stopVoipSession(context: Context) {
+        hasActiveSession.set(false)
         isMuted.set(false)
         isSpeaker.set(false)
         currentRoomId = ""

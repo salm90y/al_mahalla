@@ -149,11 +149,6 @@ class CallActivity : AppCompatActivity() {
                 km?.requestDismissKeyguard(this, null)
             }
         } catch (_: Throwable) {}
-        try {
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = isVideo
-        } catch (_: Exception) {}
         CallSignalingManager.acceptIncomingCall(
             context = this,
             callerId = targetUserId,
@@ -234,12 +229,6 @@ class CallActivity : AppCompatActivity() {
             isCallActive = true
             stopAllRingtones(this)
 
-            try {
-                audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-                @Suppress("DEPRECATION")
-                audioManager?.isSpeakerphoneOn = if (isResumingExisting) CallSignalingManager.isSpeakerOn else isVideo
-            } catch (_: Exception) {}
-
             // Start Call Signaling Session only if not already live (e.g. returning from minimized top banner)
             if (!isResumingExisting) {
                 if (isIncoming) {
@@ -264,11 +253,16 @@ class CallActivity : AppCompatActivity() {
                     val activeIncoming = CallSignalingManager.globalIncomingCall
                     LaunchedEffect(activeIncoming) {
                         if (activeIncoming == null && isShowingIncomingUi && !isEnding) {
-                            isEnding = true
-                            isRingingOnly = false
-                            isShowingIncomingUi = false
-                            isCallActive = false
-                            finish()
+                            if (!CallSignalingManager.isCallDismissed(callID)) {
+                                kotlinx.coroutines.delay(900)
+                            }
+                            if (CallSignalingManager.globalIncomingCall == null && isShowingIncomingUi && !isEnding) {
+                                isEnding = true
+                                isRingingOnly = false
+                                isShowingIncomingUi = false
+                                isCallActive = false
+                                finish()
+                            }
                         }
                     }
                     val incData = activeIncoming ?: IncomingCallData(

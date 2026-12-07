@@ -7014,11 +7014,11 @@ export default {
               }
             }
             const kvKeys = Array.from(kvKeysSet);
-            if (signalType === "call_init" || signalType === "call_ringing") {
+            if (signalType === "call_init") {
               for (const k of kvKeys) {
                 await env.SESSIONS.put(k, JSON.stringify(callRecord), { expirationTtl: 70 });
               }
-            } else {
+            } else if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
               await Promise.all(kvKeys.map((k) => env.SESSIONS!.delete(k).catch(() => {})));
             }
           } catch (_) {}
@@ -7043,16 +7043,18 @@ export default {
               await env.DB.prepare("UPDATE active_calls SET status='ended', duration=?, updated_at=? WHERE room_id=?").bind(extra, now, roomId).run();
             }
 
-            // Dual backup in private_messages
-            const u1 = String(senderId).trim().toLowerCase();
-            const u2 = String(receiverId).trim().toLowerCase();
-            const convId = [u1, u2].sort().join("_");
-            const callMsgType = signalType === "call_init" ? (isVideo ? "video_call" : "audio_call") : signalType;
-            const callMsgContent = signalType === "call_init" ? (isVideo ? "مكالمة فيديو واردة" : "مكالمة صوتية واردة") : signalType;
-            await env.DB.prepare(
-              `INSERT INTO private_messages (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, created_at, is_read, is_delivered)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)`
-            ).bind(crypto.randomUUID(), convId, senderId, receiverId, callMsgType, callMsgContent, roomId, extra || senderName, now).run();
+            // Dual backup in private_messages (exclude transient call_ringing acks to avoid signaling loops)
+            if (signalType !== "call_ringing") {
+              const u1 = String(senderId).trim().toLowerCase();
+              const u2 = String(receiverId).trim().toLowerCase();
+              const convId = [u1, u2].sort().join("_");
+              const callMsgType = signalType === "call_init" ? (isVideo ? "video_call" : "audio_call") : signalType;
+              const callMsgContent = signalType === "call_init" ? (isVideo ? "مكالمة فيديو واردة" : "مكالمة صوتية واردة") : signalType;
+              await env.DB.prepare(
+                `INSERT INTO private_messages (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, created_at, is_read, is_delivered)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)`
+              ).bind(crypto.randomUUID(), convId, senderId, receiverId, callMsgType, callMsgContent, roomId, extra || senderName, now).run();
+            }
           } catch (callErr) {
             console.error("Call signaling error:", callErr);
           }
