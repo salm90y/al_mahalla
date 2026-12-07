@@ -672,6 +672,9 @@ fun YouTubeRoomScreen(
         }
     }
 
+    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM ID (declared before syncSocket so callbacks can access it)
+    val zegoAudioRoomId = remember(roomId) { "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}" }
+
     // REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
     val syncSocket = remember(roomId) {
         YouTubeSyncWebSocket(
@@ -904,9 +907,6 @@ fun YouTubeRoomScreen(
             syncSocket.broadcastRoomPrivacyState(myRoomScreenshotPref)
         }
     }
-
-    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION ON DEMAND (never auto-init on entry)
-    val zegoAudioRoomId = remember(roomId) { "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}" }
 
     // Permission launchers
     val cameraPermissionLauncher = rememberLauncherForActivityResult(

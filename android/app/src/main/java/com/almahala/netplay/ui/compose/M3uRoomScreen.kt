@@ -148,23 +148,21 @@ fun M3uRoomScreen(
 
     fun refreshSavedPlaylists() {
         isLoadingPlaylists = true
-        CloudflareClient.fetchAdminM3uPlaylists(context) { ok, list, _ ->
+        CloudflareClient.fetchAdminM3uPlaylists(context) { list ->
             isLoadingPlaylists = false
-            if (ok) {
-                savedPlaylists.clear()
-                savedPlaylists.addAll(list)
-                if (parsedChannels.isEmpty() && list.isNotEmpty()) {
-                    val first = list.first()
-                    val channels = if (first.rawContent.isNotBlank()) {
-                        parseM3uContent(first.rawContent)
-                    } else if (first.sourceUrl.isNotBlank()) {
-                        listOf(ParsedM3uChannel("ch_1", first.title, first.sourceUrl))
-                    } else {
-                        emptyList()
-                    }
-                    if (channels.isNotEmpty()) {
-                        parsedChannels.addAll(channels)
-                    }
+            savedPlaylists.clear()
+            savedPlaylists.addAll(list)
+            if (parsedChannels.isEmpty() && list.isNotEmpty()) {
+                val first = list.first()
+                val channels = if (first.content.isNotBlank()) {
+                    parseM3uContent(first.content)
+                } else if (first.url.isNotBlank()) {
+                    listOf(ParsedM3uChannel("ch_1", first.name, first.url))
+                } else {
+                    emptyList()
+                }
+                if (channels.isNotEmpty()) {
+                    parsedChannels.addAll(channels)
                 }
             }
         }
@@ -225,7 +223,7 @@ fun M3uRoomScreen(
         }
 
         isLoadingRemote = true
-        CloudflareClient.fetchAdminM3uRemoteContent(context, url) { ok, content, err ->
+        CloudflareClient.fetchAdminM3uRemoteContent(context, url) { ok, content ->
             isLoadingRemote = false
             if (ok && content.isNotBlank()) {
                 m3uRawInput = content
@@ -238,7 +236,7 @@ fun M3uRoomScreen(
                     playParsedChannels(listOf(fallback))
                 }
             } else {
-                Toast.makeText(context, err ?: "تعذر جلب ملف M3U من الرابط", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, content.ifBlank { "تعذر جلب ملف M3U من الرابط" }, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -700,13 +698,20 @@ fun M3uRoomScreen(
                                                     }
                                                     isSavingPlaylist = true
                                                     val title = playlistTitleInput.trim().ifBlank { "قائمة M3U" }
-                                                    CloudflareClient.saveAdminM3uPlaylist(context, title, url, raw) { ok, item, err ->
+                                                    val count = if (raw.isNotBlank()) parseM3uContent(raw).size else if (url.isNotBlank()) 1 else 0
+                                                    CloudflareClient.saveAdminM3uPlaylist(
+                                                        context = context,
+                                                        name = title,
+                                                        url = url,
+                                                        content = raw,
+                                                        channelCount = count
+                                                    ) { ok, item ->
                                                         isSavingPlaylist = false
                                                         if (ok && item != null) {
                                                             savedPlaylists.add(0, item)
                                                             Toast.makeText(context, "تم حفظ القائمة في السيرفر", Toast.LENGTH_SHORT).show()
                                                         } else {
-                                                            Toast.makeText(context, err ?: "فشل حفظ القائمة", Toast.LENGTH_SHORT).show()
+                                                            Toast.makeText(context, "فشل حفظ القائمة", Toast.LENGTH_SHORT).show()
                                                         }
                                                     }
                                                 },
@@ -871,7 +876,7 @@ fun M3uRoomScreen(
                                             }
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = pl.title,
+                                                    text = pl.name,
                                                     fontSize = 13.5.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     fontFamily = TajawalFontFamily,
@@ -880,7 +885,7 @@ fun M3uRoomScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = pl.sourceUrl.ifBlank { "قائمة نصية محفوظة" },
+                                                    text = pl.url.ifBlank { "قائمة نصية محفوظة" },
                                                     fontSize = 10.5.sp,
                                                     color = textSecondary,
                                                     maxLines = 1,
@@ -889,9 +894,9 @@ fun M3uRoomScreen(
                                             }
                                             Surface(
                                                 onClick = {
-                                                    playlistTitleInput = pl.title
-                                                    m3uUrlInput = pl.sourceUrl
-                                                    m3uRawInput = pl.rawContent
+                                                    playlistTitleInput = pl.name
+                                                    m3uUrlInput = pl.url
+                                                    m3uRawInput = pl.content
                                                     selectedTab = 0
                                                     loadAndParseFromInput()
                                                 },

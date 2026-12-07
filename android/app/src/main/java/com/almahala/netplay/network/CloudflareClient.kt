@@ -457,7 +457,7 @@ fun clearAuthToken(context: Context) {
         }
     }
 
-    private fun addDeletedMessageIdsLocally(context: Context, ids: List<String>) {
+    fun addDeletedMessageIdsLocally(context: Context, ids: List<String>) {
         if (ids.isEmpty()) return
         val myKey = getCurrentUserId(context).trim().lowercase().ifEmpty { "me" }
         val prefs = getPrefs(context)
