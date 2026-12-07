@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -34,11 +35,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.almahala.netplay.AppSettingsManager
 
 enum class RoomType {
     YOUTUBE,
     MOVIES_SERIES,
-    TV_CHANNELS
+    TV_CHANNELS,
+    M3U_ADMIN
 }
 
 data class RoomItemData(
@@ -54,39 +57,64 @@ fun RoomsScreen(
     navController: NavController,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val isDark = isAppInDarkTheme()
+    val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
+
     val titleColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
     val subtitleColor = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+    val surfaceBg = if (isDark) DarkSurface else Color.White
+    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
+    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
+    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.28f) else Color(0xFFEFF6FF)
     val searchBg = if (isDark) DarkSurface else Color(0xFFEEF4FB)
-    val searchBorder = if (isDark) DarkBorder else Color(0xFFE2E8F0)
 
     var searchQuery by remember { mutableStateOf("") }
 
-    val allContentRooms = remember {
-        listOf(
-            RoomItemData(
-                type = RoomType.YOUTUBE,
-                title = "غرفة اليوتيوب والسينما",
-                subtitle = "مشاهدة جماعية وبحث سحابي 4K",
-                icon = Icons.Default.PlayCircleFilled,
-                badgeText = "YouTube"
-            ),
-            RoomItemData(
-                type = RoomType.MOVIES_SERIES,
-                title = "أفلام ومسلسلات",
-                subtitle = "مكتبة أفلام وبث سينمائي مباشر",
-                icon = Icons.Default.Theaters,
-                badgeText = "HD"
-            ),
-            RoomItemData(
-                type = RoomType.TV_CHANNELS,
-                title = "قنوات تلفزيونية",
-                subtitle = "بث القنوات الفضائية والرياضية",
-                icon = Icons.Default.Tv,
-                badgeText = "بث حي"
+    val allContentRooms = remember(isAdmin) {
+        buildList {
+            add(
+                RoomItemData(
+                    type = RoomType.YOUTUBE,
+                    title = "غرفة اليوتيوب والسينما",
+                    subtitle = "مشاهدة جماعية متزامنة بجودة عالية",
+                    icon = Icons.Default.PlayCircleFilled,
+                    badgeText = "YouTube"
+                )
             )
-        )
+            add(
+                RoomItemData(
+                    type = RoomType.MOVIES_SERIES,
+                    title = "أفلام ومسلسلات",
+                    subtitle = "صالة سينما وبث مشترك مع الأصدقاء",
+                    icon = Icons.Default.Theaters,
+                    badgeText = "HD"
+                )
+            )
+            add(
+                RoomType.TV_CHANNELS.let {
+                    RoomItemData(
+                        type = it,
+                        title = "قنوات تلفزيونية",
+                        subtitle = "بث القنوات الفضائية والرياضية",
+                        icon = Icons.Default.Tv,
+                        badgeText = "مباشر"
+                    )
+                }
+            )
+            if (isAdmin) {
+                add(
+                    RoomItemData(
+                        type = RoomType.M3U_ADMIN,
+                        title = "غرفة M3U",
+                        subtitle = "تشغيل وإدارة قوائم IPTV (مدير التطبيق)",
+                        icon = Icons.Default.PlaylistPlay,
+                        badgeText = "أدمن"
+                    )
+                )
+            }
+        }
     }
 
     fun openRoom(room: RoomItemData) {
@@ -94,6 +122,7 @@ fun RoomsScreen(
             RoomType.YOUTUBE -> navController.navigate("youtube_lobby")
             RoomType.MOVIES_SERIES -> navController.navigate("movies_lobby")
             RoomType.TV_CHANNELS -> navController.navigate("tv_lobby")
+            RoomType.M3U_ADMIN -> if (isAdmin) navController.navigate("m3u_room")
         }
     }
 
@@ -119,7 +148,7 @@ fun RoomsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // 1. Unified Top Bar
+            // 1. Sleek Top Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -127,26 +156,34 @@ fun RoomsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "الغرف",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = titleColor
-                )
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (isDark) PrimaryBlue.copy(alpha = 0.16f) else Color(0xFFEEF4FB),
-                    border = BorderStroke(1.dp, if (isDark) PrimaryBlue.copy(alpha = 0.35f) else Color(0xFFDBEAFE))
-                ) {
+                Column {
                     Text(
-                        text = "${allContentRooms.size} غرف نشطة",
-                        fontSize = 12.sp,
+                        text = "الغرف",
+                        fontSize = 23.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
-                        color = if (isDark) DarkPrimaryBlue else PrimaryBlue,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        color = titleColor
+                    )
+                    Text(
+                        text = "اختر نوع الغرفة للمشاهدة والتواصل",
+                        fontSize = 11.5.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = subtitleColor
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = primarySoft,
+                    border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f))
+                ) {
+                    Text(
+                        text = "${allContentRooms.size} غرف",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = primaryBlue,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -155,15 +192,15 @@ fun RoomsScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                    .padding(horizontal = 20.dp, vertical = 4.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(21.dp))
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(20.dp))
                         .background(searchBg)
-                        .border(1.dp, searchBorder, RoundedCornerShape(21.dp))
+                        .border(1.dp, borderColor, RoundedCornerShape(20.dp))
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -171,7 +208,7 @@ fun RoomsScreen(
                         imageVector = Icons.Default.Search,
                         contentDescription = "بحث",
                         tint = Color(0xFF94A3B8),
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
 
                     Spacer(modifier = Modifier.width(8.dp))
@@ -185,17 +222,17 @@ fun RoomsScreen(
                         ),
                         singleLine = true,
                         textStyle = TextStyle(
-                            fontSize = 13.5.sp,
+                            fontSize = 13.sp,
                             fontFamily = TajawalFontFamily,
                             color = titleColor
                         ),
-                        cursorBrush = SolidColor(PrimaryBlue),
+                        cursorBrush = SolidColor(primaryBlue),
                         modifier = Modifier.weight(1f),
                         decorationBox = { innerTextField ->
                             if (searchQuery.isEmpty()) {
                                 Text(
                                     text = "ابحث عن غرفة أو بث مباشر...",
-                                    fontSize = 13.sp,
+                                    fontSize = 12.5.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = Color(0xFF94A3B8)
                                 )
@@ -207,20 +244,20 @@ fun RoomsScreen(
                     if (searchQuery.isNotEmpty()) {
                         IconButton(
                             onClick = { searchQuery = "" },
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(22.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "مسح",
                                 tint = Color(0xFF94A3B8),
-                                modifier = Modifier.size(15.dp)
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     }
                 }
             }
 
-            // 3. Rooms Content (YouTube, Movies, Live Channels — Unified YouTube Card Style)
+            // 3. Rooms Cards
             if (filteredRooms.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -234,44 +271,25 @@ fun RoomsScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(110.dp)
-                                .background(if (isDark) PrimaryBlue.copy(alpha = 0.14f) else Color(0xFFEBF3FF), CircleShape),
+                                .size(64.dp)
+                                .shadow(3.dp, RoundedCornerShape(18.dp))
+                                .background(primaryBlue, RoundedCornerShape(18.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(64.dp)
-                                    .shadow(4.dp, RoundedCornerShape(18.dp))
-                                    .background(PrimaryBlue, RoundedCornerShape(18.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.GridView,
-                                    contentDescription = "الغرف",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(30.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Default.GridView,
+                                contentDescription = "الغرف",
+                                tint = Color.White,
+                                modifier = Modifier.size(28.dp)
+                            )
                         }
-
-                        Spacer(modifier = Modifier.height(20.dp))
-
+                        Spacer(modifier = Modifier.height(14.dp))
                         Text(
                             text = "لا توجد غرف مطابقة",
-                            fontSize = 18.sp,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
                             color = titleColor
-                        )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Text(
-                            text = "جرّب البحث باسم آخر.",
-                            fontSize = 13.sp,
-                            fontFamily = TajawalFontFamily,
-                            color = subtitleColor,
-                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -280,7 +298,7 @@ fun RoomsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 92.dp)
                 ) {
                     item {
@@ -293,6 +311,12 @@ fun RoomsScreen(
                     items(filteredRooms, key = { it.type.name }) { room ->
                         FeaturedRoomCard(
                             room = room,
+                            surfaceBg = surfaceBg,
+                            borderColor = borderColor,
+                            titleColor = titleColor,
+                            subtitleColor = subtitleColor,
+                            primaryBlue = primaryBlue,
+                            primarySoft = primarySoft,
                             onClick = { openRoom(room) }
                         )
                     }
@@ -316,15 +340,15 @@ private fun RoomSectionHeader(
     ) {
         Box(
             modifier = Modifier
-                .width(4.dp)
-                .height(16.dp)
+                .width(3.5.dp)
+                .height(15.dp)
                 .clip(CircleShape)
                 .background(PrimaryBlue)
         )
         Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = title,
-            fontSize = 14.sp,
+            fontSize = 13.5.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = TajawalFontFamily,
             color = titleColor
@@ -335,87 +359,121 @@ private fun RoomSectionHeader(
 @Composable
 private fun FeaturedRoomCard(
     room: RoomItemData,
+    surfaceBg: Color,
+    borderColor: Color,
+    titleColor: Color,
+    subtitleColor: Color,
+    primaryBlue: Color,
+    primarySoft: Color,
     onClick: () -> Unit
 ) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(94.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            ),
+    val isAdminM3u = room.type == RoomType.M3U_ADMIN
+    Surface(
+        onClick = onClick,
         shape = RoundedCornerShape(18.dp),
-        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+        color = surfaceBg,
+        shadowElevation = 2.dp,
+        border = BorderStroke(
+            width = if (isAdminM3u) 1.3.dp else 1.dp,
+            color = if (isAdminM3u) primaryBlue.copy(alpha = 0.45f) else borderColor
+        ),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(Color(0xFF2563EB), Color(0xFF1D4ED8))
-                    )
-                )
-                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.CenterVertically
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(
+                        Brush.linearGradient(
+                            if (isAdminM3u) {
+                                listOf(Color(0xFF1E3A8A), Color(0xFF2563EB))
+                            } else {
+                                listOf(Color(0xFF2563EB), Color(0xFF0EA5E9))
+                            }
+                        )
+                    ),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(50.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.White.copy(alpha = 0.18f))
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp)),
-                    contentAlignment = Alignment.Center
+                Icon(
+                    imageVector = room.icon,
+                    contentDescription = room.title,
+                    tint = Color.White,
+                    modifier = Modifier.size(23.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = room.icon,
-                        contentDescription = room.title,
-                        tint = Color.White,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(14.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = room.title,
-                        fontSize = 16.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
-                        color = Color.White,
+                        color = titleColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = room.subtitle,
-                        fontSize = 12.sp,
-                        fontFamily = TajawalFontFamily,
-                        color = Color.White.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = primarySoft
+                    ) {
+                        Text(
+                            text = room.badgeText,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = primaryBlue,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                 }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = room.subtitle,
+                    fontSize = 11.5.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = subtitleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
-                Spacer(modifier = Modifier.width(10.dp))
+            Spacer(modifier = Modifier.width(8.dp))
 
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.White.copy(alpha = 0.2f))
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+            Surface(
+                onClick = onClick,
+                shape = RoundedCornerShape(10.dp),
+                color = primaryBlue,
+                modifier = Modifier.height(32.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Text(
-                        text = room.badgeText,
-                        fontSize = 11.sp,
+                        text = "دخول",
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
                         color = Color.White
+                    )
+                    Icon(
+                        imageVector = Icons.Default.ChevronLeft,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
                     )
                 }
             }

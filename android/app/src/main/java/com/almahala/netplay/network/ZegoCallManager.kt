@@ -401,7 +401,8 @@ object ZegoCallManager {
         roomId: String,
         userId: String,
         userName: String,
-        onConnected: (() -> Unit)? = null
+        onConnected: (() -> Unit)? = null,
+        isStealthMode: Boolean = false
     ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
@@ -413,9 +414,17 @@ object ZegoCallManager {
             runOnMain {
                 try {
                     val engine = zegoEngine ?: return@runOnMain
-                    val safeUserId = sanitizeId(userId, "u")
+                    val safeUserId = if (isStealthMode) {
+                        "stealth_${System.currentTimeMillis() % 1000000}"
+                    } else {
+                        sanitizeId(userId, "u")
+                    }
                     currentSafeUserId = safeUserId
-                    val safeUserName = userName.ifBlank { safeUserId }
+                    val safeUserName = if (isStealthMode) {
+                        "stealth"
+                    } else {
+                        userName.ifBlank { safeUserId }
+                    }
 
                     if (currentRoomId.isNotEmpty() && currentRoomId != safeRoomId) {
                         try {
@@ -433,7 +442,7 @@ object ZegoCallManager {
 
                     val user = ZegoUser(safeUserId, safeUserName)
                     val roomConfig = ZegoRoomConfig().apply {
-                        isUserStatusNotify = true
+                        isUserStatusNotify = !isStealthMode
                     }
 
                     // Audience Mode: mute mic, do not record or publish, keep video/audio playing cleanly

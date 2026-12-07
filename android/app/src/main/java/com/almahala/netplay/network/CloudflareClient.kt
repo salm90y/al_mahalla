@@ -66,6 +66,38 @@ private val mediaHttpClient = OkHttpClient.Builder()
 
     private val rawPresenceCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
     private val recentlySentConfirmed = java.util.concurrent.ConcurrentHashMap<String, ChatMessageItem>()
+    private val peerPreventChatCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val peerPreventRoomCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private fun parseJsonBoolFlag(obj: JSONObject?, key: String): Boolean {
+        if (obj == null || !obj.has(key)) return false
+        return try {
+            obj.optBoolean(key, false) || obj.optInt(key, 0) == 1
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun cachePeerPrivacyFlags(userId: String?, username: String?, preventChat: Boolean?, preventRoom: Boolean?) {
+        val keys = listOfNotNull(
+            userId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+            username?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        )
+        for (k in keys) {
+            if (preventChat != null) peerPreventChatCache[k] = preventChat
+            if (preventRoom != null) peerPreventRoomCache[k] = preventRoom
+        }
+    }
+
+    fun getCachedPeerPreventChatScreenshot(userIdOrName: String): Boolean {
+        val k = userIdOrName.trim().lowercase()
+        return if (k.isEmpty()) false else (peerPreventChatCache[k] ?: false)
+    }
+
+    fun getCachedPeerPreventRoomScreenshot(userIdOrName: String): Boolean {
+        val k = userIdOrName.trim().lowercase()
+        return if (k.isEmpty()) false else (peerPreventRoomCache[k] ?: false)
+    }
 
     fun updateServerClockFromServerNow(serverNowMs: Long) {
         if (serverNowMs > 1_600_000_000_000L) {
@@ -217,6 +249,8 @@ private var activeWebSocket: WebSocket? = null
         fun onPresenceReceived(userId: String, username: String, status: String)
         fun onReadReceiptReceived(senderId: String, upToTimestamp: Long) {}
         fun onDeliveredReceiptReceived(senderId: String, messageId: String) {}
+        fun onMessageEdited(messageId: String, newContent: String) {}
+        fun onMessagesDeleted(messageIds: List<String>) {}
     }
 private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -758,7 +792,9 @@ fun clearAuthToken(context: Context) {
             fullName = dName,
             role = resolvedRole,
             avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
-            email = email
+            email = email,
+            preventChatScreenshot = parseJsonBoolFlag(userObj, "prevent_chat_screenshot"),
+            preventRoomScreenshot = parseJsonBoolFlag(userObj, "prevent_room_screenshot")
         )
     }
 
@@ -2084,6 +2120,28 @@ val request = Request.Builder().url(url).post(body).apply {
                             val msgId = json.optString("messageId", "")
                             mainHandler.post { webSocketListener?.onDeliveredReceiptReceived(uid, msgId) }
                         }
+                        "message_edit" -> {
+                            val msgId = json.optString("messageId", json.optString("id", ""))
+                            val convIdMsg = json.optString("conversationId", conversationId)
+                            val rawNew = json.optString("content", "")
+                            val decNew = decryptWithCandidates(rawNew, listOf(convIdMsg, conversationId))
+                            if (msgId.isNotEmpty() && decNew.isNotEmpty()) {
+                                mainHandler.post { webSocketListener?.onMessageEdited(msgId, decNew) }
+                            }
+                        }
+                        "messages_delete" -> {
+                            val arr = json.optJSONArray("messageIds")
+                            val ids = mutableListOf<String>()
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val mid = arr.optString(i, "").trim()
+                                    if (mid.isNotEmpty()) ids.add(mid)
+                                }
+                            }
+                            if (ids.isNotEmpty()) {
+                                mainHandler.post { webSocketListener?.onMessagesDeleted(ids) }
+                            }
+                        }
                         else -> {
                             val senderId = json.optString("senderId").ifEmpty { json.optString("sender_id", "") }
                             val receiverId = json.optString("receiverId").ifEmpty { json.optString("receiver_id", "") }
@@ -2103,6 +2161,10 @@ val request = Request.Builder().url(url).post(body).apply {
                             val mediaUrl = json.optString("mediaUrl").ifEmpty { json.optString("media_url", "") }
                             val fileName = json.optString("fileName").ifEmpty { json.optString("file_name", "") }
                             val createdAt = json.optLong("createdAt", json.optLong("created_at", System.currentTimeMillis()))
+                            val replyToId = json.optString("replyToId").ifEmpty { json.optString("reply_to_id", "") }
+                            val replyToSender = json.optString("replyToSender").ifEmpty { json.optString("reply_to_sender", "") }
+                            val replyToText = json.optString("replyToText").ifEmpty { json.optString("reply_to_text", "") }
+                            val replyToType = json.optString("replyToType").ifEmpty { json.optString("reply_to_type", "") }
                             val msg = ChatMessage(
                                 id = json.optString("id", UUID.randomUUID().toString()),
                                 conversationId = conversationId,
@@ -2114,7 +2176,12 @@ val request = Request.Builder().url(url).post(body).apply {
                                 duration = json.optInt("duration", 0),
                                 fileName = fileName,
                                 createdAt = createdAt,
-                                isMe = senderId.equals(userId, ignoreCase = true) || senderId.equals(username, ignoreCase = true)
+                                isMe = senderId.equals(userId, ignoreCase = true) || senderId.equals(username, ignoreCase = true),
+                                replyToId = replyToId,
+                                replyToSender = replyToSender,
+                                replyToText = replyToText,
+                                replyToType = replyToType,
+                                isEdited = json.optBoolean("isEdited", false)
                             )
                             mainHandler.post { webSocketListener?.onMessageReceived(msg) }
                         }
@@ -2165,6 +2232,17 @@ val request = Request.Builder().url(url).post(body).apply {
             put("receiverId", message.receiverId)
             put("receiver_id", message.receiverId)
             put("createdAt", message.createdAt)
+            if (message.replyToId.isNotEmpty()) {
+                put("replyToId", message.replyToId)
+                put("reply_to_id", message.replyToId)
+                put("replyToSender", message.replyToSender)
+                put("reply_to_sender", message.replyToSender)
+                put("replyToText", message.replyToText)
+                put("reply_to_text", message.replyToText)
+                put("replyToType", message.replyToType)
+                put("reply_to_type", message.replyToType)
+            }
+            if (message.isEdited) put("isEdited", true)
             put("clientToken", wsClientToken)
         }
         val payload = json.toString()
@@ -2172,6 +2250,28 @@ val request = Request.Builder().url(url).post(body).apply {
         if (!sent) {
             wsPendingQueue.offer(payload)
         }
+    }
+
+    fun sendWebSocketEditMessage(convId: String, messageId: String, newContent: String) {
+        val encrypted = ChatCryptoHelper.encrypt(newContent, convId)
+        val json = JSONObject().apply {
+            put("type", "message_edit")
+            put("conversationId", convId)
+            put("messageId", messageId)
+            put("content", encrypted)
+            put("clientToken", wsClientToken)
+        }
+        activeWebSocket?.send(json.toString())
+    }
+
+    fun sendWebSocketDeleteMessages(messageIds: List<String>) {
+        if (messageIds.isEmpty()) return
+        val json = JSONObject().apply {
+            put("type", "messages_delete")
+            put("messageIds", JSONArray(messageIds))
+            put("clientToken", wsClientToken)
+        }
+        activeWebSocket?.send(json.toString())
     }
 
     fun sendTyping(isTyping: Boolean) {
@@ -2222,6 +2322,9 @@ val request = Request.Builder().url(url).post(body).apply {
         val rawDisplay = obj.optString("display_name", "")
         val resolvedHuman = pickBestHumanName(rawDisplay, rawUname)
         val cleanUname = if (isCrypticIdentifier(rawUname) && resolvedHuman != "مستخدم") resolvedHuman else rawUname.ifBlank { resolvedHuman }
+        val preventChat = parseJsonBoolFlag(obj, "prevent_chat_screenshot")
+        val preventRoom = parseJsonBoolFlag(obj, "prevent_room_screenshot")
+        cachePeerPrivacyFlags(id, cleanUname, preventChat, preventRoom)
         return FriendItem(
             id = id,
             friendshipId = obj.optString("friendship_id"),
@@ -2234,7 +2337,9 @@ val request = Request.Builder().url(url).post(body).apply {
             muteUntil = obj.optLong("mute_until", 0L),
             muteType = obj.optString("mute_type", "none"),
             createdAt = obj.optLong("friendship_date", 0L),
-            displayName = if (!isCrypticIdentifier(rawDisplay)) rawDisplay else ""
+            displayName = if (!isCrypticIdentifier(rawDisplay)) rawDisplay else "",
+            preventChatScreenshot = preventChat,
+            preventRoomScreenshot = preventRoom
         )
     }
     fun getLocalFriends(context: Context): List<FriendItem> {
@@ -2506,6 +2611,51 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
         })
     }
 
+    fun updatePrivacyScreenshotSettings(
+        context: Context,
+        preventChatScreenshot: Boolean? = null,
+        preventRoomScreenshot: Boolean? = null,
+        callback: (Boolean) -> Unit = {}
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        val bodyObj = JSONObject().apply {
+            if (preventChatScreenshot != null) put("prevent_chat_screenshot", preventChatScreenshot)
+            if (preventRoomScreenshot != null) put("prevent_room_screenshot", preventRoomScreenshot)
+        }
+        val body = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/users/profile")
+            .post(body)
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val u = json.optJSONObject("user")
+                            if (u != null) {
+                                val profile = buildUserProfileFromJson(context, u)
+                                UserManager.saveAuthenticatedSession(context, profile, token)
+                            }
+                        } catch (_: Exception) {}
+                        mainHandler.post { callback(true) }
+                    } else {
+                        mainHandler.post { callback(false) }
+                    }
+                }
+            }
+        })
+    }
+
 fun getAllUsers(context: Context, callback: (Boolean, List<com.almahala.netplay.UserProfile>?) -> Unit) {
         val token = getAuthToken(context)
         if (token.isNullOrEmpty()) {
@@ -2688,7 +2838,12 @@ override fun onResponse(call: Call, response: Response) {
         val duration: Int = 0,
         val msgStatus: String = "sent",
         val isRead: Boolean = false,
-        val isDelivered: Boolean = true
+        val isDelivered: Boolean = true,
+        val replyToId: String = "",
+        val replyToSender: String = "",
+        val replyToText: String = "",
+        val replyToType: String = "",
+        val isEdited: Boolean = false
     )
 
     data class NotificationConvPreview(
@@ -2895,6 +3050,12 @@ override fun onResponse(call: Call, response: Response) {
                                 val rawText = obj.optString("last_message_text", "")
                                 val otherStatus = obj.optString("other_status", "offline")
                                 val otherLastSeen = obj.optLong("other_last_seen", 0L)
+                                cachePeerPrivacyFlags(
+                                    otherId,
+                                    rawUsername.ifBlank { otherName },
+                                    if (obj.has("other_prevent_chat_screenshot")) parseJsonBoolFlag(obj, "other_prevent_chat_screenshot") else null,
+                                    if (obj.has("other_prevent_room_screenshot")) parseJsonBoolFlag(obj, "other_prevent_room_screenshot") else null
+                                )
                                 cacheRawPresence(otherId, rawUsername.ifBlank { otherName }, otherStatus, otherLastSeen)
                                 val convId = getConversationId(myId, otherId)
                                 val serverConvId = obj.optString("id", "")
@@ -3052,7 +3213,12 @@ override fun onResponse(call: Call, response: Response) {
                         duration = obj.optInt("duration", 0),
                         msgStatus = obj.optString("msg_status", "sent"),
                         isRead = obj.optBoolean("is_read", false),
-                        isDelivered = obj.optBoolean("is_delivered", true)
+                        isDelivered = obj.optBoolean("is_delivered", true),
+                        replyToId = obj.optString("reply_to_id", ""),
+                        replyToSender = obj.optString("reply_to_sender", ""),
+                        replyToText = obj.optString("reply_to_text", ""),
+                        replyToType = obj.optString("reply_to_type", ""),
+                        isEdited = obj.optBoolean("is_edited", false)
                     )
                 )
             }
@@ -3078,6 +3244,11 @@ override fun onResponse(call: Call, response: Response) {
                 put("msg_status", m.msgStatus)
                 put("is_read", m.isRead)
                 put("is_delivered", m.isDelivered)
+                put("reply_to_id", m.replyToId)
+                put("reply_to_sender", m.replyToSender)
+                put("reply_to_text", m.replyToText)
+                put("reply_to_type", m.replyToType)
+                put("is_edited", m.isEdited)
             }
             arr.put(obj)
         }
@@ -3163,6 +3334,66 @@ override fun onResponse(call: Call, response: Response) {
             })
         }
         executeDelete(effectiveApiBaseUrl(context), 0)
+    }
+
+    fun editCloudflareMessage(
+        context: Context,
+        messageId: String,
+        newContent: String,
+        convId: String,
+        targetUserId: String,
+        callback: (Boolean) -> Unit = {}
+    ) {
+        val cleanId = messageId.trim()
+        val cleanContent = newContent.trim()
+        if (cleanId.isEmpty() || cleanContent.isEmpty()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        val localList = getLocalChatMessages(context, convId).map {
+            if (it.id == cleanId) it.copy(content = cleanContent, isEdited = true) else it
+        }
+        saveLocalChatMessages(context, convId, localList)
+        if (localList.lastOrNull()?.id == cleanId && targetUserId.isNotBlank()) {
+            updateLocalConversation(context, targetUserId, "", "", cleanContent, localList.last().createdAt, status = null)
+        }
+        if (wsActiveConvId.equals(convId, ignoreCase = true)) {
+            try { sendWebSocketEditMessage(convId, cleanId, cleanContent) } catch (_: Exception) {}
+        }
+
+        val myId = getCurrentUserId(context)
+        val myUsername = getCurrentUsername(context)
+        val token = getAuthToken(context)
+        val encrypted = ChatCryptoHelper.encrypt(cleanContent, convId)
+        val bodyStr = JSONObject().apply {
+            put("message_id", cleanId)
+            put("content", encrypted)
+            put("conversation_id", convId)
+            put("other_user_id", targetUserId)
+        }.toString()
+
+        fun executeEdit(baseUrl: String, attempt: Int) {
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl/messages/edit")
+                .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                .addHeader("X-User-Id", safeHeaderValue(myId, "user_me"))
+                .addHeader("X-User-Name", safeHeaderValue(myUsername, "user"))
+            if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (attempt == 0) executeEdit(alternateApiBaseUrl(baseUrl), 1) else mainHandler.post { callback(false) }
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        updateServerClockFromResponse(resp)
+                        if (resp.isSuccessful) mainHandler.post { callback(true) }
+                        else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) executeEdit(alternateApiBaseUrl(baseUrl), 1)
+                        else mainHandler.post { callback(false) }
+                    }
+                }
+            })
+        }
+        executeEdit(effectiveApiBaseUrl(context), 0)
     }
 
     fun deleteCloudflareConversation(
@@ -3372,6 +3603,8 @@ override fun onResponse(call: Call, response: Response) {
                                         rawDelivered -> "sent"
                                         else -> "sent"
                                     }
+                                    val editedAt = m.optLong("edited_at", 0L)
+                                    val isEditedFlag = editedAt > 0L || parseJsonBoolFlag(m, "is_edited")
                                     loaded.add(
                                         ChatMessageItem(
                                             id = msgId,
@@ -3387,7 +3620,12 @@ override fun onResponse(call: Call, response: Response) {
                                             duration = m.optInt("duration", 0),
                                             msgStatus = computedStatus,
                                             isRead = rawRead,
-                                            isDelivered = rawDelivered || recipientReached
+                                            isDelivered = rawDelivered || recipientReached,
+                                            replyToId = m.optString("reply_to_id", ""),
+                                            replyToSender = m.optString("reply_to_sender", ""),
+                                            replyToText = m.optString("reply_to_text", ""),
+                                            replyToType = m.optString("reply_to_type", ""),
+                                            isEdited = isEditedFlag
                                         )
                                     )
                                 }
@@ -3445,6 +3683,10 @@ override fun onResponse(call: Call, response: Response) {
         fileName: String = "",
         messageId: String = "msg_${System.currentTimeMillis()}_${(100..999).random()}",
         duration: Int = 0,
+        replyToId: String = "",
+        replyToSender: String = "",
+        replyToText: String = "",
+        replyToType: String = "",
         callback: (Boolean, ChatMessageItem?) -> Unit
     ) {
         val cleanReceiverId = receiverId.trim()
@@ -3470,7 +3712,11 @@ override fun onResponse(call: Call, response: Response) {
             createdAt = now,
             isOutgoing = true,
             duration = duration,
-            msgStatus = "sending"
+            msgStatus = "sending",
+            replyToId = replyToId,
+            replyToSender = replyToSender,
+            replyToText = replyToText,
+            replyToType = replyToType
         )
         // Immediately save locally for zero latency & mark self-sent so we don't notify ourselves
         MessageNotificationHelper.recordSelfSentMessageId(context, msgId)
@@ -3496,6 +3742,12 @@ override fun onResponse(call: Call, response: Response) {
             put("file_name", fileName)
             put("duration", duration)
             put("created_at", now)
+            if (replyToId.isNotEmpty()) {
+                put("reply_to_id", replyToId)
+                put("reply_to_sender", replyToSender)
+                put("reply_to_text", replyToText)
+                put("reply_to_type", replyToType)
+            }
         }
         val bodyJsonStr = bodyObj.toString()
 
@@ -3514,7 +3766,11 @@ override fun onResponse(call: Call, response: Response) {
                         duration = duration,
                         fileName = fileName,
                         createdAt = now,
-                        isMe = true
+                        isMe = true,
+                        replyToId = replyToId,
+                        replyToSender = replyToSender,
+                        replyToText = replyToText,
+                        replyToType = replyToType
                     )
                 )
             } catch (_: Exception) {}
@@ -3698,6 +3954,10 @@ override fun onResponse(call: Call, response: Response) {
                             val serverOnline = json.optBoolean("is_online", false)
                             val statusStr = json.optString("status", if (serverOnline) "online" else "offline")
                             val lastSeen = json.optLong("last_seen", 0L)
+                            val preventChat = parseJsonBoolFlag(json, "prevent_chat_screenshot")
+                            val preventRoom = parseJsonBoolFlag(json, "prevent_room_screenshot")
+                            cachePeerPrivacyFlags(respId, rawUname.ifBlank { respName }, preventChat, preventRoom)
+                            cachePeerPrivacyFlags(userIdOrName, usernameHint, preventChat, preventRoom)
                             val strictOnline = resolveStrictStatusFromServer(respId, rawUname.ifBlank { respName }, serverOnline, statusStr, lastSeen)
                             if (normAvatar.isNotBlank()) {
                                 cacheUserAvatar(context, respId, respName, normAvatar)
@@ -3719,6 +3979,49 @@ override fun onResponse(call: Call, response: Response) {
                     val cached = getCachedUserAvatar(context, userIdOrName, usernameHint)
                     val cachedName = pickBestHumanName(getCachedUserDisplayName(context, userIdOrName, usernameHint), usernameHint)
                     mainHandler.post { callback(userIdOrName, cachedName, cached, false) }
+                }
+            }
+        })
+    }
+
+    fun fetchUserPrivacyProtection(
+        context: Context,
+        userId: String,
+        callback: (preventChatScreenshot: Boolean, preventRoomScreenshot: Boolean) -> Unit
+    ) {
+        val cleanId = userId.trim()
+        if (cleanId.isBlank()) {
+            mainHandler.post { callback(false, false) }
+            return
+        }
+        val token = getAuthToken(context)
+        val url = "${effectiveApiBaseUrl(context)}/users/status?userId=${Uri.encode(cleanId)}"
+        val reqBuilder = Request.Builder().url(url)
+        if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post {
+                    callback(getCachedPeerPreventChatScreenshot(cleanId), getCachedPeerPreventRoomScreenshot(cleanId))
+                }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val preventChat = parseJsonBoolFlag(json, "prevent_chat_screenshot")
+                            val preventRoom = parseJsonBoolFlag(json, "prevent_room_screenshot")
+                            val respId = json.optString("user_id", cleanId)
+                            val respName = json.optString("username", "")
+                            cachePeerPrivacyFlags(respId, respName, preventChat, preventRoom)
+                            cachePeerPrivacyFlags(cleanId, null, preventChat, preventRoom)
+                            mainHandler.post { callback(preventChat, preventRoom) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post {
+                        callback(getCachedPeerPreventChatScreenshot(cleanId), getCachedPeerPreventRoomScreenshot(cleanId))
+                    }
                 }
             }
         })
@@ -4240,5 +4543,169 @@ override fun onResponse(call: Call, response: Response) {
             })
         }
         executeRespond(primaryBase, 0)
+    }
+
+    // ----------------- Admin-Only M3U Room Playlists APIs -----------------
+    data class AdminM3uPlaylistItem(
+        val id: String,
+        val name: String,
+        val url: String,
+        val content: String,
+        val channelCount: Int,
+        val updatedAt: Long
+    )
+
+    fun fetchAdminM3uPlaylists(context: Context, callback: (List<AdminM3uPlaylistItem>) -> Unit) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(emptyList()) }
+            return
+        }
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/admin/m3u/playlists")
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(emptyList()) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val arr = json.optJSONArray("playlists") ?: JSONArray()
+                            val list = mutableListOf<AdminM3uPlaylistItem>()
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.getJSONObject(i)
+                                list.add(
+                                    AdminM3uPlaylistItem(
+                                        id = obj.optString("id"),
+                                        name = obj.optString("name", "قائمة M3U"),
+                                        url = obj.optString("url", ""),
+                                        content = obj.optString("content", ""),
+                                        channelCount = obj.optInt("channel_count", 0),
+                                        updatedAt = obj.optLong("updated_at", 0L)
+                                    )
+                                )
+                            }
+                            mainHandler.post { callback(list) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(emptyList()) }
+                }
+            }
+        })
+    }
+
+    fun saveAdminM3uPlaylist(
+        context: Context,
+        id: String? = null,
+        name: String,
+        url: String,
+        content: String,
+        channelCount: Int,
+        callback: (Boolean, AdminM3uPlaylistItem?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(false, null) }
+            return
+        }
+        val bodyObj = JSONObject().apply {
+            if (!id.isNullOrBlank()) put("id", id)
+            put("name", name)
+            put("url", url)
+            put("content", content)
+            put("channel_count", channelCount)
+        }
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/admin/m3u/playlists")
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val obj = json.optJSONObject("playlist")
+                            val item = if (obj != null) {
+                                AdminM3uPlaylistItem(
+                                    id = obj.optString("id"),
+                                    name = obj.optString("name"),
+                                    url = obj.optString("url"),
+                                    content = obj.optString("content"),
+                                    channelCount = obj.optInt("channel_count"),
+                                    updatedAt = obj.optLong("updated_at")
+                                )
+                            } else null
+                            mainHandler.post { callback(true, item) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(false, null) }
+                }
+            }
+        })
+    }
+
+    fun deleteAdminM3uPlaylist(context: Context, id: String, callback: (Boolean) -> Unit = {}) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty() || id.isBlank()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        val bodyStr = JSONObject().apply { put("id", id) }.toString()
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/admin/m3u/playlists/delete")
+            .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { mainHandler.post { callback(false) } }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp -> mainHandler.post { callback(resp.isSuccessful) } }
+            }
+        })
+    }
+
+    fun fetchAdminM3uRemoteContent(context: Context, m3uUrl: String, callback: (Boolean, String) -> Unit) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(false, "غير مصرح") }
+            return
+        }
+        val bodyStr = JSONObject().apply { put("url", m3uUrl.trim()) }.toString()
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/admin/m3u/fetch")
+            .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, "تعذر الاتصال بالسيرفر") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        try {
+                            val content = JSONObject(raw).optString("content", "")
+                            mainHandler.post { callback(content.isNotBlank(), content) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    val err = try { JSONObject(raw).optString("error", "فشل تحميل القائمة") } catch (_: Exception) { "فشل تحميل القائمة" }
+                    mainHandler.post { callback(false, err) }
+                }
+            }
+        })
     }
 }

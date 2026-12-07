@@ -899,19 +899,50 @@ fun ChatListScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // 1. Control Panel / Dashboard Icon Button (Visible ONLY to Admin)
+                    // 1. Admin-only Screenshot & Video Record Icon Buttons + Control Panel Icon
                     if (isAdmin) {
+                        val isRecording by com.almahala.netplay.network.AdminScreenCaptureManager.isRecordingState
+                        val isCapturingShot by com.almahala.netplay.network.AdminScreenCaptureManager.isCapturingScreenshotState
+
+                        IconButton(
+                            onClick = {
+                                com.almahala.netplay.network.AdminScreenCaptureManager.requestScreenshot(context)
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PhotoCamera,
+                                contentDescription = "لقطة شاشة",
+                                tint = if (isCapturingShot) Color(0xFF0EA5E9) else Color(0xFF2563EB),
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                com.almahala.netplay.network.AdminScreenCaptureManager.toggleRecording(context)
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isRecording) Icons.Default.StopCircle else Icons.Default.Videocam,
+                                contentDescription = if (isRecording) "إيقاف التسجيل" else "تسجيل الشاشة",
+                                tint = if (isRecording) Color(0xFFEF4444) else Color(0xFF2563EB),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
                         IconButton(
                             onClick = {
                                 navController.navigate("admin_dashboard")
                             },
-                            modifier = Modifier.size(38.dp)
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Dashboard,
                                 contentDescription = "لوحة التحكم",
                                 tint = Color(0xFF2563EB),
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(23.dp)
                             )
                         }
                     }

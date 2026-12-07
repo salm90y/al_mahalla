@@ -136,15 +136,21 @@ fun TvChannelsRoomScreen(
         if (isStealthMode) "مجهول (المطور)" else CloudflareClient.getCurrentUsername(context).ifBlank { "مشاهد المحلة" }
     }
     val isAppOwner = remember { TvChannelsRoomManager.isAppOwner(context) }
-    val isHost = remember {
-        isAppOwner ||
-        roomTitle.contains(currentUserName) ||
-        roomId.contains(currentUserId) ||
-        roomId.startsWith("tv_main_") ||
-        TvChannelsRoomManager.activeRealRooms.find { it.roomId == roomId }?.let {
-            it.hostId == currentUserId || it.hostName == currentUserName
-        } == true
+    val isHost = remember(roomId, currentUserId, currentUserName, isStealthMode) {
+        if (isStealthMode) {
+            false
+        } else {
+            isAppOwner ||
+                roomTitle.contains(currentUserName) ||
+                roomId.contains(currentUserId) ||
+                roomId.startsWith("tv_main_") ||
+                TvChannelsRoomManager.activeRealRooms.find { it.roomId == roomId }?.let {
+                    it.hostId == currentUserId || it.hostName == currentUserName
+                } == true
+        }
     }
+    val remoteProtectedRoomUsers = remember(roomId) { mutableStateMapOf<String, Boolean>() }
+    val myRoomScreenshotPref = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlockState.value
 
     // Sub-tab selection (PLAYER default)
     var activeSubTab by remember { mutableStateOf(TvRoomSubTab.PLAYER) }
@@ -316,11 +322,18 @@ fun TvChannelsRoomScreen(
                 }
             },
             onStateRequested = { client ->
-                client.broadcastMovieChange(currentChannel.streamUrl, currentChannel.title, currentChannel.logo)
-                client.broadcastPlaybackState(isPlaying, 0f)
+                if (!isStealthMode) {
+                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                    client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
+                    client.broadcastRoomPrivacyState(com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context))
+                    if (isHost) {
+                        client.broadcastMovieChange(currentChannel.streamUrl, currentChannel.title, currentChannel.logo)
+                        client.broadcastPlaybackState(isPlaying, 0f)
+                    }
+                }
             },
             onMemberActionReceived = { targetId, action ->
-                if (targetId == currentUserId) {
+                if (targetId == currentUserId && !isStealthMode) {
                     when (action) {
                         "KICK" -> {
                             Toast.makeText(context, "تم إخراجك من الغرفة بواسطة المشرف", Toast.LENGTH_LONG).show()
@@ -349,19 +362,76 @@ fun TvChannelsRoomScreen(
                     }
                 }
             },
-            onVoiceStateReceived = { uId, _, isTalking ->
-                val idx = roomUsers.indexOfFirst { it.id == uId }
-                if (idx >= 0) {
-                    roomUsers[idx] = roomUsers[idx].copy(isSpeaking = isTalking)
+            onVoiceStateReceived = { uId, uName, isTalking ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    val idx = roomUsers.indexOfFirst { it.id == uId }
+                    if (idx >= 0) {
+                        roomUsers[idx] = roomUsers[idx].copy(isSpeaking = isTalking)
+                    } else {
+                        roomUsers.add(TvRoomUserItem(id = uId, name = uName.ifBlank { "مشاهد" }, role = "مشاهد", isSpeaking = isTalking))
+                    }
                 }
             },
-            onCameraStateReceived = { uId, _, isCamActive, isFront ->
-                val idx = roomUsers.indexOfFirst { it.id == uId }
-                if (idx >= 0) {
-                    roomUsers[idx] = roomUsers[idx].copy(hasCameraActive = isCamActive, isFrontCamera = isFront)
+            onCameraStateReceived = { uId, uName, isCamActive, isFront ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    val idx = roomUsers.indexOfFirst { it.id == uId }
+                    if (idx >= 0) {
+                        roomUsers[idx] = roomUsers[idx].copy(hasCameraActive = isCamActive, isFrontCamera = isFront)
+                    } else {
+                        roomUsers.add(TvRoomUserItem(id = uId, name = uName.ifBlank { "مشاهد" }, role = "مشاهد", hasCameraActive = isCamActive, isFrontCamera = isFront))
+                    }
+                }
+            },
+            onPresenceReceived = { uId, uName, status ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    if (status == "offline") {
+                        roomUsers.removeAll { it.id == uId }
+                        remoteProtectedRoomUsers.remove(uId)
+                        com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
+                    } else if (roomUsers.none { it.id == uId }) {
+                        roomUsers.add(TvRoomUserItem(id = uId, name = uName.ifBlank { "مشاهد" }, role = "مشاهد"))
+                    }
+                }
+            },
+            onMemberHelloReceived = { uId, uName, role, hasCam, isFront, isTalking ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    val idx = roomUsers.indexOfFirst { it.id == uId }
+                    if (idx >= 0) {
+                        roomUsers[idx] = roomUsers[idx].copy(
+                            name = uName.ifBlank { roomUsers[idx].name },
+                            role = role,
+                            hasCameraActive = hasCam,
+                            isFrontCamera = isFront,
+                            isSpeaking = isTalking
+                        )
+                    } else {
+                        roomUsers.add(
+                            TvRoomUserItem(
+                                id = uId,
+                                name = uName.ifBlank { "مشاهد" },
+                                role = role,
+                                isHost = role.contains("مضيف"),
+                                isSpeaking = isTalking,
+                                hasCameraActive = hasCam,
+                                isFrontCamera = isFront
+                            )
+                        )
+                    }
+                }
+            },
+            onRoomPrivacyReceived = { uId, preventShot ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    if (preventShot) remoteProtectedRoomUsers[uId] = true else remoteProtectedRoomUsers.remove(uId)
+                    com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
                 }
             }
         )
+    }
+
+    LaunchedEffect(myRoomScreenshotPref, isStealthMode) {
+        if (!isStealthMode) {
+            syncSocket.broadcastRoomPrivacyState(myRoomScreenshotPref)
+        }
     }
 
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION IN SAFE AUDIENCE MODE
@@ -371,6 +441,10 @@ fun TvChannelsRoomScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        if (isStealthMode) {
+            isCameraActive = false
+            return@rememberLauncherForActivityResult
+        }
         if (isGranted) {
             isCameraActive = true
             syncSocket.broadcastCameraState(true, isFrontCamera)
@@ -383,6 +457,10 @@ fun TvChannelsRoomScreen(
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        if (isStealthMode) {
+            isIntercomTalking = false
+            return@rememberLauncherForActivityResult
+        }
         if (isGranted) {
             isIntercomTalking = true
             ZegoCallManager.startPublishingAudio(context, zegoAudioRoomId, currentUserId)
@@ -395,6 +473,11 @@ fun TvChannelsRoomScreen(
     }
 
     fun toggleCameraWithPermission() {
+        if (isStealthMode) {
+            isCameraActive = false
+            Toast.makeText(context, "وضع التخفي مفعّل: الكاميرا معطلة للبقاء مخفياً 👻", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isCameraActive) {
             isCameraActive = false
             syncSocket.broadcastCameraState(false, isFrontCamera)
@@ -410,6 +493,11 @@ fun TvChannelsRoomScreen(
     }
 
     fun toggleIntercomWithPermission() {
+        if (isStealthMode) {
+            isIntercomTalking = false
+            Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isIntercomTalking) {
             isIntercomTalking = false
             ZegoCallManager.stopPublishingAudio()
@@ -431,6 +519,7 @@ fun TvChannelsRoomScreen(
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
+        if (isStealthMode) return@rememberLauncherForActivityResult
         if (uri != null) {
             val imgMsg = TvRoomChatMessage(
                 id = System.currentTimeMillis().toString(),
@@ -454,6 +543,8 @@ fun TvChannelsRoomScreen(
         } catch (_: Throwable) {}
         onDispose {
             try {
+                remoteProtectedRoomUsers.clear()
+                com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, false)
                 ZegoCallManager.stopPublishingAudio()
                 syncSocket.disconnect()
             } catch (_: Throwable) {}
@@ -461,8 +552,15 @@ fun TvChannelsRoomScreen(
     }
 
     // Connect WebSocket and fetch authoritative initial state
-    LaunchedEffect(roomId) {
+    LaunchedEffect(roomId, zegoAudioRoomId) {
         try {
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode
+            )
             syncSocket.connect()
             TvChannelsRoomManager.getRoomLatest(context, roomId) { latestRoom: PublicTvRoom? ->
                 if (latestRoom != null && latestRoom.streamUrl.isNotBlank()) {
@@ -475,6 +573,12 @@ fun TvChannelsRoomScreen(
                         category = "بث فضائي متزامن"
                     )
                 }
+            }
+            if (!isStealthMode) {
+                delay(350)
+                val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
+                syncSocket.broadcastRoomPrivacyState(com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context))
             }
         } catch (_: Exception) {}
     }
@@ -1289,7 +1393,13 @@ fun TvChannelsRoomScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     IconButton(
-                                        onClick = { imagePickerLauncher.launch("image/*") },
+                                        onClick = {
+                                            if (isStealthMode) {
+                                                Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك إرسال صور 👻", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                imagePickerLauncher.launch("image/*")
+                                            }
+                                        },
                                         modifier = Modifier
                                             .size(40.dp)
                                             .background(if (isDark) DarkSurface else Color.White, CircleShape)
@@ -1306,9 +1416,10 @@ fun TvChannelsRoomScreen(
                                     OutlinedTextField(
                                         value = chatInputText,
                                         onValueChange = { chatInputText = it },
+                                        enabled = !isStealthMode,
                                         placeholder = {
                                             Text(
-                                                "اكتب رسالة للمتواجدين...",
+                                                if (isStealthMode) "وضع التخفي: المشاهدة فقط 👻" else "اكتب رسالة للمتواجدين...",
                                                 fontSize = 11.sp,
                                                 color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8)
                                             )
@@ -1328,33 +1439,35 @@ fun TvChannelsRoomScreen(
                                             .height(42.dp)
                                     )
 
-                                    IconButton(
-                                        onClick = {
-                                            val t = chatInputText.trim()
-                                            if (t.isNotEmpty()) {
-                                                val m = TvRoomChatMessage(
-                                                    id = System.currentTimeMillis().toString(),
-                                                    sender = currentUserName,
-                                                    text = t,
-                                                    time = "الآن",
-                                                    isMe = true,
-                                                    avatarColor = Color(0xFF0284C7)
-                                                )
-                                                chatMessages.add(m)
-                                                syncSocket.broadcastChatMessage(t)
-                                                chatInputText = ""
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .background(Color(0xFF0284C7), CircleShape)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Send,
-                                            contentDescription = "إرسال",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                    if (!isStealthMode) {
+                                        IconButton(
+                                            onClick = {
+                                                val t = chatInputText.trim()
+                                                if (t.isNotEmpty() && !isStealthMode) {
+                                                    val m = TvRoomChatMessage(
+                                                        id = System.currentTimeMillis().toString(),
+                                                        sender = currentUserName,
+                                                        text = t,
+                                                        time = "الآن",
+                                                        isMe = true,
+                                                        avatarColor = Color(0xFF0284C7)
+                                                    )
+                                                    chatMessages.add(m)
+                                                    syncSocket.broadcastChatMessage(t)
+                                                    chatInputText = ""
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .background(Color(0xFF0284C7), CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Send,
+                                                contentDescription = "إرسال",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1435,16 +1548,17 @@ fun TvChannelsRoomScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    // 1. My Camera Box
-                                    item {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(cameraBoxSize.sizeDp)
-                                                .clip(activeBoxShape)
-                                                .background(if (isDark) Color(0xFF0F172A) else Color(0xFFF8FAFC))
-                                                .border(2.dp, if (isCameraActive) Color(0xFF0284C7) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)), activeBoxShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                                    // 1. My Camera Box (hidden in stealth mode)
+                                    if (!isStealthMode) {
+                                        item {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(cameraBoxSize.sizeDp)
+                                                    .clip(activeBoxShape)
+                                                    .background(if (isDark) Color(0xFF0F172A) else Color(0xFFF8FAFC))
+                                                    .border(2.dp, if (isCameraActive) Color(0xFF0284C7) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)), activeBoxShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
                                             if (isCameraActive) {
                                                 AndroidView(
                                                     factory = { ctx ->
@@ -1491,6 +1605,7 @@ fun TvChannelsRoomScreen(
                                                 }
                                             }
                                         }
+                                    }
                                     }
 
                                     // 2. Participants Cameras

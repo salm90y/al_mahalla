@@ -753,7 +753,7 @@ fun WhatsAppSettingsScreen(
                                     AppSettingsManager.setScreenshotBlock(context, it)
                                     Toast.makeText(
                                         context,
-                                        if (it) "تم تفعيل الحماية: لن يُسمح بالتقاط الصور أو تسجيل الفيديو" else "تم إيقاف حظر لقطات الشاشة",
+                                        if (it) "تم تفعيل الحماية: يُمنع الطرف الآخر من التقاط الصور أو تسجيل الفيديو" else "تم إيقاف منع التصوير لدى الطرف الآخر",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -766,7 +766,7 @@ fun WhatsAppSettingsScreen(
                                     AppSettingsManager.setRoomScreenshotBlock(context, it)
                                     Toast.makeText(
                                         context,
-                                        if (it) "تم تفعيل حماية الغرف: يُمنع تصوير الشاشة أو تسجيل الفيديو داخل جميع الغرف" else "تم إيقاف منع التصوير داخل الغرف",
+                                        if (it) "تم تفعيل حماية الغرف: يُمنع الأعضاء من تصوير الشاشة أو تسجيلها داخل الغرف" else "تم إيقاف منع التصوير داخل الغرف",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }

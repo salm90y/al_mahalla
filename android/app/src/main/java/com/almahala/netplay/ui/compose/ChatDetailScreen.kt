@@ -115,8 +115,24 @@ data class Message(
     val isOutgoing: Boolean,
     val status: MessageStatus = MessageStatus.DELIVERED,
     val timestampMs: Long = System.currentTimeMillis(),
-    val clientMessageId: String = id
+    val clientMessageId: String = id,
+    val replyToId: String = "",
+    val replyToSender: String = "",
+    val replyToText: String = "",
+    val replyToType: String = "TEXT",
+    val isEdited: Boolean = false
 )
+
+private fun summarizeMessageForReplyOrShare(message: Message): Pair<String, String> {
+    return when (val c = message.content) {
+        is MessageContent.Text -> c.text to "TEXT"
+        is MessageContent.Photo -> "📷 صورة" to "IMAGE"
+        is MessageContent.Document -> (if (c.type == "audio") "🎤 رسالة صوتية" else "📎 ${c.name}") to c.type.uppercase()
+        is MessageContent.Location -> "📍 ${c.address}" to "LOCATION"
+        is MessageContent.Call -> c.statusText to "CALL"
+        is MessageContent.Snap -> "رسالة مؤقتة" to "SNAP"
+    }
+}
 
 data class FullscreenPhotoViewerData(
     val url: String,
@@ -579,7 +595,20 @@ fun ChatDetailScreen(
                     "sent" -> MessageStatus.SENT
                     else -> if (m.isRead) MessageStatus.READ else if (m.isDelivered) MessageStatus.DELIVERED else MessageStatus.SENT
                 }
-                Message(m.id, content, time, m.isOutgoing, status = msgStatus, timestampMs = m.createdAt, clientMessageId = m.id)
+                Message(
+                    id = m.id,
+                    content = content,
+                    timestamp = time,
+                    isOutgoing = m.isOutgoing,
+                    status = msgStatus,
+                    timestampMs = m.createdAt,
+                    clientMessageId = m.id,
+                    replyToId = m.replyToId,
+                    replyToSender = m.replyToSender,
+                    replyToText = m.replyToText,
+                    replyToType = m.replyToType.ifBlank { "TEXT" },
+                    isEdited = m.isEdited
+                )
             }
         } else {
             initialMessages
@@ -592,9 +621,24 @@ fun ChatDetailScreen(
     var isFirstLoad by remember { mutableStateOf(true) }
     val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
 
-    // Full screen photo viewer & long-press context menu state
+    // Full screen photo viewer & long-press multi-select / reply / edit state
     var activePhotoViewer by remember { mutableStateOf<FullscreenPhotoViewerData?>(null) }
     var activeContextMessage by remember { mutableStateOf<Message?>(null) }
+    var selectedMessageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val isSelectionMode = selectedMessageIds.isNotEmpty()
+    var replyingToMessage by remember { mutableStateOf<Message?>(null) }
+    var editingMessage by remember { mutableStateOf<Message?>(null) }
+    var showMultiDeleteDialog by remember { mutableStateOf(false) }
+
+    androidx.activity.compose.BackHandler(
+        enabled = isSelectionMode || replyingToMessage != null || editingMessage != null
+    ) {
+        when {
+            isSelectionMode -> selectedMessageIds = emptySet()
+            editingMessage != null -> editingMessage = null
+            replyingToMessage != null -> replyingToMessage = null
+        }
+    }
 
     // Story viewing state
     var showStoryDialog by remember { mutableStateOf(false) }
@@ -709,7 +753,12 @@ fun ChatDetailScreen(
                                 if (isTargetOnline) MessageStatus.DELIVERED else MessageStatus.SENT
                             } else MessageStatus.READ,
                             timestampMs = message.createdAt,
-                            clientMessageId = message.id
+                            clientMessageId = message.id,
+                            replyToId = message.replyToId,
+                            replyToSender = message.replyToSender,
+                            replyToText = message.replyToText,
+                            replyToType = message.replyToType.ifBlank { "TEXT" },
+                            isEdited = message.isEdited
                         )
                         val exists = messages.any { it.id == uiMsg.id || it.clientMessageId == uiMsg.clientMessageId }
                         if (!exists && !CloudflareClient.isMessageDeletedOrCleared(context, convId, uiMsg.id, uiMsg.timestampMs)) {
@@ -731,7 +780,12 @@ fun ChatDetailScreen(
                                     duration = message.duration,
                                     msgStatus = if (message.isMe) (if (isTargetOnline) "delivered" else "sent") else "read",
                                     isRead = !message.isMe,
-                                    isDelivered = true
+                                    isDelivered = true,
+                                    replyToId = message.replyToId,
+                                    replyToSender = message.replyToSender,
+                                    replyToText = message.replyToText,
+                                    replyToType = message.replyToType,
+                                    isEdited = message.isEdited
                                 )
                             )
                         }
@@ -792,6 +846,26 @@ fun ChatDetailScreen(
                             }
                         }
                     }
+
+                    override fun onMessageEdited(messageId: String, newContent: String) {
+                        messages = messages.map { m ->
+                            if (m.id == messageId || m.clientMessageId == messageId) {
+                                m.copy(content = MessageContent.Text(newContent), isEdited = true)
+                            } else m
+                        }
+                        val updatedLocal = CloudflareClient.getLocalChatMessages(context, convId).map {
+                            if (it.id == messageId) it.copy(content = newContent, isEdited = true) else it
+                        }
+                        CloudflareClient.saveLocalChatMessages(context, convId, updatedLocal)
+                    }
+
+                    override fun onMessagesDeleted(messageIds: List<String>) {
+                        val idSet = messageIds.toSet()
+                        CloudflareClient.addDeletedMessageIdsLocally(context, messageIds)
+                        messages = messages.filterNot { idSet.contains(it.id) || idSet.contains(it.clientMessageId) }
+                        val remaining = CloudflareClient.getLocalChatMessages(context, convId).filterNot { idSet.contains(it.id) }
+                        CloudflareClient.saveLocalChatMessages(context, convId, remaining)
+                    }
                 }
             )
             val latestTs = messages.lastOrNull()?.timestampMs ?: System.currentTimeMillis()
@@ -802,14 +876,25 @@ fun ChatDetailScreen(
         }
     }
 
-    // Live presence polling for real online/offline status & last seen
+    // Live presence & peer screenshot protection polling
+    DisposableEffect(Unit) {
+        onDispose {
+            com.almahala.netplay.AppSettingsManager.setPeerChatProtection(context, false)
+        }
+    }
+
     LaunchedEffect(effectiveTargetId) {
         if (effectiveTargetId.isNotEmpty()) {
+            val cachedPreventChat = CloudflareClient.getCachedPeerPreventChatScreenshot(effectiveTargetId)
+            com.almahala.netplay.AppSettingsManager.setPeerChatProtection(context, cachedPreventChat)
             while (isActive) {
                 CloudflareClient.checkUserOnline(context, effectiveTargetId) { online ->
                     isTargetOnline = online
                     val cachedSeen = CloudflareClient.getCachedLastSeenMs(effectiveTargetId)
                     if (cachedSeen > 0L) targetLastSeenMs = cachedSeen
+                }
+                CloudflareClient.fetchUserPrivacyProtection(context, effectiveTargetId) { preventChat, _ ->
+                    com.almahala.netplay.AppSettingsManager.setPeerChatProtection(context, preventChat)
                 }
                 delay(4000)
             }
@@ -891,7 +976,7 @@ fun ChatDetailScreen(
                             isFetchingMessages = false
                             return@fetchCloudflareMessages
                         }
-                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}_${loaded.count { it.msgStatus == "failed" }}_${loaded.count { it.isRead || it.msgStatus == "read" }}_${loaded.count { it.msgStatus == "delivered" }}"
+                        val sig = "${loaded.size}_${loaded.lastOrNull()?.id}_${loaded.lastOrNull()?.createdAt}_${loaded.count { it.msgStatus == "failed" }}_${loaded.count { it.isRead || it.msgStatus == "read" }}_${loaded.count { it.msgStatus == "delivered" }}_${loaded.count { it.isEdited }}_${loaded.sumOf { it.content.hashCode() }}"
                         val hasSendingConfirmed = messages.any { curr ->
                             curr.isOutgoing && curr.status == MessageStatus.SENDING && loaded.any { lm ->
                                 (lm.id == curr.id || lm.id == curr.clientMessageId) && lm.msgStatus != "failed"
@@ -952,7 +1037,20 @@ fun ChatDetailScreen(
                                         "sent" -> MessageStatus.SENT
                                         else -> if (m.isRead) MessageStatus.READ else if (m.isDelivered) MessageStatus.DELIVERED else MessageStatus.SENT
                                     }
-                                    Message(m.id, content, time, m.isOutgoing, status = msgStatus, timestampMs = m.createdAt, clientMessageId = m.id)
+                                    Message(
+                                        id = m.id,
+                                        content = content,
+                                        timestamp = time,
+                                        isOutgoing = m.isOutgoing,
+                                        status = msgStatus,
+                                        timestampMs = m.createdAt,
+                                        clientMessageId = m.id,
+                                        replyToId = m.replyToId,
+                                        replyToSender = m.replyToSender,
+                                        replyToText = m.replyToText,
+                                        replyToType = m.replyToType.ifBlank { "TEXT" },
+                                        isEdited = m.isEdited
+                                    )
                                 }
 
                                 withContext(Dispatchers.Main) {
@@ -1023,7 +1121,10 @@ fun ChatDetailScreen(
                                         }
                                         .sortedBy { it.timestampMs }
 
-                                    if (newMerged.size != messages.size || newMerged.map { it.id to it.status } != messages.map { it.id to it.status }) {
+                                    if (newMerged.size != messages.size ||
+                                        newMerged.map { Triple(it.id, it.status, (it.content as? MessageContent.Text)?.text to it.isEdited) } !=
+                                        messages.map { Triple(it.id, it.status, (it.content as? MessageContent.Text)?.text to it.isEdited) }
+                                    ) {
                                         messages = newMerged
                                     }
                                 }
@@ -1124,6 +1225,15 @@ fun ChatDetailScreen(
         val clientMsgId = retryMsgId ?: "msg_${nowMs}_${java.util.UUID.randomUUID().toString().take(8)}"
         val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
 
+        val activeReply = if (retryMsgId == null) replyingToMessage else null
+        val existingReplyMsg = if (retryMsgId != null) messages.firstOrNull { it.clientMessageId == clientMsgId || it.id == clientMsgId } else null
+        val rId = activeReply?.let { it.id.ifBlank { it.clientMessageId } } ?: existingReplyMsg?.replyToId.orEmpty()
+        val rSender = if (activeReply != null) (if (activeReply.isOutgoing) "أنت" else resolvedDisplayName) else existingReplyMsg?.replyToSender.orEmpty()
+        val (rText, rType) = if (activeReply != null) summarizeMessageForReplyOrShare(activeReply) else (existingReplyMsg?.replyToText.orEmpty() to existingReplyMsg?.replyToType.orEmpty())
+        if (retryMsgId == null && activeReply != null) {
+            replyingToMessage = null
+        }
+
         if (retryMsgId == null) {
             val localMsg = Message(
                 id = clientMsgId,
@@ -1132,7 +1242,11 @@ fun ChatDetailScreen(
                 isOutgoing = true,
                 status = MessageStatus.SENDING,
                 timestampMs = nowMs,
-                clientMessageId = clientMsgId
+                clientMessageId = clientMsgId,
+                replyToId = rId,
+                replyToSender = rSender,
+                replyToText = rText,
+                replyToType = rType.ifBlank { "TEXT" }
             )
             messages = (messages + localMsg).sortedBy { it.timestampMs }
         } else {
@@ -1150,7 +1264,11 @@ fun ChatDetailScreen(
                 receiverId = receiverTarget,
                 text = cleanText,
                 type = "text",
-                messageId = clientMsgId
+                messageId = clientMsgId,
+                replyToId = rId,
+                replyToSender = rSender,
+                replyToText = rText,
+                replyToType = rType.ifBlank { "TEXT" }
             ) { success, confirmedItem ->
                 val resolvedStatus = when {
                     !success -> MessageStatus.FAILED
@@ -1260,33 +1378,243 @@ fun ChatDetailScreen(
         )
     }
 
+    // Multi-select Delete Dialog (Delete for me / Delete for everyone)
+    if (showMultiDeleteDialog && selectedMessageIds.isNotEmpty()) {
+        val selectedMsgs = messages.filter { selectedMessageIds.contains(it.clientMessageId.ifEmpty { it.id }) }
+        val allOutgoing = selectedMsgs.isNotEmpty() && selectedMsgs.all { it.isOutgoing }
+        AlertDialog(
+            onDismissRequest = { showMultiDeleteDialog = false },
+            properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
+            containerColor = Color.White,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text(
+                    text = if (selectedMsgs.size == 1) "حذف الرسالة" else "حذف ${selectedMsgs.size} رسائل",
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF0F172A),
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (allOutgoing) {
+                        Button(
+                            onClick = {
+                                val delIds = selectedMsgs.map { it.id.ifBlank { it.clientMessageId } }.distinct()
+                                messages = messages.filterNot { selectedMessageIds.contains(it.clientMessageId.ifEmpty { it.id }) }
+                                selectedMessageIds = emptySet()
+                                showMultiDeleteDialog = false
+                                CloudflareClient.deleteCloudflareMessages(
+                                    context = context,
+                                    messageIds = delIds,
+                                    convId = convId,
+                                    targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                                    scope = "everyone"
+                                )
+                                CloudflareClient.sendWebSocketDeleteMessages(delIds)
+                                Toast.makeText(context, "تم الحذف لدى الجميع", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("حذف لدى الجميع", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val delIds = selectedMsgs.map { it.id.ifBlank { it.clientMessageId } }.distinct()
+                            messages = messages.filterNot { selectedMessageIds.contains(it.clientMessageId.ifEmpty { it.id }) }
+                            selectedMessageIds = emptySet()
+                            showMultiDeleteDialog = false
+                            CloudflareClient.deleteCloudflareMessages(
+                                context = context,
+                                messageIds = delIds,
+                                convId = convId,
+                                targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                                scope = "me"
+                            )
+                            Toast.makeText(context, "تم الحذف لديك", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("حذف لدي", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showMultiDeleteDialog = false }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                }
+            }
+        )
+    }
+
+    fun toggleMessageSelection(msg: Message) {
+        val key = msg.clientMessageId.ifEmpty { msg.id }
+        selectedMessageIds = if (selectedMessageIds.contains(key)) {
+            selectedMessageIds - key
+        } else {
+            selectedMessageIds + key
+        }
+    }
+
+    fun scrollToMessageById(targetId: String) {
+        if (targetId.isBlank()) return
+        val targetIdx = messages.indexOfFirst { it.id == targetId || it.clientMessageId == targetId }
+        if (targetIdx >= 0) {
+            coroutineScope.launch { listState.animateScrollToItem(targetIdx) }
+        } else {
+            Toast.makeText(context, "الرسالة الأصلية غير متوفرة", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
-        // 1. TOP BAR (Pure Messenger White Design Matching Screenshots)
-        ChatTopBar(
-            targetUserId = effectiveTargetId,
-            userName = resolvedDisplayName,
-            isOnline = isTargetOnline,
-            lastSeenMs = targetLastSeenMs,
-            isTyping = isTyping || isRemoteTyping,
-            avatarUrl = resolvedAvatar,
-            onAvatarClick = {
-                val story = StoryManager.getStoryForUser(context, effectiveTargetId, resolvedDisplayName)
-                if (story != null) {
-                    activeStoryToView = story
-                    showStoryDialog = true
-                } else {
-                    showNoStoryNotice = true
+        // 1. TOP BAR OR WHATSAPP-STYLE MULTI-SELECT HORIZONTAL BAR
+        if (isSelectionMode) {
+            val selectedMsgs = messages.filter { selectedMessageIds.contains(it.clientMessageId.ifEmpty { it.id }) }
+            val singleMsg = selectedMsgs.singleOrNull()
+            val canEdit = singleMsg != null && singleMsg.isOutgoing && singleMsg.content is MessageContent.Text
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFEFF6FF))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { selectedMessageIds = emptySet() },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "إلغاء التحديد",
+                            tint = Color(0xFF0F172A),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Text(
+                        text = "${selectedMsgs.size}",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        color = Color(0xFF006AFF),
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (singleMsg != null) {
+                        IconButton(
+                            onClick = {
+                                editingMessage = null
+                                replyingToMessage = singleMsg
+                                selectedMessageIds = emptySet()
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Reply,
+                                contentDescription = "رد",
+                                tint = Color(0xFF006AFF),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    if (canEdit && singleMsg != null) {
+                        IconButton(
+                            onClick = {
+                                replyingToMessage = null
+                                editingMessage = singleMsg
+                                selectedMessageIds = emptySet()
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "تعديل",
+                                tint = Color(0xFF006AFF),
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            val shareText = selectedMsgs.joinToString("\n") { m ->
+                                when (val c = m.content) {
+                                    is MessageContent.Text -> c.text
+                                    is MessageContent.Photo -> c.urls.firstOrNull() ?: "صورة"
+                                    is MessageContent.Document -> c.mediaUrl.ifBlank { c.name }
+                                    is MessageContent.Location -> c.address
+                                    is MessageContent.Call -> c.statusText
+                                    is MessageContent.Snap -> "رسالة مؤقتة"
+                                }
+                            }
+                            if (shareText.isNotBlank()) {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, shareText)
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "مشاركة عبر"))
+                            }
+                            selectedMessageIds = emptySet()
+                        },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "مشاركة",
+                            tint = Color(0xFF006AFF),
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { showMultiDeleteDialog = true },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "حذف",
+                            tint = Color(0xFFDC2626),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
-            },
-            onNameClick = {
-                onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName)
-            },
-            onBack = onNavigateBack
-        )
+                HorizontalDivider(thickness = 0.7.dp, color = Color(0xFFDBEAFE))
+            }
+        } else {
+            ChatTopBar(
+                targetUserId = effectiveTargetId,
+                userName = resolvedDisplayName,
+                isOnline = isTargetOnline,
+                lastSeenMs = targetLastSeenMs,
+                isTyping = isTyping || isRemoteTyping,
+                avatarUrl = resolvedAvatar,
+                onAvatarClick = {
+                    val story = StoryManager.getStoryForUser(context, effectiveTargetId, resolvedDisplayName)
+                    if (story != null) {
+                        activeStoryToView = story
+                        showStoryDialog = true
+                    } else {
+                        showNoStoryNotice = true
+                    }
+                },
+                onNameClick = {
+                    onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName)
+                },
+                onBack = onNavigateBack
+            )
+        }
 
         // 2. SCROLLABLE MESSAGES (Native Arabic RTL Messenger Layout: incoming on Right with avatar, outgoing #006AFF on Left)
         LazyColumn(
@@ -1307,6 +1635,8 @@ fun ChatDetailScreen(
                 }
             ) { idx ->
                 val message = messages[idx]
+                val msgKey = message.clientMessageId.ifEmpty { message.id }
+                val isSelected = selectedMessageIds.contains(msgKey)
                 val prevMsg = messages.getOrNull(idx - 1)
                 val nextMsg = messages.getOrNull(idx + 1)
 
@@ -1330,129 +1660,299 @@ fun ChatDetailScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                 }
 
-                when (message.content) {
-                    is MessageContent.Text -> TextBubble(
-                        text = message.content.text,
-                        timestamp = message.timestamp,
-                        isOutgoing = message.isOutgoing,
-                        status = message.status,
-                        isFirstInGroup = isFirstInGroup,
-                        isLastInGroup = isLastInGroup,
-                        avatarUrl = resolvedAvatar,
-                        targetUserId = effectiveTargetId,
-                        userName = resolvedDisplayName,
-                        isTargetOnline = isTargetOnline,
-                        onRetry = if (message.isOutgoing && message.status == MessageStatus.FAILED) {
-                            { sendOrRetryText(message.content.text, message.clientMessageId.ifEmpty { message.id }) }
-                        } else null,
-                        onLongClick = { activeContextMessage = message }
-                    )
-                    is MessageContent.Photo -> {
-                        if (message.content.urls.size == 1) {
-                            SinglePhotoBubble(
-                                url = message.content.urls.first(),
-                                timestamp = message.timestamp,
-                                isOutgoing = message.isOutgoing,
-                                status = message.status,
-                                showIncomingAvatar = !message.isOutgoing && isLastInGroup,
-                                avatarUrl = resolvedAvatar,
-                                targetUserId = effectiveTargetId,
-                                userName = resolvedDisplayName,
-                                isTargetOnline = isTargetOnline,
-                                onPhotoClick = { clickedUrl ->
-                                    activePhotoViewer = FullscreenPhotoViewerData(
-                                        url = clickedUrl,
-                                        messageId = message.id,
-                                        timestamp = message.timestamp,
-                                        isOutgoing = message.isOutgoing,
-                                        senderName = if (message.isOutgoing) "أنت" else resolvedDisplayName
-                                    )
-                                },
-                                onLongClick = { activeContextMessage = message }
-                            )
-                        } else {
-                            MultiPhotoBubble(
-                                urls = message.content.urls,
-                                timestamp = message.timestamp,
-                                isOutgoing = message.isOutgoing,
-                                status = message.status,
-                                showIncomingAvatar = !message.isOutgoing && isLastInGroup,
-                                avatarUrl = resolvedAvatar,
-                                targetUserId = effectiveTargetId,
-                                userName = resolvedDisplayName,
-                                isTargetOnline = isTargetOnline,
-                                onPhotoClick = { clickedUrl ->
-                                    activePhotoViewer = FullscreenPhotoViewerData(
-                                        url = clickedUrl,
-                                        messageId = message.id,
-                                        timestamp = message.timestamp,
-                                        isOutgoing = message.isOutgoing,
-                                        senderName = if (message.isOutgoing) "أنت" else resolvedDisplayName
-                                    )
-                                },
-                                onLongClick = { activeContextMessage = message }
-                            )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isSelected) Color(0xFF2563EB).copy(alpha = 0.14f) else Color.Transparent)
+                        .let { mod ->
+                            if (isSelectionMode) {
+                                mod.clickable { toggleMessageSelection(message) }
+                            } else mod
                         }
-                    }
-                    is MessageContent.Document -> DocumentBubble(
-                        content = message.content,
-                        timestamp = message.timestamp,
-                        isOutgoing = message.isOutgoing,
-                        status = message.status,
-                        showIncomingAvatar = !message.isOutgoing && isLastInGroup,
-                        avatarUrl = resolvedAvatar,
-                        targetUserId = effectiveTargetId,
-                        userName = resolvedDisplayName,
-                        isTargetOnline = isTargetOnline,
-                        onLongClick = { activeContextMessage = message }
-                    )
-                    is MessageContent.Location -> MapCardBubble(
-                        content = message.content,
-                        timestamp = message.timestamp,
-                        isOutgoing = message.isOutgoing,
-                        onLongClick = { activeContextMessage = message }
-                    )
-                    is MessageContent.Snap -> SnapMediaBubble(
-                        content = message.content,
-                        timestamp = message.timestamp,
-                        isOutgoing = message.isOutgoing,
-                        onLongClick = { activeContextMessage = message }
-                    )
-                    is MessageContent.Call -> CallBubble(
-                        content = message.content,
-                        timestamp = message.timestamp,
-                        isOutgoing = message.isOutgoing,
-                        targetUserName = resolvedDisplayName,
-                        showIncomingAvatar = !message.isOutgoing && isLastInGroup,
-                        avatarUrl = resolvedAvatar,
-                        targetUserId = effectiveTargetId,
-                        isTargetOnline = isTargetOnline,
-                        onJoinCall = {
-                            val intent = Intent(context, CallActivity::class.java).apply {
-                                putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
-                                putExtra("isVideo", message.content.isVideo)
-                                putExtra("targetUserId", effectiveTargetId)
-                                putExtra("targetUserName", resolvedDisplayName)
-                                putExtra("targetUserAvatar", resolvedAvatar)
+                        .padding(vertical = if (isSelected) 2.dp else 0.dp)
+                ) {
+                    when (message.content) {
+                        is MessageContent.Text -> TextBubble(
+                            text = message.content.text,
+                            timestamp = message.timestamp,
+                            isOutgoing = message.isOutgoing,
+                            status = message.status,
+                            isFirstInGroup = isFirstInGroup,
+                            isLastInGroup = isLastInGroup,
+                            avatarUrl = resolvedAvatar,
+                            targetUserId = effectiveTargetId,
+                            userName = resolvedDisplayName,
+                            isTargetOnline = isTargetOnline,
+                            replyToSender = message.replyToSender,
+                            replyToText = message.replyToText,
+                            isEdited = message.isEdited,
+                            onReplyQuoteClick = { scrollToMessageById(message.replyToId) },
+                            onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
+                            onRetry = if (message.isOutgoing && message.status == MessageStatus.FAILED) {
+                                { sendOrRetryText(message.content.text, message.clientMessageId.ifEmpty { message.id }) }
+                            } else null,
+                            onLongClick = { toggleMessageSelection(message) }
+                        )
+                        is MessageContent.Photo -> {
+                            if (message.content.urls.size == 1) {
+                                SinglePhotoBubble(
+                                    url = message.content.urls.first(),
+                                    timestamp = message.timestamp,
+                                    isOutgoing = message.isOutgoing,
+                                    status = message.status,
+                                    showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                                    avatarUrl = resolvedAvatar,
+                                    targetUserId = effectiveTargetId,
+                                    userName = resolvedDisplayName,
+                                    isTargetOnline = isTargetOnline,
+                                    replyToSender = message.replyToSender,
+                                    replyToText = message.replyToText,
+                                    onReplyQuoteClick = { scrollToMessageById(message.replyToId) },
+                                    onPhotoClick = { clickedUrl ->
+                                        if (isSelectionMode) {
+                                            toggleMessageSelection(message)
+                                        } else {
+                                            activePhotoViewer = FullscreenPhotoViewerData(
+                                                url = clickedUrl,
+                                                messageId = message.id,
+                                                timestamp = message.timestamp,
+                                                isOutgoing = message.isOutgoing,
+                                                senderName = if (message.isOutgoing) "أنت" else resolvedDisplayName
+                                            )
+                                        }
+                                    },
+                                    onLongClick = { toggleMessageSelection(message) }
+                                )
+                            } else {
+                                MultiPhotoBubble(
+                                    urls = message.content.urls,
+                                    timestamp = message.timestamp,
+                                    isOutgoing = message.isOutgoing,
+                                    status = message.status,
+                                    showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                                    avatarUrl = resolvedAvatar,
+                                    targetUserId = effectiveTargetId,
+                                    userName = resolvedDisplayName,
+                                    isTargetOnline = isTargetOnline,
+                                    onPhotoClick = { clickedUrl ->
+                                        if (isSelectionMode) {
+                                            toggleMessageSelection(message)
+                                        } else {
+                                            activePhotoViewer = FullscreenPhotoViewerData(
+                                                url = clickedUrl,
+                                                messageId = message.id,
+                                                timestamp = message.timestamp,
+                                                isOutgoing = message.isOutgoing,
+                                                senderName = if (message.isOutgoing) "أنت" else resolvedDisplayName
+                                            )
+                                        }
+                                    },
+                                    onLongClick = { toggleMessageSelection(message) }
+                                )
                             }
-                            context.startActivity(intent)
-                        },
-                        onLongClick = { activeContextMessage = message }
-                    )
+                        }
+                        is MessageContent.Document -> DocumentBubble(
+                            content = message.content,
+                            timestamp = message.timestamp,
+                            isOutgoing = message.isOutgoing,
+                            status = message.status,
+                            showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                            avatarUrl = resolvedAvatar,
+                            targetUserId = effectiveTargetId,
+                            userName = resolvedDisplayName,
+                            isTargetOnline = isTargetOnline,
+                            replyToSender = message.replyToSender,
+                            replyToText = message.replyToText,
+                            onReplyQuoteClick = { scrollToMessageById(message.replyToId) },
+                            onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
+                            onLongClick = { toggleMessageSelection(message) }
+                        )
+                        is MessageContent.Location -> MapCardBubble(
+                            content = message.content,
+                            timestamp = message.timestamp,
+                            isOutgoing = message.isOutgoing,
+                            onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
+                            onLongClick = { toggleMessageSelection(message) }
+                        )
+                        is MessageContent.Snap -> SnapMediaBubble(
+                            content = message.content,
+                            timestamp = message.timestamp,
+                            isOutgoing = message.isOutgoing,
+                            onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
+                            onLongClick = { toggleMessageSelection(message) }
+                        )
+                        is MessageContent.Call -> CallBubble(
+                            content = message.content,
+                            timestamp = message.timestamp,
+                            isOutgoing = message.isOutgoing,
+                            targetUserName = resolvedDisplayName,
+                            showIncomingAvatar = !message.isOutgoing && isLastInGroup,
+                            avatarUrl = resolvedAvatar,
+                            targetUserId = effectiveTargetId,
+                            isTargetOnline = isTargetOnline,
+                            onJoinCall = {
+                                if (isSelectionMode) {
+                                    toggleMessageSelection(message)
+                                } else {
+                                    val intent = Intent(context, CallActivity::class.java).apply {
+                                        putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
+                                        putExtra("isVideo", message.content.isVideo)
+                                        putExtra("targetUserId", effectiveTargetId)
+                                        putExtra("targetUserName", resolvedDisplayName)
+                                        putExtra("targetUserAvatar", resolvedAvatar)
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            },
+                            onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
+                            onLongClick = { toggleMessageSelection(message) }
+                        )
+                    }
                 }
             }
         }
 
-        // 3. UNIFIED INPUT BAR WITH REAL-TIME CLOUDFLARE/R2 SYNC
+        // 3. UNIFIED INPUT BAR + REPLY / EDIT BANNER WITH REAL-TIME CLOUDFLARE/R2 SYNC
         var lastTypingSentAt by remember { mutableLongStateOf(0L) }
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(Color.White)
                 .navigationBarsPadding()
                 .imePadding()
         ) {
+            val activeEditMsg = editingMessage
+            val activeReplyMsg = replyingToMessage
+            if (activeEditMsg != null) {
+                val editPreview = (activeEditMsg.content as? MessageContent.Text)?.text.orEmpty()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFEFF6FF))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color(0xFF006AFF))
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "تعديل الرسالة",
+                            color = Color(0xFF006AFF),
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = editPreview,
+                            color = Color(0xFF334155),
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = { editingMessage = null },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "إلغاء التعديل",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else if (activeReplyMsg != null) {
+                val replySenderName = if (activeReplyMsg.isOutgoing) "أنت" else resolvedDisplayName
+                val (replyPreviewText, _) = summarizeMessageForReplyOrShare(activeReplyMsg)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFF1F5F9))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color(0xFF006AFF))
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "الرد على $replySenderName",
+                            color = Color(0xFF006AFF),
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = replyPreviewText,
+                            color = Color(0xFF475569),
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = { replyingToMessage = null },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "إلغاء الرد",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
             ChatInputBar(
-                onSendText = { text -> sendOrRetryText(text) },
+                editingSeedKey = activeEditMsg?.let { it.clientMessageId.ifEmpty { it.id } }.orEmpty(),
+                editingSeedText = (activeEditMsg?.content as? MessageContent.Text)?.text.orEmpty(),
+                isEditingMode = activeEditMsg != null,
+                onSendText = { text ->
+                    val currentEditing = editingMessage
+                    if (currentEditing != null) {
+                        val updatedText = text.trim()
+                        if (updatedText.isNotEmpty()) {
+                            val targetMsgId = currentEditing.id.ifBlank { currentEditing.clientMessageId }
+                            messages = messages.map { m ->
+                                if (m.id == currentEditing.id || m.clientMessageId == currentEditing.clientMessageId) {
+                                    m.copy(content = MessageContent.Text(updatedText), isEdited = true)
+                                } else m
+                            }
+                            editingMessage = null
+                            CloudflareClient.editCloudflareMessage(
+                                context = context,
+                                messageId = targetMsgId,
+                                newContent = updatedText,
+                                convId = convId,
+                                targetUserId = effectiveTargetId.ifBlank { targetUserId }
+                            ) { ok ->
+                                if (!ok) {
+                                    Toast.makeText(context, "تعذر حفظ التعديل", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    } else {
+                        sendOrRetryText(text)
+                    }
+                },
                 onSendFile = { uri, mimeType ->
                     val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val msgType = when {
@@ -1466,6 +1966,12 @@ fun ChatDetailScreen(
                     val msgId = "msg_${nowMs}_${(100..999).random()}"
                     val previewUrl = uri.toString()
 
+                    val activeReplyFile = replyingToMessage
+                    val rIdFile = activeReplyFile?.let { it.id.ifBlank { it.clientMessageId } }.orEmpty()
+                    val rSenderFile = if (activeReplyFile != null) (if (activeReplyFile.isOutgoing) "أنت" else resolvedDisplayName) else ""
+                    val (rTextFile, rTypeFile) = if (activeReplyFile != null) summarizeMessageForReplyOrShare(activeReplyFile) else ("" to "")
+                    if (activeReplyFile != null) replyingToMessage = null
+
                     val localMsg = Message(
                         id = msgId,
                         content = when (msgType) {
@@ -1476,7 +1982,11 @@ fun ChatDetailScreen(
                         isOutgoing = true,
                         status = MessageStatus.SENDING,
                         timestampMs = nowMs,
-                        clientMessageId = msgId
+                        clientMessageId = msgId,
+                        replyToId = rIdFile,
+                        replyToSender = rSenderFile,
+                        replyToText = rTextFile,
+                        replyToType = rTypeFile.ifBlank { "TEXT" }
                     )
                     messages = (messages + localMsg).sortedBy { it.timestampMs }
 
@@ -1556,7 +2066,11 @@ fun ChatDetailScreen(
                                         type = msgType,
                                         mediaUrl = r2Url,
                                         fileName = displayName,
-                                        messageId = msgId
+                                        messageId = msgId,
+                                        replyToId = rIdFile,
+                                        replyToSender = rSenderFile,
+                                        replyToText = rTextFile,
+                                        replyToType = rTypeFile.ifBlank { "TEXT" }
                                     ) { sendSuccess, confirmedItem ->
                                         val nextStatus = when {
                                             !sendSuccess -> MessageStatus.FAILED
@@ -1595,6 +2109,12 @@ fun ChatDetailScreen(
                     val msgId = "msg_${nowMs}_${(100..999).random()}"
                     val displayName = "photo_${nowMs}.jpg"
 
+                    val activeReplyPhoto = replyingToMessage
+                    val rIdPhoto = activeReplyPhoto?.let { it.id.ifBlank { it.clientMessageId } }.orEmpty()
+                    val rSenderPhoto = if (activeReplyPhoto != null) (if (activeReplyPhoto.isOutgoing) "أنت" else resolvedDisplayName) else ""
+                    val (rTextPhoto, rTypePhoto) = if (activeReplyPhoto != null) summarizeMessageForReplyOrShare(activeReplyPhoto) else ("" to "")
+                    if (activeReplyPhoto != null) replyingToMessage = null
+
                     val localMsg = Message(
                         id = msgId,
                         content = MessageContent.Photo(listOf(editedUri.toString())),
@@ -1602,7 +2122,11 @@ fun ChatDetailScreen(
                         isOutgoing = true,
                         status = MessageStatus.SENDING,
                         timestampMs = nowMs,
-                        clientMessageId = msgId
+                        clientMessageId = msgId,
+                        replyToId = rIdPhoto,
+                        replyToSender = rSenderPhoto,
+                        replyToText = rTextPhoto,
+                        replyToType = rTypePhoto.ifBlank { "TEXT" }
                     )
                     messages = (messages + localMsg).sortedBy { it.timestampMs }
 
@@ -1648,7 +2172,11 @@ fun ChatDetailScreen(
                                             type = "image",
                                             mediaUrl = r2Url,
                                             fileName = displayName,
-                                            messageId = msgId
+                                            messageId = msgId,
+                                            replyToId = rIdPhoto,
+                                            replyToSender = rSenderPhoto,
+                                            replyToText = rTextPhoto,
+                                            replyToType = rTypePhoto.ifBlank { "TEXT" }
                                         ) { sendSuccess, confirmedItem ->
                                             val nextStatus = when {
                                                 !sendSuccess -> MessageStatus.FAILED
@@ -1734,6 +2262,12 @@ fun ChatDetailScreen(
                     val localPath = audioUri.path ?: audioUri.toString()
                     val durLabel = String.format("%02d:%02d", durationSec / 60, durationSec % 60)
 
+                    val activeReplyVoice = replyingToMessage
+                    val rIdVoice = activeReplyVoice?.let { it.id.ifBlank { it.clientMessageId } }.orEmpty()
+                    val rSenderVoice = if (activeReplyVoice != null) (if (activeReplyVoice.isOutgoing) "أنت" else resolvedDisplayName) else ""
+                    val (rTextVoice, rTypeVoice) = if (activeReplyVoice != null) summarizeMessageForReplyOrShare(activeReplyVoice) else ("" to "")
+                    if (activeReplyVoice != null) replyingToMessage = null
+
                     val localMsg = Message(
                         id = msgId,
                         content = MessageContent.Document(
@@ -1747,7 +2281,11 @@ fun ChatDetailScreen(
                         isOutgoing = true,
                         status = MessageStatus.SENDING,
                         timestampMs = nowMs,
-                        clientMessageId = msgId
+                        clientMessageId = msgId,
+                        replyToId = rIdVoice,
+                        replyToSender = rSenderVoice,
+                        replyToText = rTextVoice,
+                        replyToType = rTypeVoice.ifBlank { "TEXT" }
                     )
                     messages = (messages + localMsg).sortedBy { it.timestampMs }
 
@@ -1774,7 +2312,11 @@ fun ChatDetailScreen(
                                                 mediaUrl = r2Url,
                                                 fileName = displayName,
                                                 messageId = msgId,
-                                                duration = durationSec
+                                                duration = durationSec,
+                                                replyToId = rIdVoice,
+                                                replyToSender = rSenderVoice,
+                                                replyToText = rTextVoice,
+                                                replyToType = rTypeVoice.ifBlank { "TEXT" }
                                             ) { sendOk, confirmedItem ->
                                                 val nextStatus = when {
                                                     !sendOk -> MessageStatus.FAILED
@@ -2524,6 +3066,60 @@ fun MessageReceiptIndicator(
     }
 }
 
+@Composable
+fun MessageReplyQuoteHeader(
+    replyToSender: String,
+    replyToText: String,
+    isOutgoing: Boolean,
+    onClick: () -> Unit = {}
+) {
+    val containerBg = if (isOutgoing) Color.White.copy(alpha = 0.18f) else Color(0xFFE4E6EB)
+    val barColor = if (isOutgoing) Color.White else Color(0xFF006AFF)
+    val senderColor = if (isOutgoing) Color.White else Color(0xFF006AFF)
+    val previewColor = if (isOutgoing) Color.White.copy(alpha = 0.9f) else Color(0xFF4B5563)
+
+    Row(
+        modifier = Modifier
+            .widthIn(min = 100.dp, max = 238.dp)
+            .padding(bottom = 5.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(containerBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(28.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(barColor)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f, fill = false)) {
+            if (replyToSender.isNotBlank()) {
+                Text(
+                    text = replyToSender,
+                    color = senderColor,
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = replyToText,
+                color = previewColor,
+                fontFamily = TajawalFontFamily,
+                fontSize = 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TextBubble(
@@ -2537,6 +3133,11 @@ fun TextBubble(
     targetUserId: String = "",
     userName: String = "",
     isTargetOnline: Boolean = false,
+    replyToSender: String = "",
+    replyToText: String = "",
+    isEdited: Boolean = false,
+    onReplyQuoteClick: () -> Unit = {},
+    onClickOverride: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
 ) {
@@ -2585,7 +3186,9 @@ fun TextBubble(
                     .background(if (isOutgoing) outgoingBg else incomingBg)
                     .combinedClickable(
                         onClick = {
-                            if (isOutgoing && status == MessageStatus.FAILED) {
+                            if (onClickOverride != null) {
+                                onClickOverride()
+                            } else if (isOutgoing && status == MessageStatus.FAILED) {
                                 onRetry?.invoke()
                             }
                         },
@@ -2593,14 +3196,33 @@ fun TextBubble(
                     )
                     .padding(horizontal = 15.dp, vertical = 9.dp)
             ) {
-                Text(
-                    text = text,
-                    color = if (isOutgoing) Color.White else Color(0xFF050505),
-                    fontFamily = TajawalFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp
-                )
+                Column {
+                    if (replyToText.isNotBlank()) {
+                        MessageReplyQuoteHeader(
+                            replyToSender = replyToSender,
+                            replyToText = replyToText,
+                            isOutgoing = isOutgoing,
+                            onClick = onReplyQuoteClick
+                        )
+                    }
+                    Text(
+                        text = text,
+                        color = if (isOutgoing) Color.White else Color(0xFF050505),
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp
+                    )
+                    if (isEdited) {
+                        Text(
+                            text = "تم تعديلها",
+                            color = if (isOutgoing) Color.White.copy(alpha = 0.72f) else Color(0xFF65676B),
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
             }
 
             if (isOutgoing) {
@@ -2622,6 +3244,9 @@ fun SinglePhotoBubble(
     targetUserId: String = "",
     userName: String = "",
     isTargetOnline: Boolean = false,
+    replyToSender: String = "",
+    replyToText: String = "",
+    onReplyQuoteClick: () -> Unit = {},
     onPhotoClick: (String) -> Unit = {},
     onLongClick: () -> Unit = {}
 ) {
@@ -2659,6 +3284,14 @@ fun SinglePhotoBubble(
         Column(
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
+            if (replyToText.isNotBlank()) {
+                MessageReplyQuoteHeader(
+                    replyToSender = replyToSender,
+                    replyToText = replyToText,
+                    isOutgoing = false,
+                    onClick = onReplyQuoteClick
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -2822,11 +3455,7 @@ fun FullscreenPhotoViewerDialog(
             usePlatformDefaultWidth = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = false,
-            securePolicy = if (com.almahala.netplay.AppSettingsManager.isScreenshotBlockState.value) {
-                androidx.compose.ui.window.SecureFlagPolicy.SecureOn
-            } else {
-                androidx.compose.ui.window.SecureFlagPolicy.Inherit
-            }
+            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
         )
     ) {
         Column(
@@ -3203,6 +3832,10 @@ fun DocumentBubble(
     targetUserId: String = "",
     userName: String = "",
     isTargetOnline: Boolean = false,
+    replyToSender: String = "",
+    replyToText: String = "",
+    onReplyQuoteClick: () -> Unit = {},
+    onClickOverride: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -3294,13 +3927,23 @@ fun DocumentBubble(
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start,
             modifier = Modifier.fillMaxWidth(0.78f)
         ) {
+            if (replyToText.isNotBlank()) {
+                MessageReplyQuoteHeader(
+                    replyToSender = replyToSender,
+                    replyToText = replyToText,
+                    isOutgoing = false,
+                    onClick = onReplyQuoteClick
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(20.dp))
                     .combinedClickable(
                         onClick = {
-                            if (isAudio) {
+                            if (onClickOverride != null) {
+                                onClickOverride()
+                            } else if (isAudio) {
                                 toggleAudioPlayback()
                             } else {
                                 Toast.makeText(context, "الملف: ${content.name}", Toast.LENGTH_SHORT).show()
@@ -3383,6 +4026,7 @@ fun MapCardBubble(
     content: MessageContent.Location,
     timestamp: String,
     isOutgoing: Boolean,
+    onClickOverride: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
 ) {
     Row(
@@ -3394,7 +4038,7 @@ fun MapCardBubble(
                 .fillMaxWidth(0.78f)
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color(0xFFF0F2F5))
-                .combinedClickable(onClick = {}, onLongClick = onLongClick)
+                .combinedClickable(onClick = { onClickOverride?.invoke() }, onLongClick = onLongClick)
         ) {
             Box(
                 modifier = Modifier
@@ -3440,6 +4084,7 @@ fun CallBubble(
     targetUserId: String = "",
     isTargetOnline: Boolean = false,
     onJoinCall: () -> Unit,
+    onClickOverride: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
 ) {
     val isVideo = content.isVideo
@@ -3478,7 +4123,7 @@ fun CallBubble(
                 .widthIn(min = 235.dp, max = 275.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(Color(0xFFF0F2F5))
-                .combinedClickable(onClick = {}, onLongClick = onLongClick)
+                .combinedClickable(onClick = { onClickOverride?.invoke() }, onLongClick = onLongClick)
                 .padding(14.dp)
         ) {
             Row(
@@ -3549,6 +4194,7 @@ fun SnapMediaBubble(
     content: MessageContent.Snap,
     timestamp: String,
     isOutgoing: Boolean,
+    onClickOverride: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
 ) {
     Row(
@@ -3561,7 +4207,7 @@ fun SnapMediaBubble(
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color.White, RoundedCornerShape(16.dp))
                 .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
-                .combinedClickable(onClick = {}, onLongClick = onLongClick)
+                .combinedClickable(onClick = { onClickOverride?.invoke() }, onLongClick = onLongClick)
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

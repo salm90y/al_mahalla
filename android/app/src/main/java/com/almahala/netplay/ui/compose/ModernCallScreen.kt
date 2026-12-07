@@ -98,6 +98,19 @@ fun ModernCallScreen(
         }
     }
 
+    LaunchedEffect(effectiveTargetId) {
+        if (effectiveTargetId.isNotBlank()) {
+            val cachedBlocked = CloudflareClient.getCachedPeerPreventChatScreenshot(effectiveTargetId)
+            com.almahala.netplay.AppSettingsManager.setPeerCallProtection(context, cachedBlocked)
+            while (true) {
+                CloudflareClient.fetchUserPrivacyProtection(context, effectiveTargetId) { preventChat, _ ->
+                    com.almahala.netplay.AppSettingsManager.setPeerCallProtection(context, preventChat)
+                }
+                kotlinx.coroutines.delay(4500)
+            }
+        }
+    }
+
     var showKeypad by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showAddPersonDialog by remember { mutableStateOf(false) }
@@ -112,6 +125,7 @@ fun ModernCallScreen(
         }
         ZegoCallManager.onRemoteStreamActiveChanged = listener
         onDispose {
+            com.almahala.netplay.AppSettingsManager.setPeerCallProtection(context, false)
             if (ZegoCallManager.onRemoteStreamActiveChanged === listener) {
                 ZegoCallManager.onRemoteStreamActiveChanged = null
             }

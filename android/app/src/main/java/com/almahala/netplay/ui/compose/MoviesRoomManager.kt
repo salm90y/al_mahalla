@@ -380,7 +380,10 @@ class MoviesSyncWebSocket(
     private val onStateRequested: ((MoviesSyncWebSocket) -> Unit)? = null,
     private val onMemberActionReceived: ((targetId: String, action: String) -> Unit)? = null,
     private val onVoiceStateReceived: ((userId: String, userName: String, isTalking: Boolean) -> Unit)? = null,
-    private val onCameraStateReceived: ((userId: String, userName: String, isCamActive: Boolean, isFront: Boolean) -> Unit)? = null
+    private val onCameraStateReceived: ((userId: String, userName: String, isCamActive: Boolean, isFront: Boolean) -> Unit)? = null,
+    private val onPresenceReceived: ((userId: String, userName: String, status: String) -> Unit)? = null,
+    private val onMemberHelloReceived: ((userId: String, userName: String, role: String, hasCamActive: Boolean, isFront: Boolean, isTalking: Boolean) -> Unit)? = null,
+    private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -395,12 +398,15 @@ class MoviesSyncWebSocket(
         val username = if (isStealthMode) "مجهول" else CloudflareClient.getCurrentUsername(context)
         val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
 
-        val wsUrl = "$wsBase/ws/$cleanRoomId?userId=$userId&username=$username&stealth=$isStealthMode"
+        val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
         val request = Request.Builder().url(wsUrl).build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i("MoviesSync", "Connected to movies room: $cleanRoomId")
+                Log.i("MoviesSync", "Connected to movies room: $cleanRoomId (stealth=$isStealthMode)")
+                if (!isStealthMode) {
+                    requestCurrentState()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -408,9 +414,39 @@ class MoviesSyncWebSocket(
                     val obj = JSONObject(text)
                     val senderId = obj.optString("senderId", "")
                     val myId = CloudflareClient.getCurrentUserId(context)
-                    if (senderId == myId) return
+                    if (senderId == myId || senderId.startsWith("stealth_")) return
 
                     when (obj.optString("type")) {
+                        "presence" -> {
+                            val uId = obj.optString("userId", "")
+                            val uName = obj.optString("username", "")
+                            val status = obj.optString("status", "online")
+                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                                mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
+                            }
+                        }
+                        "movie_member_hello" -> {
+                            val uId = obj.optString("userId", senderId)
+                            val uName = obj.optString("userName", obj.optString("username", "مشاهد"))
+                            val role = obj.optString("role", "مشاهد")
+                            val hasCam = obj.optBoolean("hasCameraActive", false)
+                            val isFront = obj.optBoolean("isFrontCamera", true)
+                            val isTalking = obj.optBoolean("isTalking", false)
+                            val preventShot = obj.optBoolean("preventRoomScreenshot", false)
+                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                                mainHandler.post {
+                                    onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking)
+                                    onRoomPrivacyReceived?.invoke(uId, preventShot)
+                                }
+                            }
+                        }
+                        "movie_room_privacy" -> {
+                            val uId = obj.optString("userId", senderId)
+                            val preventShot = obj.optBoolean("preventRoomScreenshot", false)
+                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                                mainHandler.post { onRoomPrivacyReceived?.invoke(uId, preventShot) }
+                            }
+                        }
                         "movie_change" -> {
                             val stream = obj.optString("streamUrl")
                             val title = obj.optString("title")
@@ -439,7 +475,15 @@ class MoviesSyncWebSocket(
                             mainHandler.post { onChatMessageReceived(msg) }
                         }
                         "request_state" -> {
-                            mainHandler.post { onStateRequested?.invoke(this@MoviesSyncWebSocket) }
+                            if (isStealthMode) return
+                            val reqId = obj.optString("requesterId", senderId)
+                            val reqName = obj.optString("requesterName", "مشاهد")
+                            mainHandler.post {
+                                if (reqId.isNotEmpty() && reqId != myId && !reqId.startsWith("stealth_")) {
+                                    onPresenceReceived?.invoke(reqId, reqName, "online")
+                                }
+                                onStateRequested?.invoke(this@MoviesSyncWebSocket)
+                            }
                         }
                         "member_action" -> {
                             val targetId = obj.optString("targetId", "")
@@ -448,12 +492,14 @@ class MoviesSyncWebSocket(
                         }
                         "voice_state" -> {
                             val uId = obj.optString("userId", senderId)
+                            if (uId.startsWith("stealth_")) return
                             val uName = obj.optString("userName", "")
                             val isTalking = obj.optBoolean("isTalking", false)
                             mainHandler.post { onVoiceStateReceived?.invoke(uId, uName, isTalking) }
                         }
                         "camera_state" -> {
                             val uId = obj.optString("userId", senderId)
+                            if (uId.startsWith("stealth_")) return
                             val uName = obj.optString("userName", "")
                             val isCamActive = obj.optBoolean("isCamActive", false)
                             val isFront = obj.optBoolean("isFront", true)
@@ -471,7 +517,52 @@ class MoviesSyncWebSocket(
         })
     }
 
+    fun requestCurrentState() {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "request_state")
+            put("requesterId", CloudflareClient.getCurrentUserId(context))
+            put("requesterName", CloudflareClient.getCurrentUsername(context))
+            put("senderId", CloudflareClient.getCurrentUserId(context))
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun broadcastMemberHello(
+        role: String,
+        hasCameraActive: Boolean,
+        isFrontCamera: Boolean,
+        isTalking: Boolean,
+        preventRoomScreenshot: Boolean = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context)
+    ) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "movie_member_hello")
+            put("userId", CloudflareClient.getCurrentUserId(context))
+            put("userName", CloudflareClient.getCurrentUsername(context))
+            put("role", role)
+            put("hasCameraActive", hasCameraActive)
+            put("isFrontCamera", isFrontCamera)
+            put("isTalking", isTalking)
+            put("preventRoomScreenshot", preventRoomScreenshot)
+            put("senderId", CloudflareClient.getCurrentUserId(context))
+        }
+        webSocket?.send(payload.toString())
+    }
+
+    fun broadcastRoomPrivacyState(preventRoomScreenshot: Boolean) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "movie_room_privacy")
+            put("userId", CloudflareClient.getCurrentUserId(context))
+            put("preventRoomScreenshot", preventRoomScreenshot)
+            put("senderId", CloudflareClient.getCurrentUserId(context))
+        }
+        webSocket?.send(payload.toString())
+    }
+
     fun broadcastMovieChange(streamUrl: String, title: String, posterUrl: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "movie_change")
             put("streamUrl", streamUrl)
@@ -483,6 +574,7 @@ class MoviesSyncWebSocket(
     }
 
     fun broadcastPlaybackState(isPlaying: Boolean, positionSec: Float) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "movie_playback_state")
             put("isPlaying", isPlaying)
@@ -493,6 +585,7 @@ class MoviesSyncWebSocket(
     }
 
     fun broadcastChatMessage(text: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "movie_chat_message")
             put("text", text)
@@ -504,6 +597,7 @@ class MoviesSyncWebSocket(
     }
 
     fun broadcastVoiceState(isTalking: Boolean) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "voice_state")
             put("userId", CloudflareClient.getCurrentUserId(context))
@@ -515,6 +609,7 @@ class MoviesSyncWebSocket(
     }
 
     fun broadcastCameraState(isCamActive: Boolean, isFront: Boolean) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "camera_state")
             put("userId", CloudflareClient.getCurrentUserId(context))
@@ -527,6 +622,7 @@ class MoviesSyncWebSocket(
     }
 
     fun broadcastMemberAction(targetUserId: String, action: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "member_action")
             put("targetId", targetUserId)

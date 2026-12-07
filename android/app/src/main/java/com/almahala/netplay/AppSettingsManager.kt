@@ -33,7 +33,9 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.almahala.netplay.network.CloudflareClient
 import java.io.File
+import java.lang.ref.WeakReference
 
 object AppSettingsManager {
     private const val PREFS_NAME = "almahalla_app_settings"
@@ -63,14 +65,33 @@ object AppSettingsManager {
     private val screenCaptureCallbacks: MutableMap<Activity, Any> = java.util.Collections.synchronizedMap(
         java.util.WeakHashMap()
     )
+    private var currentResumedActivityRef: WeakReference<Activity>? = null
 
     fun registerActivity(activity: Activity) {
         trackedActivities.add(activity)
-        applyScreenshotBlock(activity, isScreenshotBlock(activity))
+        applyScreenshotBlock(activity, shouldBlockCurrentScreen(activity, activity))
+    }
+
+    fun markActivityResumed(activity: Activity) {
+        currentResumedActivityRef = WeakReference(activity)
+        trackedActivities.add(activity)
+        applyScreenshotBlock(activity, shouldBlockCurrentScreen(activity, activity))
+    }
+
+    fun getCurrentResumedActivity(): Activity? {
+        val resumed = currentResumedActivityRef?.get()
+        if (resumed != null && !resumed.isFinishing && !resumed.isDestroyed) {
+            return resumed
+        }
+        val snapshot = synchronized(trackedActivities) { trackedActivities.toList() }
+        return snapshot.lastOrNull { !it.isFinishing && !it.isDestroyed }
     }
 
     fun unregisterActivity(activity: Activity) {
         trackedActivities.remove(activity)
+        if (currentResumedActivityRef?.get() === activity) {
+            currentResumedActivityRef = null
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val existingCb = synchronized(screenCaptureCallbacks) {
                 screenCaptureCallbacks.remove(activity)
@@ -116,6 +137,7 @@ const val KEY_LAST_SEEN = "privacy_last_seen"
     const val KEY_SCREENSHOT_BLOCK = "screenshot_block"
     const val KEY_ROOM_SCREENSHOT_BLOCK = "room_screenshot_block"
     private const val KEY_SCREENSHOT_BLOCK_DEFAULT_V2 = "screenshot_block_default_v2"
+    private const val KEY_SCREENSHOT_BLOCK_DEFAULT_V3 = "screenshot_block_default_v3"
     // Account
 const val KEY_TWO_STEP_PIN = "two_step_pin"
     const val KEY_APP_LOCK = "app_lock_biometric"
@@ -163,8 +185,12 @@ val aboutPrivacyState = mutableStateOf("الكل")
 val statusPrivacyState = mutableStateOf("جهات اتصالي")
 val isReadReceiptsState = mutableStateOf(true)
 val isHideOnlineState = mutableStateOf(false)
-val isScreenshotBlockState = mutableStateOf(true)
-val isRoomScreenshotBlockState = mutableStateOf(true)
+val isScreenshotBlockState = mutableStateOf(false)
+val isRoomScreenshotBlockState = mutableStateOf(false)
+val isCurrentUserAdminState = mutableStateOf(false)
+val activePeerChatProtectionState = mutableStateOf(false)
+val activePeerCallProtectionState = mutableStateOf(false)
+val activeRemoteRoomProtectionState = mutableStateOf(false)
 @Volatile
 private var activeRoomProtectionCount = 0
 val blockedUsersState = mutableStateListOf<String>()
@@ -220,18 +246,20 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         statusPrivacyState.value = p.getString(KEY_STATUS, "جهات اتصالي") ?: "جهات اتصالي"
         isReadReceiptsState.value = p.getBoolean(KEY_READ_RECEIPTS, true)
         isHideOnlineState.value = p.getBoolean(KEY_HIDE_ONLINE, false)
-        val defaultV2Applied = p.getBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V2, false)
-        val screenshotBlocked = if (!defaultV2Applied) {
+        val defaultV3Applied = p.getBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V3, false)
+        if (!defaultV3Applied) {
             p.edit()
-                .putBoolean(KEY_SCREENSHOT_BLOCK, true)
+                .putBoolean(KEY_SCREENSHOT_BLOCK, false)
+                .putBoolean(KEY_ROOM_SCREENSHOT_BLOCK, false)
                 .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V2, true)
+                .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V3, true)
                 .apply()
-            true
+            isScreenshotBlockState.value = false
+            isRoomScreenshotBlockState.value = false
         } else {
-            p.getBoolean(KEY_SCREENSHOT_BLOCK, true)
+            isScreenshotBlockState.value = p.getBoolean(KEY_SCREENSHOT_BLOCK, false)
+            isRoomScreenshotBlockState.value = p.getBoolean(KEY_ROOM_SCREENSHOT_BLOCK, false)
         }
-        isScreenshotBlockState.value = screenshotBlocked
-        isRoomScreenshotBlockState.value = p.getBoolean(KEY_ROOM_SCREENSHOT_BLOCK, true)
         isAppLockState.value = p.getBoolean(KEY_APP_LOCK, false)
         twoStepPinState.value = p.getString(KEY_TWO_STEP_PIN, "") ?: ""
         appLanguageState.value = p.getString(KEY_APP_LANGUAGE, "العربية (اللغة الرسمية للتطبيق)") ?: "العربية (اللغة الرسمية للتطبيق)"
@@ -246,6 +274,7 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         userPhoneState.value = p.getString(KEY_USER_PHONE, "+964 770 123 4567") ?: "+964 770 123 4567"
         userAvatarState.value = p.getString(KEY_USER_AVATAR, "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop") ?: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop"
         isInitialized = true
+        isCurrentUserAdminOrManager(context)
     }
 fun initIfNeeded(context: Context) {
         if (!isInitialized) {
@@ -517,26 +546,124 @@ fun setHideOnline(context: Context, enabled: Boolean) {
         isHideOnlineState.value = enabled
         getPrefs(context).edit().putBoolean(KEY_HIDE_ONLINE, enabled).apply()
     }
+    fun isCurrentUserAdminOrManager(context: Context): Boolean {
+        val currentUser = runCatching { UserManager.getCurrentUser(context) }.getOrNull()
+        val fromProfile = if (currentUser != null) {
+            currentUser.isAdmin ||
+                currentUser.role.equals("مدير", ignoreCase = true) ||
+                currentUser.role.equals("أدمن", ignoreCase = true) ||
+                currentUser.role.equals("admin", ignoreCase = true) ||
+                currentUser.role.equals("مدير التطبيق", ignoreCase = true) ||
+                currentUser.id.equals("u_ahmed_1986", ignoreCase = true) ||
+                currentUser.username.equals("ahmed", ignoreCase = true) ||
+                currentUser.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+        } else {
+            false
+        }
+        val fromSession = if (!fromProfile) {
+            runCatching {
+                val sp = context.getSharedPreferences("ps1_cloudflare_session", Context.MODE_PRIVATE)
+                val uid = sp.getString("user_id", "")?.trim().orEmpty()
+                val uname = sp.getString("username", "")?.trim().orEmpty()
+                val role = sp.getString("role", "")?.trim().orEmpty()
+                val email = sp.getString("email", "")?.trim().orEmpty()
+                val isAdminFlag = sp.getBoolean("is_admin", false)
+                isAdminFlag ||
+                    uid.equals("u_ahmed_1986", ignoreCase = true) ||
+                    uname.equals("ahmed", ignoreCase = true) ||
+                    email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                    role.equals("مدير", ignoreCase = true) ||
+                    role.equals("أدمن", ignoreCase = true) ||
+                    role.equals("admin", ignoreCase = true) ||
+                    role.equals("مدير التطبيق", ignoreCase = true)
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val result = fromProfile || fromSession
+        isCurrentUserAdminState.value = result
+        return result
+    }
+
+    fun shouldBlockCurrentScreen(context: Context, activity: Activity? = null): Boolean {
+        initIfNeeded(context)
+        if (isCurrentUserAdminOrManager(context)) {
+            return false
+        }
+        val resolvedActivity = activity ?: findActivity(context)
+        return when {
+            resolvedActivity is CallActivity -> activePeerCallProtectionState.value
+            activeRoomProtectionCount > 0 -> activeRemoteRoomProtectionState.value
+            else -> activePeerChatProtectionState.value || activePeerCallProtectionState.value
+        }
+    }
+
+    fun reapplyCurrentScreenSecurity(context: Context) {
+        val snapshot = synchronized(trackedActivities) { trackedActivities.toList() }
+        snapshot.forEach { act ->
+            if (!act.isFinishing && !act.isDestroyed) {
+                applyScreenshotBlock(act, shouldBlockCurrentScreen(act, act))
+            }
+        }
+    }
+
+    fun setPeerChatProtection(context: Context, blocked: Boolean) {
+        if (activePeerChatProtectionState.value != blocked) {
+            activePeerChatProtectionState.value = blocked
+        }
+        reapplyCurrentScreenSecurity(context)
+    }
+
+    fun setPeerCallProtection(context: Context, blocked: Boolean) {
+        if (activePeerCallProtectionState.value != blocked) {
+            activePeerCallProtectionState.value = blocked
+        }
+        reapplyCurrentScreenSecurity(context)
+    }
+
+    fun setRemoteRoomProtection(context: Context, blocked: Boolean) {
+        if (activeRemoteRoomProtectionState.value != blocked) {
+            activeRemoteRoomProtectionState.value = blocked
+        }
+        reapplyCurrentScreenSecurity(context)
+    }
+
+    fun syncPrivacyFromProfile(context: Context, profile: UserProfile) {
+        initIfNeeded(context)
+        isScreenshotBlockState.value = profile.preventChatScreenshot
+        isRoomScreenshotBlockState.value = profile.preventRoomScreenshot
+        getPrefs(context).edit()
+            .putBoolean(KEY_SCREENSHOT_BLOCK, profile.preventChatScreenshot)
+            .putBoolean(KEY_ROOM_SCREENSHOT_BLOCK, profile.preventRoomScreenshot)
+            .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V3, true)
+            .apply()
+        val isAdminProfile = profile.isAdmin ||
+            profile.role.equals("مدير", ignoreCase = true) ||
+            profile.role.equals("أدمن", ignoreCase = true) ||
+            profile.role.equals("admin", ignoreCase = true) ||
+            profile.role.equals("مدير التطبيق", ignoreCase = true) ||
+            profile.id.equals("u_ahmed_1986", ignoreCase = true) ||
+            profile.username.equals("ahmed", ignoreCase = true) ||
+            profile.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+        isCurrentUserAdminState.value = isAdminProfile
+        reapplyCurrentScreenSecurity(context)
+    }
+
     fun isScreenshotBlock(context: Context): Boolean {
         initIfNeeded(context)
         return isScreenshotBlockState.value
     }
 
     fun setScreenshotBlock(context: Context, enabled: Boolean) {
+        initIfNeeded(context)
         isScreenshotBlockState.value = enabled
         getPrefs(context).edit()
             .putBoolean(KEY_SCREENSHOT_BLOCK, enabled)
             .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V2, true)
+            .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V3, true)
             .apply()
-        if (context is Activity) {
-            applyScreenshotBlock(context, enabled)
-        }
-        val snapshot = synchronized(trackedActivities) { trackedActivities.toList() }
-        snapshot.forEach { act ->
-            if (!act.isFinishing && !act.isDestroyed) {
-                applyScreenshotBlock(act, enabled)
-            }
-        }
+        CloudflareClient.updatePrivacyScreenshotSettings(context, preventChatScreenshot = enabled)
+        reapplyCurrentScreenSecurity(context)
     }
 
     fun isRoomScreenshotBlock(context: Context): Boolean {
@@ -545,28 +672,35 @@ fun setHideOnline(context: Context, enabled: Boolean) {
     }
 
     fun setRoomScreenshotBlock(context: Context, enabled: Boolean) {
+        initIfNeeded(context)
         isRoomScreenshotBlockState.value = enabled
-        getPrefs(context).edit().putBoolean(KEY_ROOM_SCREENSHOT_BLOCK, enabled).apply()
-        if (activeRoomProtectionCount > 0) {
-            val snapshot = synchronized(trackedActivities) { trackedActivities.toList() }
-            snapshot.forEach { act ->
-                if (!act.isFinishing && !act.isDestroyed) {
-                    applyScreenshotBlock(act, isScreenshotBlockState.value)
-                }
-            }
-        }
+        getPrefs(context).edit()
+            .putBoolean(KEY_ROOM_SCREENSHOT_BLOCK, enabled)
+            .putBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V3, true)
+            .apply()
+        CloudflareClient.updatePrivacyScreenshotSettings(context, preventRoomScreenshot = enabled)
+        reapplyCurrentScreenSecurity(context)
     }
 
     fun isEffectiveScreenshotBlocked(context: Context? = null): Boolean {
-        if (context != null) initIfNeeded(context)
-        return isScreenshotBlockState.value || (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+        if (context != null) return shouldBlockCurrentScreen(context)
+        if (isCurrentUserAdminState.value) return false
+        return activePeerChatProtectionState.value ||
+            activePeerCallProtectionState.value ||
+            (activeRoomProtectionCount > 0 && activeRemoteRoomProtectionState.value)
     }
 
     fun composeSecurePolicy(): SecureFlagPolicy =
-        if (isScreenshotBlockState.value) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+        if (!isCurrentUserAdminState.value &&
+            (activePeerChatProtectionState.value || activePeerCallProtectionState.value)
+        ) {
+            SecureFlagPolicy.SecureOn
+        } else {
+            SecureFlagPolicy.Inherit
+        }
 
     fun composeRoomSecurePolicy(): SecureFlagPolicy =
-        if (isScreenshotBlockState.value || isRoomScreenshotBlockState.value) {
+        if (!isCurrentUserAdminState.value && activeRemoteRoomProtectionState.value) {
             SecureFlagPolicy.SecureOn
         } else {
             SecureFlagPolicy.Inherit
@@ -599,7 +733,13 @@ fun setHideOnline(context: Context, enabled: Boolean) {
 
     fun applyScreenshotBlockToDialog(dialog: Dialog?, context: Context? = null) {
         if (dialog == null) return
-        val blocked = if (context != null) isScreenshotBlock(context) else isScreenshotBlockState.value
+        val blocked = if (context != null) {
+            shouldBlockCurrentScreen(context)
+        } else {
+            !isCurrentUserAdminState.value &&
+                (activePeerChatProtectionState.value || activePeerCallProtectionState.value ||
+                    (activeRoomProtectionCount > 0 && activeRemoteRoomProtectionState.value))
+        }
         val applyNow = {
             applyScreenshotBlockToWindow(dialog.window, blocked)
             applyScreenshotBlockToViewTree(dialog.window?.decorView, blocked)
@@ -621,15 +761,17 @@ fun setHideOnline(context: Context, enabled: Boolean) {
 
     @Composable
     fun EnforceSecureDialogWindow() {
-        val blocked = isScreenshotBlockState.value
+        val blocked = !isCurrentUserAdminState.value &&
+            (activePeerChatProtectionState.value || activePeerCallProtectionState.value)
         val view = LocalView.current
         val context = LocalContext.current
         DisposableEffect(view, blocked) {
             val applyToDialogWindow = {
+                val effective = if (isCurrentUserAdminOrManager(context)) false else blocked
                 val dialogWindow = (view.parent as? DialogWindowProvider)?.window
                 val targetWindow = dialogWindow ?: findActivityWindow(context)
-                applyScreenshotBlockToWindow(targetWindow, blocked)
-                applyScreenshotBlockToViewTree(view.rootView, blocked)
+                applyScreenshotBlockToWindow(targetWindow, effective)
+                applyScreenshotBlockToViewTree(view.rootView, effective)
             }
             applyToDialogWindow()
             view.post { applyToDialogWindow() }
@@ -639,15 +781,16 @@ fun setHideOnline(context: Context, enabled: Boolean) {
 
     @Composable
     fun EnforceSecureRoomDialogWindow() {
-        val blocked = isScreenshotBlockState.value || isRoomScreenshotBlockState.value
+        val blocked = !isCurrentUserAdminState.value && activeRemoteRoomProtectionState.value
         val view = LocalView.current
         val context = LocalContext.current
         DisposableEffect(view, blocked) {
             val applyToDialogWindow = {
+                val effective = if (isCurrentUserAdminOrManager(context)) false else blocked
                 val dialogWindow = (view.parent as? DialogWindowProvider)?.window
                 val targetWindow = dialogWindow ?: findActivityWindow(context)
-                applyScreenshotBlockToWindow(targetWindow, blocked)
-                applyScreenshotBlockToViewTree(view.rootView, blocked)
+                applyScreenshotBlockToWindow(targetWindow, effective)
+                applyScreenshotBlockToViewTree(view.rootView, effective)
             }
             applyToDialogWindow()
             view.post { applyToDialogWindow() }
@@ -659,9 +802,9 @@ fun setHideOnline(context: Context, enabled: Boolean) {
     fun EnforceRoomScreenshotProtection() {
         val context = LocalContext.current
         initIfNeeded(context)
-        val roomBlocked = isRoomScreenshotBlockState.value
-        val generalBlocked = isScreenshotBlockState.value
-        val effectiveBlocked = roomBlocked || generalBlocked
+        val isAdmin = isCurrentUserAdminState.value || isCurrentUserAdminOrManager(context)
+        val remoteProtected = activeRemoteRoomProtectionState.value
+        val effectiveBlocked = !isAdmin && remoteProtected
         val view = LocalView.current
 
         DisposableEffect(view, effectiveBlocked) {
@@ -669,7 +812,7 @@ fun setHideOnline(context: Context, enabled: Boolean) {
             activeRoomProtectionCount++
             if (activity != null) {
                 trackedActivities.add(activity)
-                applyScreenshotBlock(activity, effectiveBlocked)
+                applyScreenshotBlock(activity, shouldBlockCurrentScreen(context, activity))
             } else {
                 applyScreenshotBlockToWindow(findActivityWindow(context), effectiveBlocked)
                 applyScreenshotBlockToViewTree(view.rootView, effectiveBlocked)
@@ -677,8 +820,7 @@ fun setHideOnline(context: Context, enabled: Boolean) {
 
             val targetRoot = activity?.window?.decorView ?: view.rootView
             val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
-                val nowBlocked = isScreenshotBlockState.value ||
-                    (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                val nowBlocked = shouldBlockCurrentScreen(context, activity)
                 if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
                     applyScreenshotBlockToWindow(activity.window, nowBlocked)
                     applyScreenshotBlockToViewTree(activity.window?.decorView, nowBlocked)
@@ -692,31 +834,30 @@ fun setHideOnline(context: Context, enabled: Boolean) {
 
             onDispose {
                 activeRoomProtectionCount = (activeRoomProtectionCount - 1).coerceAtLeast(0)
+                if (activeRoomProtectionCount == 0) {
+                    activeRemoteRoomProtectionState.value = false
+                }
                 try {
                     if (targetRoot.viewTreeObserver.isAlive) {
                         targetRoot.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
                     }
                 } catch (_: Throwable) {}
                 if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-                    val restoreBlocked = isScreenshotBlockState.value ||
-                        (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
-                    applyScreenshotBlock(activity, restoreBlocked)
+                    applyScreenshotBlock(activity, shouldBlockCurrentScreen(context, activity))
                 }
             }
         }
     }
 
     fun applyScreenshotBlock(activity: Activity, blocked: Boolean) {
-        val effectiveBlocked = blocked ||
-            (activity is DashboardActivity && activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+        val effectiveBlocked = if (isCurrentUserAdminOrManager(activity)) false else blocked
         val applyBlock = {
             if (!activity.isFinishing && !activity.isDestroyed) {
                 applyScreenshotBlockToWindow(activity.window, effectiveBlocked)
                 applyScreenshotBlockToViewTree(activity.window?.decorView, effectiveBlocked)
                 activity.window?.decorView?.post {
                     if (!activity.isFinishing && !activity.isDestroyed) {
-                        val liveBlocked = effectiveBlocked ||
-                            (activity is DashboardActivity && activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                        val liveBlocked = shouldBlockCurrentScreen(activity, activity)
                         applyScreenshotBlockToWindow(activity.window, liveBlocked)
                         applyScreenshotBlockToViewTree(activity.window?.decorView, liveBlocked)
                     }
@@ -732,13 +873,12 @@ fun setHideOnline(context: Context, enabled: Boolean) {
                         if (effectiveBlocked) {
                             if (existingCb == null) {
                                 val cb = Activity.ScreenCaptureCallback {
-                                    val stillBlocked = isScreenshotBlockState.value ||
-                                        (activeRoomProtectionCount > 0 && isRoomScreenshotBlockState.value)
+                                    val stillBlocked = shouldBlockCurrentScreen(activity, activity)
                                     if (stillBlocked && !activity.isFinishing && !activity.isDestroyed) {
                                         activity.runOnUiThread {
                                             Toast.makeText(
                                                 activity,
-                                                "تم حظر لقطات الشاشة وتسجيل الفيديو لحماية الخصوصية",
+                                                "الطرف الآخر فعّل حماية الخصوصية ومنع التقاط الشاشة أو تسجيلها",
                                                 Toast.LENGTH_SHORT
                                             ).show()
                                         }

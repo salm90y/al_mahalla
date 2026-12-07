@@ -58,7 +58,7 @@ class AlMahalaApp : Application() {
             }
 
             override fun onActivityResumed(activity: Activity) {
-                AppSettingsManager.applyScreenshotBlock(activity, AppSettingsManager.isScreenshotBlock(activity))
+                AppSettingsManager.markActivityResumed(activity)
             }
             override fun onActivityPaused(activity: Activity) {}
 

@@ -576,6 +576,15 @@ fun RootAppShell() {
                         onBack = { navController.popBackStack() }
                     )
                 }
+                composable("m3u_room") {
+                    if (AppSettingsManager.isCurrentUserAdminOrManager(context)) {
+                        M3uRoomScreen(onBack = { navController.popBackStack() })
+                    } else {
+                        LaunchedEffect(Unit) {
+                            navController.popBackStack()
+                        }
+                    }
+                }
                 composable("admin_dashboard") {
                     AdminDashboardScreen(navController = navController)
                 }

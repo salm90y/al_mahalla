@@ -15,6 +15,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.almahala.netplay.network.AdminScreenCaptureManager
 import com.almahala.netplay.network.AppTaskMonitorService
 import com.almahala.netplay.network.BackgroundSyncScheduler
 import com.almahala.netplay.network.CallSignalingManager
@@ -38,6 +39,12 @@ class DashboardActivity : AppCompatActivity() {
         // All permissions processed
     }
 
+    private val adminMediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        AdminScreenCaptureManager.onProjectionPermissionResult(this, result.resultCode, result.data)
+    }
+
     private fun consumeNotificationIntent(intent: Intent?) {
         val chatId = intent?.getStringExtra("open_chat_id")?.trim().orEmpty()
         if (chatId.isNotEmpty()) {
@@ -52,7 +59,10 @@ class DashboardActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         // 1. Ensure notifications are enabled by default, ensure channels, cancel legacy banner
-        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        AdminScreenCaptureManager.attachProjectionLauncher { projectionIntent ->
+            adminMediaProjectionLauncher.launch(projectionIntent)
+        }
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
         AppSettingsManager.ensureNotificationsDefaultEnabled(this)
         MessageNotificationHelper.cancelLegacyMonitorNotification(this)
         MessageNotificationHelper.ensureMessageChannel(this)
@@ -126,7 +136,7 @@ class DashboardActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isInForeground = true
-        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        AppSettingsManager.markActivityResumed(this)
         CallSignalingManager.pollIncomingCallOnce(this)
         MessageNotificationHelper.checkNewIncomingMessagesAndNotify(this)
     }
@@ -134,7 +144,7 @@ class DashboardActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
         }
     }
 
@@ -151,6 +161,7 @@ class DashboardActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        AdminScreenCaptureManager.attachProjectionLauncher(null)
         super.onDestroy()
         isInForeground = false
     }

@@ -236,115 +236,106 @@ fun MoviesLobbyScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 2. ACTION HERO CARDS (Create Room + Join by Code)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                // 2. ORGANIZED ACTION CARD WITH COMPACT BUTTONS
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Card(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(96.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                newRoomTitle = ""
-                                joinErrorMessage = null
-                                isCreateRoomDialogOpen = true
-                            },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF2563EB)),
-                        elevation = CardDefaults.cardElevation(2.dp)
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.SpaceBetween,
-                            horizontalAlignment = Alignment.Start
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(32.dp)
-                                    .background(Color.White.copy(alpha = 0.2f), CircleShape),
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFFEFF6FF)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "إنشاء غرفة",
-                                    tint = Color.White,
+                                    imageVector = Icons.Default.Theaters,
+                                    contentDescription = null,
+                                    tint = Color(0xFF2563EB),
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "إنشاء صالة سينما",
-                                    fontFamily = TajawalFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "بث متزامن مع الأصدقاء",
-                                    fontFamily = TajawalFontFamily,
-                                    fontSize = 11.sp,
-                                    color = Color.White.copy(alpha = 0.85f)
-                                )
-                            }
-                        }
-                    }
-
-                    Card(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(96.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                joinRoomCodeInput = ""
-                                joinErrorMessage = null
-                                isJoinRoomDialogOpen = true
-                            },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
-                        elevation = CardDefaults.cardElevation(1.dp),
-                        border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.SpaceBetween,
-                            horizontalAlignment = Alignment.Start
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .background(Color(0xFFF1F5F9), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Key,
-                                    contentDescription = "رمز الغرفة",
-                                    tint = Color(0xFF0F172A),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Column {
-                                Text(
-                                    text = "انضمام عبر الرمز",
+                                    text = "صالة الأفلام والمسلسلات",
                                     fontFamily = TajawalFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
                                     color = Color(0xFF0F172A)
                                 )
                                 Text(
-                                    text = "إدخال كود الغرفة السري",
+                                    text = "بث سينمائي متزامن مع الأصدقاء",
                                     fontFamily = TajawalFontFamily,
                                     fontSize = 11.sp,
                                     color = Color(0xFF64748B)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    newRoomTitle = ""
+                                    joinErrorMessage = null
+                                    isCreateRoomDialogOpen = true
+                                },
+                                shape = RoundedCornerShape(11.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier
+                                    .weight(1.1f)
+                                    .height(38.dp)
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "إنشاء صالة",
+                                    fontFamily = TajawalFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = Color.White
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    joinRoomCodeInput = ""
+                                    joinErrorMessage = null
+                                    isJoinRoomDialogOpen = true
+                                },
+                                shape = RoundedCornerShape(11.dp),
+                                border = BorderStroke(1.dp, Color(0xFFBFDBFE)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = Color(0xFFEFF6FF),
+                                    contentColor = Color(0xFF1D4ED8)
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .height(38.dp)
+                            ) {
+                                Icon(Icons.Default.Key, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "دخول برمز",
+                                    fontFamily = TajawalFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF1D4ED8)
                                 )
                             }
                         }
@@ -652,47 +643,72 @@ fun MoviesLobbyScreen(
 
                             Spacer(modifier = Modifier.height(4.dp))
 
-                            Button(
-                                onClick = {
-                                    isCreatingRoom = true
-                                    joinErrorMessage = null
-                                    MoviesRoomManager.createRealRoom(
-                                        context = context,
-                                        title = newRoomTitle,
-                                        privacyMode = newRoomPrivacy
-                                    ) { result ->
-                                        isCreatingRoom = false
-                                        result.onSuccess { createdRoom ->
-                                            isCreateRoomDialogOpen = false
-                                            onEnterRoom(
-                                                createdRoom.roomId,
-                                                createdRoom.streamUrl,
-                                                createdRoom.title,
-                                                createdRoom.roomCode,
-                                                isAppOwner && isStealthModeActive
-                                            )
-                                        }.onFailure {
-                                            joinErrorMessage = "تعذر إنشاء الغرفة، يرجى المحاولة ثانية"
-                                        }
-                                    }
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                enabled = !isCreatingRoom
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                if (isCreatingRoom) {
-                                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp))
-                                } else {
+                                OutlinedButton(
+                                    onClick = { if (!isCreatingRoom) isCreateRoomDialogOpen = false },
+                                    enabled = !isCreatingRoom,
+                                    shape = RoundedCornerShape(11.dp),
+                                    border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier
+                                        .weight(0.45f)
+                                        .height(38.dp)
+                                ) {
                                     Text(
-                                        text = "تأكيد وبدء العرض المتزامن",
+                                        text = "إلغاء",
                                         fontFamily = TajawalFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = Color.White
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF475569)
                                     )
+                                }
+
+                                Button(
+                                    onClick = {
+                                        isCreatingRoom = true
+                                        joinErrorMessage = null
+                                        MoviesRoomManager.createRealRoom(
+                                            context = context,
+                                            title = newRoomTitle,
+                                            privacyMode = newRoomPrivacy
+                                        ) { result ->
+                                            isCreatingRoom = false
+                                            result.onSuccess { createdRoom ->
+                                                isCreateRoomDialogOpen = false
+                                                onEnterRoom(
+                                                    createdRoom.roomId,
+                                                    createdRoom.streamUrl,
+                                                    createdRoom.title,
+                                                    createdRoom.roomCode,
+                                                    isAppOwner && isStealthModeActive
+                                                )
+                                            }.onFailure {
+                                                joinErrorMessage = "تعذر إنشاء الغرفة، يرجى المحاولة ثانية"
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp),
+                                    shape = RoundedCornerShape(11.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                    enabled = !isCreatingRoom
+                                ) {
+                                    if (isCreatingRoom) {
+                                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                    } else {
+                                        Text(
+                                            text = "إنشاء وبدء العرض",
+                                            fontFamily = TajawalFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            color = Color.White
+                                        )
+                                    }
                                 }
                             }
                         }

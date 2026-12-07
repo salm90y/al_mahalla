@@ -57,6 +57,9 @@ import java.io.File
 @Composable
 fun ChatInputBar(
     modifier: Modifier = Modifier,
+    editingSeedKey: String = "",
+    editingSeedText: String = "",
+    isEditingMode: Boolean = false,
     onSendText: (String) -> Unit = {},
     onTyping: () -> Unit = {},
     onSendFile: (Uri, String) -> Unit = { _, _ -> },
@@ -67,6 +70,18 @@ fun ChatInputBar(
     val context = LocalContext.current
     var text by remember { mutableStateOf("") }
     var showAttachments by remember { mutableStateOf(false) }
+    var forceShowActionIcons by remember { mutableStateOf(false) }
+
+    var prevEditingKey by remember { mutableStateOf("") }
+    LaunchedEffect(editingSeedKey) {
+        if (editingSeedKey.isNotEmpty()) {
+            text = editingSeedText
+            forceShowActionIcons = false
+        } else if (prevEditingKey.isNotEmpty()) {
+            text = ""
+        }
+        prevEditingKey = editingSeedKey
+    }
 
     // Voice Note Recording State
     var isRecording by remember { mutableStateOf(false) }
@@ -303,7 +318,6 @@ fun ChatInputBar(
     }
 
     var showEmojiPicker by remember { mutableStateOf(false) }
-    var forceShowActionIcons by remember { mutableStateOf(false) }
     val showAllLeftActions = text.isEmpty() || forceShowActionIcons
 
     val messengerBlue = Color(0xFF006AFF)
@@ -567,7 +581,7 @@ fun ChatInputBar(
                         }
                     }
 
-                    // 3. Thumbs Up (empty) OR Send (typing)
+                    // 3. Thumbs Up (empty) OR Send/Save (typing or editing)
                     var lastSendTimestamp by remember { mutableLongStateOf(0L) }
                     if (text.isNotBlank()) {
                         IconButton(
@@ -587,13 +601,13 @@ fun ChatInputBar(
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Send,
-                                contentDescription = "إرسال",
+                                imageVector = if (isEditingMode) Icons.Default.CheckCircle else Icons.Default.Send,
+                                contentDescription = if (isEditingMode) "حفظ التعديل" else "إرسال",
                                 tint = messengerBlue,
                                 modifier = Modifier.size(23.dp)
                             )
                         }
-                    } else {
+                    } else if (!isEditingMode) {
                         IconButton(
                             onClick = {
                                 val now = System.currentTimeMillis()

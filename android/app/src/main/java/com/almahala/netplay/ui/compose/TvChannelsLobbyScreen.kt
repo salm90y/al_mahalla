@@ -329,7 +329,7 @@ fun TvChannelsLobbyScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = {
@@ -341,23 +341,24 @@ fun TvChannelsLobbyScreen(
                             isCreateRoomDialogOpen = true
                         },
                         modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                            .weight(1.05f)
+                            .height(38.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        shape = RoundedCornerShape(11.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
                     ) {
                         Icon(
                             imageVector = Icons.Default.Add,
                             contentDescription = null,
                             tint = Color.White,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "إنشاء غرفة فضائية",
+                            text = "إنشاء غرفة",
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             color = Color.White
                         )
                     }
@@ -370,28 +371,29 @@ fun TvChannelsLobbyScreen(
                             isJoinRoomDialogOpen = true
                         },
                         modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
+                            .weight(0.95f)
+                            .height(38.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        shape = RoundedCornerShape(11.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = Color.White,
-                            contentColor = Color(0xFF0F172A)
+                            containerColor = Color(0xFFEFF6FF),
+                            contentColor = Color(0xFF1D4ED8)
                         ),
-                        border = BorderStroke(1.dp, Color(0xFFCBD5E1))
+                        border = BorderStroke(1.dp, Color(0xFFBFDBFE))
                     ) {
                         Icon(
                             imageVector = Icons.Default.Tag,
                             contentDescription = null,
-                            tint = Color(0xFF0284C7),
-                            modifier = Modifier.size(18.dp)
+                            tint = Color(0xFF2563EB),
+                            modifier = Modifier.size(15.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "انضمام برمز القناة",
+                            text = "دخول برمز",
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = Color(0xFF0F172A)
+                            fontSize = 12.sp,
+                            color = Color(0xFF1D4ED8)
                         )
                     }
                 }
@@ -860,22 +862,30 @@ fun TvChannelsLobbyScreen(
                                             }
                                         )
                                     },
-                                    modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
-                                    shape = RoundedCornerShape(10.dp)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                    shape = RoundedCornerShape(11.dp)
                                 ) {
                                     if (isCreatingRoom) {
-                                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp))
+                                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                                     } else {
-                                        Text("بدء البث", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                                        Text("بدء البث", fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
                                     }
                                 }
 
                                 OutlinedButton(
                                     onClick = { isCreateRoomDialogOpen = false },
-                                    shape = RoundedCornerShape(10.dp)
+                                    modifier = Modifier
+                                        .weight(0.55f)
+                                        .height(38.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    shape = RoundedCornerShape(11.dp),
+                                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
                                 ) {
-                                    Text("إلغاء", fontFamily = TajawalFontFamily)
+                                    Text("إلغاء", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = Color(0xFF475569))
                                 }
                             }
                         }

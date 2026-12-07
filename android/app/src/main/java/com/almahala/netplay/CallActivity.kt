@@ -120,6 +120,7 @@ class CallActivity : AppCompatActivity() {
         isRingingOnly = false
         isShowingIncomingUi = false
         isCallActive = false
+        AppSettingsManager.setPeerCallProtection(this, false)
         releaseProximityWakeLock(waitForNoProximity = false)
         try {
             if (wasRingingOnly && isIncoming) {
@@ -167,7 +168,7 @@ class CallActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -347,14 +348,14 @@ class CallActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
-        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        AppSettingsManager.markActivityResumed(this)
         updateProximityWakeLock()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
         }
     }
 
@@ -415,6 +416,7 @@ class CallActivity : AppCompatActivity() {
         isShowingIncomingUi = false
         isCallActive = false
         currentActiveRoomId = ""
+        AppSettingsManager.setPeerCallProtection(this, false)
         if (!isEnding) {
             isEnding = true
             try {

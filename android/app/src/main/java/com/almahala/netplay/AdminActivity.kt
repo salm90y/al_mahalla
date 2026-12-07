@@ -35,7 +35,7 @@ private lateinit var accountsContainer: LinearLayout
 private var searchQuery = ""
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
 val currentUser = UserManager.getCurrentUser(this)
         if (currentUser == null || (!currentUser.isAdmin && currentUser.role != "مشرف" && currentUser.role != "مدير" && currentUser.role != "أدمن" && currentUser.role != "admin" && !currentUser.email.equals("ahmed1986y5@gmail.com", ignoreCase = true))) {
             Toast.makeText(this, "هذه الصفحة مخصصة لمدير النظام فقط", Toast.LENGTH_SHORT).show()
@@ -351,7 +351,7 @@ val deleteBtn = TextView(this).apply {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+            AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
         }
     }
 

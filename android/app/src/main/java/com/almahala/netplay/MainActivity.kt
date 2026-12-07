@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
 
         super.onCreate(savedInstanceState)
-        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.isScreenshotBlock(this))
+        AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
         runCatching {
  hideSystemUI() 
 }
@@ -637,7 +637,7 @@ matchCoordinator?.isWaitingForPeer = false
         runCatching {
 
             val surface = GameSurfaceView(this)
-            runCatching { surface.setSecure(AppSettingsManager.isScreenshotBlock(this)) }
+            runCatching { surface.setSecure(AppSettingsManager.shouldBlockCurrentScreen(this, this)) }
             surface.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             gameContainer.addView(surface, 0)
             gameSurfaceView = surface

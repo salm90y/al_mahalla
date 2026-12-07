@@ -15,7 +15,9 @@ data class UserProfile(
     val role: String = "عضو",
     val banType: String = "none",
     val avatar: String = "",
-    val email: String = ""
+    val email: String = "",
+    val preventChatScreenshot: Boolean = false,
+    val preventRoomScreenshot: Boolean = false
 ) {
     val avatarUrl: String
         get() = avatar
@@ -45,11 +47,14 @@ private fun getPrefs(context: Context): SharedPreferences {
             put("banType", user.banType)
             put("avatar", user.avatar)
             put("email", user.email)
+            put("preventChatScreenshot", user.preventChatScreenshot)
+            put("preventRoomScreenshot", user.preventRoomScreenshot)
         }
         getPrefs(context).edit()
             .putString(KEY_AUTH_USER_JSON, userObj.toString())
             .putString(KEY_JWT_TOKEN, token)
             .apply()
+        AppSettingsManager.syncPrivacyFromProfile(context, user)
     }
     /**
      * Returns the currently authenticated user profile verified by Cloudflare JWT
@@ -84,7 +89,9 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
                 role = resolvedRole,
                 banType = obj.optString("banType", "none"),
                 avatar = obj.optString("avatar", ""),
-                email = email
+                email = email,
+                preventChatScreenshot = obj.optBoolean("preventChatScreenshot", false),
+                preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false)
             )
         } catch (e: Exception) {
             null
@@ -132,7 +139,9 @@ val usersList = mutableListOf<UserProfile>()
                             role = if (isSuper) "مدير" else rawRole.ifBlank { "عضو" },
                             banType = obj.optString("banType", "none"),
                             avatar = obj.optString("avatar", ""),
-                            email = email
+                            email = email,
+                            preventChatScreenshot = obj.optBoolean("preventChatScreenshot", false),
+                            preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false)
                         )
                     )
                 }
@@ -156,6 +165,8 @@ fun saveAllUsers(context: Context, list: List<UserProfile>) {
                 put("banType", u.banType)
                 put("avatar", u.avatar)
                 put("email", u.email)
+                put("preventChatScreenshot", u.preventChatScreenshot)
+                put("preventRoomScreenshot", u.preventRoomScreenshot)
             }
             array.put(obj)
         }

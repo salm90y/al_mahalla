@@ -334,49 +334,49 @@ fun YouTubeLobbyScreen(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 // ====================================================
-                // 2. ORGANIZED MODERN ACTION CARD (Light + Sleek Red Accent)
+                // 2. ORGANIZED MODERN ACTION CARD (Unified App Blue Theme + Small Compact Buttons)
                 // ====================================================
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = Color.White,
-                    border = BorderStroke(1.dp, Color(0xFFF1F5F9)),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
                     shadowElevation = 2.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(RoundedCornerShape(13.dp))
-                                    .background(Color(0xFFFEF2F2))
-                                    .border(1.dp, Color(0xFFFECACA), RoundedCornerShape(13.dp)),
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(Color(0xFFEFF6FF))
+                                    .border(1.dp, Color(0xFFBFDBFE), RoundedCornerShape(11.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.SmartDisplay,
                                     contentDescription = null,
-                                    tint = Color(0xFFDC2626),
-                                    modifier = Modifier.size(22.dp)
+                                    tint = Color(0xFF2563EB),
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "المشاهدة الجماعية المتزامنة",
-                                    fontSize = 15.sp,
+                                    fontSize = 14.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = Color(0xFF0F172A)
                                 )
                                 Text(
                                     text = "أنشئ غرفتك في ثوانٍ أو انضم لأصدقائك بالكود",
-                                    fontSize = 11.5.sp,
+                                    fontSize = 11.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = Color(0xFF64748B)
                                 )
@@ -385,7 +385,7 @@ fun YouTubeLobbyScreen(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Button(
@@ -393,23 +393,23 @@ fun YouTubeLobbyScreen(
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onOpenCreateRoom()
                                 },
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(11.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier
-                                    .weight(1.15f)
-                                    .height(48.dp)
+                                    .weight(1.1f)
+                                    .height(38.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.AddCircleOutline,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = "إنشاء غرفة جديدة",
-                                    fontSize = 12.5.sp,
+                                    text = "إنشاء غرفة",
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = Color.White,
@@ -424,30 +424,30 @@ fun YouTubeLobbyScreen(
                                     joinErrorMessage = null
                                     isJoinRoomDialogOpen = true
                                 },
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                shape = RoundedCornerShape(11.dp),
+                                border = BorderStroke(1.dp, Color(0xFFBFDBFE)),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = Color(0xFFFEF2F2),
-                                    contentColor = Color(0xFFB91C1C)
+                                    containerColor = Color(0xFFEFF6FF),
+                                    contentColor = Color(0xFF1D4ED8)
                                 ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(0.95f)
-                                    .height(48.dp)
+                                    .height(38.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.VpnKey,
                                     contentDescription = null,
-                                    tint = Color(0xFFDC2626),
-                                    modifier = Modifier.size(17.dp)
+                                    tint = Color(0xFF2563EB),
+                                    modifier = Modifier.size(15.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
                                     text = "دخول بكود",
-                                    fontSize = 12.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color(0xFFB91C1C),
+                                    color = Color(0xFF1D4ED8),
                                     maxLines = 1
                                 )
                             }

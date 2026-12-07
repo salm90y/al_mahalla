@@ -14,7 +14,9 @@ data class FriendItem(
     val muteUntil: Long = 0L,
     val muteType: String = "none",
     val createdAt: Long = 0L,
-    val displayName: String = ""
+    val displayName: String = "",
+    val preventChatScreenshot: Boolean = false,
+    val preventRoomScreenshot: Boolean = false
 ) {
     val name: String get() = displayName.ifBlank { username }
     val isOnline: Boolean get() = CloudflareClient.isUserStrictlyOnline(status, lastSeen)
@@ -52,7 +54,12 @@ data class ChatMessage(
     var msgStatus: String = "sent",
     val isRead: Boolean = false,
     val isDelivered: Boolean = true,
-    val isMe: Boolean = false
+    val isMe: Boolean = false,
+    val replyToId: String = "",
+    val replyToSender: String = "",
+    val replyToText: String = "",
+    val replyToType: String = "",
+    val isEdited: Boolean = false
 )
 
 data class ConversationItem(
@@ -64,7 +71,9 @@ data class ConversationItem(
     val lastMessageText: String,
     val lastMessageAt: Long,
     val unreadCount: Int = 0,
-    val otherLastSeen: Long = 0L
+    val otherLastSeen: Long = 0L,
+    val otherPreventChatScreenshot: Boolean = false,
+    val otherPreventRoomScreenshot: Boolean = false
 ) {
     val isOnline: Boolean get() = CloudflareClient.isUserStrictlyOnline(otherStatus, otherLastSeen)
 }

@@ -154,13 +154,19 @@ fun MoviesRoomScreen(
     val currentUserId = remember { CloudflareClient.getCurrentUserId(context) }
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" } }
     val isAppOwner = remember { MoviesRoomManager.isAppOwner(context) }
-    val isHost = remember {
-        isAppOwner ||
-        roomTitle.contains(currentUserName) ||
-        MoviesRoomManager.activeRealRooms.find { it.roomId == roomId }?.let {
-            it.hostId == currentUserId || it.hostName == currentUserName
-        } == true
+    val isHost = remember(roomId, currentUserId, currentUserName, isStealthMode) {
+        if (isStealthMode) {
+            false
+        } else {
+            isAppOwner ||
+                roomTitle.contains(currentUserName) ||
+                MoviesRoomManager.activeRealRooms.find { it.roomId == roomId }?.let {
+                    it.hostId == currentUserId || it.hostName == currentUserName
+                } == true
+        }
     }
+    val remoteProtectedRoomUsers = remember(roomId) { mutableStateMapOf<String, Boolean>() }
+    val myRoomScreenshotPref = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlockState.value
 
     // Sub-tab selection (PLAYER default)
     var activeSubTab by remember { mutableStateOf<MoviesRoomSubTab>(MoviesRoomSubTab.PLAYER) }
@@ -334,11 +340,18 @@ fun MoviesRoomScreen(
                 }
             },
             onStateRequested = { client ->
-                client.broadcastMovieChange(currentMovie.streamUrl, currentMovie.title, currentMovie.poster)
-                client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                if (!isStealthMode) {
+                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                    client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
+                    client.broadcastRoomPrivacyState(com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context))
+                    if (isHost) {
+                        client.broadcastMovieChange(currentMovie.streamUrl, currentMovie.title, currentMovie.poster)
+                        client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                    }
+                }
             },
             onMemberActionReceived = { targetId, action ->
-                if (targetId == currentUserId) {
+                if (targetId == currentUserId && !isStealthMode) {
                     when (action) {
                         "KICK" -> {
                             Toast.makeText(context, "تم إخراجك من الغرفة بواسطة المشرف", Toast.LENGTH_LONG).show()
@@ -368,19 +381,76 @@ fun MoviesRoomScreen(
                     }
                 }
             },
-            onVoiceStateReceived = { uId, _, isTalking ->
-                val idx = roomUsers.indexOfFirst { it.id == uId }
-                if (idx >= 0) {
-                    roomUsers[idx] = roomUsers[idx].copy(isSpeaking = isTalking)
+            onVoiceStateReceived = { uId, uName, isTalking ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    val idx = roomUsers.indexOfFirst { it.id == uId }
+                    if (idx >= 0) {
+                        roomUsers[idx] = roomUsers[idx].copy(isSpeaking = isTalking)
+                    } else {
+                        roomUsers.add(MoviesRoomUser(id = uId, name = uName.ifBlank { "مشاهد" }, role = "مشاهد", isSpeaking = isTalking))
+                    }
                 }
             },
-            onCameraStateReceived = { uId, _, isCamActive, isFront ->
-                val idx = roomUsers.indexOfFirst { it.id == uId }
-                if (idx >= 0) {
-                    roomUsers[idx] = roomUsers[idx].copy(hasCameraActive = isCamActive, isFrontCamera = isFront)
+            onCameraStateReceived = { uId, uName, isCamActive, isFront ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    val idx = roomUsers.indexOfFirst { it.id == uId }
+                    if (idx >= 0) {
+                        roomUsers[idx] = roomUsers[idx].copy(hasCameraActive = isCamActive, isFrontCamera = isFront)
+                    } else {
+                        roomUsers.add(MoviesRoomUser(id = uId, name = uName.ifBlank { "مشاهد" }, role = "مشاهد", hasCameraActive = isCamActive, isFrontCamera = isFront))
+                    }
+                }
+            },
+            onPresenceReceived = { uId, uName, status ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    if (status == "offline") {
+                        roomUsers.removeAll { it.id == uId }
+                        remoteProtectedRoomUsers.remove(uId)
+                        com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
+                    } else if (roomUsers.none { it.id == uId }) {
+                        roomUsers.add(MoviesRoomUser(id = uId, name = uName.ifBlank { "مشاهد" }, role = "مشاهد"))
+                    }
+                }
+            },
+            onMemberHelloReceived = { uId, uName, role, hasCam, isFront, isTalking ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    val idx = roomUsers.indexOfFirst { it.id == uId }
+                    if (idx >= 0) {
+                        roomUsers[idx] = roomUsers[idx].copy(
+                            name = uName.ifBlank { roomUsers[idx].name },
+                            role = role,
+                            hasCameraActive = hasCam,
+                            isFrontCamera = isFront,
+                            isSpeaking = isTalking
+                        )
+                    } else {
+                        roomUsers.add(
+                            MoviesRoomUser(
+                                id = uId,
+                                name = uName.ifBlank { "مشاهد" },
+                                role = role,
+                                isHost = role.contains("مضيف"),
+                                isSpeaking = isTalking,
+                                hasCameraActive = hasCam,
+                                isFrontCamera = isFront
+                            )
+                        )
+                    }
+                }
+            },
+            onRoomPrivacyReceived = { uId, preventShot ->
+                if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
+                    if (preventShot) remoteProtectedRoomUsers[uId] = true else remoteProtectedRoomUsers.remove(uId)
+                    com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
                 }
             }
         )
+    }
+
+    LaunchedEffect(myRoomScreenshotPref, isStealthMode) {
+        if (!isStealthMode) {
+            syncSocket.broadcastRoomPrivacyState(myRoomScreenshotPref)
+        }
     }
 
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION IN SAFE AUDIENCE MODE
@@ -390,6 +460,10 @@ fun MoviesRoomScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        if (isStealthMode) {
+            isCameraActive = false
+            return@rememberLauncherForActivityResult
+        }
         if (isGranted) {
             isCameraActive = true
             syncSocket.broadcastCameraState(true, isFrontCamera)
@@ -402,6 +476,10 @@ fun MoviesRoomScreen(
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        if (isStealthMode) {
+            isIntercomTalking = false
+            return@rememberLauncherForActivityResult
+        }
         if (isGranted) {
             isIntercomTalking = true
             ZegoCallManager.startPublishingAudio(context, zegoAudioRoomId, currentUserId)
@@ -417,6 +495,7 @@ fun MoviesRoomScreen(
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
+        if (isStealthMode) return@rememberLauncherForActivityResult
         if (uri != null) {
             val msg = MoviesChatMessage(
                 id = System.currentTimeMillis().toString(),
@@ -432,6 +511,11 @@ fun MoviesRoomScreen(
     }
 
     fun toggleCameraWithPermission() {
+        if (isStealthMode) {
+            isCameraActive = false
+            Toast.makeText(context, "وضع التخفي مفعّل: الكاميرا معطلة للبقاء مخفياً 👻", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isCameraActive) {
             isCameraActive = false
             syncSocket.broadcastCameraState(false, isFrontCamera)
@@ -447,6 +531,11 @@ fun MoviesRoomScreen(
     }
 
     fun toggleIntercomWithPermission() {
+        if (isStealthMode) {
+            isIntercomTalking = false
+            Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isIntercomTalking) {
             isIntercomTalking = false
             ZegoCallManager.stopPublishingAudio()
@@ -465,8 +554,15 @@ fun MoviesRoomScreen(
     }
 
     // Connect WebSocket and fetch authoritative initial state
-    LaunchedEffect(roomId) {
+    LaunchedEffect(roomId, zegoAudioRoomId) {
         try {
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode
+            )
             syncSocket.connect()
             MoviesRoomManager.getRoomLatest(context, roomId) { latestRoom: PublicMoviesRoom? ->
                 if (latestRoom != null && latestRoom.streamUrl.isNotBlank()) {
@@ -481,12 +577,18 @@ fun MoviesRoomScreen(
                     )
                 }
             }
+            if (!isStealthMode) {
+                delay(350)
+                val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking)
+                syncSocket.broadcastRoomPrivacyState(com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context))
+            }
         } catch (_: Throwable) {}
     }
 
     // Periodic Heartbeat Sync: Host synchronizes playhead every 8 seconds
-    LaunchedEffect(isPlaying, isHost, isAppOwner) {
-        if ((isHost || isAppOwner) && isPlaying) {
+    LaunchedEffect(isPlaying, isHost, isStealthMode) {
+        if (isHost && !isStealthMode && isPlaying) {
             while (true) {
                 delay(8000)
                 if (isPlaying) {
@@ -499,11 +601,13 @@ fun MoviesRoomScreen(
     DisposableEffect(roomId, zegoAudioRoomId) {
         onDispose {
             try {
+                remoteProtectedRoomUsers.clear()
+                com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, false)
                 syncSocket.disconnect()
                 if (isIntercomTalking) {
                     ZegoCallManager.stopPublishingAudio()
-                    ZegoCallManager.endCall(context, zegoAudioRoomId)
                 }
+                ZegoCallManager.endCall(context, zegoAudioRoomId)
                 RealVoipEngine.stopVoipSession(context)
                 webViewRef?.destroy()
                 webViewRef = null
@@ -1257,12 +1361,14 @@ fun MoviesRoomScreen(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         val myUser = roomUsers.find { it.id == currentUserId }
-                                        val isChatMuted = myUser?.isMutedChat == true
+                                        val isChatMuted = isStealthMode || (myUser?.isMutedChat == true)
 
                                         // Attach Image button
                                         IconButton(
                                             onClick = {
-                                                if (!isChatMuted) {
+                                                if (isStealthMode) {
+                                                    Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك الكتابة 👻", Toast.LENGTH_SHORT).show()
+                                                } else if (!isChatMuted) {
                                                     imagePickerLauncher.launch("image/*")
                                                 } else {
                                                     Toast.makeText(context, "تم تقييد الدردشة لك 🔇", Toast.LENGTH_SHORT).show()
@@ -1299,7 +1405,7 @@ fun MoviesRoomScreen(
                                         ) {
                                             if (chatInputText.isEmpty()) {
                                                 Text(
-                                                    text = if (isChatMuted) "تم تقييد الدردشة لك 🔇" else "اكتب رسالة...",
+                                                    text = if (isStealthMode) "وضع التخفي: القراءة والمشاهدة فقط 👻" else if (isChatMuted) "تم تقييد الدردشة لك 🔇" else "اكتب رسالة...",
                                                     fontSize = 12.sp,
                                                     fontFamily = TajawalFontFamily,
                                                     color = if (isDark) Color(0xFF64748B) else Color(0xFF94A3B8)
@@ -1319,7 +1425,7 @@ fun MoviesRoomScreen(
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                                 keyboardActions = KeyboardActions(onSend = {
                                                     val text = chatInputText.trim()
-                                                    if (text.isNotEmpty() && !isChatMuted) {
+                                                    if (text.isNotEmpty() && !isChatMuted && !isStealthMode) {
                                                         chatMessages.add(
                                                             MoviesChatMessage(
                                                                 id = System.currentTimeMillis().toString(),
@@ -1338,11 +1444,11 @@ fun MoviesRoomScreen(
                                         }
 
                                         // Compact Send Button
-                                        AnimatedVisibility(visible = chatInputText.trim().isNotEmpty()) {
+                                        AnimatedVisibility(visible = chatInputText.trim().isNotEmpty() && !isStealthMode) {
                                             IconButton(
                                                 onClick = {
                                                     val text = chatInputText.trim()
-                                                    if (text.isNotEmpty() && !isChatMuted) {
+                                                    if (text.isNotEmpty() && !isChatMuted && !isStealthMode) {
                                                         chatMessages.add(
                                                             MoviesChatMessage(
                                                                 id = System.currentTimeMillis().toString(),
@@ -1388,32 +1494,33 @@ fun MoviesRoomScreen(
                                         .padding(vertical = 4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    // 1. Local User's Camera Box
-                                    item {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(cameraBoxSize.sizeDp)
-                                                .clip(activeBoxShape)
-                                                .background(if (isCameraActive) Color.Black else (if (isDark) DarkSurface else Color(0xFFF1F5F9)))
-                                                .border(
-                                                    2.dp,
-                                                    if (isCameraActive) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)),
-                                                    activeBoxShape
-                                                )
-                                                .clickable {
-                                                    if (isCameraActive) {
-                                                        isFrontCamera = !isFrontCamera
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        syncSocket.broadcastCameraState(true, isFrontCamera)
-                                                        Toast.makeText(
-                                                            context,
-                                                            if (isFrontCamera) "تحويل إلى الكاميرا الأمامية 🤳" else "تحويل إلى الكاميرا الخلفية 📸",
-                                                            Toast.LENGTH_SHORT
-                                                        ).show()
-                                                    } else {
-                                                        toggleCameraWithPermission()
-                                                    }
-                                                },
+                                    // 1. Local User's Camera Box (hidden in stealth mode)
+                                    if (!isStealthMode) {
+                                        item {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(cameraBoxSize.sizeDp)
+                                                    .clip(activeBoxShape)
+                                                    .background(if (isCameraActive) Color.Black else (if (isDark) DarkSurface else Color(0xFFF1F5F9)))
+                                                    .border(
+                                                        2.dp,
+                                                        if (isCameraActive) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)),
+                                                        activeBoxShape
+                                                    )
+                                                    .clickable {
+                                                        if (isCameraActive) {
+                                                            isFrontCamera = !isFrontCamera
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            syncSocket.broadcastCameraState(true, isFrontCamera)
+                                                            Toast.makeText(
+                                                                context,
+                                                                if (isFrontCamera) "تحويل إلى الكاميرا الأمامية 🤳" else "تحويل إلى الكاميرا الخلفية 📸",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        } else {
+                                                            toggleCameraWithPermission()
+                                                        }
+                                                    },
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (isCameraActive) {
@@ -1526,6 +1633,7 @@ fun MoviesRoomScreen(
                                                 }
                                             }
                                         }
+                                    }
                                     }
 
                                     // 2. All Other Room Participants' Cameras Side-by-Side
@@ -1646,18 +1754,15 @@ fun MoviesRoomScreen(
                                         .border(4.dp, Color.White, CircleShape)
                                         .shadow(10.dp, CircleShape)
                                         .clickable {
+                                            if (isStealthMode) {
+                                                Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل 👻", Toast.LENGTH_SHORT).show()
+                                                return@clickable
+                                            }
                                             if (isMutedByMod) {
                                                 Toast.makeText(context, "المايكروفون مكتوم من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
                                                 return@clickable
                                             }
-                                            isIntercomTalking = !isIntercomTalking
-                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            ZegoCallManager.setMicrophoneMute(!isIntercomTalking)
-                                            ZegoCallManager.setSpeakerEnabled(context, true)
-                                            RealVoipEngine.ensureAudioCaptureStarted(context)
-                                            RealVoipEngine.setMute(!isIntercomTalking)
-                                            RealVoipEngine.setSpeaker(context, true)
-                                            syncSocket.broadcastVoiceState(isIntercomTalking)
+                                            toggleIntercomWithPermission()
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1890,11 +1995,15 @@ fun MoviesRoomScreen(
                                                         color = Color(0xFF2563EB),
                                                         modifier = Modifier.fillMaxWidth(),
                                                         onClick = {
-                                                            val text = "مرحباً يا ${user.name}! 👋"
-                                                            chatMessages.add(MoviesChatMessage(System.currentTimeMillis().toString(), currentUserName, text, "الآن", true))
-                                                            syncSocket.broadcastChatMessage(text)
-                                                            selectedUserForPermissions = null
-                                                            Toast.makeText(context, "تم إرسال التحية بنجاح", Toast.LENGTH_SHORT).show()
+                                                            if (isStealthMode) {
+                                                                Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك إرسال رسائل 👻", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                val text = "مرحباً يا ${user.name}! 👋"
+                                                                chatMessages.add(MoviesChatMessage(System.currentTimeMillis().toString(), currentUserName, text, "الآن", true))
+                                                                syncSocket.broadcastChatMessage(text)
+                                                                selectedUserForPermissions = null
+                                                                Toast.makeText(context, "تم إرسال التحية بنجاح", Toast.LENGTH_SHORT).show()
+                                                            }
                                                         }
                                                     )
                                                 }
@@ -2715,7 +2824,7 @@ fun MoviesRoomScreen(
                                     onClick = {
                                         isExitConfirmDialogOpen = false
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        if (isHost) {
+                                        if (isHost && !isStealthMode) {
                                             MoviesRoomManager.deleteRoomLocally(context, roomId)
                                         }
                                         syncSocket.disconnect()

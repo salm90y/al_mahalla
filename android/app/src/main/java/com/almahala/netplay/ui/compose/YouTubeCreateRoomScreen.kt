@@ -197,7 +197,7 @@ fun YouTubeCreateRoomScreen(
             bottomBar = {
                 Surface(
                     color = surfaceBg,
-                    shadowElevation = 8.dp,
+                    shadowElevation = 6.dp,
                     border = BorderStroke(0.75.dp, borderColor),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -205,14 +205,14 @@ fun YouTubeCreateRoomScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
                             onClick = { if (!isCreating) onBack() },
                             enabled = !isCreating,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, borderColor),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = subtleBg,
@@ -220,12 +220,12 @@ fun YouTubeCreateRoomScreen(
                             ),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             modifier = Modifier
-                                .weight(0.42f)
-                                .height(48.dp)
+                                .weight(0.45f)
+                                .height(40.dp)
                         ) {
                             Text(
                                 text = "إلغاء",
-                                fontSize = 13.5.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = TajawalFontFamily,
                                 maxLines = 1
@@ -280,9 +280,9 @@ fun YouTubeCreateRoomScreen(
                             enabled = !isCreating,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                .height(40.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = primaryBlue,
                                 disabledContainerColor = primaryBlue.copy(alpha = 0.6f)
@@ -291,13 +291,13 @@ fun YouTubeCreateRoomScreen(
                             if (isCreating) {
                                 CircularProgressIndicator(
                                     color = Color.White,
-                                    strokeWidth = 2.2.dp,
-                                    modifier = Modifier.size(19.dp)
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "جاري الإنشاء...",
-                                    fontSize = 13.5.sp,
+                                    fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = Color.White,
@@ -308,12 +308,12 @@ fun YouTubeCreateRoomScreen(
                                     imageVector = Icons.Default.PlayArrow,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = "إنشاء الغرفة وبدء المشاهدة",
-                                    fontSize = 14.sp,
+                                    text = "إنشاء وبدء المشاهدة",
+                                    fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = Color.White,

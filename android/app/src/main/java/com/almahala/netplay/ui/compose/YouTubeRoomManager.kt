@@ -1021,7 +1021,8 @@ class YouTubeSyncWebSocket(
     private val onConnectionStateChanged: ((isConnected: Boolean) -> Unit)? = null,
     private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null,
     private val onCameraLayoutReceived: ((layoutMode: String, boxSize: String, boxShape: String) -> Unit)? = null,
-    private val onRoomClosed: (() -> Unit)? = null
+    private val onRoomClosed: (() -> Unit)? = null,
+    private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1084,7 +1085,7 @@ class YouTubeSyncWebSocket(
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
                             val status = obj.optString("status", "online")
-                            if (uId.isNotEmpty() && uId != myId) {
+                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
                                 mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
                             }
                         }
@@ -1097,10 +1098,12 @@ class YouTubeSyncWebSocket(
                             val isTalking = obj.optBoolean("isTalking", false)
                             val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.8 else 0.15).toFloat()
                             val avatarUrl = obj.optString("avatarUrl", "")
-                            if (uId.isNotEmpty() && uId != myId) {
+                            val preventShot = obj.optBoolean("preventRoomScreenshot", false)
+                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
                                 mainHandler.post {
                                     onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking, avatarUrl)
                                     onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
+                                    onRoomPrivacyReceived?.invoke(uId, preventShot)
                                 }
                             }
                         }
@@ -1146,10 +1149,11 @@ class YouTubeSyncWebSocket(
                             mainHandler.post { onChatMessageReceived(msg) }
                         }
                         "yt_request_state" -> {
+                            if (isStealthMode) return
                             val reqId = obj.optString("requesterId", senderId)
                             val reqName = obj.optString("requesterName", obj.optString("senderName", "مشاهد"))
                             mainHandler.post {
-                                if (reqId.isNotEmpty() && reqId != myId) {
+                                if (reqId.isNotEmpty() && reqId != myId && !reqId.startsWith("stealth_")) {
                                     onPresenceReceived?.invoke(reqId, reqName, "online")
                                 }
                                 onStateRequested?.invoke(this@YouTubeSyncWebSocket)
@@ -1177,6 +1181,7 @@ class YouTubeSyncWebSocket(
                         }
                         "yt_voice_state" -> {
                             val uId = obj.optString("userId")
+                            if (uId.startsWith("stealth_")) return
                             val uName = obj.optString("username")
                             val isTalking = obj.optBoolean("isTalking", false)
                             val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.85 else 0.15).toFloat()
@@ -1189,6 +1194,7 @@ class YouTubeSyncWebSocket(
                         }
                         "yt_camera_state" -> {
                             val uId = obj.optString("userId")
+                            if (uId.startsWith("stealth_")) return
                             val uName = obj.optString("username")
                             val isCam = obj.optBoolean("isCameraActive", false)
                             val isFront = obj.optBoolean("isFront", true)
@@ -1200,6 +1206,13 @@ class YouTubeSyncWebSocket(
                             val boxShape = obj.optString("boxShape", "")
                             if (layoutMode.isNotEmpty() || boxSize.isNotEmpty() || boxShape.isNotEmpty()) {
                                 mainHandler.post { onCameraLayoutReceived?.invoke(layoutMode, boxSize, boxShape) }
+                            }
+                        }
+                        "yt_room_privacy" -> {
+                            val uId = obj.optString("userId", senderId)
+                            val preventShot = obj.optBoolean("preventRoomScreenshot", false)
+                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                                mainHandler.post { onRoomPrivacyReceived?.invoke(uId, preventShot) }
                             }
                         }
                         "yt_room_closed" -> {
@@ -1238,6 +1251,7 @@ class YouTubeSyncWebSocket(
     }
 
     private fun safeSend(payload: JSONObject) {
+        if (isStealthMode) return
         try {
             payload.put("clientToken", clientToken)
             if (!payload.has("senderId")) {
@@ -1253,6 +1267,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun requestCurrentState() {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_request_state")
             put("requesterId", CloudflareClient.getCurrentUserId(context))
@@ -1268,7 +1283,8 @@ class YouTubeSyncWebSocket(
         isTalking: Boolean,
         voiceLevel: Float = if (isTalking) 0.85f else 0.15f,
         avatarUrl: String = com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
-            ?: CloudflareClient.getCachedUserAvatar(context, CloudflareClient.getCurrentUserId(context), CloudflareClient.getCurrentUsername(context))
+            ?: CloudflareClient.getCachedUserAvatar(context, CloudflareClient.getCurrentUserId(context), CloudflareClient.getCurrentUsername(context)),
+        preventRoomScreenshot: Boolean = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context)
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -1281,6 +1297,17 @@ class YouTubeSyncWebSocket(
             put("isTalking", isTalking)
             put("voiceLevel", voiceLevel.toDouble())
             put("avatarUrl", avatarUrl)
+            put("preventRoomScreenshot", preventRoomScreenshot)
+        }
+        safeSend(payload)
+    }
+
+    fun broadcastRoomPrivacyState(preventRoomScreenshot: Boolean) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "yt_room_privacy")
+            put("userId", CloudflareClient.getCurrentUserId(context))
+            put("preventRoomScreenshot", preventRoomScreenshot)
         }
         safeSend(payload)
     }
@@ -1297,6 +1324,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun broadcastVideoChange(videoId: String, videoTitle: String, positionSec: Float = 0f, isPlaying: Boolean = true) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_video_change")
             put("videoId", videoId)
@@ -1310,6 +1338,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun broadcastPlaybackState(isPlaying: Boolean, positionSec: Float) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_playback_state")
             put("isPlaying", isPlaying)
@@ -1319,6 +1348,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun broadcastChatMessage(text: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_chat_message")
             put("id", "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
@@ -1330,6 +1360,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun requestVideoChange(videoId: String, videoTitle: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_video_request")
             put("videoId", videoId)
@@ -1341,6 +1372,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun rejectVideoChange(requesterId: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_video_reject")
             put("targetUserId", requesterId)
@@ -1349,6 +1381,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun broadcastMemberAction(targetUserId: String, actionType: String) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_member_action")
             put("targetUserId", targetUserId)
@@ -1358,6 +1391,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun broadcastVoiceState(isTalking: Boolean, voiceLevel: Float = if (isTalking) 0.85f else 0.15f) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_voice_state")
             put("isTalking", isTalking)
@@ -1369,6 +1403,7 @@ class YouTubeSyncWebSocket(
     }
 
     fun broadcastCameraState(isCameraActive: Boolean, isFront: Boolean) {
+        if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_camera_state")
             put("isCameraActive", isCameraActive)

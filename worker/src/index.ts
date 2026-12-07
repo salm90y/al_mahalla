@@ -133,6 +133,10 @@ export class ChatRoomDO {
 
       server.addEventListener("message", async (event) => {
         try {
+          const session = this.sessions.get(server);
+          if (session?.isStealth) {
+            return;
+          }
           if (typeof event.data === "string") {
             try {
               const data = JSON.parse(event.data);
@@ -407,6 +411,8 @@ function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
     email_verified: Number(user.email_verified || 0) === 1 || user.email_verified === true ? 1 : 0,
     created_at: Number(user.created_at || Date.now()),
     last_seen: Number(user.last_seen || Date.now()),
+    prevent_chat_screenshot: Number(user.prevent_chat_screenshot || 0) === 1 || user.prevent_chat_screenshot === true ? 1 : 0,
+    prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true ? 1 : 0,
     needs_d1_sync: !!user.needs_d1_sync,
   };
 }
@@ -429,6 +435,8 @@ function buildUserDirMetadata(cleanUser: any) {
     auth_provider: cleanUser.auth_provider || "local",
     oauth_sub: cleanUser.oauth_sub || "",
     email_verified: cleanUser.email_verified ? 1 : 0,
+    prevent_chat_screenshot: cleanUser.prevent_chat_screenshot ? 1 : 0,
+    prevent_room_screenshot: cleanUser.prevent_room_screenshot ? 1 : 0,
     created_at: Number(cleanUser.created_at || Date.now()),
     last_seen: Number(cleanUser.last_seen || Date.now()),
   };
@@ -1923,7 +1931,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v10");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v11");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -1949,6 +1957,8 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       auth_provider TEXT DEFAULT 'local',
       oauth_sub TEXT DEFAULT '',
       email_verified INTEGER DEFAULT 0,
+      prevent_chat_screenshot INTEGER DEFAULT 0,
+      prevent_room_screenshot INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL,
       last_seen INTEGER NOT NULL,
       livekit_identity TEXT
@@ -1974,6 +1984,8 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       ["auth_provider", "TEXT DEFAULT 'local'"],
       ["oauth_sub", "TEXT DEFAULT ''"],
       ["email_verified", "INTEGER DEFAULT 0"],
+      ["prevent_chat_screenshot", "INTEGER DEFAULT 0"],
+      ["prevent_room_screenshot", "INTEGER DEFAULT 0"],
       ["email", "TEXT"],
       ["phone", "TEXT"],
       ["avatar_url", "TEXT DEFAULT ''"],
@@ -2073,6 +2085,11 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       duration INTEGER DEFAULT 0,
       location_lat REAL DEFAULT 0.0,
       location_lng REAL DEFAULT 0.0,
+      reply_to_id TEXT DEFAULT '',
+      reply_to_sender TEXT DEFAULT '',
+      reply_to_text TEXT DEFAULT '',
+      reply_to_type TEXT DEFAULT '',
+      edited_at INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL,
       is_read INTEGER DEFAULT 0,
       is_delivered INTEGER DEFAULT 1
@@ -2134,7 +2151,17 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       published_by TEXT DEFAULT '',
       created_at INTEGER NOT NULL
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_app_updates_created ON app_updates(created_at DESC)`
+    `CREATE INDEX IF NOT EXISTS idx_app_updates_created ON app_updates(created_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS admin_m3u_playlists (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT DEFAULT '',
+      content TEXT DEFAULT '',
+      channel_count INTEGER DEFAULT 0,
+      created_by TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`
   ];
   if (!quotaHit) {
     for (const q of queries) {
@@ -2188,6 +2215,11 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
         ["duration", "INTEGER DEFAULT 0"],
         ["location_lat", "REAL DEFAULT 0.0"],
         ["location_lng", "REAL DEFAULT 0.0"],
+        ["reply_to_id", "TEXT DEFAULT ''"],
+        ["reply_to_sender", "TEXT DEFAULT ''"],
+        ["reply_to_text", "TEXT DEFAULT ''"],
+        ["reply_to_type", "TEXT DEFAULT ''"],
+        ["edited_at", "INTEGER DEFAULT 0"],
         ["is_read", "INTEGER DEFAULT 0"],
         ["is_delivered", "INTEGER DEFAULT 1"]
       ]);
@@ -2239,7 +2271,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v10", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v11", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
@@ -2249,8 +2281,8 @@ async function upsertPrivateMessageInD1(db: any, env: Env | undefined, m: any): 
   const runFullInsert = async () => {
     await db.prepare(
       `INSERT OR REPLACE INTO private_messages
-       (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, file_size, duration, location_lat, location_lng, created_at, is_read, is_delivered)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, file_size, duration, location_lat, location_lng, reply_to_id, reply_to_sender, reply_to_text, reply_to_type, edited_at, created_at, is_read, is_delivered)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       String(m.id),
       String(m.conversation_id || ""),
@@ -2264,6 +2296,11 @@ async function upsertPrivateMessageInD1(db: any, env: Env | undefined, m: any): 
       Number(m.duration || 0),
       Number(m.location_lat || 0),
       Number(m.location_lng || 0),
+      String(m.reply_to_id || ""),
+      String(m.reply_to_sender || ""),
+      String(m.reply_to_text || ""),
+      String(m.reply_to_type || ""),
+      Number(m.edited_at || 0),
       Number(m.created_at || Date.now()),
       Number(m.is_read || 0),
       Number(m.is_delivered ?? 1)
@@ -2788,6 +2825,8 @@ export default {
           is_banned: 0,
           auth_provider: "local",
           email_verified: 1,
+          prevent_chat_screenshot: 0,
+          prevent_room_screenshot: 0,
           created_at: 1786312402310,
           last_seen: Date.now()
         };
@@ -2829,7 +2868,7 @@ export default {
         if (env.DB) {
           try {
             user = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? OR email COLLATE NOCASE = ? LIMIT 1"
+              "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, prevent_chat_screenshot, prevent_room_screenshot, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? OR email COLLATE NOCASE = ? LIMIT 1"
             ).bind(lookupKey, lookupKey).first<any>();
           } catch (e: any) {
             if (isD1SchemaColumnError(e)) {
@@ -2905,6 +2944,8 @@ export default {
           is_admin: resolvedRole === "admin",
           is_banned: 0,
           auth_provider: user.auth_provider || "local",
+          prevent_chat_screenshot: Number(user.prevent_chat_screenshot || 0) === 1 || user.prevent_chat_screenshot === true,
+          prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true,
           created_at: user.created_at,
           last_seen: now
         };
@@ -2944,7 +2985,7 @@ export default {
         if (env.DB) {
           try {
             user = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, last_seen, created_at FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, prevent_chat_screenshot, prevent_room_screenshot, last_seen, created_at FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
             ).bind(auth.id).first<any>();
           } catch (e: any) {
             if (isD1SchemaColumnError(e)) {
@@ -3017,7 +3058,9 @@ export default {
             role_label: getArabicRoleLabel(resolvedRole),
             is_admin: resolvedRole === "admin",
             is_banned: Number(user.is_banned || 0) === 1 ? 1 : 0,
-            ban_reason: user.ban_reason || ""
+            ban_reason: user.ban_reason || "",
+            prevent_chat_screenshot: Number(user.prevent_chat_screenshot || 0) === 1 || user.prevent_chat_screenshot === true,
+            prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true
           };
           isolatePersistedUserIds.add(String(user.id).toLowerCase());
           if (syncedFromKv) {
@@ -5535,7 +5578,7 @@ export default {
         if (env.DB) {
           try {
             uDb = await env.DB.prepare(
-              `SELECT id, username, display_name, email, avatar_url, status, last_seen
+              `SELECT id, username, display_name, email, avatar_url, status, last_seen, prevent_chat_screenshot, prevent_room_screenshot
                FROM users
                WHERE (id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE)
                  AND COALESCE(password_hash, '') != 'auto_gen'
@@ -5638,6 +5681,8 @@ export default {
           resolvedUsername
         );
         const resolvedAvatar = String(uDb?.avatar_url || kvProfile?.avatar_url || resolved?.avatar_url || bestKvPres?.avatar_url || "").trim();
+        const preventChatScreenshot = Number(uDb?.prevent_chat_screenshot ?? kvProfile?.prevent_chat_screenshot ?? 0) === 1 || uDb?.prevent_chat_screenshot === true || kvProfile?.prevent_chat_screenshot === true;
+        const preventRoomScreenshot = Number(uDb?.prevent_room_screenshot ?? kvProfile?.prevent_room_screenshot ?? 0) === 1 || uDb?.prevent_room_screenshot === true || kvProfile?.prevent_room_screenshot === true;
 
         const payload = {
           success: true,
@@ -5648,6 +5693,8 @@ export default {
           is_online: isOnline,
           status: isOnline ? "online" : "offline",
           last_seen: effectiveLastSeen,
+          prevent_chat_screenshot: preventChatScreenshot,
+          prevent_room_screenshot: preventRoomScreenshot,
           server_now: now
         };
         for (const a of fullAliases) {
@@ -5730,7 +5777,7 @@ export default {
         return json({ success: true, users: results });
       }
 
-      // POST/PUT /users/profile or /api/users/profile - Update current user's display name & avatar
+      // POST/PUT /users/profile or /api/users/profile - Update current user's display name, avatar & screenshot privacy settings
       if ((url.pathname === "/users/profile" || url.pathname === "/api/users/profile") && (method === "POST" || method === "PUT")) {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
@@ -5746,6 +5793,19 @@ export default {
           updates.push("avatar_url = ?");
           params.push(body.avatar_url.trim());
         }
+        const hasPreventChat = body.prevent_chat_screenshot !== undefined;
+        const hasPreventRoom = body.prevent_room_screenshot !== undefined;
+        const preventChatInt = (body.prevent_chat_screenshot === true || Number(body.prevent_chat_screenshot) === 1) ? 1 : 0;
+        const preventRoomInt = (body.prevent_room_screenshot === true || Number(body.prevent_room_screenshot) === 1) ? 1 : 0;
+        if (hasPreventChat) {
+          updates.push("prevent_chat_screenshot = ?");
+          params.push(preventChatInt);
+        }
+        if (hasPreventRoom) {
+          updates.push("prevent_room_screenshot = ?");
+          params.push(preventRoomInt);
+        }
+
         let updated: any = null;
         if (env.DB) {
           try {
@@ -5754,7 +5814,7 @@ export default {
               await env.DB.prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`).bind(...params).run();
             }
             updated = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, last_seen, created_at FROM users WHERE id = ? LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, prevent_chat_screenshot, prevent_room_screenshot, last_seen, created_at FROM users WHERE id = ? LIMIT 1"
             ).bind(auth.id).first<any>();
           } catch (_) {}
         }
@@ -5764,6 +5824,8 @@ export default {
             updated = rawKv ? JSON.parse(rawKv) : { id: auth.id, username: auth.username, role: auth.role };
             if (typeof body.display_name === "string" && body.display_name.trim()) updated.display_name = body.display_name.trim().slice(0, 60);
             if (typeof body.avatar_url === "string") updated.avatar_url = body.avatar_url.trim();
+            if (hasPreventChat) updated.prevent_chat_screenshot = preventChatInt;
+            if (hasPreventRoom) updated.prevent_room_screenshot = preventRoomInt;
           } catch (_) {}
         }
         if (updated) {
@@ -5772,9 +5834,13 @@ export default {
             ...updated,
             role: resolvedRole,
             role_label: getArabicRoleLabel(resolvedRole),
-            is_admin: resolvedRole === "admin"
+            is_admin: resolvedRole === "admin",
+            prevent_chat_screenshot: Number(updated.prevent_chat_screenshot ?? (hasPreventChat ? preventChatInt : 0)) === 1,
+            prevent_room_screenshot: Number(updated.prevent_room_screenshot ?? (hasPreventRoom ? preventRoomInt : 0)) === 1
           };
           await cacheUserProfileKv(env, updated);
+          const aliases = await getExpandedPresenceAliases(env, String(updated.id || auth.id), String(updated.username || auth.username || ""), String(updated.email || auth.email || ""));
+          for (const a of aliases) isolatePresenceCache.delete(a);
         }
         return json({ success: true, user: updated });
       }
@@ -6031,7 +6097,11 @@ export default {
           file_size = 0,
           file_name = "",
           location_lat = 0.0,
-          location_lng = 0.0
+          location_lng = 0.0,
+          reply_to_id = "",
+          reply_to_sender = "",
+          reply_to_text = "",
+          reply_to_type = ""
         } = body;
 
         if (!receiver_id) return json({ error: "Receiver ID is required" }, 400);
@@ -6066,6 +6136,11 @@ export default {
           duration,
           location_lat,
           location_lng,
+          reply_to_id: String(reply_to_id || ""),
+          reply_to_sender: String(reply_to_sender || ""),
+          reply_to_text: String(reply_to_text || ""),
+          reply_to_type: String(reply_to_type || ""),
+          edited_at: 0,
           created_at: now,
           is_read: 0,
           is_delivered: 1
@@ -6202,11 +6277,101 @@ export default {
             file_name,
             file_size,
             duration,
+            reply_to_id: String(reply_to_id || ""),
+            reply_to_sender: String(reply_to_sender || ""),
+            reply_to_text: String(reply_to_text || ""),
+            reply_to_type: String(reply_to_type || ""),
+            edited_at: 0,
             created_at: now,
             is_read: 0,
             is_delivered: 1
           }
         });
+      }
+
+      // POST /messages/edit or /api/messages/edit - Edit existing message content across D1, KV, and R2
+      if ((url.pathname === "/messages/edit" || url.pathname === "/api/messages/edit") && method === "POST") {
+        const auth = await getAuthUser();
+        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
+        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        const body = await request.json<any>().catch(() => ({}));
+        const messageId = String(body.message_id || body.id || "").trim();
+        const newContent = String(body.content || "").trim();
+        if (!messageId || !newContent) return json({ error: "message_id and content are required" }, 400);
+
+        const editedAt = Date.now();
+        const otherRaw = String(body.other_user_id || "").trim();
+        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || "", auth?.email || "");
+        const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
+        const otherId = resolvedOther?.id || otherRaw;
+        const otherAliases = otherId ? await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "") : [];
+        const convSet = new Set<string>();
+        const clientConv = String(body.conversation_id || "").trim().toLowerCase();
+        if (clientConv) convSet.add(clientConv);
+        for (const ma of myAliases) {
+          for (const oa of otherAliases) {
+            const pair = [ma, oa].sort();
+            convSet.add(`${pair[0]}_${pair[1]}`);
+          }
+        }
+        const convList = Array.from(convSet).filter(Boolean);
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              "UPDATE private_messages SET content = ?, edited_at = ? WHERE id = ?"
+            ).bind(newContent, editedAt, messageId).run();
+            await env.DB.prepare(
+              "UPDATE conversations SET last_message_text = ? WHERE last_message_id = ?"
+            ).bind(newContent, messageId).run().catch(() => {});
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS && convList.length > 0) {
+          for (const cid of convList) {
+            try {
+              const raw = await env.SESSIONS.get(`conv_msgs:${cid}`);
+              if (raw) {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr)) {
+                  let changed = false;
+                  const next = arr.map((m: any) => {
+                    if (String(m?.id || "") === messageId) {
+                      changed = true;
+                      return { ...m, content: newContent, edited_at: editedAt };
+                    }
+                    return m;
+                  });
+                  if (changed) {
+                    await env.SESSIONS.put(`conv_msgs:${cid}`, JSON.stringify(next)).catch(() => {});
+                  }
+                }
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (env.MEDIA_BUCKET && convList.length > 0) {
+          try {
+            for (const cid of convList) {
+              const listed = await env.MEDIA_BUCKET.list({ prefix: `messages/${cid}/`, limit: 500 });
+              for (const obj of listed.objects) {
+                if (obj.key.includes(`_${messageId}.json`) || obj.key.endsWith(`/${messageId}.json`)) {
+                  const file = await env.MEDIA_BUCKET.get(obj.key).catch(() => null);
+                  if (file) {
+                    const parsed = JSON.parse(await file.text());
+                    parsed.content = newContent;
+                    parsed.edited_at = editedAt;
+                    await env.MEDIA_BUCKET.put(obj.key, JSON.stringify(parsed), { httpMetadata: { contentType: "application/json" } }).catch(() => {});
+                  }
+                  break;
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        return json({ success: true, message_id: messageId, content: newContent, edited_at: editedAt });
       }
 
       // POST /messages/delete or /api/messages/delete or DELETE /messages/item/:id - Permanent D1 + R2 + KV Tombstone deletion
@@ -6808,11 +6973,16 @@ export default {
           }
         }
 
+        const senderPreventChat = Number((resolvedCaller as any)?.prevent_chat_screenshot || 0) === 1 || (resolvedCaller as any)?.prevent_chat_screenshot === true;
+        const receiverPreventChat = Number((resolvedReceiver as any)?.prevent_chat_screenshot || 0) === 1 || (resolvedReceiver as any)?.prevent_chat_screenshot === true;
+
         const callRecord = {
           room_id: roomId,
           caller_id: senderId,
           caller_name: senderName,
           caller_avatar: body.caller_avatar || "",
+          caller_prevent_chat_screenshot: senderPreventChat,
+          receiver_prevent_chat_screenshot: receiverPreventChat,
           receiver_id: receiverId,
           is_video: isVideo,
           status: signalType === "call_init" ? "calling" : (signalType === "call_ringing" ? "ringing" : (signalType === "call_accepted" ? "connected" : (signalType === "call_declined" ? "declined" : "ended"))),
@@ -7121,7 +7291,9 @@ export default {
                     COALESCE(u.display_name, '') as other_display_name,
                     COALESCE(u.avatar_url, '') as other_avatar,
                     COALESCE(u.status, 'offline') as other_status,
-                    COALESCE(u.last_seen, 0) as other_last_seen
+                    COALESCE(u.last_seen, 0) as other_last_seen,
+                    COALESCE(u.prevent_chat_screenshot, 0) as other_prevent_chat_screenshot,
+                    COALESCE(u.prevent_room_screenshot, 0) as other_prevent_room_screenshot
              FROM conversations c
              LEFT JOIN users u ON (COALESCE(u.password_hash, '') != 'auto_gen'
                                AND (u.id COLLATE NOCASE = (CASE WHEN ${u1RawIn} THEN c.user2_id ELSE c.user1_id END)
@@ -7234,7 +7406,9 @@ export default {
             other_display_name: otherDisplayName,
             other_avatar: String(c.other_avatar || prof?.avatar_url || "").trim(),
             other_status: String(c.other_status || prof?.status || "offline"),
-            other_last_seen: Number(c.other_last_seen || prof?.last_seen || 0)
+            other_last_seen: Number(c.other_last_seen || prof?.last_seen || 0),
+            other_prevent_chat_screenshot: Number(c.other_prevent_chat_screenshot ?? prof?.prevent_chat_screenshot ?? 0) === 1 || c.other_prevent_chat_screenshot === true,
+            other_prevent_room_screenshot: Number(c.other_prevent_room_screenshot ?? prof?.prevent_room_screenshot ?? 0) === 1 || c.other_prevent_room_screenshot === true
           };
           if (!prev || Number(candidateItem.last_message_at || 0) >= Number(prev.last_message_at || 0)) {
             enrichedByCanonicalId.set(canonKey, candidateItem);
@@ -7273,7 +7447,7 @@ export default {
             if (lookupKeys.length > 0) {
               const ph = lookupKeys.map(() => "? COLLATE NOCASE").join(",");
               const uRowsRes = await env.DB.prepare(
-                `SELECT id, username, display_name, email, oauth_sub, avatar_url, status, last_seen
+                `SELECT id, username, display_name, email, oauth_sub, avatar_url, status, last_seen, prevent_chat_screenshot, prevent_room_screenshot
                  FROM users
                  WHERE COALESCE(password_hash, '') != 'auto_gen'
                    AND (id IN (${ph}) OR username IN (${ph}) OR email IN (${ph}) OR oauth_sub IN (${ph}))`
@@ -7295,6 +7469,8 @@ export default {
                     item.other_status = String(dbU.status || item.other_status || "offline");
                     item.other_last_seen = dbSeen;
                   }
+                  item.other_prevent_chat_screenshot = Number(dbU.prevent_chat_screenshot || 0) === 1;
+                  item.other_prevent_room_screenshot = Number(dbU.prevent_room_screenshot || 0) === 1;
                   if (dbU.email && !item.other_email) item.other_email = String(dbU.email);
                   if (dbU.avatar_url && !item.other_avatar) item.other_avatar = String(dbU.avatar_url);
                   if (dbU.username) item.other_username = pickHumanName(dbU.username, dbU.display_name, item.other_username);
@@ -7414,7 +7590,9 @@ export default {
                 display_name: enriched.display_name || f.display_name || enriched.username || f.username || fid,
                 avatar_url: enriched.avatar_url || f.avatar_url || "",
                 status: enriched.status || f.status || "offline",
-                last_seen: Number(enriched.last_seen || f.last_seen || 0)
+                last_seen: Number(enriched.last_seen || f.last_seen || 0),
+                prevent_chat_screenshot: Number(enriched.prevent_chat_screenshot ?? f.prevent_chat_screenshot ?? 0) === 1 || enriched.prevent_chat_screenshot === true,
+                prevent_room_screenshot: Number(enriched.prevent_room_screenshot ?? f.prevent_room_screenshot ?? 0) === 1 || enriched.prevent_room_screenshot === true
               });
             }
           }
@@ -7427,7 +7605,8 @@ export default {
             const u2Or = myAliases.map(() => "LOWER(f.user2_id) = ?").join(" OR ");
             const friends = await env.DB.prepare(
               `SELECT f.id as friendship_id, f.user1_id, f.user2_id, f.created_at as friendship_date, f.is_blocked, f.blocked_by, f.mute_until, f.mute_type,
-                      u.id as joined_id, u.username as joined_username, u.display_name as joined_display_name, u.avatar_url as joined_avatar_url, u.status as joined_status, u.last_seen as joined_last_seen
+                      u.id as joined_id, u.username as joined_username, u.display_name as joined_display_name, u.avatar_url as joined_avatar_url, u.status as joined_status, u.last_seen as joined_last_seen,
+                      u.prevent_chat_screenshot as joined_prevent_chat, u.prevent_room_screenshot as joined_prevent_room
                FROM friendships f
                LEFT JOIN users u ON (LOWER(u.id) = LOWER(CASE WHEN LOWER(f.user1_id) IN (${ph}) THEN f.user2_id ELSE f.user1_id END)
                                   OR LOWER(u.username) = LOWER(CASE WHEN LOWER(f.user1_id) IN (${ph}) THEN f.user2_id ELSE f.user1_id END))
@@ -7456,7 +7635,9 @@ export default {
                 display_name: pickHumanName(row.joined_display_name, prof?.display_name, row.joined_username, prof?.username, rawOther),
                 avatar_url: row.joined_avatar_url || prof?.avatar_url || "",
                 status: row.joined_status || prof?.status || "offline",
-                last_seen: Number(row.joined_last_seen || prof?.last_seen || 0)
+                last_seen: Number(row.joined_last_seen || prof?.last_seen || 0),
+                prevent_chat_screenshot: Number(row.joined_prevent_chat ?? prof?.prevent_chat_screenshot ?? 0) === 1 || prof?.prevent_chat_screenshot === true,
+                prevent_room_screenshot: Number(row.joined_prevent_room ?? prof?.prevent_room_screenshot ?? 0) === 1 || prof?.prevent_room_screenshot === true
               });
             }
           } catch (_) {}
@@ -8129,7 +8310,7 @@ export default {
 
         const isAdminCaller =
           normalizeUserRole(auth.role, auth.email, auth.username) === "admin" ||
-          (await checkAdminManager(auth)).allowed;
+          (await checkAdminAuthorized(auth)).allowed;
 
         let roomHostId = "";
         let roomHostName = "";
@@ -9297,6 +9478,127 @@ export default {
           }
         }
         return json({ success: true });
+      }
+
+      // ----------------- Admin-Only M3U Room Playlists APIs (/api/admin/m3u/*) -----------------
+      if (url.pathname === "/api/admin/m3u/playlists" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - غرفة M3U مخصصة لمدير التطبيق فقط" }, 403);
+        }
+        let playlists: any[] = [];
+        if (env.DB) {
+          try {
+            const rows = await env.DB.prepare(
+              "SELECT id, name, url, content, channel_count, created_by, created_at, updated_at FROM admin_m3u_playlists ORDER BY updated_at DESC"
+            ).all();
+            playlists = (rows?.results || []) as any[];
+          } catch (_) {}
+        }
+        if (playlists.length === 0 && env.SESSIONS) {
+          try {
+            const kvRaw = await env.SESSIONS.get("admin_m3u_playlists_v1");
+            if (kvRaw) {
+              const parsed = JSON.parse(kvRaw);
+              if (Array.isArray(parsed)) playlists = parsed;
+            }
+          } catch (_) {}
+        }
+        return json({ success: true, playlists });
+      }
+
+      if (url.pathname === "/api/admin/m3u/playlists" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - غرفة M3U مخصصة لمدير التطبيق فقط" }, 403);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        const now = Date.now();
+        const id = String(body.id || `m3u_${now}_${Math.random().toString(36).slice(2, 7)}`).trim();
+        const name = String(body.name || "قائمة M3U").trim().slice(0, 120);
+        const playlistUrl = String(body.url || "").trim();
+        const content = String(body.content || "");
+        const channelCount = Number(body.channel_count || 0);
+        const item = {
+          id,
+          name,
+          url: playlistUrl,
+          content,
+          channel_count: channelCount,
+          created_by: auth?.id || "admin",
+          created_at: now,
+          updated_at: now
+        };
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO admin_m3u_playlists (id, name, url, content, channel_count, created_by, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(id, name, playlistUrl, content, channelCount, item.created_by, now, now).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("admin_m3u_playlists_v1");
+            const arr: any[] = raw ? (JSON.parse(raw) || []) : [];
+            const next = [item, ...arr.filter((p: any) => String(p?.id || "") !== id)].slice(0, 50);
+            await env.SESSIONS.put("admin_m3u_playlists_v1", JSON.stringify(next));
+          } catch (_) {}
+        }
+        return json({ success: true, playlist: item });
+      }
+
+      if ((url.pathname === "/api/admin/m3u/playlists/delete" && method === "POST") || (url.pathname.startsWith("/api/admin/m3u/playlists/") && method === "DELETE")) {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - غرفة M3U مخصصة لمدير التطبيق فقط" }, 403);
+        }
+        const body = method === "POST" ? await request.json<any>().catch(() => ({})) : {};
+        const id = String(body.id || (url.pathname.startsWith("/api/admin/m3u/playlists/") ? url.pathname.replace("/api/admin/m3u/playlists/", "") : "")).trim();
+        if (!id) return json({ error: "Missing playlist id" }, 400);
+        if (env.DB) {
+          await env.DB.prepare("DELETE FROM admin_m3u_playlists WHERE id = ?").bind(id).run().catch(() => {});
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("admin_m3u_playlists_v1");
+            if (raw) {
+              const arr = JSON.parse(raw);
+              if (Array.isArray(arr)) {
+                await env.SESSIONS.put("admin_m3u_playlists_v1", JSON.stringify(arr.filter((p: any) => String(p?.id || "") !== id)));
+              }
+            }
+          } catch (_) {}
+        }
+        return json({ success: true, id });
+      }
+
+      if (url.pathname === "/api/admin/m3u/fetch" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - غرفة M3U مخصصة لمدير التطبيق فقط" }, 403);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        const targetUrl = String(body.url || "").trim();
+        if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+          return json({ error: "رابط M3U غير صالح" }, 400);
+        }
+        try {
+          const resp = await fetch(targetUrl, {
+            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18" }
+          });
+          if (!resp.ok) {
+            return json({ error: `فشل جلب القائمة (${resp.status})` }, 502);
+          }
+          const text = await resp.text();
+          return json({ success: true, content: text });
+        } catch (err: any) {
+          return json({ error: err?.message || "تعذر الاتصال برابط M3U" }, 502);
+        }
       }
 
       if (url.pathname === "/init-db" || url.pathname === "/api/init-db") {

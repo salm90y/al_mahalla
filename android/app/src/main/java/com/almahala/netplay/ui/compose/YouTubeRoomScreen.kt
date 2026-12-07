@@ -225,17 +225,23 @@ fun YouTubeRoomScreen(
             ?: YouTubeRoomManager.loadRoomsLocally(context).find { it.roomId == roomId }
         mutableStateOf(localMatch?.privacyMode ?: RoomPrivacyMode.PUBLIC)
     }
-    val isHost = remember(roomId, currentUserId, currentUserName, serverRoomHostId, serverRoomHostName) {
-        val inMemoryMatch = YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }?.let {
-            it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
-        } == true
-        val localMatch = YouTubeRoomManager.loadRoomsLocally(context).find { it.roomId == roomId }?.let {
-            it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
-        } == true
-        val serverMatch = (serverRoomHostId.isNotBlank() && serverRoomHostId == currentUserId) ||
-            (serverRoomHostName.isNotBlank() && serverRoomHostName.equals(currentUserName, ignoreCase = true))
-        inMemoryMatch || localMatch || serverMatch
+    val isHost = remember(roomId, currentUserId, currentUserName, serverRoomHostId, serverRoomHostName, isStealthMode) {
+        if (isStealthMode) {
+            false
+        } else {
+            val inMemoryMatch = YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }?.let {
+                it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+            } == true
+            val localMatch = YouTubeRoomManager.loadRoomsLocally(context).find { it.roomId == roomId }?.let {
+                it.hostId == currentUserId || (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
+            } == true
+            val serverMatch = (serverRoomHostId.isNotBlank() && serverRoomHostId == currentUserId) ||
+                (serverRoomHostName.isNotBlank() && serverRoomHostName.equals(currentUserName, ignoreCase = true))
+            inMemoryMatch || localMatch || serverMatch
+        }
     }
+    val remoteProtectedRoomUsers = remember(roomId) { mutableStateMapOf<String, Boolean>() }
+    val myRoomScreenshotPref = AppSettingsManager.isRoomScreenshotBlockState.value
 
     // Sub-tab selection (PLAYER default)
     var activeSubTab by remember { mutableStateOf<YouTubeRoomSubTab>(YouTubeRoomSubTab.PLAYER) }
@@ -545,7 +551,7 @@ fun YouTubeRoomScreen(
     }
 
     val myMemberRecord = roomUsers.find { it.id == currentUserId }
-    val hasPlaybackPermission = isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true)
+    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true))
 
     // Keep local user's voice/camera flags synced in roomUsers
     LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking, micSensitivity) {
@@ -730,14 +736,17 @@ fun YouTubeRoomScreen(
                 }
             },
             onStateRequested = { client ->
-                val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
-                val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
-                client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel, currentUserAvatar)
-                if (isHost && !isStealthMode) {
-                    client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
-                    if (currentVideo.id.isNotBlank()) {
-                        client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
-                        client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                if (!isStealthMode) {
+                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                    val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
+                    client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel, currentUserAvatar)
+                    client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
+                    if (isHost) {
+                        client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
+                        if (currentVideo.id.isNotBlank()) {
+                            client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
+                            client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                        }
                     }
                 }
             },
@@ -800,10 +809,11 @@ fun YouTubeRoomScreen(
                     hasJoinedZegoAudio = true
                     try {
                         ZegoCallManager.joinWatchParty(
-                            context.applicationContext,
-                            "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}",
-                            currentUserId,
-                            currentUserName
+                            context = context.applicationContext,
+                            roomId = "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}",
+                            userId = currentUserId,
+                            userName = currentUserName,
+                            isStealthMode = isStealthMode
                         )
                     } catch (_: Throwable) {}
                 }
@@ -814,6 +824,8 @@ fun YouTubeRoomScreen(
             onPresenceReceived = { uId, uName, status ->
                 if (status == "offline") {
                     roomUsers.removeAll { it.id == uId }
+                    remoteProtectedRoomUsers.remove(uId)
+                    AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
                 } else {
                     upsertRemoteUser(uId = uId, uName = uName)
                 }
@@ -850,8 +862,24 @@ fun YouTubeRoomScreen(
                     } catch (_: Throwable) {}
                     onBack()
                 }
+            },
+            onRoomPrivacyReceived = { uId, preventShot ->
+                if (!uId.equals(currentUserId, ignoreCase = true) && !uId.startsWith("stealth_")) {
+                    if (preventShot) {
+                        remoteProtectedRoomUsers[uId] = true
+                    } else {
+                        remoteProtectedRoomUsers.remove(uId)
+                    }
+                    AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
+                }
             }
         )
+    }
+
+    LaunchedEffect(myRoomScreenshotPref, isStealthMode) {
+        if (!isStealthMode) {
+            syncSocket.broadcastRoomPrivacyState(myRoomScreenshotPref)
+        }
     }
 
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION ON DEMAND (never auto-init on entry)
@@ -861,6 +889,10 @@ fun YouTubeRoomScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        if (isStealthMode) {
+            isCameraActive = false
+            return@rememberLauncherForActivityResult
+        }
         if (isGranted) {
             isCameraActive = true
             syncSocket.broadcastCameraState(true, isFrontCamera)
@@ -873,6 +905,10 @@ fun YouTubeRoomScreen(
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
+        if (isStealthMode) {
+            isIntercomTalking = false
+            return@rememberLauncherForActivityResult
+        }
         val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micGranted) {
@@ -898,6 +934,7 @@ fun YouTubeRoomScreen(
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
+        if (isStealthMode) return@rememberLauncherForActivityResult
         if (uri != null) {
             isSendingImage = true
             coroutineScope.launch(Dispatchers.IO) {
@@ -942,6 +979,11 @@ fun YouTubeRoomScreen(
     }
 
     fun toggleCameraWithPermission() {
+        if (isStealthMode) {
+            isCameraActive = false
+            Toast.makeText(context, "وضع التخفي مفعّل: أنت تشاهد بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isCameraActive) {
             isCameraActive = false
             syncSocket.broadcastCameraState(false, isFrontCamera)
@@ -957,6 +999,11 @@ fun YouTubeRoomScreen(
     }
 
     fun setIntercomTalkingState(talk: Boolean) {
+        if (isStealthMode) {
+            isIntercomTalking = false
+            Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
+            return
+        }
         val myUser = roomUsers.find { it.id == currentUserId }
         if (myUser?.isMutedVoice == true && talk) {
             Toast.makeText(context, "المايكروفون مكتوم من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
@@ -1055,6 +1102,7 @@ fun YouTubeRoomScreen(
                 delay(350)
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
                 syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, avatarUrl = currentUserAvatar)
+                syncSocket.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
                 if (isHost) {
                     syncSocket.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
                     if (isMediaPrepared || currentPositionSec > 0f) {
@@ -1081,6 +1129,8 @@ fun YouTubeRoomScreen(
     DisposableEffect(roomId, zegoAudioRoomId) {
         onDispose {
             isRoomDisposed = true
+            remoteProtectedRoomUsers.clear()
+            AppSettingsManager.setRemoteRoomProtection(context, false)
             releaseNativeMediaPlayer()
             try { activeTextureSurface?.release() } catch (_: Throwable) {}
             activeTextureSurface = null
@@ -2353,7 +2403,9 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             val isChatMuted = myUser?.isMutedChat == true
                                             Surface(
                                                 onClick = {
-                                                    if (!isChatMuted) {
+                                                    if (isStealthMode) {
+                                                        Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك الكتابة أو التفاعل للظهور للجميع 👻", Toast.LENGTH_SHORT).show()
+                                                    } else if (!isChatMuted) {
                                                         chatMessages.add(
                                                             YouTubeChatMessage(
                                                                 id = "ytm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}",
@@ -2399,7 +2451,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         val myUser = roomUsers.find { it.id == currentUserId }
-                                        val isChatMuted = myUser?.isMutedChat == true
+                                        val isChatMuted = isStealthMode || (myUser?.isMutedChat == true)
 
                                         // Attach Image button (uploads to Cloudflare R2)
                                         if (isSendingImage) {
@@ -2416,7 +2468,9 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         } else {
                                             Surface(
                                                 onClick = {
-                                                    if (!isChatMuted) {
+                                                    if (isStealthMode) {
+                                                        Toast.makeText(context, "وضع التخفي مفعّل: تشاهد بصمت كامل 👻", Toast.LENGTH_SHORT).show()
+                                                    } else if (!isChatMuted) {
                                                         imagePickerLauncher.launch("image/*")
                                                     } else {
                                                         Toast.makeText(context, "تم تقييد الدردشة لك 🔇", Toast.LENGTH_SHORT).show()
@@ -2469,7 +2523,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         ) {
                                             if (chatInputText.isEmpty()) {
                                                 Text(
-                                                    text = if (isChatMuted) "تم تقييد الدردشة لك 🔇" else "اكتب رسالة...",
+                                                    text = if (isStealthMode) "وضع التخفي: القراءة والمشاهدة فقط 👻" else if (isChatMuted) "تم تقييد الدردشة لك 🔇" else "اكتب رسالة...",
                                                     fontSize = 12.sp,
                                                     fontFamily = TajawalFontFamily,
                                                     color = if (isDark) Color(0xFF64748B) else Color(0xFF94A3B8)
@@ -2489,7 +2543,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                                 keyboardActions = KeyboardActions(onSend = {
                                                     val text = chatInputText.trim()
-                                                    if (text.isNotEmpty() && !isChatMuted) {
+                                                    if (text.isNotEmpty() && !isChatMuted && !isStealthMode) {
                                                         chatMessages.add(
                                                             YouTubeChatMessage(
                                                                 id = "ytm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}",
@@ -2508,11 +2562,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         }
 
                                         // Sleek Send Button
-                                        AnimatedVisibility(visible = chatInputText.trim().isNotEmpty()) {
+                                        AnimatedVisibility(visible = chatInputText.trim().isNotEmpty() && !isStealthMode) {
                                             Surface(
                                                 onClick = {
                                                     val text = chatInputText.trim()
-                                                    if (text.isNotEmpty() && !isChatMuted) {
+                                                    if (text.isNotEmpty() && !isChatMuted && !isStealthMode) {
                                                         chatMessages.add(
                                                             YouTubeChatMessage(
                                                                 id = "ytm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}",
@@ -2649,16 +2703,20 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     // 3. Switch Front/Back Camera icon button (no text)
                                     Surface(
                                         onClick = {
-                                            isFrontCamera = !isFrontCamera
-                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            if (isCameraActive) {
-                                                syncSocket.broadcastCameraState(true, isFrontCamera)
+                                            if (isStealthMode) {
+                                                Toast.makeText(context, "وضع التخفي مفعّل: الكاميرا معطلة 👻", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                isFrontCamera = !isFrontCamera
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                if (isCameraActive) {
+                                                    syncSocket.broadcastCameraState(true, isFrontCamera)
+                                                }
+                                                Toast.makeText(
+                                                    context,
+                                                    if (isFrontCamera) "كاميرا أمامية 🤳" else "كاميرا خلفية 📸",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
                                             }
-                                            Toast.makeText(
-                                                context,
-                                                if (isFrontCamera) "كاميرا أمامية 🤳" else "كاميرا خلفية 📸",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
                                         },
                                         shape = CircleShape,
                                         color = if (isDark) DarkSurface else Color.White,
@@ -3649,11 +3707,15 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                         color = Color(0xFF2563EB),
                                                         modifier = Modifier.fillMaxWidth(),
                                                         onClick = {
-                                                            val text = "مرحباً يا ${user.name}! 👋"
-                                                            chatMessages.add(YouTubeChatMessage("ytm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}", currentUserName, text, "الآن", true))
-                                                            syncSocket.broadcastChatMessage(text)
-                                                            selectedUserForPermissions = null
-                                                            Toast.makeText(context, "تم إرسال التحية بنجاح", Toast.LENGTH_SHORT).show()
+                                                            if (isStealthMode) {
+                                                                Toast.makeText(context, "وضع التخفي مفعّل: لا يمكنك إرسال رسائل 👻", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                val text = "مرحباً يا ${user.name}! 👋"
+                                                                chatMessages.add(YouTubeChatMessage("ytm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}", currentUserName, text, "الآن", true))
+                                                                syncSocket.broadcastChatMessage(text)
+                                                                selectedUserForPermissions = null
+                                                                Toast.makeText(context, "تم إرسال التحية بنجاح", Toast.LENGTH_SHORT).show()
+                                                            }
                                                         }
                                                     )
                                                 }
@@ -4365,7 +4427,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     onClick = {
                                         isExitConfirmDialogOpen = false
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        if (isHost) {
+                                        if (isHost && !isStealthMode) {
                                             YouTubeRoomManager.deleteRoomLocally(context, roomId)
                                         }
                                         syncSocket.disconnect()
