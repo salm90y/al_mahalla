@@ -652,6 +652,15 @@ fun ChatDetailScreen(
     }
     var isRemoteTyping by remember { mutableStateOf(false) }
     var lastReadReceiptSentAt by remember(effectiveTargetId) { mutableLongStateOf(0L) }
+    var canCommunicate by remember(effectiveTargetId, targetUserId, userName) {
+        mutableStateOf(
+            CloudflareClient.canCommunicateWithUser(
+                context = context,
+                targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                targetUsername = userName
+            )
+        )
+    }
 
     // Tell notification engine this chat is currently open on screen
     DisposableEffect(effectiveTargetId) {
@@ -927,13 +936,19 @@ fun ChatDetailScreen(
                     CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, rId.ifBlank { targetUserId }, cleanName)
                 }
                 isTargetOnline = online
+                canCommunicate = CloudflareClient.canCommunicateWithUser(
+                    context = context,
+                    targetUserId = rId.ifBlank { effectiveTargetId.ifBlank { targetUserId } },
+                    targetUsername = rName.ifBlank { userName },
+                    isTargetAdmin = CloudflareClient.isKnownAdminCached(rId) || CloudflareClient.isKnownAdminCached(rName)
+                )
             }
         }
-        val needsFriendFallback = resolvedAvatar.isBlank() || resolvedDisplayName == "مستخدم" || CloudflareClient.isCrypticIdentifier(resolvedDisplayName)
-        if (needsFriendFallback && (targetUserId.isNotBlank() || userName.isNotBlank())) {
+        if (targetUserId.isNotBlank() || userName.isNotBlank()) {
             CloudflareClient.getFriendsList(context) { friends ->
                 val match = friends.firstOrNull {
                     (targetUserId.isNotBlank() && it.id.equals(targetUserId, ignoreCase = true)) ||
+                        (effectiveTargetId.isNotBlank() && it.id.equals(effectiveTargetId, ignoreCase = true)) ||
                         (userName.isNotBlank() && (it.username.equals(userName, ignoreCase = true) || it.name.equals(userName, ignoreCase = true)))
                 }
                 if (match != null) {
@@ -951,6 +966,12 @@ fun ChatDetailScreen(
                     resolvedAvatar = norm
                     CloudflareClient.ensureAvatarCachedLocally(context, norm, effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName)
                 }
+                canCommunicate = (match != null && !match.isBlocked) ||
+                    CloudflareClient.canCommunicateWithUser(
+                        context = context,
+                        targetUserId = effectiveTargetId.ifBlank { targetUserId },
+                        targetUsername = match?.username?.ifBlank { resolvedDisplayName } ?: userName
+                    )
             }
         }
     }
@@ -1226,6 +1247,10 @@ fun ChatDetailScreen(
     }
 
     fun sendOrRetryText(text: String, retryMsgId: String? = null) {
+        if (!canCommunicate) {
+            Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+            return
+        }
         val cleanText = text.trim()
         if (cleanText.isEmpty()) return
         val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
@@ -1608,6 +1633,7 @@ fun ChatDetailScreen(
                 lastSeenMs = targetLastSeenMs,
                 isTyping = isTyping || isRemoteTyping,
                 avatarUrl = resolvedAvatar,
+                canCommunicate = canCommunicate,
                 onAvatarClick = {
                     val story = StoryManager.getStoryForUser(context, effectiveTargetId, resolvedDisplayName)
                     if (story != null) {
@@ -1802,6 +1828,8 @@ fun ChatDetailScreen(
                             onJoinCall = {
                                 if (isSelectionMode) {
                                     toggleMessageSelection(message)
+                                } else if (!canCommunicate) {
+                                    Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
                                 } else {
                                     val freshRoomId = "call_${System.currentTimeMillis()}"
                                     val intent = Intent(context, CallActivity::class.java).apply {
@@ -1931,6 +1959,38 @@ fun ChatDetailScreen(
                 }
             }
 
+            if (!canCommunicate) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFF8FAFC))
+                        .border(0.8.dp, Color(0xFFE2E8F0))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "لا يمكنك المراسلة أو الاتصال قبل قبول طلب الصداقة 🤝",
+                        color = Color(0xFF475569),
+                        fontFamily = TajawalFontFamily,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = { onOpenProfile(effectiveTargetId.ifBlank { targetUserId }, resolvedDisplayName) }
+                    ) {
+                        Text(
+                            text = "عرض الحساب",
+                            color = Color(0xFF2563EB),
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                }
+            } else {
             ChatInputBar(
                 editingSeedKey = activeEditMsg?.let { it.clientMessageId.ifEmpty { it.id } }.orEmpty(),
                 editingSeedText = (activeEditMsg?.content as? MessageContent.Text)?.text.orEmpty(),
@@ -1964,6 +2024,10 @@ fun ChatDetailScreen(
                     }
                 },
                 onSendFile = { uri, mimeType ->
+                    if (!canCommunicate) {
+                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                        return@ChatInputBar
+                    }
                     val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val msgType = when {
                         mimeType.startsWith("image/") -> "image"
@@ -2113,6 +2177,10 @@ fun ChatDetailScreen(
                     }
                 },
                 onSendEditedPhoto = { editedUri, caption, isViewTwice ->
+                    if (!canCommunicate) {
+                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                        return@ChatInputBar
+                    }
                     val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                     val nowMs = System.currentTimeMillis()
@@ -2227,6 +2295,10 @@ fun ChatDetailScreen(
                     }
                 },
                 onSendLocation = { lat, lng, address, dist, dur ->
+                    if (!canCommunicate) {
+                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                        return@ChatInputBar
+                    }
                     val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                     val msgId = "msg_${System.currentTimeMillis()}_${(100..999).random()}"
@@ -2264,6 +2336,10 @@ fun ChatDetailScreen(
                     }
                 },
                 onSendVoiceNote = { audioUri, durationSec ->
+                    if (!canCommunicate) {
+                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                        return@ChatInputBar
+                    }
                     val receiverTarget = effectiveTargetId.ifBlank { targetUserId }.ifBlank { userName }.trim()
                     val now = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                     val nowMs = System.currentTimeMillis()
@@ -2372,6 +2448,7 @@ fun ChatDetailScreen(
                     }
                 }
             )
+            }
         }
     }
 }
@@ -2452,6 +2529,7 @@ fun ChatTopBar(
     lastSeenMs: Long = 0L,
     isTyping: Boolean = false,
     avatarUrl: String = "",
+    canCommunicate: Boolean = true,
     onAvatarClick: () -> Unit = {},
     onNameClick: () -> Unit = {},
     onBack: () -> Unit
@@ -2615,6 +2693,10 @@ fun ChatTopBar(
             // 1. Voice Call pure icon
             IconButton(
                 onClick = {
+                    if (!canCommunicate) {
+                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
                     if (targetUserId.isBlank()) {
                         Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
                         return@IconButton
@@ -2636,7 +2718,7 @@ fun ChatTopBar(
                 Icon(
                     imageVector = Icons.Default.Call,
                     contentDescription = "اتصال صوتي",
-                    tint = messengerPurple,
+                    tint = if (canCommunicate) messengerPurple else Color(0xFF94A3B8),
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -2644,6 +2726,10 @@ fun ChatTopBar(
             // 2. Video Call pure icon
             IconButton(
                 onClick = {
+                    if (!canCommunicate) {
+                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
                     if (targetUserId.isBlank()) {
                         Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
                         return@IconButton
@@ -2665,7 +2751,7 @@ fun ChatTopBar(
                 Icon(
                     imageVector = Icons.Default.Videocam,
                     contentDescription = "اتصال فيديو",
-                    tint = messengerPurple,
+                    tint = if (canCommunicate) messengerPurple else Color(0xFF94A3B8),
                     modifier = Modifier.size(24.dp)
                 )
             }

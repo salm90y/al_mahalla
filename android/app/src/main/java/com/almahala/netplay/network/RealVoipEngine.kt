@@ -23,6 +23,24 @@ object RealVoipEngine {
     private var audioFocusRequest: Any? = null
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { _ -> }
 
+    fun isSessionActive(): Boolean = hasActiveSession.get()
+
+    private fun ensureStreamVolumeAudible(audioManager: AudioManager?, streamType: Int, minFraction: Float = 0.70f) {
+        if (audioManager == null) return
+        try {
+            val maxVol = audioManager.getStreamMaxVolume(streamType)
+            val curVol = audioManager.getStreamVolume(streamType)
+            if (maxVol > 0) {
+                val targetMin = (maxVol * minFraction).toInt().coerceAtLeast(1)
+                if (curVol <= 0 || curVol < (maxVol * 0.40f).toInt()) {
+                    audioManager.setStreamVolume(streamType, targetMin, 0)
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "ensureStreamVolumeAudible warning: ${e.message}")
+        }
+    }
+
     private fun requestVoiceAudioFocus(audioManager: AudioManager?) {
         if (audioManager == null) return
         try {
@@ -34,11 +52,11 @@ object RealVoipEngine {
                         .build()
                     audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                         .setAudioAttributes(attrs)
-                        .setAcceptsDelayedFocusGain(false)
+                        .setAcceptsDelayedFocusGain(true)
                         .setOnAudioFocusChangeListener(focusChangeListener)
                         .build()
+                    (audioFocusRequest as? AudioFocusRequest)?.let { audioManager.requestAudioFocus(it) }
                 }
-                (audioFocusRequest as? AudioFocusRequest)?.let { audioManager.requestAudioFocus(it) }
             } else {
                 @Suppress("DEPRECATION")
                 audioManager.requestAudioFocus(
@@ -68,16 +86,35 @@ object RealVoipEngine {
     private fun applyCommunicationRouting(audioManager: AudioManager?, speaker: Boolean) {
         if (audioManager == null) return
         try {
-            if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager.isMicrophoneMute = false
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.75f)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    val devices = audioManager.availableCommunicationDevices
+                    val hasExternal = devices.any {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    }
+                    if (!hasExternal || speaker) {
+                        val targetType = if (speaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        val targetDev = devices.firstOrNull { it.type == targetType }
+                        if (targetDev != null) {
+                            audioManager.setCommunicationDevice(targetDev)
+                        }
+                    }
+                } catch (_: Throwable) {}
             }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = speaker
         } catch (e: Throwable) {
             Log.w(TAG, "Communication routing warning: ${e.message}")
         }
     }
 
     /**
-     * Start voice session once per roomId: acquires focus cleanly without hijacking Zego's audio routing.
+     * Start voice session once per roomId: prepares audible call volumes without fighting Zego's audio routing.
      */
     fun startVoipSession(
         context: Context,
@@ -96,21 +133,34 @@ object RealVoipEngine {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         requestVoiceAudioFocus(audioManager)
         try {
+            if (audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
             applyCommunicationRouting(audioManager, speakerOn)
-            audioManager?.isMicrophoneMute = false
         } catch (e: Exception) {
             Log.w(TAG, "Failed setting audio manager mode: ${e.message}")
         }
     }
 
     /**
-     * Re-check audio focus cleanly after RECORD_AUDIO permission grant
+     * Prepare audio hardware cleanly for Watch-Party co-watch rooms without forcing VoIP earpiece mode.
+     */
+    fun ensureWatchPartyAudioReady(context: Context) {
+        try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            audioManager.isMicrophoneMute = false
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.70f)
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Re-check audio capture cleanly after RECORD_AUDIO permission grant
      */
     fun ensureAudioCaptureStarted(context: Context) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        requestVoiceAudioFocus(audioManager)
         try {
-            applyCommunicationRouting(audioManager, isSpeaker.get())
+            audioManager?.isMicrophoneMute = false
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.75f)
         } catch (_: Exception) {}
     }
 
@@ -127,6 +177,10 @@ object RealVoipEngine {
      */
     fun setSpeaker(context: Context, speaker: Boolean) {
         isSpeaker.set(speaker)
+        try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            applyCommunicationRouting(audioManager, speaker)
+        } catch (_: Throwable) {}
         ZegoCallManager.setSpeakerEnabled(context, speaker)
     }
 

@@ -195,6 +195,7 @@ class CallActivity : AppCompatActivity() {
         targetUserName = intent.getStringExtra("targetUserName") ?: "مستخدم"
         targetUserAvatar = intent.getStringExtra("targetUserAvatar") ?: ""
 
+        setVolumeControlStream(AudioManager.STREAM_VOICE_CALL)
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
 
         val existingSession = CallSignalingManager.currentSession

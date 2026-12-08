@@ -2,6 +2,7 @@ package com.almahala.netplay.ui.compose
 
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -180,8 +181,16 @@ fun CallsScreen(
                 AppSettingsManager.EnforceSecureDialogWindow()
                 Button(
                     onClick = {
-                        val nameToCall = inputName.trim().ifEmpty { "صديق" }
+                        val nameToCall = inputName.trim()
+                        if (nameToCall.isEmpty()) {
+                            Toast.makeText(context, "يرجى إدخال اسم أو معرف الصديق", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
                         val resolvedId = CloudflareClient.resolveCallTargetId(context, nameToCall, nameToCall)
+                        if (!CloudflareClient.canCommunicateWithUser(context, resolvedId, nameToCall)) {
+                            Toast.makeText(context, "يجب قبول طلب الصداقة أولاً لإجراء مكالمة", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
                         val intent = Intent(context, CallActivity::class.java).apply {
                             putExtra("callID", "call_${System.currentTimeMillis()}")
                             putExtra("isVideo", false)
@@ -486,6 +495,10 @@ fun CallsScreen(
                             IconButton(
                                 onClick = {
                                     val resolvedId = CloudflareClient.resolveCallTargetId(context, call.name, call.name)
+                                    if (!CloudflareClient.canCommunicateWithUser(context, resolvedId, call.name)) {
+                                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً لإجراء مكالمة", Toast.LENGTH_SHORT).show()
+                                        return@IconButton
+                                    }
                                     val intent = Intent(context, CallActivity::class.java).apply {
                                         putExtra("callID", "call_${resolvedId.hashCode()}_${System.currentTimeMillis()}")
                                         putExtra("isVideo", call.isVideo)

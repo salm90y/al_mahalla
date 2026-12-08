@@ -76,8 +76,12 @@ fun FriendsScreen(
     var isSearching by remember { mutableStateOf(false) }
     var sentRequests by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    val currentUserId = UserManager.getCurrentUser(context)?.id ?: ""
-    val currentUsername = UserManager.getCurrentUser(context)?.username ?: ""
+    val currentUserProfile = UserManager.getCurrentUser(context)
+    val currentUserId = currentUserProfile?.id ?: ""
+    val currentUsername = currentUserProfile?.username ?: ""
+    val isCallerAdmin = CloudflareClient.isCurrentUserAdminOrManager(context)
+    var isSearchBlockedByAdmin by remember { mutableStateOf(!isCallerAdmin && (currentUserProfile?.blockFriendSearch == true)) }
+    var isExactUsernameOnly by remember { mutableStateOf(!isCallerAdmin && (currentUserProfile?.exactUsernameSearchOnly != false)) }
 
     fun loadData() {
         CloudflareClient.getFriendsList(context) { friends ->
@@ -92,9 +96,19 @@ fun FriendsScreen(
                 requestsList = requests
             }
         }
+        val latest = UserManager.getCurrentUser(context)
+        val adminNow = CloudflareClient.isCurrentUserAdminOrManager(context)
+        isSearchBlockedByAdmin = !adminNow && (latest?.blockFriendSearch == true || CloudflareClient.lastSearchBlockedByAdmin)
+        isExactUsernameOnly = !adminNow && (latest?.exactUsernameSearchOnly != false)
     }
 
     LaunchedEffect(Unit) {
+        CloudflareClient.refreshCurrentUserFlags(context) {
+            val latest = UserManager.getCurrentUser(context)
+            val adminNow = CloudflareClient.isCurrentUserAdminOrManager(context)
+            isSearchBlockedByAdmin = !adminNow && (latest?.blockFriendSearch == true)
+            isExactUsernameOnly = !adminNow && (latest?.exactUsernameSearchOnly != false)
+        }
         while (isActive) {
             loadData()
             delay(10000)
@@ -107,7 +121,7 @@ fun FriendsScreen(
 
     fun performAccountSearch(query: String) {
         val q = query.trim().removePrefix("@")
-        if (q.isBlank()) {
+        if (q.isBlank() || isSearchBlockedByAdmin) {
             searchResults = emptyList()
             isSearching = false
             return
@@ -115,9 +129,14 @@ fun FriendsScreen(
         isSearching = true
     }
 
-    LaunchedEffect(accountSearchText) {
+    LaunchedEffect(accountSearchText, isSearchBlockedByAdmin) {
         val q = accountSearchText.trim().removePrefix("@")
         if (q.isBlank()) {
+            searchResults = emptyList()
+            isSearching = false
+            return@LaunchedEffect
+        }
+        if (isSearchBlockedByAdmin) {
             searchResults = emptyList()
             isSearching = false
             return@LaunchedEffect
@@ -131,9 +150,18 @@ fun FriendsScreen(
                 isSearching = false
                 return@searchUsers
             }
-            searchResults = if (success && remoteList != null) {
+            val latestUser = UserManager.getCurrentUser(context)
+            val adminNow = CloudflareClient.isCurrentUserAdminOrManager(context)
+            isSearchBlockedByAdmin = !adminNow && (CloudflareClient.lastSearchBlockedByAdmin || latestUser?.blockFriendSearch == true)
+            isExactUsernameOnly = !adminNow && (latestUser?.exactUsernameSearchOnly != false)
+
+            searchResults = if (!isSearchBlockedByAdmin && success && remoteList != null) {
                 remoteList.filter { user ->
-                    user.id != currentUserId && !user.username.equals(currentUsername, ignoreCase = true)
+                    val notMe = user.id != currentUserId && !user.username.equals(currentUsername, ignoreCase = true)
+                    if (!notMe) false
+                    else if (!adminNow && isExactUsernameOnly) {
+                        user.username.trim().removePrefix("@").equals(currentQueryNow, ignoreCase = true)
+                    } else true
                 }
             } else {
                 emptyList()
@@ -282,10 +310,15 @@ fun FriendsScreen(
                         decorationBox = { innerTextField ->
                             if (accountSearchText.isEmpty()) {
                                 Text(
-                                    text = "ابحث عن صديق بالاسم أو @اليوزر أو البريد...",
+                                    text = when {
+                                        isSearchBlockedByAdmin -> "البحث عن الأصدقاء معطّل من الإدارة"
+                                        isCallerAdmin -> "ابحث عن صديق بالاسم أو @اليوزر أو البريد..."
+                                        isExactUsernameOnly -> "أدخل اسم المستخدم كاملاً (@username)..."
+                                        else -> "ابحث عن صديق باليوزر..."
+                                    },
                                     fontSize = 13.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color(0xFF94A3B8)
+                                    color = if (isSearchBlockedByAdmin) Color(0xFFEF4444) else Color(0xFF94A3B8)
                                 )
                             }
                             innerTextField()
@@ -521,10 +554,14 @@ fun FriendsScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "لا يوجد حساب مسجل بهذا الاسم",
+                                text = when {
+                                    isSearchBlockedByAdmin -> "تم منع البحث عن الأصدقاء لهذا الحساب من قبل الإدارة"
+                                    !isCallerAdmin && isExactUsernameOnly -> "اكتب اسم المستخدم كاملاً دون أي نقص للعثور على الحساب"
+                                    else -> "لا يوجد حساب مسجل بهذا الاسم"
+                                },
                                 fontFamily = TajawalFontFamily,
                                 fontSize = 12.5.sp,
-                                color = Color(0xFF64748B),
+                                color = if (isSearchBlockedByAdmin) Color(0xFFDC2626) else Color(0xFF64748B),
                                 fontWeight = FontWeight.Medium,
                                 textAlign = TextAlign.Center
                             )

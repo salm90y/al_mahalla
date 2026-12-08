@@ -391,6 +391,13 @@ object CallSignalingManager {
             extraInfo = targetUserName
         ) { signalSent ->
             if (!signalSent && !isEndingCall.get() && currentSession?.roomId == roomId) {
+                if (CloudflareClient.lastCallSignalForbidden) {
+                    try {
+                        Toast.makeText(appCtx, "يجب قبول طلب الصداقة أولاً لإجراء مكالمة", Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {}
+                    endCallWithReason(appCtx, CallState.FAILED, "يجب قبول طلب الصداقة أولاً")
+                    return@sendCallSignal
+                }
                 CloudflareClient.resolveTargetUserIdentity(appCtx, resolvedTargetId, targetUserName) { srvId, srvUsername, _, _ ->
                     val fallbackReceiver = srvId.ifBlank { srvUsername }.ifBlank { targetUserName }
                     if (fallbackReceiver.isNotBlank() && !isEndingCall.get() && currentSession?.roomId == roomId) {
@@ -406,10 +413,20 @@ object CallSignalingManager {
                             extraInfo = targetUserName
                         ) { retryOk ->
                             if (!retryOk && !isEndingCall.get() && currentSession?.roomId == roomId) {
+                                val errMsg = if (CloudflareClient.lastCallSignalForbidden) {
+                                    "يجب قبول طلب الصداقة أولاً لإجراء مكالمة"
+                                } else {
+                                    "تعذر إرسال إشارة الاتصال، تحقق من الشبكة"
+                                }
+                                val reasonMsg = if (CloudflareClient.lastCallSignalForbidden) {
+                                    "يجب قبول طلب الصداقة أولاً"
+                                } else {
+                                    "تعذر الوصول للطرف الآخر"
+                                }
                                 try {
-                                    Toast.makeText(appCtx, "تعذر إرسال إشارة الاتصال، تحقق من الشبكة", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(appCtx, errMsg, Toast.LENGTH_SHORT).show()
                                 } catch (_: Exception) {}
-                                endCallWithReason(appCtx, CallState.FAILED, "تعذر الوصول للطرف الآخر")
+                                endCallWithReason(appCtx, CallState.FAILED, reasonMsg)
                             }
                         }
                     } else if (!isEndingCall.get() && currentSession?.roomId == roomId) {
@@ -441,6 +458,7 @@ object CallSignalingManager {
                     stopAllSounds(appCtx)
                     callState = CallState.CONNECTED
                     startLiveCallTimer()
+                    RealVoipEngine.ensureAudioCaptureStarted(appCtx)
                     ZegoCallManager.setSpeakerEnabled(appCtx, isSpeakerOn)
                 }
             }
@@ -471,8 +489,9 @@ object CallSignalingManager {
                 try {
                     Toast.makeText(context.applicationContext, "Zego Connect • تم الاتصال", Toast.LENGTH_SHORT).show()
                 } catch (_: Exception) {}
+                RealVoipEngine.ensureAudioCaptureStarted(appCtx)
                 ZegoCallManager.setMicrophoneMute(isMuted)
-                ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
+                ZegoCallManager.setSpeakerEnabled(appCtx, isSpeakerOn)
             },
             onError = { msg ->
                 Log.w(TAG, "Zego startCall error notice: $msg")
@@ -589,8 +608,9 @@ object CallSignalingManager {
                     try {
                         Toast.makeText(context.applicationContext, "Zego Connect • تم الاتصال", Toast.LENGTH_SHORT).show()
                     } catch (_: Exception) {}
+                    RealVoipEngine.ensureAudioCaptureStarted(context.applicationContext)
                     ZegoCallManager.setMicrophoneMute(isMuted)
-                    ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
+                    ZegoCallManager.setSpeakerEnabled(context.applicationContext, isSpeakerOn)
                 }
             }
         )
@@ -823,7 +843,7 @@ object CallSignalingManager {
                         toneGenerator?.stopTone()
                         toneGenerator?.release()
                     } catch (_: Exception) {}
-                    ToneGenerator(AudioManager.STREAM_VOICE_CALL, 75).also {
+                    ToneGenerator(AudioManager.STREAM_RING, 60).also {
                         toneGenerator = it
                     }
                 }
@@ -887,7 +907,7 @@ object CallSignalingManager {
                     (ringAudioFocusRequest as? AudioFocusRequest)?.let { am?.abandonAudioFocusRequest(it) }
                     ringAudioFocusRequest = null
                 }
-                if (!CallActivity.isCallActive || CallActivity.isRingingOnly) {
+                if (!RealVoipEngine.isSessionActive() && (!CallActivity.isCallActive || CallActivity.isRingingOnly)) {
                     am?.mode = AudioManager.MODE_NORMAL
                 }
             } catch (_: Exception) {}

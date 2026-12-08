@@ -89,6 +89,8 @@ fun TvChannelsLobbyScreen(
     // Search query within active rooms
     var searchQuery by remember { mutableStateOf("") }
     var isSearchActive by remember { mutableStateOf(false) }
+    var roomToDeleteConfirm by remember { mutableStateOf<PublicTvRoom?>(null) }
+    var isDeletingRoom by remember { mutableStateOf(false) }
 
     fun refreshRooms() {
         isLoadingRooms = true
@@ -686,6 +688,21 @@ fun TvChannelsLobbyScreen(
                                         }
                                     }
 
+                                    // Admin / Host Real Delete Room Action Button
+                                    if (isAppOwner || (currentUserId.isNotBlank() && room.hostId.equals(currentUserId, ignoreCase = true))) {
+                                        IconButton(
+                                            onClick = { roomToDeleteConfirm = room },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.DeleteOutline,
+                                                contentDescription = "حذف الغرفة",
+                                                tint = Color(0xFFEF4444),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+
                                     // Enter Room Action Button
                                     Button(
                                         onClick = {
@@ -998,6 +1015,55 @@ fun TvChannelsLobbyScreen(
                         }
                     }
                 }
+            }
+
+            if (roomToDeleteConfirm != null) {
+                val targetRoom = roomToDeleteConfirm!!
+                AlertDialog(
+                    onDismissRequest = { if (!isDeletingRoom) roomToDeleteConfirm = null },
+                    properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
+                    title = {
+                        com.almahala.netplay.AppSettingsManager.EnforceSecureDialogWindow()
+                        Text("حذف وإنهاء الغرفة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFDC2626))
+                    },
+                    text = {
+                        Text(
+                            text = "هل تريد حذف غرفة \"${targetRoom.title}\" نهائياً؟ سيتم إغلاقها وإخراج جميع المشاهدين.",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 13.sp,
+                            color = Color(0xFF334155)
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            enabled = !isDeletingRoom,
+                            onClick = {
+                                isDeletingRoom = true
+                                TvChannelsRoomManager.deleteRoom(context, targetRoom.roomId) { ok, msg ->
+                                    isDeletingRoom = false
+                                    roomToDeleteConfirm = null
+                                    publicRooms.removeAll { it.roomId == targetRoom.roomId }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    if (ok) refreshRooms()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(if (isDeletingRoom) "جاري الحذف..." else "حذف نهائي", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !isDeletingRoom,
+                            onClick = { roomToDeleteConfirm = null }
+                        ) {
+                            Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                        }
+                    },
+                    containerColor = Color.White,
+                    shape = RoundedCornerShape(18.dp)
+                )
             }
         }
     }

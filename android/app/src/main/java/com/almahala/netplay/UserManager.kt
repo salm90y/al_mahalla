@@ -17,7 +17,9 @@ data class UserProfile(
     val avatar: String = "",
     val email: String = "",
     val preventChatScreenshot: Boolean = false,
-    val preventRoomScreenshot: Boolean = false
+    val preventRoomScreenshot: Boolean = false,
+    val blockFriendSearch: Boolean = false,
+    val exactUsernameSearchOnly: Boolean = true
 ) {
     val avatarUrl: String
         get() = avatar
@@ -49,6 +51,8 @@ private fun getPrefs(context: Context): SharedPreferences {
             put("email", user.email)
             put("preventChatScreenshot", user.preventChatScreenshot)
             put("preventRoomScreenshot", user.preventRoomScreenshot)
+            put("blockFriendSearch", user.blockFriendSearch)
+            put("exactUsernameSearchOnly", user.exactUsernameSearchOnly)
         }
         getPrefs(context).edit()
             .putString(KEY_AUTH_USER_JSON, userObj.toString())
@@ -91,7 +95,9 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
                 avatar = obj.optString("avatar", ""),
                 email = email,
                 preventChatScreenshot = obj.optBoolean("preventChatScreenshot", false),
-                preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false)
+                preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false),
+                blockFriendSearch = obj.optBoolean("blockFriendSearch", false),
+                exactUsernameSearchOnly = if (obj.has("exactUsernameSearchOnly")) obj.optBoolean("exactUsernameSearchOnly", true) else true
             )
         } catch (e: Exception) {
             null
@@ -141,7 +147,9 @@ val usersList = mutableListOf<UserProfile>()
                             avatar = obj.optString("avatar", ""),
                             email = email,
                             preventChatScreenshot = obj.optBoolean("preventChatScreenshot", false),
-                            preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false)
+                            preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false),
+                            blockFriendSearch = obj.optBoolean("blockFriendSearch", false),
+                            exactUsernameSearchOnly = if (obj.has("exactUsernameSearchOnly")) obj.optBoolean("exactUsernameSearchOnly", true) else true
                         )
                     )
                 }
@@ -167,6 +175,8 @@ fun saveAllUsers(context: Context, list: List<UserProfile>) {
                 put("email", u.email)
                 put("preventChatScreenshot", u.preventChatScreenshot)
                 put("preventRoomScreenshot", u.preventRoomScreenshot)
+                put("blockFriendSearch", u.blockFriendSearch)
+                put("exactUsernameSearchOnly", u.exactUsernameSearchOnly)
             }
             array.put(obj)
         }

@@ -224,6 +224,7 @@ fun TvChannelsRoomScreen(
     var selectedCategory by remember { mutableStateOf("الكل") }
     val channelCategories = listOf("الكل", "قنوات رياضية", "قنوات إسلامية", "قنوات إخبارية", "قنوات منوعة", "قنوات وثائقية", "قنوات سينمائية")
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
+    var isRoomDisposed by remember { mutableStateOf(false) }
 
     // Walkie-Talkie Intercom State (Real Zego Engine + Loudspeaker)
     var isIntercomTalking by remember { mutableStateOf(false) }
@@ -478,6 +479,19 @@ fun TvChannelsRoomScreen(
                 if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
                     if (preventShot) remoteProtectedRoomUsers[uId] = true else remoteProtectedRoomUsers.remove(uId)
                     com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
+                }
+            },
+            onRoomClosed = {
+                if (!isRoomDisposed) {
+                    isRoomDisposed = true
+                    Toast.makeText(context, "تم حذف وإغلاق الغرفة من قبل الإدارة أو المضيف", Toast.LENGTH_LONG).show()
+                    try {
+                        ZegoCallManager.stopWatchPartyCamera()
+                        ZegoCallManager.stopPublishingAudio()
+                        ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                        RealVoipEngine.stopVoipSession(context.applicationContext)
+                    } catch (_: Throwable) {}
+                    onBack()
                 }
             }
         )
@@ -2368,7 +2382,7 @@ fun TvChannelsRoomScreen(
                                     }
                                 }
 
-                                // 3. Exit Room Button
+                                // 3. Exit / Admin Delete Room Buttons
                                 Button(
                                     onClick = { isExitConfirmDialogOpen = true },
                                     modifier = Modifier
@@ -2387,10 +2401,47 @@ fun TvChannelsRoomScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "مغادرة الغرفة",
+                                        text = if (isHost && !isStealthMode) "إنهاء الغرفة وإغلاقها للجميع 🚪" else "مغادرة الغرفة",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold
                                     )
+                                }
+
+                                if (isAppOwner && !(isHost && !isStealthMode)) {
+                                    Button(
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            TvChannelsRoomManager.deleteRoom(context, roomId) { _, msg ->
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                syncSocket.disconnect()
+                                                ZegoCallManager.stopWatchPartyCamera()
+                                                ZegoCallManager.stopPublishingAudio()
+                                                ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                                                RealVoipEngine.stopVoipSession(context.applicationContext)
+                                                onBack()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(42.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color(0xFF991B1B),
+                                            contentColor = Color.White
+                                        )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteForever,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "حذف وإنهاء الغرفة نهائياً (للمدير) 🗑️",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2486,6 +2537,9 @@ fun TvChannelsRoomScreen(
                                     onClick = {
                                         isExitConfirmDialogOpen = false
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        if (isHost && !isStealthMode) {
+                                            TvChannelsRoomManager.deleteRoom(context, roomId) { _, _ -> }
+                                        }
                                         syncSocket.disconnect()
                                         ZegoCallManager.stopWatchPartyCamera()
                                         ZegoCallManager.stopPublishingAudio()
@@ -2503,9 +2557,42 @@ fun TvChannelsRoomScreen(
                                     )
                                 ) {
                                     Text(
-                                        text = "نعم",
+                                        text = if (isHost && !isStealthMode) "إنهاء وإغلاق" else "نعم",
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            if (isAppOwner && !(isHost && !isStealthMode)) {
+                                Button(
+                                    onClick = {
+                                        isExitConfirmDialogOpen = false
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        TvChannelsRoomManager.deleteRoom(context, roomId) { _, msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            syncSocket.disconnect()
+                                            ZegoCallManager.stopWatchPartyCamera()
+                                            ZegoCallManager.stopPublishingAudio()
+                                            ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                                            RealVoipEngine.stopVoipSession(context.applicationContext)
+                                            onBack()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(40.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF991B1B),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text(
+                                        text = "حذف الغرفة نهائياً للجميع 🗑️",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily
                                     )
                                 }
                             }

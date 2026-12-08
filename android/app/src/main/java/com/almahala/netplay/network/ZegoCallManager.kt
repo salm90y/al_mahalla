@@ -54,6 +54,9 @@ object ZegoCallManager {
     @Volatile private var currentSafeUserId: String = ""
     @Volatile private var currentDisplayName: String = ""
     @Volatile private var isWatchPartyMode: Boolean = false
+    @Volatile private var initializedForWatchParty: Boolean? = null
+    @Volatile private var initializedForVideo: Boolean? = null
+    @Volatile private var lastWatchPartyRoomInit: String = ""
     @Volatile private var isStealthSession: Boolean = false
     @Volatile private var currentAudioDeviceMode: ZegoAudioDeviceMode? = null
     @Volatile private var isIntentionalLogout: Boolean = false
@@ -160,9 +163,16 @@ object ZegoCallManager {
         return ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun preferredCallAudioDeviceMode(): ZegoAudioDeviceMode {
+        return try {
+            ZegoAudioDeviceMode.COMMUNICATION3
+        } catch (_: Throwable) {
+            ZegoAudioDeviceMode.COMMUNICATION
+        }
+    }
+
     /**
      * Only update Zego AudioDeviceMode when transitioning into a room cleanly while idle.
-     * Never call setAudioDeviceMode mid-stream in Zego Express SDK 3.14.0.
      */
     private fun ensureAudioDeviceModeWhenIdle(engine: ZegoExpressEngine, targetMode: ZegoAudioDeviceMode) {
         if (currentAudioDeviceMode != targetMode &&
@@ -175,7 +185,13 @@ object ZegoCallManager {
                 currentAudioDeviceMode = targetMode
                 Log.d(TAG, "AudioDeviceMode set to $targetMode")
             } catch (e: Throwable) {
-                Log.w(TAG, "setAudioDeviceMode warning: ${e.message}")
+                Log.w(TAG, "setAudioDeviceMode warning ($targetMode): ${e.message}")
+                if (targetMode != ZegoAudioDeviceMode.AUTO) {
+                    try {
+                        engine.setAudioDeviceMode(ZegoAudioDeviceMode.AUTO)
+                        currentAudioDeviceMode = ZegoAudioDeviceMode.AUTO
+                    } catch (_: Throwable) {}
+                }
             }
         }
     }
@@ -190,6 +206,7 @@ object ZegoCallManager {
             engine.setCaptureVolume(100)
             engine.muteSpeaker(false)
             engine.muteAllPlayStreamAudio(false)
+            engine.muteAllPlayStreamVideo(false)
             engine.setAudioRouteToSpeaker(speaker)
         } catch (_: Throwable) {}
     }
@@ -212,6 +229,10 @@ object ZegoCallManager {
             }
             if (!isWatchPartyMode) {
                 if (!forceRebind && view != null && attachedRemoteSurface === view && attachedRemoteStreamId == streamId) {
+                    engine.muteSpeaker(false)
+                    engine.muteAllPlayStreamAudio(false)
+                    engine.mutePlayStreamAudio(streamId, isUserMuted)
+                    engine.setPlayVolume(streamId, if (isUserMuted) 0 else 100)
                     return
                 }
                 if (view != null) {
@@ -232,7 +253,9 @@ object ZegoCallManager {
             }
             engine.muteSpeaker(false)
             engine.muteAllPlayStreamAudio(false)
+            engine.muteAllPlayStreamVideo(false)
             engine.mutePlayStreamAudio(streamId, isUserMuted)
+            engine.mutePlayStreamVideo(streamId, false)
             engine.setPlayVolume(streamId, if (isUserMuted) 0 else 100)
             engine.setAudioRouteToSpeaker(isSpeakerOn.get())
         } catch (e: Throwable) {
@@ -387,17 +410,32 @@ object ZegoCallManager {
      * Initialize Zego Express Engine synchronously using cached/built-in credentials
      * so 1-to-1 calls & rooms never stall waiting for an HTTP round-trip.
      */
-    fun initEngine(context: Context, callback: ((Boolean) -> Unit)? = null) {
+    fun initEngine(
+        context: Context,
+        forWatchParty: Boolean = isWatchPartyMode,
+        forVideoCall: Boolean = isCurrentCallVideoMode,
+        callback: ((Boolean) -> Unit)? = null
+    ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
 
-        if (isInitialized.get() && zegoEngine != null) {
+        val needsModeRecreate = zegoEngine != null &&
+            initializedForWatchParty != null &&
+            initializedForWatchParty != forWatchParty &&
+            loggedInRoomId.isEmpty() &&
+            !isPublishing.get() &&
+            remoteUserStreams.isEmpty()
+
+        if (!needsModeRecreate && isInitialized.get() && zegoEngine != null) {
             callback?.invoke(true)
             return
         }
 
         val shouldStartInit = synchronized(initLock) {
-            if (isInitialized.get() && zegoEngine != null) {
+            if (needsModeRecreate) {
+                if (callback != null) pendingInitCallbacks.add(callback)
+                isInitializing.compareAndSet(false, true)
+            } else if (isInitialized.get() && zegoEngine != null) {
                 false
             } else {
                 if (callback != null) pendingInitCallbacks.add(callback)
@@ -405,7 +443,7 @@ object ZegoCallManager {
             }
         }
 
-        if (isInitialized.get() && zegoEngine != null && !shouldStartInit) {
+        if (!needsModeRecreate && isInitialized.get() && zegoEngine != null && !shouldStartInit) {
             synchronized(initLock) { pendingInitCallbacks.clear() }
             callback?.invoke(true)
             return
@@ -430,6 +468,22 @@ object ZegoCallManager {
 
         runOnMain {
             try {
+                val mustRecreateNow = zegoEngine != null &&
+                    initializedForWatchParty != null &&
+                    initializedForWatchParty != forWatchParty &&
+                    loggedInRoomId.isEmpty() &&
+                    !isPublishing.get() &&
+                    remoteUserStreams.isEmpty()
+
+                if (mustRecreateNow) {
+                    try {
+                        ZegoExpressEngine.destroyEngine(null)
+                    } catch (_: Throwable) {}
+                    zegoEngine = null
+                    isInitialized.set(false)
+                    currentAudioDeviceMode = null
+                }
+
                 if (isInitialized.get() && zegoEngine != null) {
                     dispatchInitCallbacks(true)
                     return@runOnMain
@@ -441,14 +495,19 @@ object ZegoCallManager {
                     dispatchInitCallbacks(false)
                     return@runOnMain
                 }
+                val targetScenario = if (forWatchParty) {
+                    ZegoScenario.DEFAULT
+                } else {
+                    ZegoScenario.STANDARD_VIDEO_CALL
+                }
                 val profile = ZegoEngineProfile().apply {
                     this.appID = finalAppId
                     this.appSign = finalAppSign
-                    this.scenario = ZegoScenario.STANDARD_VIDEO_CALL
+                    this.scenario = targetScenario
                     this.application = app
                 }
 
-                zegoEngine = ZegoExpressEngine.createEngine(profile, object : IZegoEventHandler() {
+                val created = ZegoExpressEngine.createEngine(profile, object : IZegoEventHandler() {
                     override fun onRoomStateChanged(
                         roomID: String?,
                         reason: ZegoRoomStateChangedReason?,
@@ -478,15 +537,24 @@ object ZegoCallManager {
                                             if (streamToPublish != null && targetPublishRoom == joinedRoom) {
                                                 val hasAudio = hasRecordAudioPermission(appContextRef)
                                                 val hasCam = hasCameraPermission(appContextRef)
+                                                val canPublishCam = isCameraOn.get() && hasCam
                                                 try {
-                                                    engine.enableAudioCaptureDevice(hasAudio)
-                                                    val shouldMuteMic = !pendingMicUnmute || isMicMuted.get() || !hasAudio
-                                                    engine.muteMicrophone(shouldMuteMic)
-                                                    isMicMuted.set(shouldMuteMic)
-                                                    engine.setCaptureVolume(100)
-                                                    if (isCameraOn.get() && hasCam) {
+                                                    if (hasAudio) {
+                                                        engine.enableAudioCaptureDevice(true)
+                                                        val shouldMuteMic = !pendingMicUnmute || isMicMuted.get()
+                                                        engine.muteMicrophone(shouldMuteMic)
+                                                        engine.mutePublishStreamAudio(shouldMuteMic)
+                                                        isMicMuted.set(shouldMuteMic)
+                                                        engine.setCaptureVolume(100)
+                                                    } else {
+                                                        engine.muteMicrophone(true)
+                                                        engine.mutePublishStreamAudio(true)
+                                                        isMicMuted.set(true)
+                                                    }
+                                                    if (canPublishCam) {
                                                         engine.useFrontCamera(isFrontCamera.get())
                                                         engine.enableCamera(true)
+                                                        engine.mutePublishStreamVideo(false)
                                                         localVideoView?.let { tv ->
                                                             engine.startPreview(buildCanvas(tv))
                                                             attachedLocalSurface = tv
@@ -494,9 +562,10 @@ object ZegoCallManager {
                                                         }
                                                     } else {
                                                         engine.enableCamera(false)
+                                                        engine.mutePublishStreamVideo(true)
                                                         isPreviewActive = false
                                                     }
-                                                    if (!isPublishing.get()) {
+                                                    if ((hasAudio || canPublishCam) && !isPublishing.get()) {
                                                         engine.startPublishingStream(streamToPublish)
                                                         isPublishing.set(true)
                                                     }
@@ -622,6 +691,8 @@ object ZegoCallManager {
                                 if (camOpen) {
                                     val uid = remoteStreamToUser[streamID].orEmpty()
                                     zegoEngine?.let { eg ->
+                                        eg.muteAllPlayStreamVideo(false)
+                                        eg.mutePlayStreamVideo(streamID, false)
                                         playRemoteStreamSafe(eg, streamID, uid, forceRebind = true)
                                     }
                                 }
@@ -637,9 +708,17 @@ object ZegoCallManager {
                         if (streamID.isNullOrBlank() || streamID == pendingPublishStreamId) return
                         val hasVideoFrames = width > 0 && height > 0
                         runOnMain {
-                            if (!isWatchPartyMode && hasVideoFrames && !isRemoteVideoOn) {
-                                isRemoteVideoOn = true
-                                try { onRemoteVideoEnabledChanged?.invoke(true) } catch (_: Throwable) {}
+                            if (!isWatchPartyMode && hasVideoFrames) {
+                                if (!isRemoteVideoOn) {
+                                    isRemoteVideoOn = true
+                                    try { onRemoteVideoEnabledChanged?.invoke(true) } catch (_: Throwable) {}
+                                }
+                                if (remoteVideoView != null && attachedRemoteSurface !== remoteVideoView) {
+                                    val uid = remoteStreamToUser[streamID].orEmpty()
+                                    zegoEngine?.let { eg ->
+                                        playRemoteStreamSafe(eg, streamID, uid, forceRebind = true)
+                                    }
+                                }
                             }
                         }
                     }
@@ -701,8 +780,18 @@ object ZegoCallManager {
                     }
                 })
 
+                zegoEngine = created
+                initializedForWatchParty = forWatchParty
+                initializedForVideo = forVideoCall
+                if (created != null) {
+                    val initAudioMode = if (forWatchParty) ZegoAudioDeviceMode.GENERAL else preferredCallAudioDeviceMode()
+                    try {
+                        created.setAudioDeviceMode(initAudioMode)
+                        currentAudioDeviceMode = initAudioMode
+                    } catch (_: Throwable) {}
+                }
                 isInitialized.set(zegoEngine != null)
-                Log.d(TAG, "ZegoExpressEngine initialized=${isInitialized.get()} appId=$finalAppId")
+                Log.d(TAG, "ZegoExpressEngine initialized=${isInitialized.get()} appId=$finalAppId watchParty=$forWatchParty scenario=$targetScenario")
                 dispatchInitCallbacks(isInitialized.get())
             } catch (e: Throwable) {
                 Log.e(TAG, "Failed to initialize Zego engine: ${e.message}", e)
@@ -742,7 +831,8 @@ object ZegoCallManager {
         if (!isWatchPartyMode || isStealthSession) return
         if (loggedInRoomId.isEmpty() || loggedInRoomId != currentRoomId) return
 
-        val wantAudio = isWatchPartyAudioOn.get() && hasRecordAudioPermission(appContextRef)
+        val hasAudioPerm = hasRecordAudioPermission(appContextRef)
+        val wantAudio = isWatchPartyAudioOn.get() && hasAudioPerm
         val wantCam = isWatchPartyCameraOn.get() && hasCameraPermission(appContextRef)
 
         val streamId = pendingPublishStreamId ?: buildStreamId(currentRoomId, currentSafeUserId)
@@ -752,21 +842,24 @@ object ZegoCallManager {
         try {
             applyVoiceAudioSettings(engine, isSpeakerOn.get())
             if (wantAudio || wantCam) {
-                if (hasRecordAudioPermission(appContextRef)) {
+                if (hasAudioPerm) {
                     engine.enableAudioCaptureDevice(true)
                     engine.setCaptureVolume(100)
                 }
                 engine.muteMicrophone(!wantAudio)
+                engine.mutePublishStreamAudio(!wantAudio)
                 isMicMuted.set(!wantAudio)
 
                 if (wantCam) {
                     engine.useFrontCamera(isFrontCamera.get())
                     engine.enableCamera(true)
+                    engine.mutePublishStreamVideo(false)
                     isCameraOn.set(true)
                     watchPartyLocalView?.let { engine.startPreview(buildCanvas(it)) }
                 } else {
                     engine.stopPreview()
                     engine.enableCamera(false)
+                    engine.mutePublishStreamVideo(true)
                     isCameraOn.set(false)
                 }
 
@@ -776,6 +869,8 @@ object ZegoCallManager {
                 }
             } else {
                 engine.muteMicrophone(true)
+                engine.mutePublishStreamAudio(true)
+                engine.mutePublishStreamVideo(true)
                 isMicMuted.set(true)
                 engine.stopPreview()
                 engine.enableCamera(false)
@@ -805,8 +900,9 @@ object ZegoCallManager {
         appContextRef = appCtx
         val safeRoomId = sanitizeId(roomId, "room")
         onCallConnected = onConnected
+        RealVoipEngine.ensureWatchPartyAudioReady(appCtx)
 
-        initEngine(appCtx) { success ->
+        initEngine(appCtx, forWatchParty = true, forVideoCall = false) { success ->
             if (!success || zegoEngine == null) return@initEngine
             runOnMain {
                 try {
@@ -821,6 +917,8 @@ object ZegoCallManager {
 
                     switchOutOfCurrentRoomIfNeeded(engine, safeRoomId)
 
+                    val isNewWatchPartyRoom = lastWatchPartyRoomInit != safeRoomId
+                    lastWatchPartyRoomInit = safeRoomId
                     isWatchPartyMode = true
                     isStealthSession = isStealthMode
                     currentSafeUserId = safeUserId
@@ -838,13 +936,19 @@ object ZegoCallManager {
                     applyVoiceAudioSettings(engine, speaker = true)
 
                     if (!alreadyJoiningOrJoined) {
-                        isWatchPartyAudioOn.set(false)
-                        isWatchPartyCameraOn.set(false)
-                        pendingMicUnmute = false
-                        isMicMuted.set(true)
-                        isCameraOn.set(false)
-                        engine.muteMicrophone(true)
-                        engine.enableCamera(false)
+                        if (isNewWatchPartyRoom || isStealthMode) {
+                            isWatchPartyAudioOn.set(false)
+                            isWatchPartyCameraOn.set(false)
+                            pendingMicUnmute = false
+                            isMicMuted.set(true)
+                            isCameraOn.set(false)
+                        }
+                        if (isStealthMode || (!isWatchPartyAudioOn.get() && !isWatchPartyCameraOn.get())) {
+                            engine.muteMicrophone(true)
+                            engine.mutePublishStreamAudio(true)
+                            engine.enableCamera(false)
+                            engine.mutePublishStreamVideo(true)
+                        }
 
                         loginRetryCount = 0
                         isIntentionalLogout = false
@@ -871,7 +975,10 @@ object ZegoCallManager {
      */
     fun startPublishingAudio(context: Context? = null, roomId: String, userId: String) {
         val appCtx = context?.applicationContext ?: context ?: appContextRef
-        if (appCtx != null) appContextRef = appCtx
+        if (appCtx != null) {
+            appContextRef = appCtx
+            RealVoipEngine.ensureWatchPartyAudioReady(appCtx)
+        }
 
         if (!hasRecordAudioPermission(appCtx)) {
             Log.w(TAG, "startPublishingAudio skipped: RECORD_AUDIO not granted")
@@ -883,6 +990,7 @@ object ZegoCallManager {
         val safeUserId = sanitizeId(rawUid, "u")
         val streamId = buildStreamId(safeRoomId, safeUserId)
 
+        lastWatchPartyRoomInit = safeRoomId
         isWatchPartyMode = true
         isStealthSession = false
         isWatchPartyAudioOn.set(true)
@@ -919,8 +1027,8 @@ object ZegoCallManager {
             }
         }
 
-        if (zegoEngine == null && appCtx != null) {
-            initEngine(appCtx) { ok ->
+        if ((zegoEngine == null || (initializedForWatchParty == false && loggedInRoomId.isEmpty())) && appCtx != null) {
+            initEngine(appCtx, forWatchParty = true, forVideoCall = false) { ok ->
                 if (ok && zegoEngine != null && isWatchPartyAudioOn.get()) {
                     startBlock()
                 }
@@ -948,6 +1056,7 @@ object ZegoCallManager {
                     syncWatchPartyPublishingOnMain(engine)
                 } else {
                     engine.muteMicrophone(true)
+                    engine.mutePublishStreamAudio(true)
                     if (isPublishing.get()) {
                         engine.stopPublishingStream()
                         isPublishing.set(false)
@@ -970,6 +1079,7 @@ object ZegoCallManager {
     ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
+        RealVoipEngine.ensureWatchPartyAudioReady(appCtx)
         if (!hasCameraPermission(appCtx)) {
             Log.w(TAG, "startWatchPartyCamera skipped: CAMERA permission not granted")
             return
@@ -980,6 +1090,7 @@ object ZegoCallManager {
         val safeUserId = sanitizeId(rawUid, "u")
         val streamId = buildStreamId(safeRoomId, safeUserId)
 
+        lastWatchPartyRoomInit = safeRoomId
         isWatchPartyMode = true
         isStealthSession = false
         isFrontCamera.set(isFront)
@@ -1016,8 +1127,8 @@ object ZegoCallManager {
             }
         }
 
-        if (zegoEngine == null) {
-            initEngine(appCtx) { ok ->
+        if (zegoEngine == null || (initializedForWatchParty == false && loggedInRoomId.isEmpty())) {
+            initEngine(appCtx, forWatchParty = true, forVideoCall = false) { ok ->
                 if (ok && zegoEngine != null && isWatchPartyCameraOn.get()) {
                     startCamBlock()
                 }
@@ -1038,6 +1149,7 @@ object ZegoCallManager {
                 val engine = zegoEngine ?: return@runOnMain
                 engine.stopPreview()
                 engine.enableCamera(false)
+                engine.mutePublishStreamVideo(true)
                 if (isWatchPartyMode) {
                     syncWatchPartyPublishingOnMain(engine)
                 }
@@ -1068,6 +1180,7 @@ object ZegoCallManager {
             Log.w(TAG, "ensureAudioPublishingAfterPermission skipped: RECORD_AUDIO not granted")
             return
         }
+        RealVoipEngine.ensureAudioCaptureStarted(appCtx)
         val safeRoomId = sanitizeId(roomId, "room")
         val rawUid = if (userId.isBlank() || userId == "user_me") currentSafeUserId.ifBlank { "u_${System.currentTimeMillis() % 100000}" } else userId
         val safeUserId = sanitizeId(rawUid, "u")
@@ -1085,7 +1198,7 @@ object ZegoCallManager {
                     val eg = zegoEngine ?: return@runOnMain
                     if (!hasRecordAudioPermission(appContextRef)) return@runOnMain
                     if (currentRoomId != safeRoomId || roomLoginState == RoomLoginState.IDLE) {
-                        ensureAudioDeviceModeWhenIdle(eg, ZegoAudioDeviceMode.COMMUNICATION)
+                        ensureAudioDeviceModeWhenIdle(eg, preferredCallAudioDeviceMode())
                         currentRoomId = safeRoomId
                         loggedInRoomId = ""
                         isIntentionalLogout = false
@@ -1100,17 +1213,20 @@ object ZegoCallManager {
                         eg.enableAudioCaptureDevice(true)
                         eg.setCaptureVolume(100)
                         eg.muteMicrophone(muted)
-                        if (!isPublishing.get()) {
-                            eg.startPublishingStream(streamId)
-                            isPublishing.set(true)
+                        eg.mutePublishStreamAudio(muted)
+                        if (isPublishing.get()) {
+                            // Restart stream cleanly if previously started without mic permission
+                            try { eg.stopPublishingStream() } catch (_: Throwable) {}
                         }
+                        eg.startPublishingStream(streamId)
+                        isPublishing.set(true)
                     }
                 } catch (_: Throwable) {}
             }
         }
 
         if (zegoEngine == null) {
-            initEngine(appCtx) { ok ->
+            initEngine(appCtx, forWatchParty = false, forVideoCall = isCurrentCallVideoMode) { ok ->
                 if (ok && zegoEngine != null) resumeBlock()
             }
         } else {
@@ -1149,7 +1265,7 @@ object ZegoCallManager {
         isWatchPartyAudioOn.set(false)
         isWatchPartyCameraOn.set(false)
 
-        initEngine(appCtx) { success ->
+        initEngine(appCtx, forWatchParty = false, forVideoCall = isVideo) { success ->
             if (!success || zegoEngine == null) {
                 onError?.invoke("تعذر الاتصال بخوادم Zego للمكالمات")
                 return@initEngine
@@ -1176,7 +1292,7 @@ object ZegoCallManager {
                     val hasAudioPerm = hasRecordAudioPermission(appCtx)
                     val hasCameraPerm = hasCameraPermission(appCtx)
 
-                    ensureAudioDeviceModeWhenIdle(engine, ZegoAudioDeviceMode.COMMUNICATION)
+                    ensureAudioDeviceModeWhenIdle(engine, preferredCallAudioDeviceMode())
                     applyVoiceAudioSettings(engine, isSpeakerOn.get())
 
                     val streamId = buildStreamId(safeRoomId, safeUserId)
@@ -1185,15 +1301,22 @@ object ZegoCallManager {
                     pendingMicUnmute = hasAudioPerm
 
                     try {
-                        engine.enableAudioCaptureDevice(hasAudioPerm)
-                        engine.setCaptureVolume(100)
-                        val mutedNow = !hasAudioPerm
-                        engine.muteMicrophone(mutedNow)
-                        isMicMuted.set(mutedNow)
+                        if (hasAudioPerm) {
+                            engine.enableAudioCaptureDevice(true)
+                            engine.setCaptureVolume(100)
+                            engine.muteMicrophone(false)
+                            engine.mutePublishStreamAudio(false)
+                            isMicMuted.set(false)
+                        } else {
+                            engine.muteMicrophone(true)
+                            engine.mutePublishStreamAudio(true)
+                            isMicMuted.set(true)
+                        }
 
                         val enableCam = isVideo && hasCameraPerm
                         engine.useFrontCamera(isFrontCamera.get())
                         engine.enableCamera(enableCam)
+                        engine.mutePublishStreamVideo(!enableCam)
                         isCameraOn.set(enableCam)
                         if (enableCam) {
                             localVideoView?.let { tv ->
@@ -1222,6 +1345,8 @@ object ZegoCallManager {
                             engine.enableAudioCaptureDevice(true)
                             engine.setCaptureVolume(100)
                             engine.muteMicrophone(false)
+                            engine.mutePublishStreamAudio(false)
+                            engine.mutePublishStreamVideo(!(isVideo && hasCameraPerm))
                             if (!isPublishing.get()) {
                                 engine.startPublishingStream(streamId)
                                 isPublishing.set(true)
@@ -1258,6 +1383,7 @@ object ZegoCallManager {
                         engine.setCaptureVolume(100)
                     }
                     engine.muteMicrophone(muted)
+                    engine.mutePublishStreamAudio(muted)
                     val sId = pendingPublishStreamId
                     if (!muted && !isWatchPartyMode && !isPublishing.get() && loggedInRoomId == currentRoomId && sId != null && hasRecordAudioPermission(appContextRef)) {
                         engine.startPublishingStream(sId)
@@ -1305,6 +1431,13 @@ object ZegoCallManager {
                     if (enabled && hasCameraPermission(appContextRef)) {
                         engine.useFrontCamera(isFrontCamera.get())
                         engine.enableCamera(true)
+                        engine.mutePublishStreamVideo(false)
+                        if (hasRecordAudioPermission(appContextRef)) {
+                            engine.enableAudioCaptureDevice(true)
+                            engine.muteMicrophone(isMicMuted.get())
+                            engine.mutePublishStreamAudio(isMicMuted.get())
+                            engine.setCaptureVolume(100)
+                        }
                         localVideoView?.let { tv ->
                             engine.startPreview(buildCanvas(tv))
                             attachedLocalSurface = tv
@@ -1320,6 +1453,7 @@ object ZegoCallManager {
                         attachedLocalSurface = null
                         engine.stopPreview()
                         engine.enableCamera(false)
+                        engine.mutePublishStreamVideo(true)
                     }
                 }
             } catch (e: Throwable) {
@@ -1413,6 +1547,7 @@ object ZegoCallManager {
         isWatchPartyAudioOn.set(false)
         isWatchPartyCameraOn.set(false)
         isWatchPartyMode = false
+        lastWatchPartyRoomInit = ""
         isStealthSession = false
         isCurrentCallVideoMode = false
         isRemoteVideoOn = false

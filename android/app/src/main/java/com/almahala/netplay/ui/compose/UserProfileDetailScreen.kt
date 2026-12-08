@@ -85,6 +85,12 @@ fun UserProfileDetailScreen(
 
     // Real-Time Online / Offline Presence & Public Handle Tracking
     var isUserOnline by remember { mutableStateOf(matchedFriend?.isOnline ?: false) }
+    var isTargetAdmin by remember(userId, userName) {
+        mutableStateOf(
+            CloudflareClient.isKnownAdminCached(userId) ||
+                CloudflareClient.isKnownAdminCached(userName)
+        )
+    }
     var resolvedUsername by remember {
         mutableStateOf(
             matchedFriend?.username?.takeIf { it.isNotBlank() && !CloudflareClient.isCrypticIdentifier(it) }
@@ -120,6 +126,12 @@ fun UserProfileDetailScreen(
                     CloudflareClient.ensureAvatarCachedLocally(context, fetchedAvatar, userId, uname.ifBlank { userName })
                 }
                 isUserOnline = online
+                if (CloudflareClient.isKnownAdminCached(userId) ||
+                    CloudflareClient.isKnownAdminCached(uname) ||
+                    CloudflareClient.isKnownAdminCached(userName)
+                ) {
+                    isTargetAdmin = true
+                }
             }
             while (isActive) {
                 CloudflareClient.checkUserOnline(context, targetQuery) { online: Boolean ->
@@ -171,8 +183,20 @@ fun UserProfileDetailScreen(
         CloudflareClient.resolveAvatarModel(context, displayAvatar, userId, userName)
     }
 
+    val canCommunicate = (isFriend && matchedFriend?.isBlocked != true) ||
+        CloudflareClient.canCommunicateWithUser(
+            context = context,
+            targetUserId = userId,
+            targetUsername = resolvedUsername.ifBlank { userName },
+            isTargetAdmin = isTargetAdmin
+        )
+
     // Call launcher helper
     fun startRealCall(isVideo: Boolean) {
+        if (!canCommunicate) {
+            Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val myUserId = CloudflareClient.getCurrentUserId(context)
             val callRoomId = "call_" + listOf(myUserId, userId.ifBlank { "partner" }).sorted().joinToString("_") + "_" + System.currentTimeMillis()
@@ -747,9 +771,17 @@ fun UserProfileDetailScreen(
                         ) {
                             // Message Button
                             Button(
-                                onClick = { onOpenChat(userId, userName) },
+                                onClick = {
+                                    if (!canCommunicate) {
+                                        Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        onOpenChat(userId, userName)
+                                    }
+                                },
                                 modifier = Modifier.weight(1f).height(46.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (canCommunicate) Color(0xFF2563EB) else Color(0xFF94A3B8)
+                                ),
                                 shape = RoundedCornerShape(14.dp)
                             ) {
                                 Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.White)
@@ -762,9 +794,14 @@ fun UserProfileDetailScreen(
                                 onClick = { startRealCall(false) },
                                 modifier = Modifier
                                     .size(46.dp)
-                                    .background(Color(0xFFEEF4FB), RoundedCornerShape(14.dp))
+                                    .background(if (canCommunicate) Color(0xFFEEF4FB) else Color(0xFFF1F5F9), RoundedCornerShape(14.dp))
                             ) {
-                                Icon(Icons.Default.Call, contentDescription = "اتصال صوتي", tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
+                                Icon(
+                                    Icons.Default.Call,
+                                    contentDescription = "اتصال صوتي",
+                                    tint = if (canCommunicate) Color(0xFF2563EB) else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
 
                             // Video Call Button
@@ -772,9 +809,14 @@ fun UserProfileDetailScreen(
                                 onClick = { startRealCall(true) },
                                 modifier = Modifier
                                     .size(46.dp)
-                                    .background(Color(0xFFEEF4FB), RoundedCornerShape(14.dp))
+                                    .background(if (canCommunicate) Color(0xFFEEF4FB) else Color(0xFFF1F5F9), RoundedCornerShape(14.dp))
                             ) {
-                                Icon(Icons.Default.Videocam, contentDescription = "مكالمة فيديو", tint = Color(0xFF2563EB), modifier = Modifier.size(22.dp))
+                                Icon(
+                                    Icons.Default.Videocam,
+                                    contentDescription = "مكالمة فيديو",
+                                    tint = if (canCommunicate) Color(0xFF2563EB) else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
                         }
                     }

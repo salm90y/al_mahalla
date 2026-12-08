@@ -328,6 +328,60 @@ object TvChannelsRoomManager {
         })
     }
 
+    fun deleteRoom(context: Context, roomId: String, onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        activeRealRooms.removeAll { it.roomId == roomId }
+        try {
+            val remaining = loadRoomsLocally(context).filter { it.roomId != roomId }
+            val arr = JSONArray()
+            remaining.take(20).forEach { r ->
+                val o = JSONObject().apply {
+                    put("roomId", r.roomId)
+                    put("roomCode", r.roomCode)
+                    put("title", r.title)
+                    put("hostName", r.hostName)
+                    put("hostId", r.hostId)
+                    put("currentChannelTitle", r.currentChannelTitle)
+                    put("streamUrl", r.streamUrl)
+                    put("logoUrl", r.logoUrl)
+                    put("viewersCount", r.viewersCount)
+                    put("privacyMode", r.privacyMode.name)
+                    put("createdAt", r.createdAt)
+                }
+                arr.put(o)
+            }
+            getPrefs(context).edit().putString(KEY_LOCAL_ROOMS, arr.toString()).apply()
+        } catch (_: Exception) {}
+
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val jsonBody = JSONObject().apply { put("roomId", roomId) }
+        val reqBuilder = Request.Builder()
+            .url("$baseUrl/api/tv/rooms/delete")
+            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+        val token = CloudflareClient.getAuthToken(context)
+        val uid = CloudflareClient.getCurrentUserId(context)
+        val uname = CloudflareClient.getCurrentUsername(context)
+        if (!token.isNullOrBlank()) reqBuilder.addHeader("Authorization", "Bearer $token")
+        if (uid.isNotBlank()) reqBuilder.addHeader("X-User-Id", uid)
+        if (uname.isNotBlank()) reqBuilder.addHeader("X-User-Name", uname)
+
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(false, "تعذر الاتصال بالخادم لحذف الغرفة") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    mainHandler.post {
+                        if (resp.isSuccessful) {
+                            onComplete(true, "تم حذف وإنهاء الغرفة للجميع")
+                        } else {
+                            onComplete(false, "تعذر حذف الغرفة (${resp.code})")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     fun createRealRoom(
         context: Context,
         title: String,

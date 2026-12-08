@@ -68,6 +68,10 @@ private val mediaHttpClient = OkHttpClient.Builder()
     private val recentlySentConfirmed = java.util.concurrent.ConcurrentHashMap<String, ChatMessageItem>()
     private val peerPreventChatCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val peerPreventRoomCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val knownAdminUsersCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    @Volatile var lastSearchBlockedByAdmin: Boolean = false
+    @Volatile var lastCallSignalForbidden: Boolean = false
 
     private fun parseJsonBoolFlag(obj: JSONObject?, key: String): Boolean {
         if (obj == null || !obj.has(key)) return false
@@ -75,6 +79,106 @@ private val mediaHttpClient = OkHttpClient.Builder()
             obj.optBoolean(key, false) || obj.optInt(key, 0) == 1
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun parseJsonBoolFlagDefault(obj: JSONObject?, key: String, defaultVal: Boolean): Boolean {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return defaultVal
+        return try {
+            val raw = obj.opt(key)
+            when (raw) {
+                is Boolean -> raw
+                is Number -> raw.toInt() != 0
+                is String -> raw.equals("true", ignoreCase = true) || raw == "1"
+                else -> defaultVal
+            }
+        } catch (_: Exception) {
+            defaultVal
+        }
+    }
+
+    fun isAdminUserIdentity(
+        userId: String = "",
+        username: String = "",
+        email: String = "",
+        role: String = "",
+        isAdminFlag: Boolean = false
+    ): Boolean {
+        val uid = userId.trim().lowercase()
+        val uname = username.trim().lowercase()
+        val mail = email.trim().lowercase()
+        val r = role.trim().lowercase()
+        if (uid == "u_ahmed_1986" || uname == "ahmed" || mail == "ahmed1986y5@gmail.com") return true
+        if (r == "admin" || r == "مدير" || r == "أدمن" || r == "مدير نظام") return true
+        if (isAdminFlag && r != "مشرف" && r != "moderator" && r != "عضو" && r != "member") return true
+        return false
+    }
+
+    fun isCurrentUserAdminOrManager(context: Context): Boolean {
+        val me = UserManager.getCurrentUser(context)
+        if (me != null && isAdminUserIdentity(me.id, me.username, me.email, me.role, me.isAdmin)) return true
+        return com.almahala.netplay.AppSettingsManager.isCurrentUserAdminOrManager(context)
+    }
+
+    fun cacheKnownAdminStatus(userId: String?, username: String?, isAdmin: Boolean) {
+        val keys = listOfNotNull(
+            userId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+            username?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        )
+        for (k in keys) {
+            knownAdminUsersCache[k] = isAdmin
+        }
+    }
+
+    fun isKnownAdminCached(userIdOrName: String): Boolean {
+        val k = userIdOrName.trim().lowercase().removePrefix("@")
+        if (k.isEmpty()) return false
+        if (isAdminUserIdentity(userId = k, username = k, email = k)) return true
+        return knownAdminUsersCache[k] == true
+    }
+
+    fun canCommunicateWithUser(
+        context: Context,
+        targetUserId: String,
+        targetUsername: String = "",
+        targetEmail: String = "",
+        targetRole: String = "",
+        isTargetAdmin: Boolean = false
+    ): Boolean {
+        if (isCurrentUserAdminOrManager(context)) return true
+        if (isAdminUserIdentity(targetUserId, targetUsername, targetEmail, targetRole, isTargetAdmin)) return true
+        if (isKnownAdminCached(targetUserId) || isKnownAdminCached(targetUsername)) return true
+
+        val cachedAll = UserManager.getAllUsers(context)
+        val tidLower = targetUserId.trim().lowercase()
+        val tunameLower = targetUsername.trim().lowercase().removePrefix("@")
+        val matchedAdmin = cachedAll.any { u ->
+            val matchId = tidLower.isNotEmpty() && u.id.trim().lowercase() == tidLower
+            val matchName = tunameLower.isNotEmpty() && (
+                u.username.trim().lowercase() == tunameLower ||
+                    u.fullName.trim().lowercase() == tunameLower
+                )
+            (matchId || matchName) && isAdminUserIdentity(u.id, u.username, u.email, u.role, u.isAdmin)
+        }
+        if (matchedAdmin) return true
+
+        val localFriends = getLocalFriends(context)
+        return localFriends.any { f ->
+            if (f.isBlocked) return@any false
+            val fId = f.id.trim().lowercase()
+            val fUname = f.username.trim().lowercase().removePrefix("@")
+            val fName = f.name.trim().lowercase()
+            val idMatch = tidLower.isNotEmpty() && (
+                fId == tidLower ||
+                    (fUname.isNotEmpty() && "u_$fUname" == tidLower) ||
+                    (fId == "u_$tunameLower" && tunameLower.isNotEmpty())
+                )
+            val nameMatch = tunameLower.isNotEmpty() && (
+                fUname == tunameLower ||
+                    fName == tunameLower ||
+                    fId == tunameLower
+                )
+            idMatch || nameMatch
         }
     }
 
@@ -784,6 +888,10 @@ fun clearAuthToken(context: Context) {
             .ifBlank { fallbackName }
             .ifBlank { uname }
 
+        val blockSearch = parseJsonBoolFlag(userObj, "block_friend_search")
+        val exactOnly = parseJsonBoolFlagDefault(userObj, "exact_username_search_only", true)
+        cacheKnownAdminStatus(uid, uname, resolvedIsAdmin)
+
         return com.almahala.netplay.UserProfile(
             id = uid,
             username = uname,
@@ -794,7 +902,9 @@ fun clearAuthToken(context: Context) {
             avatar = normalizeAvatarUrl(context, userObj.optString("avatar_url", "")),
             email = email,
             preventChatScreenshot = parseJsonBoolFlag(userObj, "prevent_chat_screenshot"),
-            preventRoomScreenshot = parseJsonBoolFlag(userObj, "prevent_room_screenshot")
+            preventRoomScreenshot = parseJsonBoolFlag(userObj, "prevent_room_screenshot"),
+            blockFriendSearch = blockSearch,
+            exactUsernameSearchOnly = exactOnly
         )
     }
 
@@ -1495,6 +1605,46 @@ val userObj = json.optJSONObject("user")
                     // Token expired or invalid
 clearAuthToken(context)
                     mainHandler.post { callback(false, null) }
+                }
+            }
+        })
+    }
+
+    /**
+     * Safely refreshes current user flags from GET /auth/me without wiping local token on transient network failures
+     */
+    fun refreshCurrentUserFlags(context: Context, callback: (com.almahala.netplay.UserProfile?) -> Unit = {}) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(null) }
+            return
+        }
+        val url = "${effectiveApiBaseUrl(context)}/auth/me"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(UserManager.getCurrentUser(context)) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val userObj = json.optJSONObject("user")
+                            if (userObj != null) {
+                                val profile = buildUserProfileFromJson(context, userObj)
+                                saveCurrentUserIdentity(context, profile.id, profile.username)
+                                UserManager.saveAuthenticatedSession(context, profile, token)
+                                mainHandler.post { callback(profile) }
+                                return
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(UserManager.getCurrentUser(context)) }
                 }
             }
         })
@@ -2520,7 +2670,19 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
             mainHandler.post { callback(false, null) }
             return
         }
+        lastSearchBlockedByAdmin = false
         val cleanQ = query.trim().removePrefix("@")
+        val isCallerAdmin = isCurrentUserAdminOrManager(context)
+        val myCur = UserManager.getCurrentUser(context)
+        if (!isCallerAdmin && myCur?.blockFriendSearch == true) {
+            lastSearchBlockedByAdmin = true
+            mainHandler.post { callback(true, emptyList()) }
+            return
+        }
+        if (!isCallerAdmin && cleanQ.isBlank()) {
+            mainHandler.post { callback(true, emptyList()) }
+            return
+        }
         fun executeSearch(baseUrl: String, allowRetry: Boolean) {
             val url = "$baseUrl/users/search?q=${Uri.encode(cleanQ)}"
             val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $token").get().build()
@@ -2538,15 +2700,41 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
                         if (resp.isSuccessful) {
                             try {
                                 val json = JSONObject(resp.body?.string() ?: "{}")
+                                val isBlocked = json.optBoolean("search_blocked", false)
+                                val exactOnly = if (json.has("exact_only")) json.optBoolean("exact_only", !isCallerAdmin) else !isCallerAdmin
+                                lastSearchBlockedByAdmin = !isCallerAdmin && isBlocked
+                                val latestProfile = UserManager.getCurrentUser(context)
+                                if (latestProfile != null && !isCallerAdmin) {
+                                    if (latestProfile.blockFriendSearch != isBlocked || latestProfile.exactUsernameSearchOnly != exactOnly) {
+                                        UserManager.saveCurrentUserProfile(
+                                            context,
+                                            latestProfile.copy(
+                                                blockFriendSearch = isBlocked,
+                                                exactUsernameSearchOnly = exactOnly
+                                            )
+                                        )
+                                    }
+                                }
+                                if (!isCallerAdmin && isBlocked) {
+                                    mainHandler.post { callback(true, emptyList()) }
+                                    return
+                                }
                                 val usersArray = json.optJSONArray("users")
                                 val list = mutableListOf<com.almahala.netplay.UserProfile>()
                                 if (usersArray != null) {
                                     for (i in 0 until usersArray.length()) {
                                         val u = usersArray.getJSONObject(i)
-                                        list.add(buildUserProfileFromJson(context, u))
+                                        val prof = buildUserProfileFromJson(context, u)
+                                        if (!isCallerAdmin && exactOnly) {
+                                            if (prof.username.trim().removePrefix("@").equals(cleanQ, ignoreCase = true)) {
+                                                list.add(prof)
+                                            }
+                                        } else {
+                                            list.add(prof)
+                                        }
                                     }
                                 }
-                                if (cleanQ.isBlank() && list.isNotEmpty()) {
+                                if (cleanQ.isBlank() && isCallerAdmin && list.isNotEmpty()) {
                                     UserManager.saveAllUsers(context, list)
                                 }
                                 mainHandler.post { callback(true, list) }
@@ -2561,7 +2749,7 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
                 }
             })
         }
-        executeSearch(getBaseUrl(context), true)
+        executeSearch(effectiveApiBaseUrl(context), true)
     }
 
     fun updateMyProfile(
@@ -2747,6 +2935,10 @@ fun adminUpdateUser(
         newPass: String? = null,
         newEmail: String? = null,
         newAvatar: String? = null,
+        newDisplayName: String? = null,
+        newRole: String? = null,
+        blockFriendSearch: Boolean? = null,
+        exactUsernameSearchOnly: Boolean? = null,
         callback: (Boolean, String?) -> Unit
     ) {
         val token = getAuthToken(context)
@@ -2754,28 +2946,40 @@ fun adminUpdateUser(
             mainHandler.post { callback(false, "غير مصرح") }
             return
         }
-val url = "${getBaseUrl(context)}/api/admin/users/$username"
+        val url = "${effectiveApiBaseUrl(context)}/api/admin/users/${Uri.encode(username.trim())}"
         val bodyObj = JSONObject().apply {
             if (!newPass.isNullOrEmpty()) put("password", newPass.trim())
             if (!newEmail.isNullOrEmpty()) put("email", newEmail.trim())
             if (!newAvatar.isNullOrEmpty()) put("avatar_url", newAvatar)
+            if (!newDisplayName.isNullOrEmpty()) put("display_name", newDisplayName.trim())
+            if (!newRole.isNullOrEmpty()) {
+                val mappedRole = when (newRole.trim()) {
+                    "مدير", "أدمن", "admin" -> "admin"
+                    "مشرف", "moderator" -> "moderator"
+                    else -> "member"
+                }
+                put("role", mappedRole)
+            }
+            if (blockFriendSearch != null) put("block_friend_search", blockFriendSearch)
+            if (exactUsernameSearchOnly != null) put("exact_username_search_only", exactUsernameSearchOnly)
         }
-val requestBody = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
-val request = Request.Builder()
+        val requestBody = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+        val request = Request.Builder()
             .url(url)
             .put(requestBody)
             .addHeader("Authorization", "Bearer $token")
             .build()
-                    httpClient.newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post { callback(false, "تعذر الاتصال") }
             }
-override fun onResponse(call: Call, response: Response) {
+            override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     if (resp.isSuccessful) {
                         mainHandler.post { callback(true, null) }
                     } else {
-                        mainHandler.post { callback(false, "فشل تحديث الحساب") }
+                        val errBody = try { JSONObject(resp.body?.string() ?: "{}").optString("error", "") } catch (_: Exception) { "" }
+                        mainHandler.post { callback(false, errBody.ifBlank { "فشل تحديث الحساب" }) }
                     }
                 }
             }
@@ -3751,8 +3955,8 @@ override fun onResponse(call: Call, response: Response) {
         }
         val bodyJsonStr = bodyObj.toString()
 
-        // Also push via active WebSocket if connected to this conversation for <50ms instant delivery
-        if (wsActiveConvId.equals(convId, ignoreCase = true)) {
+        // Also push via active WebSocket if connected to this conversation (only when communication allowed locally)
+        if (wsActiveConvId.equals(convId, ignoreCase = true) && canCommunicateWithUser(context, cleanReceiverId)) {
             try {
                 sendWebSocketMessage(
                     ChatMessage(
@@ -3856,6 +4060,22 @@ override fun onResponse(call: Call, response: Response) {
                                 status = null
                             )
                             mainHandler.post { callback(true, confirmedMsg) }
+                        } else if (resp.code == 403) {
+                            val errText = try {
+                                JSONObject(resp.body?.string() ?: "{}").optString("error", "لا يمكنك المراسلة قبل قبول طلب الصداقة")
+                            } catch (_: Exception) {
+                                "لا يمكنك المراسلة قبل قبول طلب الصداقة"
+                            }
+                            Log.w(TAG, "sendCloudflareMessage forbidden HTTP 403: $errText")
+                            recentlySentConfirmed.remove(msgId)
+                            val failedMsg = localMsg.copy(msgStatus = "failed")
+                            saveLocalChatMessage(context, convId, failedMsg)
+                            mainHandler.post {
+                                try {
+                                    android.widget.Toast.makeText(context, errText, android.widget.Toast.LENGTH_SHORT).show()
+                                } catch (_: Exception) {}
+                                callback(false, failedMsg)
+                            }
                         } else if (attempt == 0 && (resp.code == 404 || resp.code >= 500)) {
                             Log.w(TAG, "sendCloudflareMessage HTTP ${resp.code}, switching base")
                             mainHandler.postDelayed({ enqueueAttempt(alternateApiBaseUrl(baseUrl), 1) }, 350L)
@@ -4073,6 +4293,10 @@ override fun onResponse(call: Call, response: Response) {
                             val respId = json.optString("user_id", queryKey)
                             val uname = json.optString("username", "")
                             val dName = json.optString("display_name", "").ifBlank { uname }
+                            val respRole = json.optString("role", "")
+                            val respIsAdmin = parseJsonBoolFlag(json, "is_admin") || isAdminUserIdentity(respId, uname, role = respRole)
+                            cacheKnownAdminStatus(respId, uname, respIsAdmin)
+                            cacheKnownAdminStatus(queryKey, dName, respIsAdmin)
                             val normAvatar = normalizeAvatarUrl(context, json.optString("avatar_url"))
                             val serverOnline = json.optBoolean("is_online", false)
                             val statusStr = json.optString("status", if (serverOnline) "online" else "offline")
@@ -4330,6 +4554,9 @@ override fun onResponse(call: Call, response: Response) {
             put("type", signalType)
             put("extra", extraInfo)
         }
+        if (signalType == "call_init") {
+            lastCallSignalForbidden = false
+        }
         val bodyStr = bodyJson.toString()
         val primaryBase = effectiveApiBaseUrl(appCtx)
 
@@ -4363,6 +4590,10 @@ override fun onResponse(call: Call, response: Response) {
                         updateServerClockFromResponse(resp)
                         if (resp.isSuccessful) {
                             mainHandler.post { callback(true) }
+                        } else if (resp.code == 403) {
+                            if (signalType == "call_init") lastCallSignalForbidden = true
+                            Log.w(TAG, "sendCallSignal forbidden HTTP 403 type=$signalType")
+                            mainHandler.post { callback(false) }
                         } else if (attempt < 2 && (resp.code == 404 || resp.code >= 500)) {
                             val nextDelay = if (attempt == 0) 350L else 850L
                             mainHandler.postDelayed({ executeSignal(DEFAULT_BASE_URL, attempt + 1) }, nextDelay)

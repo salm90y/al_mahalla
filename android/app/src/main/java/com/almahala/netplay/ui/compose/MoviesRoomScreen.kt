@@ -231,6 +231,7 @@ fun MoviesRoomScreen(
     var isSearchingMovies by remember { mutableStateOf(false) }
     val searchResults = remember { mutableStateListOf<MovieItem>() }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
+    var isRoomDisposed by remember { mutableStateOf(false) }
 
     // Walkie-Talkie Intercom State (Real Zego Engine + Loudspeaker)
     var isIntercomTalking by remember { mutableStateOf(false) }
@@ -488,6 +489,19 @@ fun MoviesRoomScreen(
                 if (uId.isNotEmpty() && !uId.equals(currentUserId, true) && !uId.startsWith("stealth_")) {
                     if (preventShot) remoteProtectedRoomUsers[uId] = true else remoteProtectedRoomUsers.remove(uId)
                     com.almahala.netplay.AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
+                }
+            },
+            onRoomClosed = {
+                if (!isRoomDisposed) {
+                    isRoomDisposed = true
+                    Toast.makeText(context, "تم حذف وإغلاق الغرفة من قبل الإدارة أو المضيف", Toast.LENGTH_LONG).show()
+                    try {
+                        ZegoCallManager.stopWatchPartyCamera()
+                        ZegoCallManager.stopPublishingAudio()
+                        ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                        RealVoipEngine.stopVoipSession(context.applicationContext)
+                    } catch (_: Throwable) {}
+                    onBack()
                 }
             }
         )
@@ -2868,13 +2882,54 @@ fun MoviesRoomScreen(
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text(
-                                                    text = if (isHost) "إنهاء الغرفة وإغلاقها للجميع 🚪" else "مغادرة الغرفة الآن 🚪",
+                                                    Text(
+                                                    text = if (isHost && !isStealthMode) "إنهاء الغرفة وإغلاقها للجميع 🚪" else "مغادرة الغرفة الآن 🚪",
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     fontFamily = TajawalFontFamily,
                                                     color = Color.White
                                                 )
+                                            }
+                                        }
+
+                                        if (isAppOwner && !(isHost && !isStealthMode)) {
+                                            Surface(
+                                                onClick = {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    MoviesRoomManager.deleteRoomAsHostOrOwner(context, roomId) { _, msg ->
+                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                        syncSocket.disconnect()
+                                                        ZegoCallManager.stopWatchPartyCamera()
+                                                        ZegoCallManager.stopPublishingAudio()
+                                                        ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                                                        RealVoipEngine.stopVoipSession(context.applicationContext)
+                                                        onBack()
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFF991B1B),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(vertical = 10.dp),
+                                                    horizontalArrangement = Arrangement.Center,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DeleteForever,
+                                                        contentDescription = null,
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "حذف وإنهاء الغرفة نهائياً (للمدير) 🗑️",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = Color.White
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -3131,7 +3186,7 @@ fun MoviesRoomScreen(
                                         isExitConfirmDialogOpen = false
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         if (isHost && !isStealthMode) {
-                                            MoviesRoomManager.deleteRoomLocally(context, roomId)
+                                            MoviesRoomManager.deleteRoomAsHostOrOwner(context, roomId) { _, _ -> }
                                         }
                                         syncSocket.disconnect()
                                         ZegoCallManager.stopWatchPartyCamera()
@@ -3150,8 +3205,41 @@ fun MoviesRoomScreen(
                                     )
                                 ) {
                                     Text(
-                                        text = "نعم",
+                                        text = if (isHost && !isStealthMode) "إنهاء وإغلاق" else "نعم",
                                         fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                }
+                            }
+
+                            if (isAppOwner && !(isHost && !isStealthMode)) {
+                                Button(
+                                    onClick = {
+                                        isExitConfirmDialogOpen = false
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        MoviesRoomManager.deleteRoomAsHostOrOwner(context, roomId) { _, msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            syncSocket.disconnect()
+                                            ZegoCallManager.stopWatchPartyCamera()
+                                            ZegoCallManager.stopPublishingAudio()
+                                            ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                                            RealVoipEngine.stopVoipSession(context.applicationContext)
+                                            onBack()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(40.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF991B1B),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text(
+                                        text = "حذف الغرفة نهائياً للجميع 🗑️",
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = TajawalFontFamily
                                     )

@@ -413,6 +413,10 @@ function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
     last_seen: Number(user.last_seen || Date.now()),
     prevent_chat_screenshot: Number(user.prevent_chat_screenshot || 0) === 1 || user.prevent_chat_screenshot === true ? 1 : 0,
     prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true ? 1 : 0,
+    block_friend_search: Number(user.block_friend_search || 0) === 1 || user.block_friend_search === true ? 1 : 0,
+    exact_username_search_only: user.exact_username_search_only === undefined || user.exact_username_search_only === null
+      ? 1
+      : (Number(user.exact_username_search_only) === 1 || user.exact_username_search_only === true ? 1 : 0),
     needs_d1_sync: !!user.needs_d1_sync,
   };
 }
@@ -437,6 +441,8 @@ function buildUserDirMetadata(cleanUser: any) {
     email_verified: cleanUser.email_verified ? 1 : 0,
     prevent_chat_screenshot: cleanUser.prevent_chat_screenshot ? 1 : 0,
     prevent_room_screenshot: cleanUser.prevent_room_screenshot ? 1 : 0,
+    block_friend_search: cleanUser.block_friend_search ? 1 : 0,
+    exact_username_search_only: cleanUser.exact_username_search_only === 0 ? 0 : 1,
     created_at: Number(cleanUser.created_at || Date.now()),
     last_seen: Number(cleanUser.last_seen || Date.now()),
   };
@@ -615,10 +621,14 @@ async function upsertUserRowInD1(
   const createdAt = Number(u.created_at || now);
   const lastSeen = Number(u.last_seen || now);
   const isBanned = Number(u.is_banned || 0) === 1 ? 1 : 0;
+  const blockFriendSearch = Number(u.block_friend_search || 0) === 1 || u.block_friend_search === true ? 1 : 0;
+  const exactUsernameSearchOnly = (u.exact_username_search_only === undefined || u.exact_username_search_only === null)
+    ? 1
+    : (Number(u.exact_username_search_only) === 1 || u.exact_username_search_only === true ? 1 : 0);
 
   const fullSql = forceOverwriteFields
-    ? `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ? `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          display_name = excluded.display_name,
          email = COALESCE(excluded.email, users.email),
@@ -627,18 +637,22 @@ async function upsertUserRowInD1(
          role = excluded.role,
          is_banned = excluded.is_banned,
          ban_reason = excluded.ban_reason,
+         block_friend_search = excluded.block_friend_search,
+         exact_username_search_only = excluded.exact_username_search_only,
          status = excluded.status,
          auth_provider = CASE WHEN excluded.auth_provider != 'local' THEN excluded.auth_provider ELSE users.auth_provider END,
          oauth_sub = COALESCE(NULLIF(excluded.oauth_sub, ''), users.oauth_sub),
          last_seen = MAX(COALESCE(users.last_seen, 0), excluded.last_seen)`
-    : `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    : `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          status = CASE WHEN excluded.status = 'online' THEN 'online' ELSE users.status END,
          display_name = COALESCE(NULLIF(users.display_name, ''), excluded.display_name),
          email = COALESCE(NULLIF(users.email, ''), excluded.email),
          avatar_url = COALESCE(NULLIF(users.avatar_url, ''), excluded.avatar_url),
          role = CASE WHEN users.role IS NULL OR users.role = '' THEN excluded.role ELSE users.role END,
+         block_friend_search = COALESCE(users.block_friend_search, excluded.block_friend_search),
+         exact_username_search_only = COALESCE(users.exact_username_search_only, excluded.exact_username_search_only),
          auth_provider = CASE WHEN excluded.auth_provider != 'local' THEN excluded.auth_provider ELSE COALESCE(NULLIF(users.auth_provider, ''), excluded.auth_provider) END,
          oauth_sub = COALESCE(NULLIF(users.oauth_sub, ''), excluded.oauth_sub),
          email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE COALESCE(users.email_verified, 0) END,
@@ -679,6 +693,8 @@ async function upsertUserRowInD1(
         resolvedRole,
         isBanned,
         u.ban_reason || "",
+        blockFriendSearch,
+        exactUsernameSearchOnly,
         resolvedProvider,
         u.oauth_sub || "",
         u.email_verified ? 1 : 0,
@@ -945,6 +961,8 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
             : ((existing.role === "moderator" || snap.role === "moderator") ? "moderator" : (existing.role || snap.role)),
           is_banned: sourceKind === "d1" ? snap.is_banned : ((existing.is_banned || snap.is_banned) ? 1 : 0),
           ban_reason: existing.ban_reason || snap.ban_reason || "",
+          block_friend_search: sourceKind === "d1" ? snap.block_friend_search : ((existing.block_friend_search || snap.block_friend_search) ? 1 : 0),
+          exact_username_search_only: sourceKind === "d1" ? snap.exact_username_search_only : ((existing.exact_username_search_only === 0 || snap.exact_username_search_only === 0) ? 0 : 1),
           status: mergedStatus,
           last_seen: Math.max(exSeen, snapSeen),
           created_at: Math.min(
@@ -962,7 +980,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
   };
 
   if (env.DB) {
-    const fullUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen
+    const fullUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, block_friend_search, exact_username_search_only, created_at, last_seen
          FROM users
          WHERE COALESCE(password_hash, '') != 'auto_gen'
          ORDER BY created_at DESC
@@ -1931,7 +1949,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v11");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v12");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -1959,6 +1977,8 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       email_verified INTEGER DEFAULT 0,
       prevent_chat_screenshot INTEGER DEFAULT 0,
       prevent_room_screenshot INTEGER DEFAULT 0,
+      block_friend_search INTEGER DEFAULT 0,
+      exact_username_search_only INTEGER DEFAULT 1,
       created_at INTEGER NOT NULL,
       last_seen INTEGER NOT NULL,
       livekit_identity TEXT
@@ -1986,6 +2006,8 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       ["email_verified", "INTEGER DEFAULT 0"],
       ["prevent_chat_screenshot", "INTEGER DEFAULT 0"],
       ["prevent_room_screenshot", "INTEGER DEFAULT 0"],
+      ["block_friend_search", "INTEGER DEFAULT 0"],
+      ["exact_username_search_only", "INTEGER DEFAULT 1"],
       ["email", "TEXT"],
       ["phone", "TEXT"],
       ["avatar_url", "TEXT DEFAULT ''"],
@@ -2271,7 +2293,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v11", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v12", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
@@ -2827,6 +2849,8 @@ export default {
           email_verified: 1,
           prevent_chat_screenshot: 0,
           prevent_room_screenshot: 0,
+          block_friend_search: 0,
+          exact_username_search_only: 0,
           created_at: 1786312402310,
           last_seen: Date.now()
         };
@@ -2868,7 +2892,7 @@ export default {
         if (env.DB) {
           try {
             user = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, prevent_chat_screenshot, prevent_room_screenshot, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? OR email COLLATE NOCASE = ? LIMIT 1"
+              "SELECT id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, auth_provider, prevent_chat_screenshot, prevent_room_screenshot, block_friend_search, exact_username_search_only, created_at, last_seen FROM users WHERE username COLLATE NOCASE = ? OR email COLLATE NOCASE = ? LIMIT 1"
             ).bind(lookupKey, lookupKey).first<any>();
           } catch (e: any) {
             if (isD1SchemaColumnError(e)) {
@@ -2920,17 +2944,6 @@ export default {
         }
 
         const resolvedRole = normalizeUserRole(user.role, user.email, user.username);
-        const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole, iat: now }, jwtSecret);
-        const expiry = now + (30 * 24 * 3600 * 1000);
-
-        if (env.DB) {
-          try {
-            await env.DB.prepare(
-              "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-            ).bind(token, user.id, expiry, now).run();
-          } catch (_) {}
-        }
-
         const finalUser = {
           id: user.id,
           username: user.username,
@@ -2946,9 +2959,22 @@ export default {
           auth_provider: user.auth_provider || "local",
           prevent_chat_screenshot: Number(user.prevent_chat_screenshot || 0) === 1 || user.prevent_chat_screenshot === true,
           prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true,
+          block_friend_search: resolvedRole === "admin" ? false : (Number(user.block_friend_search || 0) === 1 || user.block_friend_search === true),
+          exact_username_search_only: resolvedRole === "admin" ? false : (user.exact_username_search_only === undefined || user.exact_username_search_only === null ? true : (Number(user.exact_username_search_only) === 1 || user.exact_username_search_only === true)),
           created_at: user.created_at,
           last_seen: now
         };
+        const token = await signJwt({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole, iat: now }, jwtSecret);
+        const expiry = now + (30 * 24 * 3600 * 1000);
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
+            ).bind(token, user.id, expiry, now).run();
+          } catch (_) {}
+        }
+
         await cacheUserProfileKv(env, finalUser);
         if (env.SESSIONS) {
           try {
@@ -2985,7 +3011,7 @@ export default {
         if (env.DB) {
           try {
             user = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, prevent_chat_screenshot, prevent_room_screenshot, last_seen, created_at FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, prevent_chat_screenshot, prevent_room_screenshot, block_friend_search, exact_username_search_only, last_seen, created_at FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
             ).bind(auth.id).first<any>();
           } catch (e: any) {
             if (isD1SchemaColumnError(e)) {
@@ -3044,6 +3070,8 @@ export default {
             is_banned: 0,
             ban_reason: "",
             auth_provider: inferredGoogle ? "google" : "local",
+            block_friend_search: false,
+            exact_username_search_only: fallbackRole !== "admin",
             last_seen: Date.now(),
             created_at: Date.now()
           };
@@ -3060,7 +3088,9 @@ export default {
             is_banned: Number(user.is_banned || 0) === 1 ? 1 : 0,
             ban_reason: user.ban_reason || "",
             prevent_chat_screenshot: Number(user.prevent_chat_screenshot || 0) === 1 || user.prevent_chat_screenshot === true,
-            prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true
+            prevent_room_screenshot: Number(user.prevent_room_screenshot || 0) === 1 || user.prevent_room_screenshot === true,
+            block_friend_search: resolvedRole === "admin" ? false : (Number(user.block_friend_search || 0) === 1 || user.block_friend_search === true),
+            exact_username_search_only: resolvedRole === "admin" ? false : (user.exact_username_search_only === undefined || user.exact_username_search_only === null ? true : (Number(user.exact_username_search_only) === 1 || user.exact_username_search_only === true))
           };
           isolatePersistedUserIds.add(String(user.id).toLowerCase());
           if (syncedFromKv) {
@@ -3959,7 +3989,7 @@ export default {
         if (env.DB) {
           try {
             const row = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, auth_provider, oauth_sub, email_verified, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
             ).bind(clean, clean, clean).first<any>();
             if (row) return row;
           } catch (e: any) {
@@ -4334,6 +4364,19 @@ export default {
           } else if (env.SESSIONS) {
             await env.SESSIONS.delete(`banned_user:${String(target.id).toLowerCase()}`).catch(() => {});
           }
+        }
+
+        if (body.block_friend_search !== undefined && !isSuperManager) {
+          const nextBlockSearch = (body.block_friend_search === true || Number(body.block_friend_search) === 1) ? 1 : 0;
+          updates.push("block_friend_search = ?");
+          params.push(nextBlockSearch);
+          updatedSnapshot.block_friend_search = nextBlockSearch;
+        }
+        if (body.exact_username_search_only !== undefined && !isSuperManager) {
+          const nextExactOnly = (body.exact_username_search_only === true || Number(body.exact_username_search_only) === 1) ? 1 : 0;
+          updates.push("exact_username_search_only = ?");
+          params.push(nextExactOnly);
+          updatedSnapshot.exact_username_search_only = nextExactOnly;
         }
 
         if (updates.length > 0) {
@@ -5578,7 +5621,7 @@ export default {
         if (env.DB) {
           try {
             uDb = await env.DB.prepare(
-              `SELECT id, username, display_name, email, avatar_url, status, last_seen, prevent_chat_screenshot, prevent_room_screenshot
+              `SELECT id, username, display_name, email, avatar_url, status, role, last_seen, prevent_chat_screenshot, prevent_room_screenshot
                FROM users
                WHERE (id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE)
                  AND COALESCE(password_hash, '') != 'auto_gen'
@@ -5681,6 +5724,15 @@ export default {
           resolvedUsername
         );
         const resolvedAvatar = String(uDb?.avatar_url || kvProfile?.avatar_url || resolved?.avatar_url || bestKvPres?.avatar_url || "").trim();
+        const resolvedRole = normalizeUserRole(
+          uDb?.role || kvProfile?.role || resolved?.role,
+          uDb?.email || kvProfile?.email || resolved?.email || "",
+          resolvedUsername
+        );
+        const resolvedIsAdmin = resolvedRole === "admin" ||
+          String(resolvedId).toLowerCase() === "u_ahmed_1986" ||
+          String(resolvedUsername).toLowerCase() === "ahmed" ||
+          String(uDb?.email || kvProfile?.email || resolved?.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL;
         const preventChatScreenshot = Number(uDb?.prevent_chat_screenshot ?? kvProfile?.prevent_chat_screenshot ?? 0) === 1 || uDb?.prevent_chat_screenshot === true || kvProfile?.prevent_chat_screenshot === true;
         const preventRoomScreenshot = Number(uDb?.prevent_room_screenshot ?? kvProfile?.prevent_room_screenshot ?? 0) === 1 || uDb?.prevent_room_screenshot === true || kvProfile?.prevent_room_screenshot === true;
 
@@ -5690,6 +5742,8 @@ export default {
           username: resolvedUsername,
           display_name: resolvedDisplayName,
           avatar_url: resolvedAvatar,
+          role: resolvedRole,
+          is_admin: resolvedIsAdmin,
           is_online: isOnline,
           status: isOnline ? "online" : "offline",
           last_seen: effectiveLastSeen,
@@ -5703,12 +5757,55 @@ export default {
         return json(payload);
       }
 
-      // GET /users/search or /api/users/search - Unified search across D1 + KV so every real account is searchable
+      // GET /users/search or /api/users/search - Unified search with Admin per-account restrictions
       if ((url.pathname === "/users/search" || url.pathname === "/api/users/search") && method === "GET") {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
 
+        const adminCheck = await checkAdminAuthorized(auth);
+        const callerAdmin = adminCheck.allowed;
+
+        // Read caller's fresh search restriction flags from D1 / KV
+        let callerBlockFriendSearch = false;
+        let callerExactUsernameOnly = !callerAdmin;
+        if (!callerAdmin) {
+          let callerProfile: any = null;
+          if (env.DB) {
+            try {
+              callerProfile = await env.DB.prepare(
+                "SELECT role, block_friend_search, exact_username_search_only FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
+              ).bind(auth.id).first<any>();
+            } catch (_) {}
+          }
+          if (!callerProfile && env.SESSIONS) {
+            try {
+              const rawProf = await env.SESSIONS.get(`user_profile:${auth.id}`) || await env.SESSIONS.get(`user_profile:${String(auth.id).toLowerCase()}`);
+              if (rawProf) callerProfile = JSON.parse(rawProf);
+            } catch (_) {}
+          }
+          if (callerProfile) {
+            callerBlockFriendSearch = Number(callerProfile.block_friend_search || 0) === 1 || callerProfile.block_friend_search === true;
+            callerExactUsernameOnly = callerProfile.exact_username_search_only === undefined || callerProfile.exact_username_search_only === null
+              ? true
+              : (Number(callerProfile.exact_username_search_only) === 1 || callerProfile.exact_username_search_only === true);
+          }
+        }
+
+        if (!callerAdmin && callerBlockFriendSearch) {
+          return json({
+            success: true,
+            users: [],
+            search_blocked: true,
+            exact_only: callerExactUsernameOnly,
+            error: "تم تعطيل البحث عن الأصدقاء لهذا الحساب من قبل الإدارة"
+          });
+        }
+
         const rawQuery = String(url.searchParams.get("q") || "").trim().replace(/^@+/, "").toLowerCase();
+        if (!callerAdmin && callerExactUsernameOnly && !rawQuery) {
+          return json({ success: true, users: [], search_blocked: false, exact_only: true });
+        }
+
         const unified = await getAllUnifiedUsers(env);
         const myIdLower = String(auth.id || "").toLowerCase();
         const myUsernameLower = String(auth.username || "").toLowerCase();
@@ -5720,6 +5817,10 @@ export default {
           if (!uid) return false;
           if (uid === myIdLower || (myUsernameLower && uname === myUsernameLower)) return false;
           if (isMyManager && (uid === "u_ahmed_1986" || uname === "ahmed")) return false;
+          if (!callerAdmin && callerExactUsernameOnly) {
+            // Regular accounts ONLY match the exact complete username (never partial match or display_name)
+            return !!rawQuery && uname === rawQuery;
+          }
           if (!rawQuery) return true;
           return (
             uname.includes(rawQuery) ||
@@ -5774,7 +5875,7 @@ export default {
           return Number(b.last_seen || 0) - Number(a.last_seen || 0);
         });
 
-        return json({ success: true, users: results });
+        return json({ success: true, users: results, search_blocked: false, exact_only: !callerAdmin && callerExactUsernameOnly });
       }
 
       // POST/PUT /users/profile or /api/users/profile - Update current user's display name, avatar & screenshot privacy settings
@@ -6113,6 +6214,54 @@ export default {
         if (resolvedSender) senderId = resolvedSender.id;
         const resolvedReceiver = await resolveUserFast(receiverId);
         if (resolvedReceiver) receiverId = resolvedReceiver.id;
+
+        // Enforce friendship gate: only Admin or accepted non-blocked friends can message
+        const msgFriendCheck = await (async (): Promise<{ allowed: boolean; reason?: string }> => {
+          const sAdmin = await checkAdminAuthorized({ id: senderId, username: resolvedSender?.username || auth?.username || "", email: resolvedSender?.email || auth?.email || "", role: auth?.role || "" });
+          if (sAdmin.allowed) return { allowed: true };
+          const rAdmin = await checkAdminAuthorized({ id: receiverId, username: resolvedReceiver?.username || "", email: resolvedReceiver?.email || "", role: "" });
+          if (rAdmin.allowed) return { allowed: true };
+          const sKeys = Array.from(new Set([senderId.toLowerCase(), String(resolvedSender?.username || "").toLowerCase(), String(auth?.username || "").toLowerCase()].filter(Boolean)));
+          const rKeys = Array.from(new Set([receiverId.toLowerCase(), String(resolvedReceiver?.username || "").toLowerCase(), String(receiver_id || "").trim().toLowerCase()].filter(Boolean)));
+          if (env.DB) {
+            try {
+              const sPh = sKeys.map(() => "?").join(",");
+              const rPh = rKeys.map(() => "?").join(",");
+              const fRow = await env.DB.prepare(
+                `SELECT is_blocked FROM friendships WHERE ((LOWER(user1_id) IN (${sPh}) AND LOWER(user2_id) IN (${rPh})) OR (LOWER(user1_id) IN (${rPh}) AND LOWER(user2_id) IN (${sPh}))) LIMIT 1`
+              ).bind(...sKeys, ...rKeys, ...rKeys, ...sKeys).first<any>();
+              if (fRow) {
+                if (Number(fRow.is_blocked || 0) === 1) return { allowed: false, reason: "لا يمكنك المراسلة بسبب الحظر" };
+                return { allowed: true };
+              }
+            } catch (_) {}
+          }
+          if (env.SESSIONS) {
+            for (const sk of sKeys) {
+              for (const prefix of [`friends_store:${sk}`, `friends_cache:${sk}`]) {
+                try {
+                  const rawArr = await env.SESSIONS.get(prefix);
+                  if (!rawArr) continue;
+                  const parsedArr = JSON.parse(rawArr);
+                  if (Array.isArray(parsedArr)) {
+                    const hit = parsedArr.find((f: any) =>
+                      rKeys.includes(String(f?.id || "").toLowerCase()) ||
+                      rKeys.includes(String(f?.username || "").toLowerCase())
+                    );
+                    if (hit) {
+                      if (Number(hit.is_blocked || 0) === 1) return { allowed: false, reason: "لا يمكنك المراسلة بسبب الحظر" };
+                      return { allowed: true };
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+          }
+          return { allowed: false, reason: "لا يمكنك المراسلة قبل قبول طلب الصداقة" };
+        })();
+        if (!msgFriendCheck.allowed) {
+          return json({ success: false, error: msgFriendCheck.reason || "لا يمكنك المراسلة قبل قبول طلب الصداقة" }, 403);
+        }
 
         const sortedIds = [senderId.toLowerCase(), receiverId.toLowerCase()].sort();
         const canonicalConvId = `${sortedIds[0]}_${sortedIds[1]}`;
@@ -6951,6 +7100,56 @@ export default {
         if (resolvedReceiver) {
           receiverId = resolvedReceiver.id.toLowerCase();
           resolvedReceiverName = resolvedReceiver.username.toLowerCase();
+        }
+
+        // Enforce friendship gate on outgoing call initiation (Admin exempt)
+        if (signalType === "call_init") {
+          const callFriendCheck = await (async (): Promise<{ allowed: boolean; reason?: string }> => {
+            const sAdmin = await checkAdminAuthorized({ id: String(senderId), username: resolvedCaller?.username || auth?.username || "", email: resolvedCaller?.email || auth?.email || "", role: auth?.role || "" });
+            if (sAdmin.allowed) return { allowed: true };
+            const rAdmin = await checkAdminAuthorized({ id: receiverId, username: resolvedReceiver?.username || resolvedReceiverName, email: resolvedReceiver?.email || "", role: "" });
+            if (rAdmin.allowed) return { allowed: true };
+            const sKeys = Array.from(new Set([String(senderId).toLowerCase(), String(resolvedCaller?.id || "").toLowerCase(), String(resolvedCaller?.username || "").toLowerCase(), String(auth?.username || "").toLowerCase()].filter(Boolean)));
+            const rKeys = Array.from(new Set([receiverId, resolvedReceiverName, String(body.receiver_id || "").trim().toLowerCase()].filter(Boolean)));
+            if (env.DB) {
+              try {
+                const sPh = sKeys.map(() => "?").join(",");
+                const rPh = rKeys.map(() => "?").join(",");
+                const fRow = await env.DB.prepare(
+                  `SELECT is_blocked FROM friendships WHERE ((LOWER(user1_id) IN (${sPh}) AND LOWER(user2_id) IN (${rPh})) OR (LOWER(user1_id) IN (${rPh}) AND LOWER(user2_id) IN (${sPh}))) LIMIT 1`
+                ).bind(...sKeys, ...rKeys, ...rKeys, ...sKeys).first<any>();
+                if (fRow) {
+                  if (Number(fRow.is_blocked || 0) === 1) return { allowed: false, reason: "لا يمكنك الاتصال بسبب الحظر" };
+                  return { allowed: true };
+                }
+              } catch (_) {}
+            }
+            if (env.SESSIONS) {
+              for (const sk of sKeys) {
+                for (const prefix of [`friends_store:${sk}`, `friends_cache:${sk}`]) {
+                  try {
+                    const rawArr = await env.SESSIONS.get(prefix);
+                    if (!rawArr) continue;
+                    const parsedArr = JSON.parse(rawArr);
+                    if (Array.isArray(parsedArr)) {
+                      const hit = parsedArr.find((f: any) =>
+                        rKeys.includes(String(f?.id || "").toLowerCase()) ||
+                        rKeys.includes(String(f?.username || "").toLowerCase())
+                      );
+                      if (hit) {
+                        if (Number(hit.is_blocked || 0) === 1) return { allowed: false, reason: "لا يمكنك الاتصال بسبب الحظر" };
+                        return { allowed: true };
+                      }
+                    }
+                  } catch (_) {}
+                }
+              }
+            }
+            return { allowed: false, reason: "لا يمكنك الاتصال قبل قبول طلب الصداقة" };
+          })();
+          if (!callFriendCheck.allowed) {
+            return json({ success: false, error: callFriendCheck.reason || "لا يمكنك الاتصال قبل قبول طلب الصداقة" }, 403);
+          }
         }
 
         if (signalType === "call_init" || signalType === "call_ringing") {
@@ -9455,32 +9654,75 @@ export default {
         return json({ success: true });
       }
 
-      // 7. Delete Movie Room
+      // 7. Delete Movie Room (Authorized for Room Host OR Admin/Owner; terminates active WS session)
       if ((url.pathname === "/api/movies/rooms/delete" || url.pathname === "/movies/rooms/delete") && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) return json({ success: false, error: "Unauthorized" }, 401);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
-        if (roomId) {
-          if (env.DB) {
-            try {
-              await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
-            } catch (_) {}
-          }
-          if (env.SESSIONS) {
-            try {
-              await env.SESSIONS.delete(`mov_room:${roomId}`);
-              for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
-                const currentListRaw = await env.SESSIONS.get(key);
-                if (currentListRaw) {
-                  const currentList: string[] = JSON.parse(currentListRaw);
-                  const updatedList = currentList.filter((id: string) => id !== roomId);
-                  await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
-                }
-              }
-            } catch (e) {}
-          }
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "roomId is required" }, 400);
+
+        const isAdminCaller =
+          normalizeUserRole(auth.role, auth.email, auth.username) === "admin" ||
+          (await checkAdminAuthorized(auth)).allowed;
+
+        let roomHostId = "";
+        let roomHostName = "";
+        if (env.DB) {
+          try {
+            const existingRow = await env.DB.prepare(`SELECT host_id, host_name FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            if (existingRow) {
+              roomHostId = String(existingRow.host_id || "");
+              roomHostName = String(existingRow.host_name || "");
+            }
+          } catch (_) {}
         }
-        return json({ success: true });
+        if (!roomHostId && env.SESSIONS) {
+          try {
+            const rRaw = await env.SESSIONS.get(`mov_room:${roomId}`);
+            if (rRaw) {
+              const rObj = JSON.parse(rRaw);
+              roomHostId = String(rObj?.hostId || "");
+              roomHostName = String(rObj?.hostName || "");
+            }
+          } catch (_) {}
+        }
+        const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
+        const isHostCaller =
+          (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
+          (roomHostId === "" && roomHostName === "");
+
+        if (!isAdminCaller && !isHostCaller) {
+          return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
+        }
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
+            await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.delete(`mov_room:${roomId}`);
+            for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
+              const currentListRaw = await env.SESSIONS.get(key);
+              if (currentListRaw) {
+                const currentList: string[] = JSON.parse(currentListRaw);
+                const updatedList = currentList.filter((id: string) => id !== roomId);
+                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+              }
+            }
+          } catch (e) {}
+        }
+        try {
+          const doId = env.CHAT_ROOM.idFromName(roomId);
+          const doStub = env.CHAT_ROOM.get(doId);
+          await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
+        } catch (_) {}
+        return json({ success: true, roomId });
       }
 
       // ==========================================
@@ -9912,6 +10154,84 @@ export default {
         return json({ success: true });
       }
 
+      // Delete TV Room (Authorized for Room Host OR Admin/Owner; terminates active WS session)
+      if ((url.pathname === "/api/tv/rooms/delete" || url.pathname === "/tv/rooms/delete") && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) return json({ success: false, error: "Unauthorized" }, 401);
+        const body: any = await request.json().catch(() => ({}));
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "roomId is required" }, 400);
+
+        const isAdminCaller =
+          normalizeUserRole(auth.role, auth.email, auth.username) === "admin" ||
+          (await checkAdminAuthorized(auth)).allowed;
+
+        let roomHostId = "";
+        let roomHostName = "";
+        let roomCodeClean = "";
+        if (env.DB) {
+          try {
+            const existingRow = await env.DB.prepare(`SELECT host_id, host_name, room_code FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            if (existingRow) {
+              roomHostId = String(existingRow.host_id || "");
+              roomHostName = String(existingRow.host_name || "");
+              roomCodeClean = String(existingRow.room_code || "").replace(/[^0-9A-Za-z]/g, "");
+            }
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            const rRaw = await env.SESSIONS.get(`tv_room:${roomId}`);
+            if (rRaw) {
+              const rObj = JSON.parse(rRaw);
+              if (!roomHostId) roomHostId = String(rObj?.hostId || "");
+              if (!roomHostName) roomHostName = String(rObj?.hostName || "");
+              if (!roomCodeClean) roomCodeClean = String(rObj?.roomCode || "").replace(/[^0-9A-Za-z]/g, "");
+            }
+          } catch (_) {}
+        }
+
+        const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
+        const isHostCaller =
+          (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
+          (roomHostId === "" && roomHostName === "");
+
+        if (!isAdminCaller && !isHostCaller) {
+          return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
+        }
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
+            await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.delete(`tv_room:${roomId}`);
+            if (roomCodeClean) {
+              await env.SESSIONS.delete(`tv_code:${roomCodeClean}`);
+            }
+            for (const key of ["tv_public_rooms", "tv_all_rooms"]) {
+              const currentListRaw = await env.SESSIONS.get(key);
+              if (currentListRaw) {
+                const currentList: string[] = JSON.parse(currentListRaw);
+                const updatedList = currentList.filter((id: string) => id !== roomId);
+                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+              }
+            }
+          } catch (_) {}
+        }
+        try {
+          const doId = env.CHAT_ROOM.idFromName(roomId);
+          const doStub = env.CHAT_ROOM.get(doId);
+          await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
+        } catch (_) {}
+        return json({ success: true, roomId });
+      }
+
       // ----------------- Admin-Only M3U Room Playlists APIs (/api/admin/m3u/*) -----------------
       if (url.pathname === "/api/admin/m3u/playlists" && method === "GET") {
         const auth = await getAuthUser();
@@ -10318,6 +10638,11 @@ export default {
             }
           } catch (_) {}
         }
+        try {
+          const doId = env.CHAT_ROOM.idFromName(roomId);
+          const doStub = env.CHAT_ROOM.get(doId);
+          await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
+        } catch (_) {}
         return json({ success: true, roomId });
       }
 

@@ -1288,6 +1288,8 @@ fun M3uRoomScreen(
     var playerReloadToken by remember { mutableIntStateOf(0) }
 
     var showRoomMembersDialog by remember { mutableStateOf(false) }
+    var showDeleteRoomConfirmDialog by remember { mutableStateOf(false) }
+    var isDeletingRoom by remember { mutableStateOf(false) }
     val roomInvitedIds = remember {
         mutableStateListOf<String>().apply { addAll(initialInvitedIds) }
     }
@@ -1476,6 +1478,9 @@ fun M3uRoomScreen(
                         isPlayerPaused = false
                         playerErrorText = null
                     }
+                } else {
+                    Toast.makeText(context, "تم حذف وإغلاق الغرفة من قبل الإدارة", Toast.LENGTH_LONG).show()
+                    onBack()
                 }
             }
         }
@@ -1579,6 +1584,23 @@ fun M3uRoomScreen(
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
                                             color = primaryBlue
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    onClick = { showDeleteRoomConfirmDialog = true },
+                                    shape = CircleShape,
+                                    color = Color(0xFFFEF2F2),
+                                    border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteOutline,
+                                            contentDescription = "حذف الغرفة",
+                                            tint = Color(0xFFDC2626),
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
@@ -2207,6 +2229,57 @@ fun M3uRoomScreen(
                     }
                 }
             }
+        )
+    }
+
+    if (showDeleteRoomConfirmDialog && isAdmin && roomId.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingRoom) showDeleteRoomConfirmDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            title = {
+                AppSettingsManager.EnforceSecureDialogWindow()
+                Text("حذف وإنهاء الغرفة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFDC2626))
+            },
+            text = {
+                Text(
+                    text = "هل تريد حذف غرفة \"${roomTitle.ifBlank { "M3U" }}\" نهائياً؟ لن يتمكن المشاهدون من الوصول إليها بعد الحذف.",
+                    fontFamily = TajawalFontFamily,
+                    fontSize = 13.sp,
+                    color = textPrimary
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isDeletingRoom,
+                    onClick = {
+                        isDeletingRoom = true
+                        CloudflareClient.deleteM3uRoom(context, roomId) { ok ->
+                            isDeletingRoom = false
+                            showDeleteRoomConfirmDialog = false
+                            if (ok) {
+                                Toast.makeText(context, "تم حذف وإنهاء الغرفة نهائياً", Toast.LENGTH_SHORT).show()
+                                onBack()
+                            } else {
+                                Toast.makeText(context, "تعذر حذف الغرفة، حاول مجدداً", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(if (isDeletingRoom) "جاري الحذف..." else "حذف نهائي", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDeletingRoom,
+                    onClick = { showDeleteRoomConfirmDialog = false }
+                ) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = textSecondary)
+                }
+            },
+            containerColor = surfaceBg,
+            shape = RoundedCornerShape(18.dp)
         )
     }
 }

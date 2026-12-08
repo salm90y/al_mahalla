@@ -280,11 +280,27 @@ object MoviesRoomManager {
         getRoomByCodeOrId(context, roomId, onComplete)
     }
 
+    private fun Request.Builder.withAuthHeaders(context: Context): Request.Builder {
+        val token = CloudflareClient.getAuthToken(context)
+        val uid = CloudflareClient.getCurrentUserId(context)
+        val uname = CloudflareClient.getCurrentUsername(context)
+        if (!token.isNullOrBlank()) {
+            addHeader("Authorization", "Bearer $token")
+        }
+        if (uid.isNotBlank()) {
+            addHeader("X-User-Id", uid)
+        }
+        if (uname.isNotBlank()) {
+            addHeader("X-User-Name", uname)
+        }
+        return this
+    }
+
     fun deleteRoomLocally(context: Context, roomId: String) {
         deleteRoom(context, roomId)
     }
 
-    fun deleteRoom(context: Context, roomId: String, onComplete: () -> Unit = {}) {
+    fun deleteRoomAsHostOrOwner(context: Context, roomId: String, onComplete: (Boolean, String) -> Unit) {
         activeRealRooms.removeAll { it.roomId == roomId }
         val currentLocal = loadRoomsLocally(context).filter { it.roomId != roomId }
         saveAllRoomsLocally(context, currentLocal)
@@ -293,16 +309,32 @@ object MoviesRoomManager {
         val jsonBody = JSONObject().apply { put("roomId", roomId) }
         val request = Request.Builder()
             .url("$baseUrl/api/movies/rooms/delete")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) { mainHandler.post { onComplete() } }
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(false, "تعذر الاتصال بالخادم لحذف الغرفة") }
+            }
             override fun onResponse(call: Call, response: Response) {
-                response.close()
-                mainHandler.post { onComplete() }
+                response.use { resp ->
+                    mainHandler.post {
+                        if (resp.isSuccessful) {
+                            onComplete(true, "تم حذف وإنهاء الغرفة للجميع")
+                        } else {
+                            onComplete(false, "تعذر حذف الغرفة (${resp.code})")
+                        }
+                    }
+                }
             }
         })
+    }
+
+    fun deleteRoom(context: Context, roomId: String, onComplete: () -> Unit = {}) {
+        deleteRoomAsHostOrOwner(context, roomId) { _, _ ->
+            onComplete()
+        }
     }
 
     fun saveRoomLocally(context: Context, room: PublicMoviesRoom) {
@@ -384,7 +416,8 @@ class MoviesSyncWebSocket(
     private val onCameraStateReceived: ((userId: String, userName: String, isCamActive: Boolean, isFront: Boolean) -> Unit)? = null,
     private val onPresenceReceived: ((userId: String, userName: String, status: String) -> Unit)? = null,
     private val onMemberHelloReceived: ((userId: String, userName: String, role: String, hasCamActive: Boolean, isFront: Boolean, isTalking: Boolean) -> Unit)? = null,
-    private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null
+    private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null,
+    private val onRoomClosed: (() -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -505,6 +538,9 @@ class MoviesSyncWebSocket(
                             val isCamActive = obj.optBoolean("isCamActive", false)
                             val isFront = obj.optBoolean("isFront", true)
                             mainHandler.post { onCameraStateReceived?.invoke(uId, uName, isCamActive, isFront) }
+                        }
+                        "yt_room_closed", "movie_room_closed", "tv_room_closed", "room_closed" -> {
+                            mainHandler.post { onRoomClosed?.invoke() }
                         }
                     }
                 } catch (e: Exception) {

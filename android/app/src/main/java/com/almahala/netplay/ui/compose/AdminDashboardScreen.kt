@@ -256,9 +256,11 @@ fun AdminDashboardScreen(
     // Edit User Dialog
     if (userToEdit != null) {
         val target = userToEdit!!
-        var editRole by remember { mutableStateOf(target.role) }
-        var editFullName by remember { mutableStateOf(target.fullName) }
-        var editPassword by remember { mutableStateOf("") }
+        var editRole by remember(target.username) { mutableStateOf(target.role) }
+        var editFullName by remember(target.username) { mutableStateOf(target.fullName) }
+        var editPassword by remember(target.username) { mutableStateOf("") }
+        var editBlockFriendSearch by remember(target.username) { mutableStateOf(target.blockFriendSearch) }
+        var editExactUsernameSearchOnly by remember(target.username) { mutableStateOf(target.exactUsernameSearchOnly) }
         var isSaving by remember { mutableStateOf(false) }
 
         AlertDialog(
@@ -327,6 +329,78 @@ fun AdminDashboardScreen(
                             }
                         }
                     }
+
+                    HorizontalDivider(color = Color(0xFFF1F5F9), modifier = Modifier.padding(vertical = 2.dp))
+
+                    Text(
+                        text = "خيارات البحث عن الأصدقاء:",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                        color = Color(0xFF475569)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFF8FAFC))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "منع البحث عن أصدقاء",
+                                fontFamily = TajawalFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp,
+                                color = Color(0xFF0F172A)
+                            )
+                            Text(
+                                text = "إيقاف ميزة البحث عن المستخدمين لهذا الحساب",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 10.5.sp,
+                                color = Color(0xFF64748B)
+                            )
+                        }
+                        Switch(
+                            checked = editBlockFriendSearch,
+                            onCheckedChange = { editBlockFriendSearch = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFEF4444), checkedTrackColor = Color(0xFFFECACA))
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFF8FAFC))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "بحث فقط عن يوزر كامل",
+                                fontFamily = TajawalFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp,
+                                color = Color(0xFF0F172A)
+                            )
+                            Text(
+                                text = "لا يظهر أي حساب إلا عند كتابة اسم المستخدم كاملاً",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 10.5.sp,
+                                color = Color(0xFF64748B)
+                            )
+                        }
+                        Switch(
+                            checked = editExactUsernameSearchOnly,
+                            onCheckedChange = { editExactUsernameSearchOnly = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF2563EB))
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -336,18 +410,28 @@ fun AdminDashboardScreen(
                         val updated = target.copy(
                             fullName = editFullName,
                             role = editRole,
-                            isAdmin = editRole == "مدير" || editRole == "مشرف"
+                            isAdmin = editRole == "مدير",
+                            blockFriendSearch = editBlockFriendSearch,
+                            exactUsernameSearchOnly = editExactUsernameSearchOnly
                         )
                         CloudflareClient.adminUpdateUser(
                             context = context,
                             username = target.username,
-                            newPass = editPassword.ifEmpty { null }
-                        ) { success, _ ->
+                            newPass = editPassword.ifEmpty { null },
+                            newDisplayName = editFullName.trim().ifEmpty { null },
+                            newRole = editRole,
+                            blockFriendSearch = editBlockFriendSearch,
+                            exactUsernameSearchOnly = editExactUsernameSearchOnly
+                        ) { success, errMsg ->
                             isSaving = false
-                            userToEdit = null
-                            allUsers = allUsers.map { if (it.username == target.username) updated else it }
-                            UserManager.saveAllUsers(context, allUsers)
-                            Toast.makeText(context, "تم حفظ التعديلات بنجاح", Toast.LENGTH_SHORT).show()
+                            if (success) {
+                                userToEdit = null
+                                allUsers = allUsers.map { if (it.username == target.username) updated else it }
+                                UserManager.saveAllUsers(context, allUsers)
+                                Toast.makeText(context, "تم حفظ التعديلات بنجاح", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, errMsg ?: "فشل حفظ التعديلات", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
@@ -911,10 +995,14 @@ fun AdminUserCard(
                 Spacer(modifier = Modifier.height(2.dp))
 
                 Text(
-                    text = "@${user.username}",
+                    text = buildString {
+                        append("@${user.username}")
+                        if (user.blockFriendSearch) append(" • البحث محظور")
+                        else if (user.exactUsernameSearchOnly && !isSystemAdmin) append(" • يوزر كامل فقط")
+                    },
                     fontSize = 12.sp,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF64748B)
+                    color = if (user.blockFriendSearch) Color(0xFFDC2626) else Color(0xFF64748B)
                 )
             }
 
