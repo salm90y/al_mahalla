@@ -71,24 +71,13 @@ object RealVoipEngine {
             if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val devices = audioManager.availableCommunicationDevices
-                val targetType = if (speaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                val preferred = devices.firstOrNull { it.type == targetType }
-                    ?: if (speaker) devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } else devices.firstOrNull()
-                if (preferred != null && audioManager.communicationDevice?.id != preferred.id) {
-                    audioManager.setCommunicationDevice(preferred)
-                }
-            }
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = speaker
         } catch (e: Throwable) {
             Log.w(TAG, "Communication routing warning: ${e.message}")
         }
     }
 
     /**
-     * Start voice session once per roomId: avoids resetting AudioManager mid-call.
+     * Start voice session once per roomId: acquires focus cleanly without hijacking Zego's audio routing.
      */
     fun startVoipSession(
         context: Context,
@@ -115,14 +104,13 @@ object RealVoipEngine {
     }
 
     /**
-     * Re-check audio state cleanly after RECORD_AUDIO permission grant
+     * Re-check audio focus cleanly after RECORD_AUDIO permission grant
      */
     fun ensureAudioCaptureStarted(context: Context) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         requestVoiceAudioFocus(audioManager)
         try {
             applyCommunicationRouting(audioManager, isSpeaker.get())
-            audioManager?.isMicrophoneMute = isMuted.get()
         } catch (_: Exception) {}
     }
 
@@ -140,12 +128,6 @@ object RealVoipEngine {
     fun setSpeaker(context: Context, speaker: Boolean) {
         isSpeaker.set(speaker)
         ZegoCallManager.setSpeakerEnabled(context, speaker)
-        try {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            applyCommunicationRouting(audioManager, speaker)
-        } catch (e: Exception) {
-            Log.w(TAG, "Set speaker error: ${e.message}")
-        }
     }
 
     /**

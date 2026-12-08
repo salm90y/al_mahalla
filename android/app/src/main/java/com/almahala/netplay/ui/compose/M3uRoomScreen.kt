@@ -2,6 +2,13 @@ package com.almahala.netplay.ui.compose
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -37,9 +44,14 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.UserProfile
 import com.almahala.netplay.network.CloudflareClient
+import kotlinx.coroutines.delay
+import java.net.URLEncoder
 
 data class ParsedM3uChannel(
     val id: String,
@@ -101,21 +113,364 @@ private fun escapeJsString(str: String): String {
         .replace("\r", "")
 }
 
+private fun looksLikeDirectVideoStream(url: String): Boolean {
+    val clean = url.trim().lowercase().substringBefore('?').substringBefore('#')
+    return clean.endsWith(".m3u8") ||
+        clean.endsWith(".mp4") ||
+        clean.endsWith(".mkv") ||
+        clean.endsWith(".ts") ||
+        clean.endsWith(".flv") ||
+        clean.endsWith(".aac") ||
+        clean.endsWith(".mp3") ||
+        url.contains("output=hls", ignoreCase = true) ||
+        url.contains("/live/", ignoreCase = true) && !url.contains("get.php", ignoreCase = true)
+}
+
+private fun buildWorkerProxyUrl(context: Context, rawUrl: String): String {
+    val base = CloudflareClient.getBaseUrl(context).trimEnd('/')
+    val encoded = try {
+        URLEncoder.encode(rawUrl.trim(), "UTF-8")
+    } catch (_: Exception) {
+        rawUrl.trim()
+    }
+    return "$base/api/tv/stream/proxy?url=$encoded"
+}
+
+/**
+ * Dialog displaying ALL registered accounts in the app so the admin can search,
+ * select/unselect multiple users, and grant them access to an M3U room.
+ */
 @Composable
-fun M3uRoomScreen(
-    onBack: () -> Unit
+fun RegisteredAccountsPickerDialog(
+    initialSelectedIds: List<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (List<String>) -> Unit
 ) {
     val context = LocalContext.current
-    val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
+    val isDark = isAppInDarkTheme()
+    val surfaceBg = if (isDark) DarkSurface else Color.White
+    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
+    val inputBg = if (isDark) DarkBg else Color(0xFFF1F5F9)
+    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
+    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
+    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
+    val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+    val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
 
-    LaunchedEffect(isAdmin) {
-        if (!isAdmin) {
-            Toast.makeText(context, "غرفة M3U مخصصة لمدير التطبيق فقط", Toast.LENGTH_SHORT).show()
-            onBack()
+    val currentUserId = remember { CloudflareClient.getCurrentUserId(context).trim().lowercase() }
+    var searchQuery by remember { mutableStateOf("") }
+    var isLoading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    val allUsers = remember { mutableStateListOf<UserProfile>() }
+    val selectedIds = remember {
+        mutableStateListOf<String>().apply {
+            addAll(initialSelectedIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct())
         }
     }
 
-    if (!isAdmin) return
+    fun loadUsers() {
+        isLoading = true
+        loadError = null
+        CloudflareClient.getAllUsers(context) { ok, list ->
+            isLoading = false
+            if (ok && list != null) {
+                allUsers.clear()
+                allUsers.addAll(
+                    list.filter { u ->
+                        val idLower = u.id.trim().lowercase()
+                        idLower.isNotEmpty() && idLower != currentUserId
+                    }
+                )
+            } else {
+                loadError = "تعذر تحميل قائمة الحسابات المسجلة"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        loadUsers()
+    }
+
+    val filteredUsers = remember(searchQuery, allUsers.toList()) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) allUsers.toList()
+        else allUsers.filter {
+            it.fullName.contains(q, true) ||
+                it.username.contains(q, true) ||
+                it.email.contains(q, true) ||
+                it.id.contains(q, true)
+        }
+    }
+
+    fun isUserSelected(u: UserProfile): Boolean {
+        val aliases = listOf(u.id, u.username, u.email).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        return selectedIds.any { s -> aliases.contains(s.trim().lowercase()) }
+    }
+
+    fun toggleUser(u: UserProfile) {
+        val aliases = listOf(u.id, u.username, u.email).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val currentlySelected = isUserSelected(u)
+        if (currentlySelected) {
+            selectedIds.removeAll { s -> aliases.contains(s.trim().lowercase()) }
+        } else {
+            val canonicalId = u.id.ifBlank { u.username }.trim()
+            if (canonicalId.isNotEmpty()) selectedIds.add(canonicalId)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = surfaceBg,
+                border = BorderStroke(1.dp, borderColor),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .heightIn(min = 340.dp, max = 580.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "إضافة حسابات للغرفة",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "اختر من الحسابات المسجلة لتظهر الغرفة لديهم",
+                                fontSize = 11.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textSecondary
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = primarySoft
+                        ) {
+                            Text(
+                                text = "${selectedIds.size} محدد",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = primaryBlue,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                "ابحث بالاسم أو اسم المستخدم...",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 12.sp,
+                                color = textSecondary
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(18.dp))
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = null, tint = textSecondary, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = textPrimary,
+                            unfocusedTextColor = textPrimary,
+                            focusedBorderColor = primaryBlue,
+                            unfocusedBorderColor = borderColor,
+                            focusedContainerColor = inputBg,
+                            unfocusedContainerColor = inputBg
+                        )
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        when {
+                            isLoading -> {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(color = primaryBlue)
+                                }
+                            }
+                            loadError != null -> {
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(loadError.orEmpty(), fontFamily = TajawalFontFamily, fontSize = 13.sp, color = textSecondary)
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(onClick = { loadUsers() }, shape = RoundedCornerShape(10.dp)) {
+                                        Text("إعادة المحاولة", fontFamily = TajawalFontFamily, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            filteredUsers.isEmpty() -> {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "لا توجد حسابات مطابقة",
+                                        fontFamily = TajawalFontFamily,
+                                        fontSize = 13.sp,
+                                        color = textSecondary
+                                    )
+                                }
+                            }
+                            else -> {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    items(filteredUsers, key = { it.id.ifBlank { it.username } }) { user ->
+                                        val selected = isUserSelected(user)
+                                        val displayName = user.fullName.ifBlank { user.username }.ifBlank { user.id }
+                                        Surface(
+                                            onClick = { toggleUser(user) },
+                                            shape = RoundedCornerShape(13.dp),
+                                            color = if (selected) primarySoft else subtleBg,
+                                            border = BorderStroke(1.dp, if (selected) primaryBlue else borderColor),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(40.dp)
+                                                        .clip(CircleShape)
+                                                        .background(primaryBlue.copy(alpha = 0.16f)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    if (user.avatarUrl.isNotBlank()) {
+                                                        AsyncImage(
+                                                            model = user.avatarUrl,
+                                                            contentDescription = displayName,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = displayName.firstOrNull()?.uppercase() ?: "U",
+                                                            fontSize = 15.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = primaryBlue
+                                                        )
+                                                    }
+                                                }
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = displayName,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = textPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "@${user.username.ifBlank { user.id }}",
+                                                        fontSize = 11.sp,
+                                                        color = textSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Checkbox(
+                                                    checked = selected,
+                                                    onCheckedChange = { toggleUser(user) },
+                                                    colors = CheckboxDefaults.colors(checkedColor = primaryBlue)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier
+                                .weight(0.8f)
+                                .height(42.dp)
+                        ) {
+                            Text("إلغاء", fontFamily = TajawalFontFamily, fontSize = 13.sp, color = textSecondary)
+                        }
+                        Button(
+                            onClick = { onConfirm(selectedIds.toList()) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .height(42.dp)
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "حفظ (${selectedIds.size})",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * M3U Lobby & Room Creation Screen:
+ * Shown first when opening M3U from RoomsScreen.
+ * - Admins create a new M3U room, select registered accounts to invite, and enter the room.
+ * - Invited users see rooms shared with them by the admin and can enter directly.
+ */
+@Composable
+fun M3uLobbyScreen(
+    onBack: () -> Unit,
+    onEnterRoom: (CloudflareClient.M3uRoomItem) -> Unit
+) {
+    val context = LocalContext.current
+    val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
 
     val isDark = isAppInDarkTheme()
     val screenBg = getAppScreenBackground()
@@ -128,15 +483,814 @@ fun M3uRoomScreen(
     val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
     val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
 
+    var roomTitleInput by remember { mutableStateOf("") }
+    var streamUrlInput by remember { mutableStateOf("") }
+    val selectedMemberIds = remember { mutableStateListOf<String>() }
+    var showCreateMembersDialog by remember { mutableStateOf(false) }
+
+    var editingRoomForMembers by remember { mutableStateOf<CloudflareClient.M3uRoomItem?>(null) }
+    var isCreating by remember { mutableStateOf(false) }
+    var isLoadingRooms by remember { mutableStateOf(true) }
+    val rooms = remember { mutableStateListOf<CloudflareClient.M3uRoomItem>() }
+
+    fun refreshRooms() {
+        isLoadingRooms = true
+        CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
+            isLoadingRooms = false
+            rooms.clear()
+            rooms.addAll(list)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshRooms()
+    }
+
+    fun handleCreateAndEnter() {
+        if (!isAdmin) return
+        val title = roomTitleInput.trim().ifBlank { "غرفة M3U" }
+        val streamUrl = streamUrlInput.trim()
+        isCreating = true
+        CloudflareClient.createM3uRoom(
+            context = context,
+            title = title,
+            streamUrl = streamUrl,
+            m3uContent = "",
+            invitedUserIds = selectedMemberIds.toList()
+        ) { ok, room, err ->
+            isCreating = false
+            if (ok && room != null) {
+                rooms.add(0, room)
+                Toast.makeText(context, "تم إنشاء الغرفة بنجاح", Toast.LENGTH_SHORT).show()
+                onEnterRoom(room)
+            } else {
+                Toast.makeText(context, err ?: "تعذر إنشاء غرفة M3U", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(screenBg),
+            containerColor = screenBg,
+            topBar = {
+                Surface(
+                    color = surfaceBg,
+                    shadowElevation = 2.dp,
+                    border = BorderStroke(0.6.dp, borderColor),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            onClick = onBack,
+                            shape = CircleShape,
+                            color = subtleBg,
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.ArrowForward,
+                                    contentDescription = "رجوع",
+                                    tint = primaryBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "غرف M3U والبث المباشر",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (isAdmin) "أنشئ غرفة M3U وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Surface(
+                            onClick = { refreshRooms() },
+                            shape = CircleShape,
+                            color = subtleBg,
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "تحديث",
+                                    tint = primaryBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (isAdmin) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = surfaceBg,
+                            border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f)),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(primarySoft),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.AddCircleOutline, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(20.dp))
+                                    }
+                                    Column {
+                                        Text(
+                                            text = "إنشاء غرفة M3U جديدة",
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = textPrimary
+                                        )
+                                        Text(
+                                            text = "تظهر الغرفة للحسابات التي تحددها فقط",
+                                            fontSize = 11.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            color = textSecondary
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = roomTitleInput,
+                                    onValueChange = { roomTitleInput = it },
+                                    placeholder = {
+                                        Text("اسم الغرفة (مثال: قنوات المباريات)", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Tv, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(18.dp))
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = textPrimary,
+                                        unfocusedTextColor = textPrimary,
+                                        focusedBorderColor = primaryBlue,
+                                        unfocusedBorderColor = borderColor,
+                                        focusedContainerColor = inputBg,
+                                        unfocusedContainerColor = inputBg
+                                    )
+                                )
+
+                                OutlinedTextField(
+                                    value = streamUrlInput,
+                                    onValueChange = { streamUrlInput = it },
+                                    placeholder = {
+                                        Text("رابط M3U أو M3U8 مباشر (اختياري)", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Link, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(18.dp))
+                                    },
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = {
+                                                runCatching {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                                    if (clip.isNotBlank()) streamUrlInput = clip.trim()
+                                                }
+                                            },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.ContentPaste, contentDescription = "لصق", tint = primaryBlue, modifier = Modifier.size(16.dp))
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = textPrimary,
+                                        unfocusedTextColor = textPrimary,
+                                        focusedBorderColor = primaryBlue,
+                                        unfocusedBorderColor = borderColor,
+                                        focusedContainerColor = inputBg,
+                                        unfocusedContainerColor = inputBg
+                                    )
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { showCreateMembersDialog = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.45f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = primarySoft,
+                                            contentColor = primaryBlue
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(42.dp)
+                                    ) {
+                                        Icon(Icons.Default.PersonAdd, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(17.dp))
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = if (selectedMemberIds.isEmpty()) "تحديد الحسابات" else "الحسابات (${selectedMemberIds.size})",
+                                            fontFamily = TajawalFontFamily,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+
+                                    Button(
+                                        onClick = { handleCreateAndEnter() },
+                                        enabled = !isCreating,
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
+                                        contentPadding = PaddingValues(horizontal = 12.dp),
+                                        modifier = Modifier
+                                            .weight(1.1f)
+                                            .height(42.dp)
+                                    ) {
+                                        if (isCreating) {
+                                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(17.dp))
+                                        } else {
+                                            Icon(Icons.Default.MeetingRoom, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = "إنشاء والدخول",
+                                                fontFamily = TajawalFontFamily,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = if (isAdmin) "غرف M3U المنشأة (${rooms.size})" else "غرف M3U المتاحة لك (${rooms.size})",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                    }
+                }
+
+                if (isLoadingRooms) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = primaryBlue)
+                        }
+                    }
+                } else if (rooms.isEmpty()) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = surfaceBg,
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(36.dp))
+                                Text(
+                                    text = if (isAdmin) "لم يتم إنشاء أي غرفة M3U بعد" else "لا توجد غرف M3U مضافة لحسابك حالياً",
+                                    fontFamily = TajawalFontFamily,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textPrimary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(rooms, key = { it.roomId }) { room ->
+                        Surface(
+                            onClick = { onEnterRoom(room) },
+                            shape = RoundedCornerShape(16.dp),
+                            color = surfaceBg,
+                            border = BorderStroke(1.dp, borderColor),
+                            shadowElevation = 1.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(0xFF1E3A8A), Color(0xFF2563EB))
+                                            )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.LiveTv, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                                }
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = room.title,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = primarySoft
+                                        ) {
+                                            Text(
+                                                text = room.roomCode,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = primaryBlue,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "${room.hostName} • ${room.invitedUserIds.size} حساب مضاف",
+                                        fontSize = 11.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                if (isAdmin) {
+                                    IconButton(
+                                        onClick = { editingRoomForMembers = room },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.PersonAdd, contentDescription = "إضافة حسابات", tint = primaryBlue, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            CloudflareClient.deleteM3uRoom(context, room.roomId) { ok ->
+                                                if (ok) {
+                                                    rooms.removeAll { it.roomId == room.roomId }
+                                                    Toast.makeText(context, "تم حذف الغرفة", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.DeleteOutline, contentDescription = "حذف", tint = Color(0xFFEF4444), modifier = Modifier.size(18.dp))
+                                    }
+                                }
+
+                                Surface(
+                                    onClick = { onEnterRoom(room) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = primaryBlue,
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 12.dp)
+                                    ) {
+                                        Text(
+                                            text = "دخول",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateMembersDialog) {
+        RegisteredAccountsPickerDialog(
+            initialSelectedIds = selectedMemberIds.toList(),
+            onDismiss = { showCreateMembersDialog = false },
+            onConfirm = { picked ->
+                selectedMemberIds.clear()
+                selectedMemberIds.addAll(picked)
+                showCreateMembersDialog = false
+            }
+        )
+    }
+
+    val roomToEditMembers = editingRoomForMembers
+    if (roomToEditMembers != null) {
+        RegisteredAccountsPickerDialog(
+            initialSelectedIds = roomToEditMembers.invitedUserIds,
+            onDismiss = { editingRoomForMembers = null },
+            onConfirm = { picked ->
+                CloudflareClient.updateM3uRoomMembers(context, roomToEditMembers.roomId, picked) { ok, updated ->
+                    editingRoomForMembers = null
+                    if (ok && updated != null) {
+                        val idx = rooms.indexOfFirst { it.roomId == updated.roomId }
+                        if (idx >= 0) rooms[idx] = updated
+                        Toast.makeText(context, "تم تحديث الحسابات المضافة بنجاح", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "تعذر تحديث الحسابات", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Multi-engine M3U video player:
+ * Stage 0: Native Android MediaPlayer + TextureView playing direct URL with VLC User-Agent.
+ * Stage 1: Native Android MediaPlayer + TextureView via Worker HTTPS proxy (/api/tv/stream/proxy).
+ * Stage 2: Proxied WebView + hls.js loaded over HTTPS Worker proxy (eliminates CORS & HTTP mixed-content blocks).
+ */
+@Composable
+private fun M3uMultiEngineVideoPlayer(
+    streamUrl: String,
+    isMuted: Boolean,
+    isPaused: Boolean,
+    reloadToken: Int,
+    onBufferingChanged: (Boolean) -> Unit,
+    onErrorMessage: (String?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val cleanUrl = streamUrl.trim()
+
+    // Fallback engine stage: 0 = MediaPlayer Direct, 1 = MediaPlayer Worker Proxy, 2 = WebView HLS Worker Proxy
+    var engineStage by remember(cleanUrl, reloadToken) { mutableIntStateOf(0) }
+    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+    var surfaceRef by remember { mutableStateOf<Surface?>(null) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var videoWidth by remember { mutableIntStateOf(0) }
+    var videoHeight by remember { mutableIntStateOf(0) }
+
+    fun adjustAspectRatio(tv: TextureView, vw: Int, vh: Int) {
+        if (vw <= 0 || vh <= 0 || tv.width <= 0 || tv.height <= 0) return
+        val viewWidth = tv.width.toFloat()
+        val viewHeight = tv.height.toFloat()
+        val videoAspect = vw.toFloat() / vh.toFloat()
+        val viewAspect = viewWidth / viewHeight
+        val scaleX: Float
+        val scaleY: Float
+        if (videoAspect > viewAspect) {
+            scaleX = 1f
+            scaleY = viewAspect / videoAspect
+        } else {
+            scaleX = videoAspect / viewAspect
+            scaleY = 1f
+        }
+        val matrix = Matrix()
+        matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
+        tv.setTransform(matrix)
+    }
+
+    LaunchedEffect(isMuted, mediaPlayerRef, webViewRef, engineStage) {
+        val vol = if (isMuted) 0f else 1f
+        runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+        webViewRef?.evaluateJavascript("if (window.toggleM3uMute) toggleM3uMute($isMuted);", null)
+    }
+
+    LaunchedEffect(isPaused, mediaPlayerRef, webViewRef, engineStage) {
+        runCatching {
+            val mp = mediaPlayerRef
+            if (mp != null) {
+                if (isPaused && mp.isPlaying) mp.pause()
+                else if (!isPaused && !mp.isPlaying) mp.start()
+            }
+        }
+        webViewRef?.evaluateJavascript("if (window.toggleM3uPlayPause) toggleM3uPlayPause($isPaused);", null)
+    }
+
+    DisposableEffect(cleanUrl, engineStage, reloadToken, surfaceRef) {
+        val surface = surfaceRef
+        if (cleanUrl.isBlank() || engineStage >= 2 || surface == null) {
+            onDispose { }
+        } else {
+            val targetUrl = if (engineStage == 0) cleanUrl else buildWorkerProxyUrl(context, cleanUrl)
+            onBufferingChanged(true)
+            onErrorMessage(null)
+
+            val mp = MediaPlayer()
+            mediaPlayerRef = mp
+            var released = false
+
+            try {
+                mp.setSurface(surface)
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                val headers = mapOf(
+                    "User-Agent" to "VLC/3.0.18 LibVLC/3.0.18",
+                    "Accept" to "*/*"
+                )
+                mp.setDataSource(context, Uri.parse(targetUrl), headers)
+                mp.setOnVideoSizeChangedListener { _, w, h ->
+                    videoWidth = w
+                    videoHeight = h
+                    textureViewRef?.let { tv -> adjustAspectRatio(tv, w, h) }
+                }
+                mp.setOnPreparedListener { player ->
+                    if (released) return@setOnPreparedListener
+                    onBufferingChanged(false)
+                    onErrorMessage(null)
+                    val vol = if (isMuted) 0f else 1f
+                    runCatching { player.setVolume(vol, vol) }
+                    if (!isPaused) {
+                        runCatching { player.start() }
+                    }
+                }
+                mp.setOnInfoListener { _, what, _ ->
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> onBufferingChanged(true)
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> onBufferingChanged(false)
+                    }
+                    false
+                }
+                mp.setOnErrorListener { _, _, _ ->
+                    if (!released) {
+                        onBufferingChanged(false)
+                        if (engineStage == 0) {
+                            engineStage = 1
+                        } else if (engineStage == 1) {
+                            engineStage = 2
+                        } else {
+                            onErrorMessage("تعذر تشغيل رابط البث")
+                        }
+                    }
+                    true
+                }
+                mp.prepareAsync()
+            } catch (_: Throwable) {
+                onBufferingChanged(false)
+                if (engineStage == 0) engineStage = 1
+                else if (engineStage == 1) engineStage = 2
+                else onErrorMessage("تعذر تهيئة المشغل لهذا الرابط")
+            }
+
+            onDispose {
+                released = true
+                if (mediaPlayerRef == mp) mediaPlayerRef = null
+                runCatching { mp.setSurface(null) }
+                runCatching { mp.reset() }
+                runCatching { mp.release() }
+            }
+        }
+    }
+
+    Box(modifier = modifier.background(Color.Black)) {
+        if (cleanUrl.isNotBlank() && engineStage < 2) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        textureViewRef = this
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                surfaceRef?.release()
+                                surfaceRef = Surface(st)
+                                adjustAspectRatio(this@apply, videoWidth, videoHeight)
+                            }
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                adjustAspectRatio(this@apply, videoWidth, videoHeight)
+                            }
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                runCatching { mediaPlayerRef?.setSurface(null) }
+                                surfaceRef?.release()
+                                surfaceRef = null
+                                return true
+                            }
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                        }
+                    }
+                },
+                onRelease = { tv ->
+                    if (textureViewRef == tv) textureViewRef = null
+                    surfaceRef?.release()
+                    surfaceRef = null
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else if (cleanUrl.isNotBlank() && engineStage >= 2) {
+            val proxiedUrl = remember(cleanUrl) { buildWorkerProxyUrl(context, cleanUrl) }
+            val workerOrigin = remember { CloudflareClient.getBaseUrl(context).trimEnd('/') }
+            LaunchedEffect(proxiedUrl, reloadToken) {
+                onBufferingChanged(true)
+                onErrorMessage(null)
+                val escaped = escapeJsString(proxiedUrl)
+                webViewRef?.evaluateJavascript("if (window.loadM3uStream) loadM3uStream('$escaped');", null)
+                delay(1800)
+                onBufferingChanged(false)
+            }
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            mediaPlaybackRequiresUserGesture = false
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            useWideViewPort = true
+                            loadWithOverviewMode = true
+                            userAgentString = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36"
+                        }
+                        webChromeClient = WebChromeClient()
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                        }
+                        val html = """
+                            <!DOCTYPE html>
+                            <html>
+                            <head>
+                              <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+                              <style>
+                                html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
+                                video{width:100%;height:100%;object-fit:contain;background:#000;}
+                              </style>
+                            </head>
+                            <body>
+                              <video id="m3u-video" playsinline autoplay controls webkit-playsinline></video>
+                              <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+                              <script>
+                                var v = document.getElementById('m3u-video');
+                                var hls = null;
+                                window.loadM3uStream = function(url) {
+                                  if (!url) return;
+                                  try {
+                                    if (hls) { hls.destroy(); hls = null; }
+                                    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+                                      hls = new Hls({ enableWorker: true, lowLatencyMode: true });
+                                      hls.loadSource(url);
+                                      hls.attachMedia(v);
+                                      hls.on(Hls.Events.MANIFEST_PARSED, function() { v.play().catch(function(){}); });
+                                      hls.on(Hls.Events.ERROR, function(e, data) {
+                                        if (data && data.fatal) {
+                                          v.src = url;
+                                          v.load();
+                                          v.play().catch(function(){});
+                                        }
+                                      });
+                                    } else {
+                                      v.src = url;
+                                      v.load();
+                                      v.play().catch(function(){});
+                                    }
+                                  } catch(e) {}
+                                };
+                                window.toggleM3uMute = function(muted) {
+                                  try { v.muted = muted; } catch(e) {}
+                                };
+                                window.toggleM3uPlayPause = function(paused) {
+                                  try { if (paused) v.pause(); else v.play().catch(function(){}); } catch(e) {}
+                                };
+                                loadM3uStream('${escapeJsString(proxiedUrl)}');
+                              </script>
+                            </body>
+                            </html>
+                        """.trimIndent()
+                        loadDataWithBaseURL(workerOrigin, html, "text/html", "UTF-8", null)
+                        webViewRef = this
+                    }
+                },
+                onRelease = { view ->
+                    if (webViewRef == view) webViewRef = null
+                    runCatching { view.destroy() }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+fun M3uRoomScreen(
+    roomId: String = RoomNavState.activeRoomId,
+    initialStreamUrl: String = RoomNavState.activeStreamUrl,
+    roomTitle: String = RoomNavState.activeRoomTitle,
+    roomCode: String = RoomNavState.activeRoomCode,
+    initialM3uContent: String = RoomNavState.activeM3uContent,
+    initialInvitedIds: List<String> = RoomNavState.activeM3uInvitedIds,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
+
+    val isDark = isAppInDarkTheme()
+    val screenBg = getAppScreenBackground()
+    val surfaceBg = if (isDark) DarkSurface else Color.White
+    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
+    val inputBg = if (isDark) DarkBg else Color(0xFFF4F7FB)
+    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
+    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
+    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
+    val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+    val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+
+    var accessVerified by remember { mutableStateOf(isAdmin) }
     var selectedTab by remember { mutableStateOf(0) } // 0 = Channels & Input, 1 = Saved Playlists
-    var playlistTitleInput by remember { mutableStateOf("") }
-    var m3uUrlInput by remember { mutableStateOf("") }
-    var m3uRawInput by remember { mutableStateOf("") }
+    var playlistTitleInput by remember { mutableStateOf(roomTitle.ifBlank { "" }) }
+    var m3uUrlInput by remember { mutableStateOf(initialStreamUrl) }
+    var m3uRawInput by remember { mutableStateOf(initialM3uContent) }
     var channelSearchQuery by remember { mutableStateOf("") }
 
     var isLoadingRemote by remember { mutableStateOf(false) }
     var isSavingPlaylist by remember { mutableStateOf(false) }
     var isLoadingPlaylists by remember { mutableStateOf(false) }
+    var isBufferingStream by remember { mutableStateOf(false) }
+    var playerErrorText by remember { mutableStateOf<String?>(null) }
+    var playerReloadToken by remember { mutableIntStateOf(0) }
+
+    var showRoomMembersDialog by remember { mutableStateOf(false) }
+    val roomInvitedIds = remember {
+        mutableStateListOf<String>().apply { addAll(initialInvitedIds) }
+    }
 
     val savedPlaylists = remember { mutableStateListOf<CloudflareClient.AdminM3uPlaylistItem>() }
     val parsedChannels = remember { mutableStateListOf<ParsedM3uChannel>() }
@@ -144,15 +1298,107 @@ fun M3uRoomScreen(
     var isPlayerFullscreen by remember { mutableStateOf(false) }
     var isPlayerMuted by remember { mutableStateOf(false) }
     var isPlayerPaused by remember { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun applyChannelListAndPlay(channels: List<ParsedM3uChannel>, autoPlayFirst: Boolean = true, syncToServer: Boolean = false) {
+        parsedChannels.clear()
+        parsedChannels.addAll(channels)
+        if (autoPlayFirst && channels.isNotEmpty()) {
+            val first = channels.first()
+            activeChannel = first
+            isPlayerPaused = false
+            playerErrorText = null
+            if (syncToServer && isAdmin && roomId.isNotBlank()) {
+                CloudflareClient.updateM3uRoomStream(
+                    context = context,
+                    roomId = roomId,
+                    streamUrl = first.streamUrl,
+                    channelTitle = first.name,
+                    m3uContent = m3uRawInput
+                )
+            }
+        }
+    }
+
+    fun loadUrlOrRawStream(urlInput: String, rawInput: String, syncToServer: Boolean = true) {
+        val url = urlInput.trim()
+        val raw = rawInput.trim()
+
+        if (raw.isNotBlank()) {
+            val list = parseM3uContent(raw)
+            if (list.isEmpty()) {
+                if (url.isNotBlank()) {
+                    val single = ParsedM3uChannel("direct_${System.currentTimeMillis()}", playlistTitleInput.trim().ifBlank { "بث مباشر" }, url, groupTitle = "بث مباشر")
+                    applyChannelListAndPlay(listOf(single), syncToServer = syncToServer)
+                } else {
+                    Toast.makeText(context, "لم يتم العثور على روابط قنوات صالحة داخل النص", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                applyChannelListAndPlay(list, syncToServer = syncToServer)
+                Toast.makeText(context, "تم تحميل ${list.size} قناة بنجاح", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        if (url.isBlank()) {
+            Toast.makeText(context, "أدخل رابط M3U / M3U8 أو ألصق محتوى القائمة", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (looksLikeDirectVideoStream(url)) {
+            val single = ParsedM3uChannel(
+                id = "direct_${System.currentTimeMillis()}",
+                name = playlistTitleInput.trim().ifBlank { "بث مباشر M3U8" },
+                streamUrl = url,
+                groupTitle = "بث مباشر"
+            )
+            applyChannelListAndPlay(listOf(single), syncToServer = syncToServer)
+            return
+        }
+
+        if (!isAdmin) {
+            val single = ParsedM3uChannel("direct_1", roomTitle.ifBlank { "بث مباشر" }, url, groupTitle = "بث مباشر")
+            applyChannelListAndPlay(listOf(single), syncToServer = false)
+            return
+        }
+
+        isLoadingRemote = true
+        CloudflareClient.fetchAdminM3uRemoteContent(context, url) { ok, content ->
+            isLoadingRemote = false
+            if (ok && content.startsWith("__DIRECT_STREAM__:")) {
+                val resolvedUrl = content.removePrefix("__DIRECT_STREAM__:").trim().ifBlank { url }
+                val single = ParsedM3uChannel(
+                    id = "direct_${System.currentTimeMillis()}",
+                    name = playlistTitleInput.trim().ifBlank { "بث مباشر" },
+                    streamUrl = resolvedUrl,
+                    groupTitle = "بث مباشر"
+                )
+                applyChannelListAndPlay(listOf(single), syncToServer = syncToServer)
+            } else if (ok && content.isNotBlank()) {
+                val list = parseM3uContent(content)
+                if (list.isNotEmpty()) {
+                    m3uRawInput = content
+                    applyChannelListAndPlay(list, syncToServer = syncToServer)
+                    Toast.makeText(context, "تم تحميل ${list.size} قناة من الرابط", Toast.LENGTH_SHORT).show()
+                } else {
+                    val fallback = ParsedM3uChannel("direct_1", playlistTitleInput.trim().ifBlank { "قناة مباشرة" }, url, groupTitle = "بث مباشر")
+                    applyChannelListAndPlay(listOf(fallback), syncToServer = syncToServer)
+                }
+            } else {
+                // Fallback: treat URL directly as a stream URL rather than failing hard on non-playlist URLs
+                val fallback = ParsedM3uChannel("direct_1", playlistTitleInput.trim().ifBlank { "بث مباشر" }, url, groupTitle = "بث مباشر")
+                applyChannelListAndPlay(listOf(fallback), syncToServer = syncToServer)
+            }
+        }
+    }
 
     fun refreshSavedPlaylists() {
+        if (!isAdmin) return
         isLoadingPlaylists = true
         CloudflareClient.fetchAdminM3uPlaylists(context) { list ->
             isLoadingPlaylists = false
             savedPlaylists.clear()
             savedPlaylists.addAll(list)
-            if (parsedChannels.isEmpty() && list.isNotEmpty()) {
+            if (parsedChannels.isEmpty() && activeChannel == null && list.isNotEmpty() && initialStreamUrl.isBlank() && initialM3uContent.isBlank()) {
                 val first = list.first()
                 val channels = if (first.content.isNotBlank()) {
                     parseM3uContent(first.content)
@@ -168,77 +1414,78 @@ fun M3uRoomScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        refreshSavedPlaylists()
-    }
-
-    LaunchedEffect(activeChannel?.streamUrl) {
-        val url = activeChannel?.streamUrl.orEmpty()
-        if (url.isNotBlank()) {
-            isPlayerPaused = false
-            val escaped = escapeJsString(url)
-            webViewRef?.post {
-                webViewRef?.evaluateJavascript("if (window.loadM3uStream) { loadM3uStream('$escaped'); }", null)
-            }
-        }
-    }
-
-    fun playParsedChannels(channels: List<ParsedM3uChannel>, autoPlayFirst: Boolean = true) {
-        parsedChannels.clear()
-        parsedChannels.addAll(channels)
-        if (autoPlayFirst && channels.isNotEmpty()) {
-            activeChannel = channels.first()
-        }
-    }
-
-    fun loadAndParseFromInput() {
-        val url = m3uUrlInput.trim()
-        val raw = m3uRawInput.trim()
-
-        if (raw.isNotBlank()) {
-            val list = parseM3uContent(raw)
-            if (list.isEmpty()) {
-                Toast.makeText(context, "لم يتم العثور على روابط قنوات صالحة داخل النص", Toast.LENGTH_SHORT).show()
-            } else {
-                playParsedChannels(list)
-                Toast.makeText(context, "تم تحليل ${list.size} قناة بنجاح", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
-
-        if (url.isBlank()) {
-            Toast.makeText(context, "أدخل رابط M3U / M3U8 أو ألصق محتوى القائمة", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        if (url.contains(".m3u8", ignoreCase = true) || url.endsWith(".mp4", ignoreCase = true) || url.endsWith(".ts", ignoreCase = true)) {
-            val single = ParsedM3uChannel(
-                id = "direct_${System.currentTimeMillis()}",
-                name = playlistTitleInput.trim().ifBlank { "بث مباشر M3U8" },
-                streamUrl = url,
-                groupTitle = "بث مباشر"
-            )
-            playParsedChannels(listOf(single))
-            return
-        }
-
-        isLoadingRemote = true
-        CloudflareClient.fetchAdminM3uRemoteContent(context, url) { ok, content ->
-            isLoadingRemote = false
-            if (ok && content.isNotBlank()) {
-                m3uRawInput = content
-                val list = parseM3uContent(content)
-                if (list.isNotEmpty()) {
-                    playParsedChannels(list)
-                    Toast.makeText(context, "تم تحميل ${list.size} قناة من الرابط", Toast.LENGTH_SHORT).show()
+    // Initial verification for invited users + auto-load initial stream / content
+    LaunchedEffect(roomId, initialStreamUrl, initialM3uContent) {
+        if (!isAdmin) {
+            CloudflareClient.fetchAccessibleM3uRooms(context) { accessible ->
+                val matched = accessible.find { it.roomId == roomId }
+                if (matched == null) {
+                    Toast.makeText(context, "هذه الغرفة متاحة للحسابات المدعوة أو المدير فقط", Toast.LENGTH_SHORT).show()
+                    onBack()
                 } else {
-                    val fallback = ParsedM3uChannel("direct_1", playlistTitleInput.trim().ifBlank { "قناة مباشرة" }, url)
-                    playParsedChannels(listOf(fallback))
+                    accessVerified = true
+                    roomInvitedIds.clear()
+                    roomInvitedIds.addAll(matched.invitedUserIds)
+                    val targetUrl = matched.streamUrl.ifBlank { initialStreamUrl }
+                    val targetContent = matched.m3uContent.ifBlank { initialM3uContent }
+                    if (targetContent.isNotBlank()) {
+                        m3uRawInput = targetContent
+                        val chs = parseM3uContent(targetContent)
+                        if (chs.isNotEmpty()) {
+                            val matchCh = chs.find { it.streamUrl == targetUrl } ?: chs.first()
+                            parsedChannels.clear()
+                            parsedChannels.addAll(chs)
+                            activeChannel = matchCh
+                        }
+                    } else if (targetUrl.isNotBlank()) {
+                        val single = ParsedM3uChannel("live_1", matched.title, targetUrl, groupTitle = "بث مباشر")
+                        applyChannelListAndPlay(listOf(single), syncToServer = false)
+                    }
                 }
-            } else {
-                Toast.makeText(context, content.ifBlank { "تعذر جلب ملف M3U من الرابط" }, Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            refreshSavedPlaylists()
+            if (initialM3uContent.isNotBlank()) {
+                loadUrlOrRawStream(initialStreamUrl, initialM3uContent, syncToServer = false)
+            } else if (initialStreamUrl.isNotBlank()) {
+                loadUrlOrRawStream(initialStreamUrl, "", syncToServer = true)
             }
         }
+    }
+
+    // Live viewer sync loop: if Admin switches channels/links, invited viewers automatically sync
+    LaunchedEffect(accessVerified, isAdmin, roomId) {
+        if (!accessVerified || isAdmin || roomId.isBlank()) return@LaunchedEffect
+        while (true) {
+            delay(6000)
+            CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
+                val updated = list.find { it.roomId == roomId }
+                if (updated != null) {
+                    val newStream = updated.streamUrl.trim()
+                    if (updated.m3uContent.isNotBlank() && updated.m3uContent != m3uRawInput) {
+                        m3uRawInput = updated.m3uContent
+                        val chs = parseM3uContent(updated.m3uContent)
+                        if (chs.isNotEmpty()) {
+                            parsedChannels.clear()
+                            parsedChannels.addAll(chs)
+                        }
+                    }
+                    if (newStream.isNotBlank() && newStream != activeChannel?.streamUrl) {
+                        val existing = parsedChannels.find { it.streamUrl == newStream }
+                        activeChannel = existing ?: ParsedM3uChannel("sync_${System.currentTimeMillis()}", updated.title, newStream, groupTitle = "بث مباشر")
+                        isPlayerPaused = false
+                        playerErrorText = null
+                    }
+                }
+            }
+        }
+    }
+
+    if (!accessVerified) {
+        Box(modifier = Modifier.fillMaxSize().background(screenBg), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = primaryBlue)
+        }
+        return
     }
 
     val filteredChannels = remember(channelSearchQuery, parsedChannels.toList()) {
@@ -290,7 +1537,7 @@ fun M3uRoomScreen(
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "غرفة M3U الخاصة بالمدير",
+                                    text = roomTitle.ifBlank { "غرفة M3U" },
                                     fontSize = 15.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -299,7 +1546,7 @@ fun M3uRoomScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "تشغيل قوائم IPTV وروابط البث المباشر (إدارة فقط)",
+                                    text = if (roomCode.isNotBlank()) "$roomCode • ${roomInvitedIds.size} حساب مضاف" else "بث M3U مباشر",
                                     fontSize = 11.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = textSecondary,
@@ -308,29 +1555,32 @@ fun M3uRoomScreen(
                                 )
                             }
 
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = primarySoft,
-                                border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f))
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            if (isAdmin && roomId.isNotBlank()) {
+                                Surface(
+                                    onClick = { showRoomMembersDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = primarySoft,
+                                    border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f))
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.AdminPanelSettings,
-                                        contentDescription = null,
-                                        tint = primaryBlue,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "أدمن",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = TajawalFontFamily,
-                                        color = primaryBlue
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PersonAdd,
+                                            contentDescription = "إضافة حسابات",
+                                            tint = primaryBlue,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "حسابات (${roomInvitedIds.size})",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = primaryBlue
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -343,7 +1593,7 @@ fun M3uRoomScreen(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                // 1. LIVE HLS / M3U VIDEO PLAYER
+                // 1. MULTI-ENGINE M3U VIDEO PLAYER
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -351,81 +1601,18 @@ fun M3uRoomScreen(
                             if (isPlayerFullscreen) Modifier.fillMaxSize()
                             else Modifier
                                 .padding(horizontal = 14.dp, vertical = 8.dp)
-                                .height(210.dp)
+                                .height(220.dp)
                                 .clip(RoundedCornerShape(16.dp))
                         )
                         .background(Color.Black)
                 ) {
-                    val initialStream = remember { activeChannel?.streamUrl.orEmpty() }
-                    AndroidView(
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                                CookieManager.getInstance().setAcceptCookie(true)
-                                settings.apply {
-                                    javaScriptEnabled = true
-                                    domStorageEnabled = true
-                                    mediaPlaybackRequiresUserGesture = false
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                    useWideViewPort = true
-                                    loadWithOverviewMode = true
-                                    userAgentString = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
-                                }
-                                webChromeClient = WebChromeClient()
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
-                                }
-                                val html = """
-                                    <!DOCTYPE html>
-                                    <html>
-                                    <head>
-                                      <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-                                      <style>
-                                        html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
-                                        video{width:100%;height:100%;object-fit:contain;background:#000;}
-                                      </style>
-                                    </head>
-                                    <body>
-                                      <video id="m3u-video" playsinline autoplay controls webkit-playsinline></video>
-                                      <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
-                                      <script>
-                                        var v = document.getElementById('m3u-video');
-                                        var hls = null;
-                                        window.loadM3uStream = function(url) {
-                                          if (!url) return;
-                                          try {
-                                            if (hls) { hls.destroy(); hls = null; }
-                                            if (url.toLowerCase().indexOf('.m3u8') !== -1 && typeof Hls !== 'undefined' && Hls.isSupported()) {
-                                              hls = new Hls({ enableWorker: true, lowLatencyMode: true });
-                                              hls.loadSource(url);
-                                              hls.attachMedia(v);
-                                              hls.on(Hls.Events.MANIFEST_PARSED, function() { v.play().catch(function(){}); });
-                                            } else {
-                                              v.src = url;
-                                              v.load();
-                                              v.play().catch(function(){});
-                                            }
-                                          } catch(e) {}
-                                        };
-                                        window.toggleM3uMute = function(muted) {
-                                          try { v.muted = muted; } catch(e) {}
-                                        };
-                                        window.toggleM3uPlayPause = function(paused) {
-                                          try { if (paused) v.pause(); else v.play().catch(function(){}); } catch(e) {}
-                                        };
-                                        var initUrl = '${escapeJsString(initialStream)}';
-                                        if (initUrl) loadM3uStream(initUrl);
-                                      </script>
-                                    </body>
-                                    </html>
-                                """.trimIndent()
-                                loadDataWithBaseURL("https://player.almahala.app", html, "text/html", "UTF-8", null)
-                                webViewRef = this
-                            }
-                        },
-                        onRelease = { view ->
-                            runCatching { view.destroy() }
-                        },
+                    M3uMultiEngineVideoPlayer(
+                        streamUrl = activeChannel?.streamUrl.orEmpty(),
+                        isMuted = isPlayerMuted,
+                        isPaused = isPlayerPaused,
+                        reloadToken = playerReloadToken,
+                        onBufferingChanged = { isBufferingStream = it },
+                        onErrorMessage = { playerErrorText = it },
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -449,13 +1636,55 @@ fun M3uRoomScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "اختر قناة أو أضف رابط M3U للتشغيل المباشر",
+                                text = if (isAdmin) "اختر قناة أو أضف رابط M3U للتشغيل المباشر" else "بانتظار تشغيل البث من مدير الغرفة",
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = Color.White,
-                                textAlign = TextAlign.Center
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 16.dp)
                             )
+                        }
+                    } else if (isBufferingStream && playerErrorText == null) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = Color(0xFF60A5FA), strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+                        }
+                    } else if (playerErrorText != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.72f)),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = playerErrorText.orEmpty(),
+                                color = Color.White,
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                onClick = {
+                                    playerErrorText = null
+                                    playerReloadToken++
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = primaryBlue
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text("إعادة التشغيل", color = Color.White, fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
 
@@ -481,15 +1710,12 @@ fun M3uRoomScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
-                                        .widthIn(max = 170.dp)
+                                        .widthIn(max = 160.dp)
                                         .padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
                             Surface(
-                                onClick = {
-                                    isPlayerPaused = !isPlayerPaused
-                                    webViewRef?.evaluateJavascript("if (window.toggleM3uPlayPause) toggleM3uPlayPause($isPlayerPaused);", null)
-                                },
+                                onClick = { isPlayerPaused = !isPlayerPaused },
                                 shape = CircleShape,
                                 color = Color.Black.copy(alpha = 0.65f),
                                 modifier = Modifier.size(30.dp)
@@ -504,10 +1730,7 @@ fun M3uRoomScreen(
                                 }
                             }
                             Surface(
-                                onClick = {
-                                    isPlayerMuted = !isPlayerMuted
-                                    webViewRef?.evaluateJavascript("if (window.toggleM3uMute) toggleM3uMute($isPlayerMuted);", null)
-                                },
+                                onClick = { isPlayerMuted = !isPlayerMuted },
                                 shape = CircleShape,
                                 color = Color.Black.copy(alpha = 0.65f),
                                 modifier = Modifier.size(30.dp)
@@ -518,6 +1741,24 @@ fun M3uRoomScreen(
                                         contentDescription = null,
                                         tint = Color.White,
                                         modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    playerErrorText = null
+                                    playerReloadToken++
+                                },
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.65f),
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "تحديث",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
                             }
@@ -541,39 +1782,40 @@ fun M3uRoomScreen(
                 }
 
                 if (!isPlayerFullscreen) {
-                    // 2. COMPACT SEGMENTED TABS
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf("القنوات وإضافة M3U", "القوائم المحفوظة (${savedPlaylists.size})").forEachIndexed { idx, label ->
-                            val selected = selectedTab == idx
-                            Surface(
-                                onClick = { selectedTab = idx },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) primaryBlue else surfaceBg,
-                                border = BorderStroke(1.dp, if (selected) primaryBlue else borderColor),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(36.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = TajawalFontFamily,
-                                        color = if (selected) Color.White else textPrimary,
-                                        maxLines = 1
-                                    )
+                    if (isAdmin) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf("القنوات وإضافة M3U", "القوائم المحفوظة (${savedPlaylists.size})").forEachIndexed { idx, label ->
+                                val selected = selectedTab == idx
+                                Surface(
+                                    onClick = { selectedTab = idx },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) primaryBlue else surfaceBg,
+                                    border = BorderStroke(1.dp, if (selected) primaryBlue else borderColor),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (selected) Color.White else textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if (selectedTab == 0) {
+                    if (!isAdmin || selectedTab == 0) {
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -581,155 +1823,156 @@ fun M3uRoomScreen(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            // Input & Parse Card
-                            item {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = surfaceBg,
-                                    border = BorderStroke(1.dp, borderColor),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            if (isAdmin) {
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = surfaceBg,
+                                        border = BorderStroke(1.dp, borderColor),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        OutlinedTextField(
-                                            value = playlistTitleInput,
-                                            onValueChange = { playlistTitleInput = it },
-                                            placeholder = {
-                                                Text("اسم القائمة (مثال: قنوات رياضية)", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
-                                            },
-                                            singleLine = true,
-                                            shape = RoundedCornerShape(11.dp),
-                                            modifier = Modifier.fillMaxWidth(),
-                                            colors = OutlinedTextFieldDefaults.colors(
-                                                focusedTextColor = textPrimary,
-                                                unfocusedTextColor = textPrimary,
-                                                focusedBorderColor = primaryBlue,
-                                                unfocusedBorderColor = borderColor,
-                                                focusedContainerColor = inputBg,
-                                                unfocusedContainerColor = inputBg
-                                            )
-                                        )
-
-                                        OutlinedTextField(
-                                            value = m3uUrlInput,
-                                            onValueChange = { m3uUrlInput = it },
-                                            placeholder = {
-                                                Text("رابط ملف M3U أو رابط بث مباشر M3U8", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
-                                            },
-                                            trailingIcon = {
-                                                IconButton(
-                                                    onClick = {
-                                                        runCatching {
-                                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                            val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                                                            if (clip.isNotBlank()) m3uUrlInput = clip.trim()
-                                                        }
-                                                    },
-                                                    modifier = Modifier.size(30.dp)
-                                                ) {
-                                                    Icon(Icons.Default.ContentPaste, contentDescription = "لصق", tint = primaryBlue, modifier = Modifier.size(16.dp))
-                                                }
-                                            },
-                                            singleLine = true,
-                                            shape = RoundedCornerShape(11.dp),
-                                            modifier = Modifier.fillMaxWidth(),
-                                            colors = OutlinedTextFieldDefaults.colors(
-                                                focusedTextColor = textPrimary,
-                                                unfocusedTextColor = textPrimary,
-                                                focusedBorderColor = primaryBlue,
-                                                unfocusedBorderColor = borderColor,
-                                                focusedContainerColor = inputBg,
-                                                unfocusedContainerColor = inputBg
-                                            )
-                                        )
-
-                                        OutlinedTextField(
-                                            value = m3uRawInput,
-                                            onValueChange = { m3uRawInput = it },
-                                            placeholder = {
-                                                Text("أو ألصق نص #EXTM3U الكامل هنا...", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
-                                            },
-                                            minLines = 2,
-                                            maxLines = 4,
-                                            shape = RoundedCornerShape(11.dp),
-                                            modifier = Modifier.fillMaxWidth(),
-                                            colors = OutlinedTextFieldDefaults.colors(
-                                                focusedTextColor = textPrimary,
-                                                unfocusedTextColor = textPrimary,
-                                                focusedBorderColor = primaryBlue,
-                                                unfocusedBorderColor = borderColor,
-                                                focusedContainerColor = inputBg,
-                                                unfocusedContainerColor = inputBg
-                                            )
-                                        )
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Button(
-                                                onClick = { loadAndParseFromInput() },
-                                                enabled = !isLoadingRemote,
+                                            OutlinedTextField(
+                                                value = playlistTitleInput,
+                                                onValueChange = { playlistTitleInput = it },
+                                                placeholder = {
+                                                    Text("اسم القائمة (مثال: قنوات رياضية)", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
+                                                },
+                                                singleLine = true,
                                                 shape = RoundedCornerShape(11.dp),
-                                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
-                                                contentPadding = PaddingValues(horizontal = 10.dp),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(38.dp)
-                                            ) {
-                                                if (isLoadingRemote) {
-                                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                                                } else {
-                                                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("تشغيل القنوات", fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                                                }
-                                            }
+                                                modifier = Modifier.fillMaxWidth(),
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedTextColor = textPrimary,
+                                                    unfocusedTextColor = textPrimary,
+                                                    focusedBorderColor = primaryBlue,
+                                                    unfocusedBorderColor = borderColor,
+                                                    focusedContainerColor = inputBg,
+                                                    unfocusedContainerColor = inputBg
+                                                )
+                                            )
 
-                                            OutlinedButton(
-                                                onClick = {
-                                                    val raw = m3uRawInput.trim()
-                                                    val url = m3uUrlInput.trim()
-                                                    if (raw.isBlank() && url.isBlank()) {
-                                                        Toast.makeText(context, "أضف رابطاً أو نص M3U للحفظ", Toast.LENGTH_SHORT).show()
-                                                        return@OutlinedButton
-                                                    }
-                                                    isSavingPlaylist = true
-                                                    val title = playlistTitleInput.trim().ifBlank { "قائمة M3U" }
-                                                    val count = if (raw.isNotBlank()) parseM3uContent(raw).size else if (url.isNotBlank()) 1 else 0
-                                                    CloudflareClient.saveAdminM3uPlaylist(
-                                                        context = context,
-                                                        name = title,
-                                                        url = url,
-                                                        content = raw,
-                                                        channelCount = count
-                                                    ) { ok, item ->
-                                                        isSavingPlaylist = false
-                                                        if (ok && item != null) {
-                                                            savedPlaylists.add(0, item)
-                                                            Toast.makeText(context, "تم حفظ القائمة في السيرفر", Toast.LENGTH_SHORT).show()
-                                                        } else {
-                                                            Toast.makeText(context, "فشل حفظ القائمة", Toast.LENGTH_SHORT).show()
-                                                        }
+                                            OutlinedTextField(
+                                                value = m3uUrlInput,
+                                                onValueChange = { m3uUrlInput = it },
+                                                placeholder = {
+                                                    Text("رابط ملف M3U أو رابط بث مباشر M3U8", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
+                                                },
+                                                trailingIcon = {
+                                                    IconButton(
+                                                        onClick = {
+                                                            runCatching {
+                                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                                val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                                                if (clip.isNotBlank()) m3uUrlInput = clip.trim()
+                                                            }
+                                                        },
+                                                        modifier = Modifier.size(30.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.ContentPaste, contentDescription = "لصق", tint = primaryBlue, modifier = Modifier.size(16.dp))
                                                     }
                                                 },
-                                                enabled = !isSavingPlaylist,
+                                                singleLine = true,
                                                 shape = RoundedCornerShape(11.dp),
-                                                border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.4f)),
-                                                colors = ButtonDefaults.outlinedButtonColors(containerColor = primarySoft, contentColor = primaryBlue),
-                                                contentPadding = PaddingValues(horizontal = 10.dp),
-                                                modifier = Modifier
-                                                    .weight(0.85f)
-                                                    .height(38.dp)
+                                                modifier = Modifier.fillMaxWidth(),
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedTextColor = textPrimary,
+                                                    unfocusedTextColor = textPrimary,
+                                                    focusedBorderColor = primaryBlue,
+                                                    unfocusedBorderColor = borderColor,
+                                                    focusedContainerColor = inputBg,
+                                                    unfocusedContainerColor = inputBg
+                                                )
+                                            )
+
+                                            OutlinedTextField(
+                                                value = m3uRawInput,
+                                                onValueChange = { m3uRawInput = it },
+                                                placeholder = {
+                                                    Text("أو ألصق نص #EXTM3U الكامل هنا...", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary)
+                                                },
+                                                minLines = 2,
+                                                maxLines = 4,
+                                                shape = RoundedCornerShape(11.dp),
+                                                modifier = Modifier.fillMaxWidth(),
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedTextColor = textPrimary,
+                                                    unfocusedTextColor = textPrimary,
+                                                    focusedBorderColor = primaryBlue,
+                                                    unfocusedBorderColor = borderColor,
+                                                    focusedContainerColor = inputBg,
+                                                    unfocusedContainerColor = inputBg
+                                                )
+                                            )
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                if (isSavingPlaylist) {
-                                                    CircularProgressIndicator(color = primaryBlue, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
-                                                } else {
-                                                    Icon(Icons.Default.BookmarkAdd, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(16.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("حفظ", fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                                Button(
+                                                    onClick = { loadUrlOrRawStream(m3uUrlInput, m3uRawInput, syncToServer = true) },
+                                                    enabled = !isLoadingRemote,
+                                                    shape = RoundedCornerShape(11.dp),
+                                                    colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(38.dp)
+                                                ) {
+                                                    if (isLoadingRemote) {
+                                                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                                    } else {
+                                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text("تشغيل القنوات", fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                                    }
+                                                }
+
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val raw = m3uRawInput.trim()
+                                                        val url = m3uUrlInput.trim()
+                                                        if (raw.isBlank() && url.isBlank()) {
+                                                            Toast.makeText(context, "أضف رابطاً أو نص M3U للحفظ", Toast.LENGTH_SHORT).show()
+                                                            return@OutlinedButton
+                                                        }
+                                                        isSavingPlaylist = true
+                                                        val title = playlistTitleInput.trim().ifBlank { "قائمة M3U" }
+                                                        val count = if (raw.isNotBlank()) parseM3uContent(raw).size else if (url.isNotBlank()) 1 else 0
+                                                        CloudflareClient.saveAdminM3uPlaylist(
+                                                            context = context,
+                                                            name = title,
+                                                            url = url,
+                                                            content = raw,
+                                                            channelCount = count
+                                                        ) { ok, item ->
+                                                            isSavingPlaylist = false
+                                                            if (ok && item != null) {
+                                                                savedPlaylists.add(0, item)
+                                                                Toast.makeText(context, "تم حفظ القائمة في السيرفر", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                Toast.makeText(context, "فشل حفظ القائمة", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        }
+                                                    },
+                                                    enabled = !isSavingPlaylist,
+                                                    shape = RoundedCornerShape(11.dp),
+                                                    border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.4f)),
+                                                    colors = ButtonDefaults.outlinedButtonColors(containerColor = primarySoft, contentColor = primaryBlue),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                                    modifier = Modifier
+                                                        .weight(0.85f)
+                                                        .height(38.dp)
+                                                ) {
+                                                    if (isSavingPlaylist) {
+                                                        CircularProgressIndicator(color = primaryBlue, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                                                    } else {
+                                                        Icon(Icons.Default.BookmarkAdd, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(16.dp))
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text("حفظ", fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                                    }
                                                 }
                                             }
                                         }
@@ -765,7 +2008,19 @@ fun M3uRoomScreen(
                                 items(filteredChannels, key = { "${it.id}_${it.streamUrl}" }) { ch ->
                                     val isCurrent = activeChannel?.streamUrl == ch.streamUrl
                                     Surface(
-                                        onClick = { activeChannel = ch },
+                                        onClick = {
+                                            activeChannel = ch
+                                            isPlayerPaused = false
+                                            playerErrorText = null
+                                            if (isAdmin && roomId.isNotBlank()) {
+                                                CloudflareClient.updateM3uRoomStream(
+                                                    context = context,
+                                                    roomId = roomId,
+                                                    streamUrl = ch.streamUrl,
+                                                    channelTitle = ch.name
+                                                )
+                                            }
+                                        },
                                         shape = RoundedCornerShape(12.dp),
                                         color = if (isCurrent) primarySoft else surfaceBg,
                                         border = BorderStroke(1.dp, if (isCurrent) primaryBlue else borderColor),
@@ -831,7 +2086,7 @@ fun M3uRoomScreen(
                             }
                         }
                     } else {
-                        // Saved Playlists Tab
+                        // Saved Playlists Tab (Admin Only)
                         if (isLoadingPlaylists) {
                             Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(color = primaryBlue)
@@ -898,7 +2153,7 @@ fun M3uRoomScreen(
                                                     m3uUrlInput = pl.url
                                                     m3uRawInput = pl.content
                                                     selectedTab = 0
-                                                    loadAndParseFromInput()
+                                                    loadUrlOrRawStream(pl.url, pl.content, syncToServer = true)
                                                 },
                                                 shape = RoundedCornerShape(9.dp),
                                                 color = primaryBlue,
@@ -933,5 +2188,25 @@ fun M3uRoomScreen(
                 }
             }
         }
+    }
+
+    if (showRoomMembersDialog && isAdmin && roomId.isNotBlank()) {
+        RegisteredAccountsPickerDialog(
+            initialSelectedIds = roomInvitedIds.toList(),
+            onDismiss = { showRoomMembersDialog = false },
+            onConfirm = { picked ->
+                CloudflareClient.updateM3uRoomMembers(context, roomId, picked) { ok, updated ->
+                    showRoomMembersDialog = false
+                    if (ok) {
+                        roomInvitedIds.clear()
+                        roomInvitedIds.addAll(updated?.invitedUserIds ?: picked)
+                        RoomNavState.activeM3uInvitedIds = roomInvitedIds.toList()
+                        Toast.makeText(context, "تمت إضافة الحسابات للغرفة بنجاح", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "تعذر تحديث أعضاء الغرفة", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
     }
 }

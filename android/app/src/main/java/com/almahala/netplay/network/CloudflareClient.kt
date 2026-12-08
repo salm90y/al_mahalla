@@ -4697,7 +4697,14 @@ override fun onResponse(call: Call, response: Response) {
                     val raw = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
                         try {
-                            val content = JSONObject(raw).optString("content", "")
+                            val obj = JSONObject(raw)
+                            val isDirect = obj.optBoolean("isDirectStream", false)
+                            if (isDirect) {
+                                val finalUrl = obj.optString("finalUrl", m3uUrl.trim()).ifBlank { m3uUrl.trim() }
+                                mainHandler.post { callback(true, "__DIRECT_STREAM__:$finalUrl") }
+                                return
+                            }
+                            val content = obj.optString("content", "")
                             mainHandler.post { callback(content.isNotBlank(), content) }
                             return
                         } catch (_: Exception) {}
@@ -4705,6 +4712,223 @@ override fun onResponse(call: Call, response: Response) {
                     val err = try { JSONObject(raw).optString("error", "فشل تحميل القائمة") } catch (_: Exception) { "فشل تحميل القائمة" }
                     mainHandler.post { callback(false, err) }
                 }
+            }
+        })
+    }
+
+    // ----------------- M3U Rooms & Registered Account Invitations -----------------
+    data class M3uRoomItem(
+        val roomId: String,
+        val roomCode: String,
+        val title: String,
+        val streamUrl: String,
+        val m3uContent: String,
+        val hostId: String,
+        val hostName: String,
+        val invitedUserIds: List<String>,
+        val createdAt: Long,
+        val lastActive: Long
+    )
+
+    private fun parseM3uRoomJson(obj: JSONObject): M3uRoomItem {
+        val invitedArr = obj.optJSONArray("invitedUserIds")
+        val invitedList = mutableListOf<String>()
+        if (invitedArr != null) {
+            for (i in 0 until invitedArr.length()) {
+                val v = invitedArr.optString(i, "").trim()
+                if (v.isNotEmpty()) invitedList.add(v)
+            }
+        }
+        return M3uRoomItem(
+            roomId = obj.optString("roomId"),
+            roomCode = obj.optString("roomCode", "#M3U-1000"),
+            title = obj.optString("title", "غرفة M3U"),
+            streamUrl = obj.optString("streamUrl", ""),
+            m3uContent = obj.optString("m3uContent", ""),
+            hostId = obj.optString("hostId", ""),
+            hostName = obj.optString("hostName", "المدير"),
+            invitedUserIds = invitedList,
+            createdAt = obj.optLong("createdAt", 0L),
+            lastActive = obj.optLong("lastActive", 0L)
+        )
+    }
+
+    fun fetchAccessibleM3uRooms(context: Context, callback: (List<M3uRoomItem>) -> Unit) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(emptyList()) }
+            return
+        }
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/list")
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(emptyList()) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val arr = json.optJSONArray("rooms") ?: JSONArray()
+                            val list = mutableListOf<M3uRoomItem>()
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.getJSONObject(i)
+                                list.add(parseM3uRoomJson(obj))
+                            }
+                            mainHandler.post { callback(list) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(emptyList()) }
+                }
+            }
+        })
+    }
+
+    fun createM3uRoom(
+        context: Context,
+        title: String,
+        streamUrl: String,
+        m3uContent: String,
+        invitedUserIds: List<String>,
+        callback: (Boolean, M3uRoomItem?, String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(false, null, "غير مصرح") }
+            return
+        }
+        val invitedJson = JSONArray()
+        invitedUserIds.distinct().forEach { if (it.isNotBlank()) invitedJson.put(it.trim()) }
+        val bodyObj = JSONObject().apply {
+            put("title", title.trim().ifBlank { "غرفة M3U" })
+            put("streamUrl", streamUrl.trim())
+            put("m3uContent", m3uContent)
+            put("invitedUserIds", invitedJson)
+        }
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/create")
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "تعذر الاتصال بالسيرفر") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(raw)
+                            val roomObj = json.optJSONObject("room")
+                            val room = roomObj?.let { parseM3uRoomJson(it) }
+                            mainHandler.post { callback(room != null, room, null) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    val err = try { JSONObject(raw).optString("error", "فشل إنشاء الغرفة") } catch (_: Exception) { "فشل إنشاء الغرفة" }
+                    mainHandler.post { callback(false, null, err) }
+                }
+            }
+        })
+    }
+
+    fun updateM3uRoomMembers(
+        context: Context,
+        roomId: String,
+        invitedUserIds: List<String>,
+        callback: (Boolean, M3uRoomItem?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty() || roomId.isBlank()) {
+            mainHandler.post { callback(false, null) }
+            return
+        }
+        val invitedJson = JSONArray()
+        invitedUserIds.distinct().forEach { if (it.isNotBlank()) invitedJson.put(it.trim()) }
+        val bodyObj = JSONObject().apply {
+            put("roomId", roomId)
+            put("invitedUserIds", invitedJson)
+        }
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/members")
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val roomObj = json.optJSONObject("room")
+                            val room = roomObj?.let { parseM3uRoomJson(it) }
+                            mainHandler.post { callback(true, room) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(false, null) }
+                }
+            }
+        })
+    }
+
+    fun updateM3uRoomStream(
+        context: Context,
+        roomId: String,
+        streamUrl: String,
+        channelTitle: String = "",
+        m3uContent: String? = null,
+        callback: (Boolean) -> Unit = {}
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty() || roomId.isBlank()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        val bodyObj = JSONObject().apply {
+            put("roomId", roomId)
+            put("streamUrl", streamUrl.trim())
+            if (channelTitle.isNotBlank()) put("channelTitle", channelTitle.trim())
+            if (m3uContent != null) put("m3uContent", m3uContent)
+        }
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/update")
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { mainHandler.post { callback(false) } }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp -> mainHandler.post { callback(resp.isSuccessful) } }
+            }
+        })
+    }
+
+    fun deleteM3uRoom(context: Context, roomId: String, callback: (Boolean) -> Unit = {}) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty() || roomId.isBlank()) {
+            mainHandler.post { callback(false) }
+            return
+        }
+        val bodyStr = JSONObject().apply { put("roomId", roomId) }.toString()
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/delete")
+            .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { mainHandler.post { callback(false) } }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp -> mainHandler.post { callback(resp.isSuccessful) } }
             }
         })
     }

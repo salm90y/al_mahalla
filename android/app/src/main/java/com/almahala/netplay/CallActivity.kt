@@ -37,12 +37,14 @@ class CallActivity : AppCompatActivity() {
         var isCallActive: Boolean = false
         var isRingingOnly: Boolean = false
         var currentActiveRoomId: String = ""
+        @Volatile var activeActivityToken: Long = 0L
 
         fun stopAllRingtones(context: Context) {
             CallSignalingManager.stopAllSounds(context)
         }
     }
 
+    private val instanceToken = System.nanoTime()
     private val PERMISSION_REQUEST_CODE = 1001
 
     private var callID: String = ""
@@ -51,13 +53,13 @@ class CallActivity : AppCompatActivity() {
     private var targetUserId: String = ""
     private var targetUserName: String = ""
     private var targetUserAvatar: String = ""
-    private var audioManager: AudioManager? = null
     private var powerManager: PowerManager? = null
     private var proximityWakeLock: PowerManager.WakeLock? = null
     private var isEnding: Boolean = false
     private var isMinimizing: Boolean = false
     private var isActivityResumed: Boolean = false
     private var isShowingIncomingUi by mutableStateOf(false)
+    private var pendingCameraAfterPermission: Boolean = false
 
     @SuppressLint("WakelockTimeout")
     private fun updateProximityWakeLock() {
@@ -183,6 +185,7 @@ class CallActivity : AppCompatActivity() {
         isEnding = false
         isMinimizing = false
 
+        activeActivityToken = instanceToken
         callID = intent.getStringExtra("callID") ?: "call_${System.currentTimeMillis()}"
         isVideo = intent.getBooleanExtra("isVideo", false)
         isIncoming = intent.getBooleanExtra("isIncoming", false)
@@ -192,7 +195,6 @@ class CallActivity : AppCompatActivity() {
         targetUserName = intent.getStringExtra("targetUserName") ?: "مستخدم"
         targetUserAvatar = intent.getStringExtra("targetUserAvatar") ?: ""
 
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
 
         val existingSession = CallSignalingManager.currentSession
@@ -253,10 +255,7 @@ class CallActivity : AppCompatActivity() {
                     val activeIncoming = CallSignalingManager.globalIncomingCall
                     LaunchedEffect(activeIncoming) {
                         if (activeIncoming == null && isShowingIncomingUi && !isEnding) {
-                            if (!CallSignalingManager.isCallDismissed(callID)) {
-                                kotlinx.coroutines.delay(900)
-                            }
-                            if (CallSignalingManager.globalIncomingCall == null && isShowingIncomingUi && !isEnding) {
+                            if (CallSignalingManager.isCallDismissed(callID)) {
                                 isEnding = true
                                 isRingingOnly = false
                                 isShowingIncomingUi = false
@@ -302,23 +301,24 @@ class CallActivity : AppCompatActivity() {
                         try {
                             RealVoipEngine.setMute(muted)
                             ZegoCallManager.setMicrophoneMute(muted)
-                            audioManager?.isMicrophoneMute = muted
                         } catch (_: Exception) {}
                     },
                     onToggleSpeaker = { speaker ->
                         try {
                             RealVoipEngine.setSpeaker(this@CallActivity, speaker)
                             ZegoCallManager.setSpeakerEnabled(this@CallActivity, speaker)
-                            @Suppress("DEPRECATION")
-                            audioManager?.isSpeakerphoneOn = speaker
                         } catch (_: Exception) {}
                         updateProximityWakeLock()
                     },
                     onToggleCamera = { camera ->
                         try {
                             if (camera && ContextCompat.checkSelfPermission(this@CallActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                pendingCameraAfterPermission = true
+                                CallSignalingManager.isCameraOn = false
                                 ActivityCompat.requestPermissions(this@CallActivity, arrayOf(Manifest.permission.CAMERA), PERMISSION_REQUEST_CODE)
                             } else {
+                                pendingCameraAfterPermission = false
+                                CallSignalingManager.isCameraOn = camera
                                 ZegoCallManager.setCameraEnabled(camera)
                             }
                         } catch (_: Exception) {}
@@ -395,6 +395,11 @@ class CallActivity : AppCompatActivity() {
         releaseProximityWakeLock(waitForNoProximity = false)
         proximityWakeLock = null
 
+        // If another newer CallActivity instance superseded us, do NOT tear down the live call
+        if (activeActivityToken != instanceToken) {
+            return
+        }
+
         val keepAliveMinimized = isMinimizing &&
             !isEnding &&
             CallSignalingManager.currentSession != null &&
@@ -465,11 +470,14 @@ class CallActivity : AppCompatActivity() {
             }
             val camIdx = permissions.indexOf(Manifest.permission.CAMERA)
             if (camIdx != -1 && grantResults.getOrNull(camIdx) == PackageManager.PERMISSION_GRANTED) {
-                if (isVideo || CallSignalingManager.isCameraOn) {
-                    ZegoCallManager.setCameraEnabled(true)
+                if (isVideo || pendingCameraAfterPermission || CallSignalingManager.isCameraOn) {
+                    pendingCameraAfterPermission = false
                     CallSignalingManager.isCameraOn = true
+                    ZegoCallManager.setCameraEnabled(true)
                     updateProximityWakeLock()
                 }
+            } else if (camIdx != -1) {
+                pendingCameraAfterPermission = false
             }
         }
     }

@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.network.CloudflareClient
 
 enum class RoomType {
     YOUTUBE,
@@ -61,6 +62,16 @@ fun RoomsScreen(
     val focusManager = LocalFocusManager.current
     val isDark = isAppInDarkTheme()
     val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
+    val accessibleM3uRooms = remember { mutableStateListOf<CloudflareClient.M3uRoomItem>() }
+
+    LaunchedEffect(isAdmin) {
+        CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
+            accessibleM3uRooms.clear()
+            accessibleM3uRooms.addAll(list)
+        }
+    }
+
+    val hasM3uAccess = isAdmin || accessibleM3uRooms.isNotEmpty()
 
     val titleColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
     val subtitleColor = if (isDark) DarkTextSecondary else Color(0xFF64748B)
@@ -72,7 +83,7 @@ fun RoomsScreen(
 
     var searchQuery by remember { mutableStateOf("") }
 
-    val allContentRooms = remember(isAdmin) {
+    val allContentRooms = remember(isAdmin, accessibleM3uRooms.size) {
         buildList {
             add(
                 RoomItemData(
@@ -103,14 +114,18 @@ fun RoomsScreen(
                     )
                 }
             )
-            if (isAdmin) {
+            if (hasM3uAccess) {
                 add(
                     RoomItemData(
                         type = RoomType.M3U_ADMIN,
                         title = "غرفة M3U",
-                        subtitle = "تشغيل وإدارة قوائم IPTV (مدير التطبيق)",
+                        subtitle = if (isAdmin) {
+                            "إنشاء وإدارة غرف M3U ومشاركتها مع الحسابات"
+                        } else {
+                            "غرف البث المخصصة لك (${accessibleM3uRooms.size})"
+                        },
                         icon = Icons.Default.PlaylistPlay,
-                        badgeText = "أدمن"
+                        badgeText = if (isAdmin) "أدمن" else "مضاف"
                     )
                 )
             }
@@ -122,7 +137,7 @@ fun RoomsScreen(
             RoomType.YOUTUBE -> navController.navigate("youtube_lobby")
             RoomType.MOVIES_SERIES -> navController.navigate("movies_lobby")
             RoomType.TV_CHANNELS -> navController.navigate("tv_lobby")
-            RoomType.M3U_ADMIN -> if (isAdmin) navController.navigate("m3u_room")
+            RoomType.M3U_ADMIN -> if (hasM3uAccess) navController.navigate("m3u_lobby")
         }
     }
 

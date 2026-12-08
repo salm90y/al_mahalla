@@ -576,14 +576,39 @@ fun RootAppShell() {
                         onBack = { navController.popBackStack() }
                     )
                 }
-                composable("m3u_room") {
-                    if (AppSettingsManager.isCurrentUserAdminOrManager(context)) {
-                        M3uRoomScreen(onBack = { navController.popBackStack() })
-                    } else {
-                        LaunchedEffect(Unit) {
-                            navController.popBackStack()
+                composable("m3u_lobby") {
+                    M3uLobbyScreen(
+                        onBack = { navController.popBackStack() },
+                        onEnterRoom = { room ->
+                            RoomNavState.setRoom(
+                                roomId = room.roomId,
+                                streamUrl = room.streamUrl,
+                                roomTitle = room.title,
+                                roomCode = room.roomCode,
+                                isStealth = false,
+                                m3uContent = room.m3uContent,
+                                m3uInvitedIds = room.invitedUserIds
+                            )
+                            try {
+                                navController.navigate("m3u_room") {
+                                    launchSingleTop = true
+                                }
+                            } catch (e: Exception) {
+                                android.util.Log.e("RootAppShell", "Nav error: ${e.message}", e)
+                            }
                         }
-                    }
+                    )
+                }
+                composable("m3u_room") {
+                    M3uRoomScreen(
+                        roomId = RoomNavState.activeRoomId,
+                        initialStreamUrl = RoomNavState.activeStreamUrl,
+                        roomTitle = RoomNavState.activeRoomTitle.ifBlank { "غرفة M3U" },
+                        roomCode = RoomNavState.activeRoomCode,
+                        initialM3uContent = RoomNavState.activeM3uContent,
+                        initialInvitedIds = RoomNavState.activeM3uInvitedIds,
+                        onBack = { navController.popBackStack() }
+                    )
                 }
                 composable("admin_dashboard") {
                     AdminDashboardScreen(navController = navController)
@@ -707,6 +732,7 @@ fun RootAppShell() {
                             CallSignalingManager.dismissCallNotification(context)
                             CallSignalingManager.globalIncomingCall = null
                             val intent = Intent(context, CallActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                                 putExtra("callID", incCall.callRoomId)
                                 putExtra("isVideo", incCall.isVideo)
                                 putExtra("isIncoming", true)

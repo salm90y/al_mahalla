@@ -12,6 +12,8 @@ object RoomNavState {
     var activeRoomTitle: String = ""
     var activeRoomCode: String = ""
     var isStealthMode: Boolean = false
+    var activeM3uContent: String = ""
+    var activeM3uInvitedIds: List<String> = emptyList()
 
     fun setRoom(
         roomId: String,
@@ -19,7 +21,9 @@ object RoomNavState {
         videoId: String = "",
         roomTitle: String = "",
         roomCode: String = "",
-        isStealth: Boolean = false
+        isStealth: Boolean = false,
+        m3uContent: String = "",
+        m3uInvitedIds: List<String> = emptyList()
     ) {
         activeRoomId = roomId.trim()
         activeStreamUrl = streamUrl.trim()
@@ -27,6 +31,8 @@ object RoomNavState {
         activeRoomTitle = roomTitle.trim()
         activeRoomCode = roomCode.trim()
         isStealthMode = isStealth
+        activeM3uContent = m3uContent
+        activeM3uInvitedIds = m3uInvitedIds
     }
 
     fun clear() {
@@ -36,5 +42,7 @@ object RoomNavState {
         activeRoomTitle = ""
         activeRoomCode = ""
         isStealthMode = false
+        activeM3uContent = ""
+        activeM3uInvitedIds = emptyList()
     }
 }

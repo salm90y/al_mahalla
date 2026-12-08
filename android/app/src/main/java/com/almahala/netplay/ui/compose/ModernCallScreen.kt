@@ -119,18 +119,18 @@ fun ModernCallScreen(
     var showAddPersonDialog by remember { mutableStateOf(false) }
 
     var hasAutoEnded by remember { mutableStateOf(false) }
-    var hasRemoteVideo by remember { mutableStateOf(ZegoCallManager.isRemoteStreamActive()) }
+    var hasRemoteVideo by remember { mutableStateOf(ZegoCallManager.isRemoteVideoEnabled()) }
 
     DisposableEffect(Unit) {
-        hasRemoteVideo = ZegoCallManager.isRemoteStreamActive()
-        val listener: (Boolean) -> Unit = { active ->
-            hasRemoteVideo = active
+        hasRemoteVideo = ZegoCallManager.isRemoteVideoEnabled()
+        val videoListener: (Boolean) -> Unit = { videoOn ->
+            hasRemoteVideo = videoOn
         }
-        ZegoCallManager.onRemoteStreamActiveChanged = listener
+        ZegoCallManager.onRemoteVideoEnabledChanged = videoListener
         onDispose {
             com.almahala.netplay.AppSettingsManager.setPeerCallProtection(context, false)
-            if (ZegoCallManager.onRemoteStreamActiveChanged === listener) {
-                ZegoCallManager.onRemoteStreamActiveChanged = null
+            if (ZegoCallManager.onRemoteVideoEnabledChanged === videoListener) {
+                ZegoCallManager.onRemoteVideoEnabledChanged = null
             }
             ZegoCallManager.attachLocalVideoView(null)
             ZegoCallManager.attachRemoteVideoView(null)
@@ -194,7 +194,6 @@ fun ModernCallScreen(
                 onToggleSpeaker(next)
             },
             onToggleCamera = { next ->
-                CallSignalingManager.isCameraOn = next
                 onToggleCamera(next)
             },
             onSwitchCamera = onSwitchCamera,
@@ -231,7 +230,6 @@ fun ModernCallScreen(
                 onToggleSpeaker(next)
             },
             onToggleCamera = { next ->
-                CallSignalingManager.isCameraOn = next
                 onToggleCamera(next)
             },
             onOpenAddPerson = { showAddPersonDialog = true },

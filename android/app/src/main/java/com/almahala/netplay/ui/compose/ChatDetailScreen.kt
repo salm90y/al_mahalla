@@ -689,7 +689,8 @@ fun ChatDetailScreen(
                         val callRoomCandidate = message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
                         if (isCallType && !message.isMe && !CallActivity.isCallActive &&
                             CallSignalingManager.currentSession?.roomId != callRoomCandidate &&
-                            (callAgeMs < 55_000L) &&
+                            CallSignalingManager.globalIncomingCall?.callRoomId != callRoomCandidate &&
+                            (callAgeMs < 35_000L) &&
                             !CallSignalingManager.isCallDismissed(message.id) &&
                             !CallSignalingManager.isCallDismissed(callRoomCandidate)
                         ) {
@@ -1084,7 +1085,8 @@ fun ChatDetailScreen(
                                             m.senderId != myUsername &&
                                             !m.senderId.startsWith("user_me") &&
                                             CallSignalingManager.currentSession?.roomId != candidateRoom &&
-                                            (estNow - m.createdAt < 55_000L) &&
+                                            CallSignalingManager.globalIncomingCall?.callRoomId != candidateRoom &&
+                                            (estNow - m.createdAt < 35_000L) &&
                                             !endedOrHandledRooms.contains(candidateRoom) &&
                                             !CallSignalingManager.isCallDismissed(m.id) &&
                                             !CallSignalingManager.isCallDismissed(candidateRoom)
@@ -1801,8 +1803,10 @@ fun ChatDetailScreen(
                                 if (isSelectionMode) {
                                     toggleMessageSelection(message)
                                 } else {
+                                    val freshRoomId = "call_${System.currentTimeMillis()}"
                                     val intent = Intent(context, CallActivity::class.java).apply {
-                                        putExtra("callID", message.content.callId.ifEmpty { "call_" + System.currentTimeMillis() })
+                                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                                        putExtra("callID", freshRoomId)
                                         putExtra("isVideo", message.content.isVideo)
                                         putExtra("targetUserId", effectiveTargetId)
                                         putExtra("targetUserName", resolvedDisplayName)

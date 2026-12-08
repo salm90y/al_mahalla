@@ -6976,6 +6976,36 @@ export default {
         const senderPreventChat = Number((resolvedCaller as any)?.prevent_chat_screenshot || 0) === 1 || (resolvedCaller as any)?.prevent_chat_screenshot === true;
         const receiverPreventChat = Number((resolvedReceiver as any)?.prevent_chat_screenshot || 0) === 1 || (resolvedReceiver as any)?.prevent_chat_screenshot === true;
 
+        let alreadyEndedOrConnected = false;
+        if (signalType === "call_init") {
+          if (env.SESSIONS && roomId) {
+            const endedFlag = await env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null);
+            const liveSt = await env.SESSIONS.get(`active_call_status:${roomId}`).catch(() => null);
+            if (endedFlag || liveSt === "connected" || liveSt === "declined" || liveSt === "ended") {
+              alreadyEndedOrConnected = true;
+            }
+          }
+          if (!alreadyEndedOrConnected && env.DB && roomId) {
+            try {
+              const existingRow: any = await env.DB.prepare("SELECT status FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
+              if (existingRow && (existingRow.status === "ended" || existingRow.status === "declined" || existingRow.status === "connected")) {
+                alreadyEndedOrConnected = true;
+              }
+            } catch (_) {}
+          }
+          if (alreadyEndedOrConnected) {
+            return json({ success: true, room_id: roomId, skipped: true });
+          }
+        }
+
+        const mappedStatus = signalType === "call_init"
+          ? "calling"
+          : (signalType === "call_ringing"
+            ? "ringing"
+            : (signalType === "call_accepted"
+              ? "connected"
+              : (signalType === "call_declined" ? "declined" : "ended")));
+
         const callRecord = {
           room_id: roomId,
           caller_id: senderId,
@@ -6985,14 +7015,17 @@ export default {
           receiver_prevent_chat_screenshot: receiverPreventChat,
           receiver_id: receiverId,
           is_video: isVideo,
-          status: signalType === "call_init" ? "calling" : (signalType === "call_ringing" ? "ringing" : (signalType === "call_accepted" ? "connected" : (signalType === "call_declined" ? "declined" : "ended"))),
+          status: mappedStatus,
           created_at: now
         };
 
         if (env.SESSIONS) {
           try {
-            if (signalType === "call_declined" || signalType === "call_ended") {
-              await env.SESSIONS.put(`ended_call:${roomId}`, signalType, { expirationTtl: 180 }).catch(() => {});
+            if (roomId) {
+              if (signalType === "call_declined" || signalType === "call_ended") {
+                await env.SESSIONS.put(`ended_call:${roomId}`, signalType, { expirationTtl: 180 }).catch(() => {});
+              }
+              await env.SESSIONS.put(`active_call_status:${roomId}`, mappedStatus, { expirationTtl: 180 }).catch(() => {});
             }
             const kvKeysSet = new Set<string>();
             const addAliases = async (uid: string, uname = "") => {
@@ -7015,9 +7048,7 @@ export default {
             }
             const kvKeys = Array.from(kvKeysSet);
             if (signalType === "call_init") {
-              for (const k of kvKeys) {
-                await env.SESSIONS.put(k, JSON.stringify(callRecord), { expirationTtl: 70 });
-              }
+              await Promise.all(kvKeys.map((k) => env.SESSIONS!.put(k, JSON.stringify(callRecord), { expirationTtl: 70 }).catch(() => {})));
             } else if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
               await Promise.all(kvKeys.map((k) => env.SESSIONS!.delete(k).catch(() => {})));
             }
@@ -7031,7 +7062,7 @@ export default {
                 `INSERT INTO active_calls (room_id, caller_id, caller_name, caller_avatar, receiver_id, is_video, status, created_at, updated_at, duration)
                  VALUES (?, ?, ?, ?, ?, ?, 'calling', ?, ?, '')
                  ON CONFLICT(room_id) DO UPDATE SET status='calling', caller_id=excluded.caller_id, caller_name=excluded.caller_name, caller_avatar=excluded.caller_avatar, receiver_id=excluded.receiver_id, is_video=excluded.is_video, created_at=excluded.created_at, updated_at=excluded.updated_at, duration=''
-                 WHERE active_calls.status NOT IN ('ended', 'declined', 'connected')`
+                 WHERE active_calls.status NOT IN ('ended', 'declined', 'connected', 'ringing')`
               ).bind(roomId, senderId, senderName, callRecord.caller_avatar, receiverId, isVideo ? 1 : 0, now, now).run();
             } else if (signalType === "call_ringing") {
               await env.DB.prepare("UPDATE active_calls SET status='ringing', updated_at=? WHERE room_id=? AND status='calling'").bind(now, roomId).run();
@@ -7043,17 +7074,22 @@ export default {
               await env.DB.prepare("UPDATE active_calls SET status='ended', duration=?, updated_at=? WHERE room_id=?").bind(extra, now, roomId).run();
             }
 
-            // Dual backup in private_messages (exclude transient call_ringing acks to avoid signaling loops)
+            // Dual backup in private_messages (deduplicated per roomId + signalType to prevent loop inserts)
             if (signalType !== "call_ringing") {
               const u1 = String(senderId).trim().toLowerCase();
               const u2 = String(receiverId).trim().toLowerCase();
               const convId = [u1, u2].sort().join("_");
               const callMsgType = signalType === "call_init" ? (isVideo ? "video_call" : "audio_call") : signalType;
               const callMsgContent = signalType === "call_init" ? (isVideo ? "مكالمة فيديو واردة" : "مكالمة صوتية واردة") : signalType;
-              await env.DB.prepare(
-                `INSERT INTO private_messages (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, created_at, is_read, is_delivered)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)`
-              ).bind(crypto.randomUUID(), convId, senderId, receiverId, callMsgType, callMsgContent, roomId, extra || senderName, now).run();
+              const existingMsg = roomId
+                ? await env.DB.prepare("SELECT id FROM private_messages WHERE media_url = ? AND type = ? LIMIT 1").bind(roomId, callMsgType).first().catch(() => null)
+                : null;
+              if (!existingMsg) {
+                await env.DB.prepare(
+                  `INSERT INTO private_messages (id, conversation_id, sender_id, receiver_id, type, content, media_url, file_name, created_at, is_read, is_delivered)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)`
+                ).bind(crypto.randomUUID(), convId, senderId, receiverId, callMsgType, callMsgContent, roomId, extra || senderName, now).run();
+              }
             }
           } catch (callErr) {
             console.error("Call signaling error:", callErr);
@@ -7072,7 +7108,7 @@ export default {
 
         const myIdentifiers = await getExpandedPresenceAliases(env, myId, myUsername, myEmail);
 
-        // 1. Check KV FIRST to protect D1 daily row read quota from continuous call polling
+        // 1. Check KV FIRST while validating against ended_call / active_call_status
         if (myIdentifiers.length > 0 && env.SESSIONS) {
           for (const ident of myIdentifiers) {
             try {
@@ -7080,13 +7116,16 @@ export default {
               if (kvCallRaw) {
                 const kvCall = JSON.parse(kvCallRaw);
                 if (kvCall && kvCall.room_id) {
-                  const endedFlag = await env.SESSIONS.get(`ended_call:${kvCall.room_id}`).catch(() => null);
-                  if (endedFlag) {
+                  const [endedFlag, liveSt] = await Promise.all([
+                    env.SESSIONS.get(`ended_call:${kvCall.room_id}`).catch(() => null),
+                    env.SESSIONS.get(`active_call_status:${kvCall.room_id}`).catch(() => null)
+                  ]);
+                  if (endedFlag || liveSt === "ended" || liveSt === "declined" || liveSt === "connected") {
                     await env.SESSIONS.delete(`incoming_call:${ident}`).catch(() => {});
                     continue;
                   }
                 }
-                if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && (now - Number(kvCall.created_at || 0)) < 60000) {
+                if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && (now - Number(kvCall.created_at || 0)) < 55000) {
                   return json({ has_incoming_call: true, call: kvCall });
                 }
               }
@@ -7094,10 +7133,10 @@ export default {
           }
         }
 
-        // 2. Fallback to D1 only throttled once every 15s per user when KV has no pending call
+        // 2. Fallback to D1 cleanly (3.5s throttle per user when KV misses across POPs)
         const throttleKey = myIdentifiers[0] || "anon";
         const lastD1Check = isolateIncomingCallD1Check.get(throttleKey) || 0;
-        if (myIdentifiers.length > 0 && env.DB && (now - lastD1Check > 15_000)) {
+        if (myIdentifiers.length > 0 && env.DB && (now - lastD1Check > 3_500)) {
           isolateIncomingCallD1Check.set(throttleKey, now);
           try {
             const recvClause = myIdentifiers.map(() => 'receiver_id = ? COLLATE NOCASE').join(' OR ');
@@ -7107,11 +7146,16 @@ export default {
                  AND (status = 'calling' OR status = 'ringing') 
                  AND created_at > ?
                ORDER BY created_at DESC LIMIT 1`
-            ).bind(...myIdentifiers, now - 60000).first<any>();
+            ).bind(...myIdentifiers, now - 55000).first<any>();
 
             if (res) {
-              const endedFlag = env.SESSIONS ? await env.SESSIONS.get(`ended_call:${res.room_id}`).catch(() => null) : null;
-              if (!endedFlag) {
+              const [endedFlag, liveSt] = env.SESSIONS
+                ? await Promise.all([
+                    env.SESSIONS.get(`ended_call:${res.room_id}`).catch(() => null),
+                    env.SESSIONS.get(`active_call_status:${res.room_id}`).catch(() => null)
+                  ])
+                : [null, null];
+              if (!endedFlag && liveSt !== "ended" && liveSt !== "declined" && liveSt !== "connected") {
                 const callObj = {
                   room_id: res.room_id,
                   caller_id: res.caller_id,
@@ -7132,12 +7176,21 @@ export default {
       if (url.pathname === "/calls/status" && method === "GET") {
         const roomId = url.searchParams.get("room_id") || "";
         if (env.SESSIONS && roomId) {
-          const endedFlag = await env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null);
-          if (endedFlag === "call_declined" || endedFlag === "decline") {
+          const [endedFlag, liveSt] = await Promise.all([
+            env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null),
+            env.SESSIONS.get(`active_call_status:${roomId}`).catch(() => null)
+          ]);
+          if (endedFlag === "call_declined" || endedFlag === "decline" || liveSt === "declined") {
             return json({ success: true, status: "declined" });
           }
-          if (endedFlag) {
+          if (endedFlag || liveSt === "ended") {
             return json({ success: true, status: "ended" });
+          }
+          if (liveSt === "connected") {
+            return json({ success: true, status: "connected" });
+          }
+          if (liveSt === "ringing") {
+            return json({ success: true, status: "ringing" });
           }
         }
         if (env.DB && roomId) {
@@ -7169,6 +7222,17 @@ export default {
           try {
             callRow = await env.DB.prepare("SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1").bind(room_id).first();
           } catch (_) {}
+        }
+
+        if (env.SESSIONS && room_id) {
+          if (action === "ringing") {
+            const curSt = await env.SESSIONS.get(`active_call_status:${room_id}`).catch(() => null);
+            if (!curSt || curSt === "calling") {
+              await env.SESSIONS.put(`active_call_status:${room_id}`, "ringing", { expirationTtl: 180 }).catch(() => {});
+            }
+          } else {
+            await env.SESSIONS.put(`active_call_status:${room_id}`, newStatus, { expirationTtl: 180 }).catch(() => {});
+          }
         }
 
         if (env.SESSIONS && (action === "accept" || action === "decline" || action === "end")) {
@@ -8583,6 +8647,328 @@ export default {
         return json({ success: true, inviteId, status: action });
       }
 
+      // 4f. Server-side Multi-Client YouTube Stream Resolver + Proxy Relay (bypasses IP/BotGuard limits)
+      if ((url.pathname === "/api/youtube/resolve" || url.pathname === "/youtube/resolve") && method === "GET") {
+        const videoId = String(url.searchParams.get("v") || url.searchParams.get("videoId") || "").trim();
+        if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+          return json({ success: false, error: "Invalid videoId" }, 400);
+        }
+
+        const cacheKey = `yt_resolve_v2:${videoId}`;
+        if (env.SESSIONS) {
+          try {
+            const cachedRaw = await env.SESSIONS.get(cacheKey);
+            if (cachedRaw) {
+              const cached = JSON.parse(cachedRaw);
+              if (cached?.directUrl) {
+                return json({ success: true, ...cached, cached: true });
+              }
+            }
+          } catch (_) {}
+        }
+
+        const fetchFreshVisitorData = async (): Promise<string> => {
+          try {
+            const vdRes = await fetch("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "X-YouTube-Client-Name": "28",
+                "X-YouTube-Client-Version": "1.62.27"
+              },
+              body: JSON.stringify({
+                context: { client: { clientName: "ANDROID_VR", clientVersion: "1.62.27", hl: "ar", gl: "IQ" } }
+              })
+            });
+            if (vdRes.ok) {
+              const vdJson: any = await vdRes.json();
+              const vd = String(vdJson?.responseContext?.visitorData || "").trim();
+              if (vd) return vd;
+            }
+          } catch (_) {}
+          try {
+            const embRes = await fetch(`https://www.youtube-nocookie.com/embed/${videoId}`, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9"
+              }
+            });
+            if (embRes.ok) {
+              const html = await embRes.text();
+              const m = html.match(/"visitorData"\s*:\s*"([^"]+)"/);
+              if (m?.[1]) return m[1];
+            }
+          } catch (_) {}
+          return "";
+        };
+
+        const ytClients = [
+          {
+            clientName: "ANDROID_VR",
+            clientVersion: "1.62.27",
+            clientIdHeader: "28",
+            ua: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            extraClient: { osName: "Android", osVersion: "12L", deviceMake: "Oculus", deviceModel: "Quest 3", androidSdkVersion: 32 },
+            thirdParty: false
+          },
+          {
+            clientName: "IOS",
+            clientVersion: "20.11.6",
+            clientIdHeader: "5",
+            ua: "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            extraClient: { osName: "iPhone", osVersion: "18.3.2.22D82", deviceMake: "Apple", deviceModel: "iPhone16,2" },
+            thirdParty: false
+          },
+          {
+            clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            clientVersion: "2.0",
+            clientIdHeader: "85",
+            ua: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            extraClient: {},
+            thirdParty: true
+          },
+          {
+            clientName: "WEB_EMBEDDED_PLAYER",
+            clientVersion: "1.20250312.01.00",
+            clientIdHeader: "56",
+            ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+            extraClient: {},
+            thirdParty: true
+          },
+          {
+            clientName: "ANDROID",
+            clientVersion: "20.14.43",
+            clientIdHeader: "3",
+            ua: "com.google.android.youtube/20.14.43 (Linux; U; Android 15) gzip",
+            extraClient: { osName: "Android", osVersion: "15", androidSdkVersion: 35 },
+            thirdParty: false
+          },
+          {
+            clientName: "MWEB",
+            clientVersion: "2.20250312.01.00",
+            clientIdHeader: "2",
+            ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
+            extraClient: {},
+            thirdParty: false
+          }
+        ];
+
+        const visitorData = await fetchFreshVisitorData();
+        let picked: { directUrl: string; userAgent: string; isHls: boolean; qualityLabel: string } | null = null;
+
+        for (const cl of ytClients) {
+          try {
+            const payload: any = {
+              context: {
+                client: {
+                  clientName: cl.clientName,
+                  clientVersion: cl.clientVersion,
+                  hl: "ar",
+                  gl: "IQ",
+                  ...(visitorData ? { visitorData } : {}),
+                  ...cl.extraClient
+                },
+                ...(cl.thirdParty ? { thirdParty: { embedUrl: "https://www.youtube-nocookie.com/" } } : {})
+              },
+              videoId,
+              contentCheckOk: true,
+              racyCheckOk: true
+            };
+            const headers: Record<string, string> = {
+              "Content-Type": "application/json",
+              "User-Agent": cl.ua,
+              "X-YouTube-Client-Name": cl.clientIdHeader,
+              "X-YouTube-Client-Version": cl.clientVersion,
+              "Origin": "https://www.youtube.com",
+              "Accept-Language": "ar,en;q=0.9"
+            };
+            if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
+
+            const resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+              method: "POST",
+              headers,
+              body: JSON.stringify(payload)
+            });
+            if (!resp.ok) continue;
+            const data: any = await resp.json();
+            const status = String(data?.playabilityStatus?.status || "").toUpperCase();
+            if (status !== "OK") continue;
+            const sd = data?.streamingData;
+            if (!sd) continue;
+
+            const fmts: any[] = Array.isArray(sd.formats) ? sd.formats : [];
+            const mp4s = fmts
+              .filter((f: any) => f?.url && String(f?.mimeType || "").toLowerCase().includes("video/mp4"))
+              .sort((a: any, b: any) => {
+                const sa = a.itag === 22 ? 100 : (a.itag === 18 ? 80 : (Number(a.audioChannels || 0) > 0 ? 60 : 10));
+                const sb = b.itag === 22 ? 100 : (b.itag === 18 ? 80 : (Number(b.audioChannels || 0) > 0 ? 60 : 10));
+                return sb - sa;
+              });
+
+            if (mp4s.length > 0 && mp4s[0].url) {
+              picked = {
+                directUrl: String(mp4s[0].url),
+                userAgent: cl.ua,
+                isHls: false,
+                qualityLabel: String(mp4s[0].qualityLabel || "HD")
+              };
+              break;
+            }
+            if (sd.hlsManifestUrl) {
+              picked = {
+                directUrl: String(sd.hlsManifestUrl),
+                userAgent: cl.ua,
+                isHls: true,
+                qualityLabel: "HLS"
+              };
+              break;
+            }
+          } catch (_) {}
+        }
+
+        // Public Invidious / Piped fallback if InnerTube edge returns LOGIN_REQUIRED
+        if (!picked) {
+          const pipedInstances = [
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.adminforge.de",
+            "https://api.piped.private.coffee"
+          ];
+          for (const base of pipedInstances) {
+            try {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 3500);
+              const r = await fetch(`${base}/streams/${videoId}`, {
+                signal: ctrl.signal,
+                headers: { "User-Agent": "Mozilla/5.0" }
+              });
+              clearTimeout(timer);
+              if (!r.ok) continue;
+              const j: any = await r.json();
+              if (j?.hls) {
+                picked = { directUrl: String(j.hls), userAgent: "Mozilla/5.0", isHls: true, qualityLabel: "HLS" };
+                break;
+              }
+              const vs: any[] = Array.isArray(j?.videoStreams) ? j.videoStreams : [];
+              const muxed = vs.find((s: any) => s?.url && s?.videoOnly === false && String(s?.mimeType || "").includes("mp4"));
+              if (muxed?.url) {
+                picked = { directUrl: String(muxed.url), userAgent: "Mozilla/5.0", isHls: false, qualityLabel: String(muxed.quality || "360p") };
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (!picked) {
+          const invidiousInstances = [
+            "https://inv.nadeko.net",
+            "https://invidious.nerdvpn.de"
+          ];
+          for (const base of invidiousInstances) {
+            try {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 3500);
+              const r = await fetch(`${base}/api/v1/videos/${videoId}?fields=formatStreams,hlsUrl`, {
+                signal: ctrl.signal,
+                headers: { "User-Agent": "Mozilla/5.0" }
+              });
+              clearTimeout(timer);
+              if (!r.ok) continue;
+              const j: any = await r.json();
+              const fmts: any[] = Array.isArray(j?.formatStreams) ? j.formatStreams : [];
+              const mp4 = fmts.find((f: any) => f?.url && String(f?.container || f?.type || "").toLowerCase().includes("mp4"));
+              if (mp4?.url) {
+                picked = { directUrl: String(mp4.url), userAgent: "Mozilla/5.0", isHls: false, qualityLabel: String(mp4.qualityLabel || "HD") };
+                break;
+              }
+              if (j?.hlsUrl) {
+                picked = { directUrl: String(j.hlsUrl), userAgent: "Mozilla/5.0", isHls: true, qualityLabel: "HLS" };
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (!picked) {
+          return json({ success: false, error: "Could not resolve video stream" }, 404);
+        }
+
+        const proxyUrl = `${url.origin}/api/youtube/stream?url=${encodeURIComponent(picked.directUrl)}&ua=${encodeURIComponent(picked.userAgent)}`;
+        const resultPayload = {
+          videoId,
+          directUrl: picked.directUrl,
+          proxyUrl,
+          userAgent: picked.userAgent,
+          isHls: picked.isHls,
+          qualityLabel: picked.qualityLabel
+        };
+
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(cacheKey, JSON.stringify(resultPayload), { expirationTtl: 1500 }).catch(() => {});
+        }
+        return json({ success: true, ...resultPayload });
+      }
+
+      if (url.pathname === "/api/youtube/stream" || url.pathname === "/youtube/stream") {
+        const targetUrl = url.searchParams.get("url");
+        if (!targetUrl) return new Response("Missing url", { status: 400, headers: corsHeaders });
+        const ua = url.searchParams.get("ua") || "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        try {
+          const reqHeaders: Record<string, string> = { "User-Agent": ua, "Accept": "*/*" };
+          const rangeHeader = request.headers.get("range");
+          if (rangeHeader) reqHeaders["Range"] = rangeHeader;
+
+          const upstream = await fetch(targetUrl, { headers: reqHeaders, redirect: "follow" });
+          const cType = upstream.headers.get("content-type") || "";
+          const isHls = targetUrl.includes(".m3u8") || cType.includes("mpegurl");
+          if (isHls) {
+            const text = await upstream.text();
+            const baseObj = new URL(targetUrl);
+            const chunkBase = `${url.origin}/api/youtube/chunk?ua=${encodeURIComponent(ua)}&url=`;
+            const streamBase = `${url.origin}/api/youtube/stream?ua=${encodeURIComponent(ua)}&url=`;
+            const rewritten = text.split("\n").map((line) => {
+              const t = line.trim();
+              if (!t || t.startsWith("#")) return line;
+              const absUrl = new URL(t, baseObj.href).href;
+              return absUrl.includes(".m3u8") ? `${streamBase}${encodeURIComponent(absUrl)}` : `${chunkBase}${encodeURIComponent(absUrl)}`;
+            });
+            return new Response(rewritten.join("\n"), {
+              status: upstream.status,
+              headers: { ...corsHeaders, "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8", "Cache-Control": "no-cache" }
+            });
+          }
+
+          const outHeaders = new Headers(corsHeaders);
+          ["content-type", "content-length", "content-range", "accept-ranges"].forEach((h) => {
+            const v = upstream.headers.get(h);
+            if (v) outHeaders.set(h, v);
+          });
+          if (!outHeaders.has("content-type")) outHeaders.set("content-type", "video/mp4");
+          if (!outHeaders.has("accept-ranges")) outHeaders.set("accept-ranges", "bytes");
+          return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+        } catch (err: any) {
+          return new Response(`Stream proxy error: ${err?.message || "unknown"}`, { status: 502, headers: corsHeaders });
+        }
+      }
+
+      if (url.pathname === "/api/youtube/chunk" || url.pathname === "/youtube/chunk") {
+        const targetUrl = url.searchParams.get("url");
+        if (!targetUrl) return new Response("Missing url", { status: 400, headers: corsHeaders });
+        const ua = url.searchParams.get("ua") || "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+        try {
+          const upstream = await fetch(targetUrl, { headers: { "User-Agent": ua, "Accept": "*/*" }, redirect: "follow" });
+          const outHeaders = new Headers(corsHeaders);
+          ["content-type", "content-length", "content-range", "accept-ranges"].forEach((h) => {
+            const v = upstream.headers.get(h);
+            if (v) outHeaders.set(h, v);
+          });
+          outHeaders.set("Cache-Control", "public, max-age=15");
+          return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+        } catch (err: any) {
+          return new Response(`Chunk proxy error: ${err?.message || "unknown"}`, { status: 502, headers: corsHeaders });
+        }
+      }
+
       // 5. Get all rooms (including private & public for App Owner / Admin)
       if ((url.pathname === "/api/youtube/rooms/all" || url.pathname === "/youtube/rooms/all") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
@@ -9185,32 +9571,70 @@ export default {
         if (!targetUrl) return new Response("Missing target stream url", { status: 400 });
 
         try {
-          const streamReqHeaders: Record<string, string> = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            "Referer": "http://maxshowplayer.site:2052/",
-            "Accept": "*/*"
-          };
-          const rangeHeader = request.headers.get("range");
-          if (rangeHeader) streamReqHeaders["Range"] = rangeHeader;
+          let targetOrigin = "";
+          try {
+            targetOrigin = `${new URL(targetUrl).origin}/`;
+          } catch (_) {}
 
-          const upstreamRes = await fetch(targetUrl, {
-            headers: streamReqHeaders,
+          const buildProxyHeaders = (ua: string) => {
+            const h: Record<string, string> = {
+              "User-Agent": ua,
+              "Accept": "*/*"
+            };
+            if (targetOrigin) h["Referer"] = targetOrigin;
+            const rangeHeader = request.headers.get("range");
+            if (rangeHeader) h["Range"] = rangeHeader;
+            return h;
+          };
+
+          let upstreamRes = await fetch(targetUrl, {
+            headers: buildProxyHeaders("VLC/3.0.18 LibVLC/3.0.18"),
             redirect: "follow"
           });
+          if (!upstreamRes.ok && (upstreamRes.status === 403 || upstreamRes.status === 401 || upstreamRes.status === 406)) {
+            upstreamRes = await fetch(targetUrl, {
+              headers: buildProxyHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+              redirect: "follow"
+            });
+          }
 
-          const contentType = upstreamRes.headers.get("content-type") || "";
-          const isHls = targetUrl.includes(".m3u8") || contentType.includes("application/vnd.apple.mpegurl") || contentType.includes("application/x-mpegurl");
+          const finalUrl = upstreamRes.url || targetUrl;
+          const contentType = (upstreamRes.headers.get("content-type") || "").toLowerCase();
+          const isHls = finalUrl.toLowerCase().includes(".m3u8") || targetUrl.toLowerCase().includes(".m3u8") || contentType.includes("application/vnd.apple.mpegurl") || contentType.includes("application/x-mpegurl") || contentType.includes("mpegurl");
 
           if (isHls) {
             const playlistText = await upstreamRes.text();
-            const baseUrlObj = new URL(targetUrl);
-            const proxyBase = `${url.origin}/api/tv/stream/chunk?url=`;
+            const baseUrlObj = new URL(finalUrl);
+            const chunkProxyBase = `${url.origin}/api/tv/stream/chunk?url=`;
+            const playlistProxyBase = `${url.origin}/api/tv/stream/proxy?url=`;
+
+            const rewriteMediaUrl = (rawUri: string) => {
+              const absUrl = new URL(rawUri, baseUrlObj.href).href;
+              return absUrl.toLowerCase().includes(".m3u8")
+                ? `${playlistProxyBase}${encodeURIComponent(absUrl)}`
+                : `${chunkProxyBase}${encodeURIComponent(absUrl)}`;
+            };
 
             const rewrittenLines = playlistText.split("\n").map(line => {
               const trimmed = line.trim();
-              if (!trimmed || trimmed.startsWith("#")) return line;
-              const chunkUrl = new URL(trimmed, baseUrlObj.href).href;
-              return `${proxyBase}${encodeURIComponent(chunkUrl)}`;
+              if (!trimmed) return line;
+              if (trimmed.startsWith("#")) {
+                if (trimmed.includes('URI="')) {
+                  return line.replace(/URI="([^"]+)"/g, (_, u) => {
+                    try {
+                      return `URI="${rewriteMediaUrl(u)}"`;
+                    } catch {
+                      return `URI="${u}"`;
+                    }
+                  });
+                }
+                return line;
+              }
+              try {
+                return rewriteMediaUrl(trimmed);
+              } catch {
+                return line;
+              }
             });
 
             return new Response(rewrittenLines.join("\n"), {
@@ -9245,12 +9669,18 @@ export default {
         if (!chunkUrl) return new Response("Missing chunk url", { status: 400 });
 
         try {
+          let chunkOrigin = "";
+          try {
+            chunkOrigin = `${new URL(chunkUrl).origin}/`;
+          } catch (_) {}
+          const chunkReqHeaders: Record<string, string> = {
+            "User-Agent": "VLC/3.0.18 LibVLC/3.0.18",
+            "Accept": "*/*"
+          };
+          if (chunkOrigin) chunkReqHeaders["Referer"] = chunkOrigin;
           const chunkRes = await fetch(chunkUrl, {
-            headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-              "Referer": "http://maxshowplayer.site:2052/",
-              "Accept": "*/*"
-            }
+            headers: chunkReqHeaders,
+            redirect: "follow"
           });
 
           const chunkHeaders = new Headers(corsHeaders);
@@ -9590,17 +10020,305 @@ export default {
           return json({ error: "رابط M3U غير صالح" }, 400);
         }
         try {
-          const resp = await fetch(targetUrl, {
-            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18" }
+          let resp = await fetch(targetUrl, {
+            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18", "Accept": "*/*" },
+            redirect: "follow"
           });
+          if (!resp.ok && (resp.status === 403 || resp.status === 401 || resp.status === 406)) {
+            resp = await fetch(targetUrl, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "*/*"
+              },
+              redirect: "follow"
+            });
+          }
           if (!resp.ok) {
             return json({ error: `فشل جلب القائمة (${resp.status})` }, 502);
           }
-          const text = await resp.text();
-          return json({ success: true, content: text });
+          const finalUrl = resp.url || targetUrl;
+          const ct = (resp.headers.get("content-type") || "").toLowerCase();
+          if (
+            ct.startsWith("video/") ||
+            ct.startsWith("audio/") ||
+            ct.includes("octet-stream") ||
+            ct.includes("mp2t")
+          ) {
+            try { await resp.body?.cancel(); } catch (_) {}
+            return json({ success: true, isDirectStream: true, finalUrl, content: "" });
+          }
+
+          // Bounded stream read (max 2.5MB) so continuous video streams never hang resp.text()
+          const reader = resp.body?.getReader();
+          const chunks: Uint8Array[] = [];
+          let totalBytes = 0;
+          const maxBytes = 2500000;
+          if (reader) {
+            while (totalBytes < maxBytes) {
+              const { done, value } = await reader.read();
+              if (done || !value) break;
+              chunks.push(value);
+              totalBytes += value.byteLength;
+              if (totalBytes === value.byteLength && value.byteLength >= 4) {
+                // Check MPEG-TS sync byte 0x47 or binary MP4/FLV header immediately
+                if (value[0] === 0x47 && (value.length < 189 || value[188] === 0x47)) {
+                  try { await reader.cancel(); } catch (_) {}
+                  return json({ success: true, isDirectStream: true, finalUrl, content: "" });
+                }
+              }
+            }
+            if (totalBytes >= maxBytes) {
+              try { await reader.cancel(); } catch (_) {}
+            }
+          }
+          const merged = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const c of chunks) {
+            merged.set(c, offset);
+            offset += c.byteLength;
+          }
+          const text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+          if (text.includes("#EXT-X-TARGETDURATION") || text.includes("#EXT-X-STREAM-INF")) {
+            return json({ success: true, isDirectStream: true, finalUrl, content: "" });
+          }
+          return json({ success: true, isDirectStream: false, finalUrl, content: text });
         } catch (err: any) {
           return json({ error: err?.message || "تعذر الاتصال برابط M3U" }, 502);
         }
+      }
+
+      // ----------------- M3U Rooms & Registered Accounts Invitations APIs (/api/m3u/rooms/*) -----------------
+      if (url.pathname === "/api/m3u/rooms/create" && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed || !auth) {
+          return json({ success: false, error: "إنشاء غرف M3U متاح لمدير التطبيق فقط" }, 403);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        const title = String(body.title || "غرفة M3U").trim().slice(0, 120) || "غرفة M3U";
+        const streamUrl = String(body.streamUrl || "").trim();
+        const m3uContent = String(body.m3uContent || "").slice(0, 200000);
+        const invitedUserIds: string[] = Array.isArray(body.invitedUserIds)
+          ? Array.from(new Set(body.invitedUserIds.map((x: any) => String(x || "").trim()).filter(Boolean)))
+          : [];
+        const codeNum = Math.floor(1000 + Math.random() * 9000);
+        const roomCode = String(body.roomCode || `#M3U-${codeNum}`).trim();
+        const roomId = String(body.roomId || `m3u_room_${Date.now()}_${codeNum}`).trim();
+        const now = Date.now();
+
+        const roomData = {
+          roomId,
+          roomCode,
+          title,
+          streamUrl,
+          m3uContent,
+          hostId: auth.id,
+          hostName: auth.username || "المدير",
+          invitedUserIds,
+          privacyMode: "PRIVATE",
+          isLive: true,
+          createdAt: now,
+          lastActive: now
+        };
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+               VALUES (?, 'm3u', ?, ?, ?, ?, 'PRIVATE', ?, 1, ?, ?)`
+            ).bind(roomId, roomCode, title, auth.id, roomData.hostName, JSON.stringify(roomData), now, now).run();
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 604800 });
+            const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
+            const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+            const nextIdx = [roomId, ...idxList.filter((id: string) => id !== roomId)].slice(0, 80);
+            await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
+          } catch (_) {}
+        }
+
+        return json({ success: true, room: roomData });
+      }
+
+      if (url.pathname === "/api/m3u/rooms/list" && method === "GET") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        if (!auth) {
+          return json({ success: false, rooms: [] }, 401);
+        }
+        const adminCheck = await checkAdminAuthorized(auth);
+        const aliasesLower = new Set(getIdentityAliases(auth).map(a => a.toLowerCase()));
+        const allRooms: any[] = [];
+        const seenIds = new Set<string>();
+
+        if (env.DB) {
+          try {
+            const res = await env.DB.prepare(
+              `SELECT payload_json FROM media_rooms WHERE room_type = 'm3u' ORDER BY last_active DESC LIMIT 80`
+            ).all();
+            for (const row of (res.results || []) as any[]) {
+              try {
+                const parsed = JSON.parse(row.payload_json);
+                if (parsed?.roomId && !seenIds.has(parsed.roomId)) {
+                  seenIds.add(parsed.roomId);
+                  allRooms.push(parsed);
+                }
+              } catch (_) {}
+            }
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS) {
+          try {
+            const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
+            const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+            for (const rId of idxList) {
+              if (!rId || seenIds.has(rId)) continue;
+              const rRaw = await env.SESSIONS.get(`m3u_room:${rId}`);
+              if (rRaw) {
+                try {
+                  const parsed = JSON.parse(rRaw);
+                  if (parsed?.roomId && !seenIds.has(parsed.roomId)) {
+                    seenIds.add(parsed.roomId);
+                    allRooms.push(parsed);
+                  }
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        }
+
+        const visible = adminCheck.allowed
+          ? allRooms
+          : allRooms.filter((r: any) => {
+              const hostLower = String(r?.hostId || "").trim().toLowerCase();
+              if (hostLower && aliasesLower.has(hostLower)) return true;
+              const invited: string[] = Array.isArray(r?.invitedUserIds) ? r.invitedUserIds : [];
+              return invited.some(id => aliasesLower.has(String(id || "").trim().toLowerCase()));
+            });
+
+        return json({ success: true, rooms: visible });
+      }
+
+      if (url.pathname === "/api/m3u/rooms/members" && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed || !auth) {
+          return json({ success: false, error: "غير مصرح" }, 403);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "Missing roomId" }, 400);
+        const invitedUserIds: string[] = Array.isArray(body.invitedUserIds)
+          ? Array.from(new Set(body.invitedUserIds.map((x: any) => String(x || "").trim()).filter(Boolean)))
+          : [];
+
+        let existing: any = null;
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'm3u' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            if (row?.payload_json) existing = JSON.parse(row.payload_json);
+          } catch (_) {}
+        }
+        if (!existing && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get(`m3u_room:${roomId}`);
+            if (raw) existing = JSON.parse(raw);
+          } catch (_) {}
+        }
+        if (!existing) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+
+        const now = Date.now();
+        existing.invitedUserIds = invitedUserIds;
+        existing.lastActive = now;
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
+              .bind(JSON.stringify(existing), now, roomId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
+        }
+        return json({ success: true, room: existing });
+      }
+
+      if (url.pathname === "/api/m3u/rooms/update" && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed || !auth) {
+          return json({ success: false, error: "غير مصرح" }, 403);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "Missing roomId" }, 400);
+
+        let existing: any = null;
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'm3u' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            if (row?.payload_json) existing = JSON.parse(row.payload_json);
+          } catch (_) {}
+        }
+        if (!existing && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get(`m3u_room:${roomId}`);
+            if (raw) existing = JSON.parse(raw);
+          } catch (_) {}
+        }
+        if (!existing) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+
+        const now = Date.now();
+        if (typeof body.streamUrl === "string") existing.streamUrl = body.streamUrl.trim();
+        if (typeof body.title === "string" && body.title.trim()) existing.title = body.title.trim();
+        if (typeof body.channelTitle === "string" && body.channelTitle.trim()) existing.currentChannelTitle = body.channelTitle.trim();
+        if (typeof body.m3uContent === "string") existing.m3uContent = body.m3uContent.slice(0, 200000);
+        existing.lastActive = now;
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(`UPDATE media_rooms SET title = ?, payload_json = ?, last_active = ? WHERE room_id = ?`)
+              .bind(existing.title || "غرفة M3U", JSON.stringify(existing), now, roomId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
+        }
+        return json({ success: true, room: existing });
+      }
+
+      if (url.pathname === "/api/m3u/rooms/delete" && method === "POST") {
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed || !auth) {
+          return json({ success: false, error: "غير مصرح" }, 403);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "Missing roomId" }, 400);
+
+        if (env.DB) {
+          await env.DB.prepare(`DELETE FROM media_rooms WHERE room_type = 'm3u' AND room_id = ?`).bind(roomId).run().catch(() => {});
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.delete(`m3u_room:${roomId}`);
+            const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
+            if (idxRaw) {
+              const nextIdx = (JSON.parse(idxRaw) as string[]).filter((id: string) => id !== roomId);
+              await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
+            }
+          } catch (_) {}
+        }
+        return json({ success: true, roomId });
       }
 
       if (url.pathname === "/init-db" || url.pathname === "/api/init-db") {

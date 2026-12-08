@@ -258,15 +258,19 @@ object CallSignalingManager {
                         val elapsedSinceShown = System.currentTimeMillis() - lastIncomingDetectedAtMs
                         if (consecutiveEmptyIncomingCount >= 3 && elapsedSinceShown > 3_500L) {
                             CloudflareClient.getCallStatus(appCtx, activeInc.callRoomId) { st ->
+                                val callAge = System.currentTimeMillis() - activeInc.timestamp
                                 if (st == "ended" || st == "declined" || st == "connected") {
                                     markRoomEnded(activeInc.callRoomId)
                                     stopAllSounds(appCtx)
                                     dismissCallNotification(appCtx)
                                     consecutiveEmptyIncomingCount = 0
-                                } else if (consecutiveEmptyIncomingCount >= 6) {
+                                } else if (callAge > 55_000L) {
                                     globalIncomingCall = null
                                     stopAllSounds(appCtx)
                                     dismissCallNotification(appCtx)
+                                    consecutiveEmptyIncomingCount = 0
+                                } else {
+                                    // Status is still calling/ringing; keep ringing without auto-hanging up
                                     consecutiveEmptyIncomingCount = 0
                                 }
                             }
@@ -415,24 +419,9 @@ object CallSignalingManager {
             }
         }
 
-        // Safety reinforcement signal if still OUTGOING after 1.8s (ensures delivery across transient mobile drops)
+        // Only send fallback identity signal if the first call_init failed
         reinforcementJob?.cancel()
-        reinforcementJob = scope.launch(Dispatchers.IO) {
-            delay(1800)
-            if (!isEndingCall.get() && !isCallDismissed(roomId) && currentSession?.roomId == roomId && callState == CallState.OUTGOING) {
-                CloudflareClient.sendCallSignal(
-                    context = appCtx,
-                    callerId = myId,
-                    callerName = myName,
-                    callerAvatar = myAvatar,
-                    receiverId = resolvedTargetId,
-                    roomId = roomId,
-                    isVideo = isVideo,
-                    signalType = "call_init",
-                    extraInfo = targetUserName
-                )
-            }
-        }
+        reinforcementJob = null
 
         // Start signaling poll loop
         startSignalingPoller(appCtx, roomId, resolvedTargetId, isOutgoing = true)
@@ -1123,7 +1112,7 @@ object CallSignalingManager {
             val baseReqCode = callData.callRoomId.hashCode()
             val ringScreenIntent = Intent(appCtx, CallActivity::class.java).apply {
                 action = "com.almahala.netplay.INCOMING_${callData.callRoomId}"
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra("callID", callData.callRoomId)
                 putExtra("isVideo", callData.isVideo)
                 putExtra("isIncoming", true)
@@ -1142,7 +1131,7 @@ object CallSignalingManager {
 
             val answerIntent = Intent(appCtx, CallActivity::class.java).apply {
                 action = "com.almahala.netplay.ANSWER_${callData.callRoomId}"
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra("callID", callData.callRoomId)
                 putExtra("isVideo", callData.isVideo)
                 putExtra("isIncoming", true)

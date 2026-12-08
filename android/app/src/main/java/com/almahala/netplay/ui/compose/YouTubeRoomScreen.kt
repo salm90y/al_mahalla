@@ -365,7 +365,7 @@ fun YouTubeRoomScreen(
             null
         }
         val stream = try {
-            YouTubeSearchEngine.resolveDirectStreamUrl(vid, ytCookies)
+            YouTubeSearchEngine.resolveDirectStreamUrl(context, vid, ytCookies)
         } catch (_: Throwable) {
             null
         }
@@ -436,7 +436,12 @@ fun YouTubeRoomScreen(
                 }
                 setOnErrorListener { _, _, _ ->
                     releaseNativeMediaPlayer()
-                    useWebViewFallback = true
+                    val fallback = stream.fallbackProxyUrl
+                    if (fallback.isNotBlank() && fallback != stream.url) {
+                        resolvedDirectStream = stream.copy(url = fallback, fallbackProxyUrl = "")
+                    } else {
+                        useWebViewFallback = true
+                    }
                     true
                 }
                 prepareAsync()
@@ -444,7 +449,12 @@ fun YouTubeRoomScreen(
             mediaPlayerRefHolder.set(mp)
         } catch (_: Throwable) {
             releaseNativeMediaPlayer()
-            useWebViewFallback = true
+            val fallback = stream.fallbackProxyUrl
+            if (fallback.isNotBlank() && fallback != stream.url) {
+                resolvedDirectStream = stream.copy(url = fallback, fallbackProxyUrl = "")
+            } else {
+                useWebViewFallback = true
+            }
         }
     }
 
