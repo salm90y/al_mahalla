@@ -312,6 +312,9 @@ fun TvChannelsRoomScreen(
         }
     }
 
+    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION IN SAFE AUDIENCE MODE
+    val zegoAudioRoomId = remember(roomId) { "tv_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}" }
+
     // REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
     val syncSocket = remember(roomId) {
         MoviesSyncWebSocket(
@@ -502,9 +505,6 @@ fun TvChannelsRoomScreen(
             syncSocket.broadcastRoomPrivacyState(myRoomScreenshotPref)
         }
     }
-
-    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION IN SAFE AUDIENCE MODE
-    val zegoAudioRoomId = remember(roomId) { "tv_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}" }
 
     // Permission launchers
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
