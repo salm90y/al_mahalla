@@ -8,10 +8,12 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.view.TextureView
 import android.view.ViewGroup
 import java.io.File
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -510,6 +512,7 @@ fun TvChannelsRoomScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        Log.d("TvChannelsRoomScreen", "[ANDROID-PERM] cameraPermissionLauncher result: granted=$isGranted")
         if (isStealthMode) {
             isCameraActive = false
             return@rememberLauncherForActivityResult
@@ -520,6 +523,7 @@ fun TvChannelsRoomScreen(
             syncSocket.broadcastCameraState(true, isFrontCamera)
             Toast.makeText(context, "تم تفعيل الكاميرا 📹", Toast.LENGTH_SHORT).show()
         } else {
+            Log.e("TvChannelsRoomScreen", "[ANDROID-PERM] CAMERA permission denied in TvChannelsRoomScreen")
             Toast.makeText(context, "يرجى منح إذن الكاميرا للمتابعة 🔒", Toast.LENGTH_SHORT).show()
         }
     }
@@ -527,6 +531,7 @@ fun TvChannelsRoomScreen(
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        Log.d("TvChannelsRoomScreen", "[ANDROID-PERM] audioPermissionLauncher result: granted=$isGranted")
         if (isStealthMode) {
             isIntercomTalking = false
             return@rememberLauncherForActivityResult
@@ -539,6 +544,7 @@ fun TvChannelsRoomScreen(
             syncSocket.broadcastVoiceState(true)
             Toast.makeText(context, "تم تشغيل المايكروفون 🎙️", Toast.LENGTH_SHORT).show()
         } else {
+            Log.e("TvChannelsRoomScreen", "[ANDROID-PERM] RECORD_AUDIO permission denied in TvChannelsRoomScreen")
             Toast.makeText(context, "يرجى منح إذن المايكروفون للتحدث 🔒", Toast.LENGTH_SHORT).show()
         }
     }
@@ -901,7 +907,18 @@ fun TvChannelsRoomScreen(
                                         cacheMode = WebSettings.LOAD_DEFAULT
                                         userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                                     }
-                                    webChromeClient = WebChromeClient()
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onPermissionRequest(request: PermissionRequest?) {
+                                            if (request == null) return
+                                            val res = request.resources ?: emptyArray()
+                                            val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                            val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                                            val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                            val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                            Log.d("TvChannelsRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
+                                            if (hasAudio && hasVideo) request.grant(res) else request.deny()
+                                        }
+                                    }
                                     webViewClient = object : WebViewClient() {
                                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
                                     }
@@ -1936,32 +1953,24 @@ fun TvChannelsRoomScreen(
 
                                     // 2. Participants Cameras
                                     items(roomUsers.filter { it.id != currentUserId }) { participant ->
+                                        val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
+                                        val isCamOpen = participant.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(participant.id)
+                                        val isVideoReady = ZegoCallManager.isWatchPartyVideoReady(participant.id)
                                         Box(
                                             modifier = Modifier
                                                 .size(cameraBoxSize.sizeDp)
                                                 .clip(activeBoxShape)
-                                                .background(if (participant.hasCameraActive) Color(0xFF0F172A) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC)))
-                                                .border(2.dp, if (participant.isSpeaking) Color(0xFF10B981) else if (participant.hasCameraActive) Color(0xFF38BDF8) else (if (isDark) DarkBorder else Color(0xFFE2E8F0)), activeBoxShape),
+                                                .background(if (isCamOpen) Color(0xFF0F172A) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC)))
+                                                .border(2.dp, if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF38BDF8) else (if (isDark) DarkBorder else Color(0xFFE2E8F0)), activeBoxShape),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            if (participant.hasCameraActive) {
+                                            if (isCamOpen) {
                                                 Box(
-                                                    modifier = Modifier.fillMaxSize(),
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(Color(0xFF0F172A)),
                                                     contentAlignment = Alignment.Center
                                                 ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(32.dp)
-                                                            .background(participant.avatarBg, CircleShape),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = participant.name.take(1),
-                                                            color = Color.White,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 12.sp
-                                                        )
-                                                    }
                                                     key(participant.id) {
                                                         AndroidView(
                                                             factory = { ctx ->
@@ -1970,13 +1979,30 @@ fun TvChannelsRoomScreen(
                                                                 }
                                                             },
                                                             update = { tv ->
-                                                                ZegoCallManager.attachWatchPartyRemoteView(participant.id, tv)
+                                                                if (zegoStreamRev >= 0) {
+                                                                    ZegoCallManager.attachWatchPartyRemoteView(participant.id, tv)
+                                                                }
                                                             },
                                                             onRelease = {
                                                                 ZegoCallManager.attachWatchPartyRemoteView(participant.id, null)
                                                             },
                                                             modifier = Modifier.fillMaxSize()
                                                         )
+                                                    }
+                                                    if (!isVideoReady) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(32.dp)
+                                                                .background(participant.avatarBg, CircleShape),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Text(
+                                                                text = participant.name.take(1),
+                                                                color = Color.White,
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontSize = 12.sp
+                                                            )
+                                                        }
                                                     }
                                                     Box(
                                                         modifier = Modifier

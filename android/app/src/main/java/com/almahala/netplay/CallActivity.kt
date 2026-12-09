@@ -436,17 +436,20 @@ class CallActivity : AppCompatActivity() {
     }
 
     private fun checkAndRequestPermissions() {
-        val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (isVideo) {
-            permissions.add(Manifest.permission.CAMERA)
-        }
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else true
+        Log.d("CallActivity", "[ANDROID-PERM] CallActivity check: RECORD_AUDIO=$hasMic CAMERA=$hasCam BLUETOOTH_CONNECT=$hasBt isVideo=$isVideo")
 
-        val missing = permissions.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val permissions = mutableListOf<String>()
+        if (!hasMic) permissions.add(Manifest.permission.RECORD_AUDIO)
+        if (isVideo && !hasCam) permissions.add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBt) permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
 
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), PERMISSION_REQUEST_CODE)
+        if (permissions.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, permissions.toTypedArray(), PERMISSION_REQUEST_CODE)
         }
     }
 
@@ -458,8 +461,10 @@ class CallActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PERMISSION_REQUEST_CODE) {
             val audioIdx = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
+            val hasMicNow = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val hasCamNow = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            Log.d("CallActivity", "[ANDROID-PERM] onRequestPermissionsResult: RECORD_AUDIO=$hasMicNow CAMERA=$hasCamNow")
             if (audioIdx != -1 && grantResults.getOrNull(audioIdx) == PackageManager.PERMISSION_GRANTED) {
-                Log.d("CallActivity", "Audio permission granted, ensuring VoIP capture starts")
                 RealVoipEngine.ensureAudioCaptureStarted(this)
                 val myUserId = com.almahala.netplay.network.CloudflareClient.getCurrentUserId(this)
                 ZegoCallManager.ensureAudioPublishingAfterPermission(
@@ -468,6 +473,8 @@ class CallActivity : AppCompatActivity() {
                     userId = myUserId,
                     muted = CallSignalingManager.isMuted
                 )
+            } else if (audioIdx != -1) {
+                Log.e("CallActivity", "[ANDROID-PERM] RECORD_AUDIO denied by user in CallActivity!")
             }
             val camIdx = permissions.indexOf(Manifest.permission.CAMERA)
             if (camIdx != -1 && grantResults.getOrNull(camIdx) == PackageManager.PERMISSION_GRANTED) {
@@ -479,6 +486,9 @@ class CallActivity : AppCompatActivity() {
                 }
             } else if (camIdx != -1) {
                 pendingCameraAfterPermission = false
+                if (!hasCamNow) {
+                    Log.e("CallActivity", "[ANDROID-PERM] CAMERA denied by user in CallActivity!")
+                }
             }
         }
     }

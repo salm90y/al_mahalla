@@ -9,12 +9,14 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.view.TextureView
 import java.io.File
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -520,6 +522,7 @@ fun MoviesRoomScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        Log.d("MoviesRoomScreen", "[ANDROID-PERM] cameraPermissionLauncher result: granted=$isGranted")
         if (isStealthMode) {
             isCameraActive = false
             return@rememberLauncherForActivityResult
@@ -530,6 +533,7 @@ fun MoviesRoomScreen(
             syncSocket.broadcastCameraState(true, isFrontCamera)
             Toast.makeText(context, "تم تفعيل الكاميرا 📹", Toast.LENGTH_SHORT).show()
         } else {
+            Log.e("MoviesRoomScreen", "[ANDROID-PERM] CAMERA permission denied in MoviesRoomScreen")
             Toast.makeText(context, "يرجى منح إذن الكاميرا للمتابعة 🔒", Toast.LENGTH_SHORT).show()
         }
     }
@@ -537,6 +541,7 @@ fun MoviesRoomScreen(
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        Log.d("MoviesRoomScreen", "[ANDROID-PERM] audioPermissionLauncher result: granted=$isGranted")
         if (isStealthMode) {
             isIntercomTalking = false
             return@rememberLauncherForActivityResult
@@ -549,6 +554,7 @@ fun MoviesRoomScreen(
             syncSocket.broadcastVoiceState(true)
             Toast.makeText(context, "تم تفعيل الميكروفون 🎙️", Toast.LENGTH_SHORT).show()
         } else {
+            Log.e("MoviesRoomScreen", "[ANDROID-PERM] RECORD_AUDIO permission denied in MoviesRoomScreen")
             Toast.makeText(context, "يرجى منح إذن الميكروفون للمتابعة 🔒", Toast.LENGTH_SHORT).show()
         }
     }
@@ -960,7 +966,18 @@ fun MoviesRoomScreen(
                                     cacheMode = WebSettings.LOAD_DEFAULT
                                     userAgentString = "IPTVSmartersPro/1.0.0 (Linux; Android 14) AppleWebKit/537.36"
                                 }
-                                webChromeClient = WebChromeClient()
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onPermissionRequest(request: PermissionRequest?) {
+                                        if (request == null) return
+                                        val res = request.resources ?: emptyArray()
+                                        val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                        val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                                        val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                        val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                        Log.d("MoviesRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
+                                        if (hasAudio && hasVideo) request.grant(res) else request.deny()
+                                    }
+                                }
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
                                 }
@@ -1941,42 +1958,28 @@ fun MoviesRoomScreen(
 
                                     // 2. All Other Room Participants' Cameras Side-by-Side
                                     items(roomUsers.filter { it.id != currentUserId }) { participant ->
+                                        val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
+                                        val isCamOpen = participant.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(participant.id)
+                                        val isVideoReady = ZegoCallManager.isWatchPartyVideoReady(participant.id)
                                         Box(
                                             modifier = Modifier
                                                 .size(cameraBoxSize.sizeDp)
                                                 .clip(activeBoxShape)
-                                                .background(if (participant.hasCameraActive) Color(0xFF0F172A) else Color(0xFFF8FAFC))
+                                                .background(if (isCamOpen) Color(0xFF0F172A) else Color(0xFFF8FAFC))
                                                 .border(
                                                     2.dp,
-                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (participant.hasCameraActive) Color(0xFF38BDF8) else Color(0xFFE2E8F0),
+                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF38BDF8) else Color(0xFFE2E8F0),
                                                     activeBoxShape
                                                 ),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            if (participant.hasCameraActive) {
+                                            if (isCamOpen) {
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxSize()
-                                                        .background(
-                                                            Brush.linearGradient(
-                                                                listOf(Color(0xFF1E293B), Color(0xFF0F172A))
-                                                            )
-                                                        ),
+                                                        .background(Color(0xFF0F172A)),
                                                     contentAlignment = Alignment.Center
                                                 ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(34.dp)
-                                                            .background(participant.avatarBg, CircleShape),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = participant.name.take(1),
-                                                            color = Color.White,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 13.sp
-                                                        )
-                                                    }
                                                     key(participant.id) {
                                                         AndroidView(
                                                             factory = { ctx ->
@@ -1985,13 +1988,30 @@ fun MoviesRoomScreen(
                                                                 }
                                                             },
                                                             update = { tv ->
-                                                                ZegoCallManager.attachWatchPartyRemoteView(participant.id, tv)
+                                                                if (zegoStreamRev >= 0) {
+                                                                    ZegoCallManager.attachWatchPartyRemoteView(participant.id, tv)
+                                                                }
                                                             },
                                                             onRelease = {
                                                                 ZegoCallManager.attachWatchPartyRemoteView(participant.id, null)
                                                             },
                                                             modifier = Modifier.fillMaxSize()
                                                         )
+                                                    }
+                                                    if (!isVideoReady) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(34.dp)
+                                                                .background(participant.avatarBg, CircleShape),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Text(
+                                                                text = participant.name.take(1),
+                                                                color = Color.White,
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontSize = 13.sp
+                                                            )
+                                                        }
                                                     }
                                                     Box(
                                                         modifier = Modifier

@@ -120,6 +120,7 @@ fun ModernCallScreen(
 
     var hasAutoEnded by remember { mutableStateOf(false) }
     var hasRemoteVideo by remember { mutableStateOf(ZegoCallManager.isRemoteVideoEnabled()) }
+    val zegoRemoteVideoLive = ZegoCallManager.isRemoteVideoEnabledState
 
     DisposableEffect(Unit) {
         hasRemoteVideo = ZegoCallManager.isRemoteVideoEnabled()
@@ -160,8 +161,9 @@ fun ModernCallScreen(
     }
 
     val timeFormatted = CallSignalingManager.formatDuration(durationSeconds)
-    val isVideoExperience = isVideoCall || isCameraOn || hasRemoteVideo
-    val showRemoteFullVideo = hasRemoteVideo && callState != CallState.ENDED
+    val effectiveRemoteVideo = hasRemoteVideo || zegoRemoteVideoLive
+    val isVideoExperience = isVideoCall || isCameraOn || effectiveRemoteVideo
+    val showRemoteFullVideo = effectiveRemoteVideo && callState != CallState.ENDED
 
     if (isVideoExperience) {
         MessengerVideoCallStage(
@@ -341,17 +343,22 @@ private fun MessengerVideoCallStage(
     ) {
         // 1. Full-Screen Remote Video Layer
         if (showRemoteFullVideo) {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).also { tv ->
+            key(effectiveTargetId) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).also { tv ->
+                            ZegoCallManager.attachRemoteVideoView(tv)
+                        }
+                    },
+                    update = { tv ->
                         ZegoCallManager.attachRemoteVideoView(tv)
-                    }
-                },
-                update = { tv ->
-                    ZegoCallManager.attachRemoteVideoView(tv)
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+                    },
+                    onRelease = {
+                        ZegoCallManager.attachRemoteVideoView(null)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         } else {
             // Centered Messenger Waiting / Ringing Canvas (Dark Blur Aesthetic)
             Column(
@@ -552,6 +559,9 @@ private fun MessengerVideoCallStage(
                         },
                         update = { tv ->
                             ZegoCallManager.attachLocalVideoView(tv)
+                        },
+                        onRelease = {
+                            ZegoCallManager.attachLocalVideoView(null)
                         },
                         modifier = Modifier.fillMaxSize()
                     )

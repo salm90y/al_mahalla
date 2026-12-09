@@ -559,7 +559,8 @@ object CallSignalingManager {
         }
 
         // Start Zego Call Session safely
-        ZegoCallManager.onRemoteUserJoined = { _ ->
+        ZegoCallManager.onRemoteUserJoined = { remoteId ->
+            Log.d(TAG, "[ZEGO-PLAY] Remote user joined 1-to-1 call: $remoteId")
             scope.launch(Dispatchers.Main) {
                 if (!isEndingCall.get()) {
                     stopAllSounds(context)
@@ -567,6 +568,8 @@ object CallSignalingManager {
                         callState = CallState.CONNECTED
                         startLiveCallTimer()
                     }
+                    RealVoipEngine.ensureAudioCaptureStarted(context.applicationContext)
+                    ZegoCallManager.setSpeakerEnabled(context.applicationContext, isSpeakerOn)
                 }
             }
         }
@@ -612,6 +615,9 @@ object CallSignalingManager {
                     ZegoCallManager.setMicrophoneMute(isMuted)
                     ZegoCallManager.setSpeakerEnabled(context.applicationContext, isSpeakerOn)
                 }
+            },
+            onError = { msg ->
+                Log.e(TAG, "[ZEGO-ERROR] Zego acceptIncomingCall error: $msg")
             }
         )
 
@@ -843,7 +849,7 @@ object CallSignalingManager {
                         toneGenerator?.stopTone()
                         toneGenerator?.release()
                     } catch (_: Exception) {}
-                    ToneGenerator(AudioManager.STREAM_RING, 60).also {
+                    ToneGenerator(AudioManager.STREAM_VOICE_CALL, 42).also {
                         toneGenerator = it
                     }
                 }
@@ -858,7 +864,7 @@ object CallSignalingManager {
                     delay(4500)
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "Tone generator error: ${e.message}")
+                Log.w(TAG, "[ZEGO-ERROR] Tone generator error: ${e.message}")
             } finally {
                 synchronized(toneLock) {
                     try {

@@ -83,11 +83,36 @@ object RealVoipEngine {
         } catch (_: Exception) {}
     }
 
+    private fun logAudioState(context: Context, stage: String) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            val voiceVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            val voiceMax = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val musicMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val commDev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.communicationDevice?.let { "${it.type}:${it.productName}" } ?: "none"
+            } else {
+                "legacy"
+            }
+            @Suppress("DEPRECATION")
+            val spk = am.isSpeakerphoneOn
+            Log.d(
+                TAG,
+                "[ANDROID-PERM] AudioState($stage): micPerm=$hasMicPerm mode=${am.mode} micMute=${am.isMicrophoneMute} speaker=$spk commDev=$commDev voiceVol=$voiceVol/$voiceMax musicVol=$musicVol/$musicMax"
+            )
+        } catch (_: Throwable) {}
+    }
+
     private fun applyCommunicationRouting(audioManager: AudioManager?, speaker: Boolean) {
         if (audioManager == null) return
         try {
             audioManager.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.75f)
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.80f)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 try {
                     val devices = audioManager.availableCommunicationDevices
@@ -104,7 +129,9 @@ object RealVoipEngine {
                             audioManager.setCommunicationDevice(targetDev)
                         }
                     }
-                } catch (_: Throwable) {}
+                } catch (e: Throwable) {
+                    Log.w(TAG, "[ANDROID-PERM] setCommunicationDevice warning: ${e.message}")
+                }
             }
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = speaker
@@ -123,6 +150,7 @@ object RealVoipEngine {
         speakerOn: Boolean = true
     ) {
         if (hasActiveSession.get() && currentRoomId == roomId && roomId.isNotEmpty()) {
+            logAudioState(context, "startVoipSession_reuse")
             return
         }
         currentRoomId = roomId
@@ -137,6 +165,7 @@ object RealVoipEngine {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             }
             applyCommunicationRouting(audioManager, speakerOn)
+            logAudioState(context, "startVoipSession(outgoing=$isOutgoing,speaker=$speakerOn)")
         } catch (e: Exception) {
             Log.w(TAG, "Failed setting audio manager mode: ${e.message}")
         }
@@ -145,12 +174,26 @@ object RealVoipEngine {
     /**
      * Prepare audio hardware cleanly for Watch-Party co-watch rooms without forcing VoIP earpiece mode.
      */
-    fun ensureWatchPartyAudioReady(context: Context) {
+    fun ensureWatchPartyAudioReady(context: Context, speakerOn: Boolean = true) {
         try {
+            hasActiveSession.set(false)
+            currentRoomId = ""
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            abandonVoiceAudioFocus(audioManager)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try { audioManager.clearCommunicationDevice() } catch (_: Throwable) {}
+            }
+            if (audioManager.mode != AudioManager.MODE_NORMAL) {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = speakerOn
             audioManager.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.70f)
-        } catch (_: Throwable) {}
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
+            logAudioState(context, "ensureWatchPartyAudioReady(speaker=$speakerOn)")
+        } catch (e: Throwable) {
+            Log.w(TAG, "ensureWatchPartyAudioReady warning: ${e.message}")
+        }
     }
 
     /**
@@ -160,7 +203,15 @@ object RealVoipEngine {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         try {
             audioManager?.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.75f)
+            if (hasActiveSession.get()) {
+                if (audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+                applyCommunicationRouting(audioManager, isSpeaker.get())
+            } else {
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
+            }
+            logAudioState(context, "ensureAudioCaptureStarted")
         } catch (_: Exception) {}
     }
 
@@ -179,7 +230,15 @@ object RealVoipEngine {
         isSpeaker.set(speaker)
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            applyCommunicationRouting(audioManager, speaker)
+            if (hasActiveSession.get()) {
+                applyCommunicationRouting(audioManager, speaker)
+            } else if (audioManager != null) {
+                audioManager.isMicrophoneMute = false
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = speaker
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
+            }
+            logAudioState(context, "setSpeaker($speaker)")
         } catch (_: Throwable) {}
         ZegoCallManager.setSpeakerEnabled(context, speaker)
     }
@@ -203,6 +262,7 @@ object RealVoipEngine {
             @Suppress("DEPRECATION")
             audioManager?.isSpeakerphoneOn = false
             audioManager?.isMicrophoneMute = false
+            logAudioState(context, "stopVoipSession")
         } catch (_: Exception) {}
     }
 }

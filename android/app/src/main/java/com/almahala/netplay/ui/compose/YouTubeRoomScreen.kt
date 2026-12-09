@@ -14,6 +14,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import java.io.File
 import android.view.Surface
 import android.view.TextureView
@@ -21,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -922,6 +924,7 @@ fun YouTubeRoomScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
+        Log.d("YouTubeRoomScreen", "[ANDROID-PERM] cameraPermissionLauncher result: granted=$isGranted")
         if (isStealthMode) {
             isCameraActive = false
             return@rememberLauncherForActivityResult
@@ -933,6 +936,7 @@ fun YouTubeRoomScreen(
             syncSocket.broadcastCameraState(true, isFrontCamera)
             Toast.makeText(context, "تم تفعيل الكاميرا 📹", Toast.LENGTH_SHORT).show()
         } else {
+            Log.e("YouTubeRoomScreen", "[ANDROID-PERM] CAMERA permission denied in YouTubeRoomScreen")
             Toast.makeText(context, "يرجى منح إذن الكاميرا للمتابعة 🔒", Toast.LENGTH_SHORT).show()
         }
     }
@@ -946,6 +950,7 @@ fun YouTubeRoomScreen(
         }
         val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        Log.d("YouTubeRoomScreen", "[ANDROID-PERM] audioPermissionLauncher result: micGranted=$micGranted grants=$grants")
         if (micGranted) {
             if (isPushToTalkMode) {
                 Toast.makeText(context, "تم تفعيل إذن الميكروفون، اضغط مطولاً للتحدث 🎙️", Toast.LENGTH_SHORT).show()
@@ -962,6 +967,7 @@ fun YouTubeRoomScreen(
             }
         } else {
             isIntercomTalking = false
+            Log.e("YouTubeRoomScreen", "[ANDROID-PERM] RECORD_AUDIO permission denied in YouTubeRoomScreen")
             Toast.makeText(context, "يرجى منح إذن الميكروفون للمتابعة 🔒", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1169,16 +1175,20 @@ fun YouTubeRoomScreen(
             val hasBtConnectPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
             } else true
+            Log.d("YouTubeRoomScreen", "[ANDROID-PERM] setIntercomTalkingState(talk=true): RECORD_AUDIO=$hasMicPerm BLUETOOTH_CONNECT=$hasBtConnectPerm")
 
-            if (!hasMicPerm || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBtConnectPerm && !hasRequestedBtConnectThisSession)) {
-                val needed = mutableListOf<String>()
-                if (!hasMicPerm) needed.add(Manifest.permission.RECORD_AUDIO)
+            if (!hasMicPerm) {
+                val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBtConnectPerm && !hasRequestedBtConnectThisSession) {
                     needed.add(Manifest.permission.BLUETOOTH_CONNECT)
                     hasRequestedBtConnectThisSession = true
                 }
                 audioPermissionLauncher.launch(needed.toTypedArray())
                 return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBtConnectPerm && !hasRequestedBtConnectThisSession) {
+                hasRequestedBtConnectThisSession = true
+                audioPermissionLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
             }
 
             hasJoinedZegoAudio = true
@@ -1812,7 +1822,22 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                                                 cacheMode = WebSettings.LOAD_DEFAULT
                                             }
-                                            webChromeClient = WebChromeClient()
+                                            webChromeClient = object : WebChromeClient() {
+                                                override fun onPermissionRequest(request: PermissionRequest?) {
+                                                    if (request == null) return
+                                                    val res = request.resources ?: emptyArray()
+                                                    val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                                    val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                                                    val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                                    val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                                    Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
+                                                    if (hasAudio && hasVideo) {
+                                                        request.grant(res)
+                                                    } else {
+                                                        request.deny()
+                                                    }
+                                                }
+                                            }
                                             var fallbackWatchVideoId = ""
                                             webViewClient = object : WebViewClient() {
                                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -2885,10 +2910,15 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                 ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)
                             } else 0.15f
 
+                            val zegoCamRev = ZegoCallManager.watchPartyStreamRevision
                             val remoteParticipants = roomUsers
                                 .filter { !it.id.equals(currentUserId, ignoreCase = true) }
                                 .distinctBy { it.id.lowercase() }
-                                .sortedWith(compareByDescending<YouTubeRoomUser> { it.hasCameraActive }.thenByDescending { it.isSpeaking })
+                                .sortedWith(
+                                    compareByDescending<YouTubeRoomUser> {
+                                        zegoCamRev >= 0 && (it.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(it.id))
+                                    }.thenByDescending { it.isSpeaking }
+                                )
 
                             val allCameraEntries = buildList<YouTubeRoomUser> {
                                 if (!isStealthMode) {
@@ -5351,7 +5381,10 @@ private fun YouTubeCameraTileWithVoiceBar(
     modifier: Modifier = Modifier
 ) {
     val tileContext = LocalContext.current
-    val isCamActive = if (isMe) isLocalCameraOn else entry.hasCameraActive
+    val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
+    val hasZegoCamOpen = if (!isMe) ZegoCallManager.isWatchPartyRemoteCameraOpen(entry.id) else isLocalCameraOn
+    val isRemoteVideoReady = if (!isMe) ZegoCallManager.isWatchPartyVideoReady(entry.id) else isLocalCameraOn
+    val isCamActive = if (isMe) isLocalCameraOn else (entry.hasCameraActive || hasZegoCamOpen)
     val isActiveSpeaking = entry.isSpeaking && !isMuted
     val borderColor = when {
         isActiveSpeaking -> Color(0xFF10B981)
@@ -5398,7 +5431,9 @@ private fun YouTubeCameraTileWithVoiceBar(
                             }
                         },
                         update = { tv ->
-                            ZegoCallManager.attachWatchPartyLocalView(tv)
+                            if (zegoStreamRev >= 0) {
+                                ZegoCallManager.attachWatchPartyLocalView(tv)
+                            }
                         },
                         onRelease = {
                             ZegoCallManager.attachWatchPartyLocalView(null)
@@ -5455,44 +5490,13 @@ private fun YouTubeCameraTileWithVoiceBar(
                     }
                 }
             } else {
-                if (entry.hasCameraActive) {
+                if (isCamActive) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(
-                                Brush.radialGradient(
-                                    listOf(Color(0xFF1E293B), Color(0xFF0B1120))
-                                )
-                            ),
+                            .background(Color(0xFF0B1120)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(if (isLarge) 54.dp else 32.dp)
-                                .clip(CircleShape)
-                                .background(entry.avatarBg)
-                                .border(
-                                    2.dp,
-                                    if (isActiveSpeaking) Color(0xFF10B981) else Color.White.copy(alpha = 0.25f),
-                                    CircleShape
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = entry.name.take(1),
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = if (isLarge) 20.sp else 12.sp
-                            )
-                            if (hasProfilePhoto) {
-                                AsyncImage(
-                                    model = resolvedAvatarModel,
-                                    contentDescription = entry.name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                        }
                         key(entry.id) {
                             AndroidView(
                                 factory = { ctx ->
@@ -5501,13 +5505,44 @@ private fun YouTubeCameraTileWithVoiceBar(
                                     }
                                 },
                                 update = { tv ->
-                                    ZegoCallManager.attachWatchPartyRemoteView(entry.id, tv)
+                                    if (zegoStreamRev >= 0) {
+                                        ZegoCallManager.attachWatchPartyRemoteView(entry.id, tv)
+                                    }
                                 },
                                 onRelease = {
                                     ZegoCallManager.attachWatchPartyRemoteView(entry.id, null)
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+                        if (!isRemoteVideoReady) {
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isLarge) 54.dp else 32.dp)
+                                    .clip(CircleShape)
+                                    .background(entry.avatarBg)
+                                    .border(
+                                        2.dp,
+                                        if (isActiveSpeaking) Color(0xFF10B981) else Color.White.copy(alpha = 0.25f),
+                                        CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = entry.name.take(1),
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = if (isLarge) 20.sp else 12.sp
+                                )
+                                if (hasProfilePhoto) {
+                                    AsyncImage(
+                                        model = resolvedAvatarModel,
+                                        contentDescription = entry.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
                         }
                         Box(
                             modifier = Modifier
