@@ -710,6 +710,17 @@ fun MoviesRoomScreen(
     }
 
     fun toggleCameraWithPermission() {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "movies",
+                eventTag = if (isCameraActive) "CAM_OFF_TAP_MOVIES" else "CAM_ON_TAP_MOVIES",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         if (isStealthMode) {
             isCameraActive = false
             Toast.makeText(context, "وضع التخفي مفعّل: الكاميرا معطلة للبقاء مخفياً 👻", Toast.LENGTH_SHORT).show()
@@ -732,6 +743,17 @@ fun MoviesRoomScreen(
     }
 
     fun toggleIntercomWithPermission() {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "movies",
+                eventTag = if (isIntercomTalking) "MIC_OFF_TAP_MOVIES" else "MIC_ON_TAP_MOVIES",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         if (isStealthMode) {
             isIntercomTalking = false
             Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
@@ -783,6 +805,17 @@ fun MoviesRoomScreen(
     }
 
     LaunchedEffect(roomId) {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "movies",
+                eventTag = "ROOM_ENTER_MOVIES",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!hasMic || !hasCam) {
@@ -2120,9 +2153,12 @@ fun MoviesRoomScreen(
                         // ----------------------------------------------------
                         MoviesRoomSubTab.INTERCOM -> {
                             Column(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(vertical = 10.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 val myUser = roomUsers.find { it.id == currentUserId }
                                 val isMutedByMod = myUser?.isMutedVoice == true
@@ -2137,14 +2173,6 @@ fun MoviesRoomScreen(
                                         .border(4.dp, Color.White, CircleShape)
                                         .shadow(10.dp, CircleShape)
                                         .clickable {
-                                            if (isStealthMode) {
-                                                Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل 👻", Toast.LENGTH_SHORT).show()
-                                                return@clickable
-                                            }
-                                            if (isMutedByMod) {
-                                                Toast.makeText(context, "المايكروفون مكتوم من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
-                                                return@clickable
-                                            }
                                             toggleIntercomWithPermission()
                                         },
                                     contentAlignment = Alignment.Center
@@ -2156,7 +2184,6 @@ fun MoviesRoomScreen(
                                         modifier = Modifier.size(52.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(14.dp))
                                 Text(
                                     text = if (isMutedByMod) "المايك مكتوم من قبل المشرف 🔇" else if (isIntercomTalking) "الميكروفون مفتوح - البث مباشر لجميع الأعضاء 🎙️" else "اضغط للتحدث في الهوكي توكي الصوتي المباشر",
                                     fontSize = 12.sp,
@@ -2164,12 +2191,61 @@ fun MoviesRoomScreen(
                                     fontFamily = TajawalFontFamily,
                                     color = if (isIntercomTalking) Color(0xFF10B981) else Color(0xFF1E3A8A)
                                 )
-                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "الصوت مباشر من السماعة الخارجية لجميع المتواجدين (Zego Audio Engine)",
                                     fontSize = 10.sp,
                                     color = Color(0xFF64748B),
                                     fontFamily = TajawalFontFamily
+                                )
+
+                                // Mic Sensitivity Slider Card
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isDark) DarkSurface else Color.White,
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "حساسية وقوة التقاط الميكروفون",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                            )
+                                            Text(
+                                                text = "${(micSensitivity * 100).toInt()}%",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFF10B981)
+                                            )
+                                        }
+                                        Slider(
+                                            value = micSensitivity,
+                                            onValueChange = { micSensitivity = it },
+                                            valueRange = 0.5f..1.5f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFF10B981),
+                                                activeTrackColor = Color(0xFF10B981),
+                                                inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFD1FAE5)
+                                            )
+                                        )
+                                    }
+                                }
+
+                                ZegoLiveDiagnosticsCard(
+                                    context = context,
+                                    roomId = zegoAudioRoomId,
+                                    roomType = "movies",
+                                    isDark = isDark
                                 )
                             }
                         }

@@ -71,8 +71,16 @@ object AdminApiClient {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun getBaseUrl(context: Context): String {
-        val saved = getPrefs(context).getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
-        return saved.trimEnd('/').ifBlank { DEFAULT_BASE_URL }
+        val saved = getPrefs(context).getString(KEY_BASE_URL, DEFAULT_BASE_URL)?.trim()?.trimEnd('/') ?: DEFAULT_BASE_URL
+        if (saved.isBlank() ||
+            saved.contains("al-mahalla.ahmed1986y.com", ignoreCase = true) ||
+            saved.contains("api.ahmed1986y.com", ignoreCase = true) ||
+            saved.contains("al-mahalla.ahmed1986y5.workers.dev", ignoreCase = true)
+        ) {
+            setBaseUrl(context, DEFAULT_BASE_URL)
+            return DEFAULT_BASE_URL
+        }
+        return saved
     }
 
     fun setBaseUrl(context: Context, url: String) {

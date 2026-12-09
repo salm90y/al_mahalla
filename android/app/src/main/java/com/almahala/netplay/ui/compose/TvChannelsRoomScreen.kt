@@ -668,6 +668,17 @@ fun TvChannelsRoomScreen(
     }
 
     fun toggleCameraWithPermission() {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "tv",
+                eventTag = if (isCameraActive) "CAM_OFF_TAP_TV" else "CAM_ON_TAP_TV",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         if (isStealthMode) {
             isCameraActive = false
             Toast.makeText(context, "وضع التخفي مفعّل: الكاميرا معطلة للبقاء مخفياً 👻", Toast.LENGTH_SHORT).show()
@@ -690,6 +701,17 @@ fun TvChannelsRoomScreen(
     }
 
     fun toggleIntercomWithPermission() {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "tv",
+                eventTag = if (isIntercomTalking) "MIC_OFF_TAP_TV" else "MIC_ON_TAP_TV",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         if (isStealthMode) {
             isIntercomTalking = false
             Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
@@ -794,6 +816,17 @@ fun TvChannelsRoomScreen(
     }
 
     LaunchedEffect(roomId) {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "tv",
+                eventTag = "ROOM_ENTER_TV",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!hasMic || !hasCam) {
@@ -2108,9 +2141,12 @@ fun TvChannelsRoomScreen(
                         // ----------------------------------------------------
                         TvRoomSubTab.INTERCOM -> {
                             Column(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(vertical = 10.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 val myUser = roomUsers.find { it.id == currentUserId }
                                 val isMutedByMod = myUser?.isMutedVoice == true
@@ -2125,10 +2161,6 @@ fun TvChannelsRoomScreen(
                                         .border(4.dp, Color.White, CircleShape)
                                         .shadow(10.dp, CircleShape)
                                         .clickable {
-                                            if (isMutedByMod) {
-                                                Toast.makeText(context, "المايكروفون مكتوم من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
-                                                return@clickable
-                                            }
                                             toggleIntercomWithPermission()
                                         },
                                     contentAlignment = Alignment.Center
@@ -2140,18 +2172,23 @@ fun TvChannelsRoomScreen(
                                         modifier = Modifier.size(52.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(14.dp))
                                 Text(
                                     text = if (isMutedByMod) "المايك مكتوم من قبل المشرف 🔇" else if (isIntercomTalking) "الميكروفون مفتوح - البث مباشر لجميع الأعضاء 🎙️" else "اضغط للتحدث في الهوكي توكي الصوتي المباشر",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = if (isIntercomTalking) Color(0xFF10B981) else Color(0xFF0369A1)
                                 )
-                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "الصوت مباشر من مكبر الصوت لجميع المتواجدين (Zego Audio Engine)",
                                     fontSize = 10.sp,
                                     color = Color(0xFF64748B)
+                                )
+
+                                ZegoLiveDiagnosticsCard(
+                                    context = context,
+                                    roomId = zegoAudioRoomId,
+                                    roomType = "tv",
+                                    isDark = isDark
                                 )
                             }
                         }

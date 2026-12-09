@@ -10683,7 +10683,7 @@ export default {
 
       if ((url.pathname === "/api/zego/diagnostics" || url.pathname === "/api/zego/telemetry") && method === "POST") {
         const auth = await getAuthUser();
-        const body = await readBody();
+        const body = await request.json<any>().catch(() => ({}));
         const rawUserId = String(body.userId || body.user_id || auth?.id || "").trim().slice(0, 128);
         const rawRoomId = String(body.roomId || body.room_id || "").trim().slice(0, 128);
         if (!rawUserId || !rawRoomId) {

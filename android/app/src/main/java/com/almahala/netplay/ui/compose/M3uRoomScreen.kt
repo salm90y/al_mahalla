@@ -1318,6 +1318,19 @@ fun M3uRoomScreen(
             )
         } catch (_: Throwable) {}
     }
+    LaunchedEffect(zegoRoomId) {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "m3u",
+                eventTag = "ROOM_ENTER_M3U",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
+    }
     LaunchedEffect(zegoRoomId, accessVerified) {
         if (!accessVerified) return@LaunchedEffect
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED

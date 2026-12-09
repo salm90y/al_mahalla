@@ -841,15 +841,16 @@ fun YouTubeRoomScreen(
             },
             onVoiceStateReceived = { uId, uName, isTalking ->
                 upsertRemoteUser(uId = uId, uName = uName, isTalking = isTalking)
-                if (isTalking && !hasJoinedZegoAudio && !isRoomDisposed) {
+                if (isTalking && roomPermissionsReady && !hasJoinedZegoAudio && !isRoomDisposed) {
                     hasJoinedZegoAudio = true
                     try {
                         ZegoCallManager.joinWatchParty(
                             context = context.applicationContext,
-                            roomId = "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}",
+                            roomId = zegoAudioRoomId,
                             userId = currentUserId,
                             userName = currentUserName,
-                            isStealthMode = isStealthMode
+                            isStealthMode = isStealthMode,
+                            roomType = "youtube"
                         )
                     } catch (_: Throwable) {}
                 }
@@ -1137,6 +1138,17 @@ fun YouTubeRoomScreen(
     }
 
     fun toggleCameraWithPermission() {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "youtube",
+                eventTag = if (isCameraActive) "CAM_OFF_TAP_YOUTUBE" else "CAM_ON_TAP_YOUTUBE",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         if (isStealthMode) {
             isCameraActive = false
             Toast.makeText(context, "وضع التخفي مفعّل: أنت تشاهد بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
@@ -1160,6 +1172,17 @@ fun YouTubeRoomScreen(
     }
 
     fun setIntercomTalkingState(talk: Boolean) {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "youtube",
+                eventTag = if (talk) "MIC_ON_TAP_YOUTUBE" else "MIC_OFF_TAP_YOUTUBE",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         if (isStealthMode) {
             isIntercomTalking = false
             Toast.makeText(context, "وضع التخفي مفعّل: أنت تستمع بصمت كامل بدون الظهور للجميع 👻", Toast.LENGTH_SHORT).show()
@@ -1242,6 +1265,17 @@ fun YouTubeRoomScreen(
 
     // Request RECORD_AUDIO and CAMERA permissions immediately on room entry BEFORE Zego initializes/joins
     LaunchedEffect(roomId) {
+        try {
+            ZegoCallManager.reportRoomEventTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "youtube",
+                eventTag = "ROOM_ENTER_YOUTUBE",
+                forceImmediate = true
+            )
+        } catch (_: Throwable) {}
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!hasMic || !hasCam) {
@@ -3755,6 +3789,14 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             syncSocket.broadcastVoiceState(true, level)
                                         }
                                     },
+                                    isDark = isDark
+                                )
+
+                                // Live Zego Audio/Room Diagnostic Card directly below Mic Sensitivity bar
+                                ZegoLiveDiagnosticsCard(
+                                    context = context,
+                                    roomId = zegoAudioRoomId,
+                                    roomType = "youtube",
                                     isDark = isDark
                                 )
 
