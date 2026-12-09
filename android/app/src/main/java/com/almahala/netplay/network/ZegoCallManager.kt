@@ -1010,11 +1010,11 @@ object ZegoCallManager {
                     }
                 } else if (errorCode != 0 && streamID != null && currentRoomId.isNotEmpty()) {
                     val uid = remoteStreamToUser[streamID]
-                    if (uid != null && findRemoteStreamIdForUser(uid) == streamId) {
+                    if (uid != null && findRemoteStreamIdForUser(uid) == streamID) {
                         mainHandler.postDelayed({
                             val eg = zegoEngine ?: return@postDelayed
-                            if (findRemoteStreamIdForUser(uid) == streamId && loggedInRoomId == currentRoomId) {
-                                playRemoteStreamSafe(eg, streamId, uid, forceRebind = true)
+                            if (findRemoteStreamIdForUser(uid) == streamID && loggedInRoomId == currentRoomId) {
+                                playRemoteStreamSafe(eg, streamID, uid, forceRebind = true)
                             }
                         }, 900L)
                     }
