@@ -687,6 +687,13 @@ fun YouTubeRoomScreen(
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM ID (unified .trim() identifier matching server & telemetry)
     val zegoAudioRoomId = remember(roomId) { roomId.trim() }
 
+    var roomPermissionsReady by remember(roomId) {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
     // REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
     val syncSocket = remember(roomId) {
         YouTubeSyncWebSocket(
@@ -1239,13 +1246,6 @@ fun YouTubeRoomScreen(
 
     fun toggleIntercomWithPermission() {
         setIntercomTalkingState(!isIntercomTalking)
-    }
-
-    var roomPermissionsReady by remember(roomId) {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
     }
 
     val roomEntryPermissionsLauncher = rememberLauncherForActivityResult(
