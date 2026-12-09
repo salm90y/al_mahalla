@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LiveTv
@@ -321,6 +322,7 @@ fun AdminDashboardRoot(
                             val navItems = listOf(
                                 Triple(0, "القيادة", Icons.Default.Analytics),
                                 Triple(1, "الحسابات", Icons.Default.People),
+                                Triple(6, "Zego", Icons.Default.GraphicEq),
                                 Triple(2, "الإشعارات", Icons.Default.Campaign),
                                 Triple(3, "البيانات", Icons.Default.Dns),
                                 Triple(5, "التحديث", Icons.Default.SystemUpdate),
@@ -377,7 +379,8 @@ fun AdminDashboardRoot(
                         isDark = isDark,
                         onOpenUsers = { selectedTab = 1 },
                         onOpenBroadcasts = { selectedTab = 2 },
-                        onOpenData = { selectedTab = 3 }
+                        onOpenData = { selectedTab = 3 },
+                        onOpenZegoMonitor = { selectedTab = 6 }
                     )
                     1 -> AccountsConsoleTab(
                         users = allUsers,
@@ -434,6 +437,7 @@ fun AdminDashboardRoot(
                         isDark = isDark,
                         onRefresh = { refreshAllData() }
                     )
+                    6 -> ZegoDiagnosticsMonitorTab(isDark = isDark)
                 }
             }
         }
@@ -447,7 +451,8 @@ private fun ConsoleCommandTab(
     isDark: Boolean,
     onOpenUsers: () -> Unit,
     onOpenBroadcasts: () -> Unit,
-    onOpenData: () -> Unit
+    onOpenData: () -> Unit,
+    onOpenZegoMonitor: () -> Unit
 ) {
     val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
     val elevated = if (isDark) ConsoleElevatedDark else ConsoleElevatedLight
@@ -496,6 +501,62 @@ private fun ConsoleCommandTab(
                         ServiceDotPill("R2", stats?.r2Healthy != false, textPrimary, elevated, border)
                         ServiceDotPill("KV", stats?.kvHealthy != false, textPrimary, elevated, border)
                     }
+                }
+            }
+        }
+
+        // Quick Shortcut Banner to Zego Audio/Video Monitor
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CommandCyan.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, CommandCyan.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenZegoMonitor)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = CommandCyan,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "تشخيص الصوت والكاميرا (Zego Monitor)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "مراقبة البث الحية للغرف والمكالمات واكتشاف الأخطاء فوراً",
+                                fontSize = 10.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+                    Text(
+                        text = "فتح",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = CommandCyan
+                    )
                 }
             }
         }

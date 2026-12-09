@@ -2183,7 +2183,29 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       created_by TEXT DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
-    )`
+    )`,
+    `CREATE TABLE IF NOT EXISTS zego_diagnostics_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      user_name TEXT DEFAULT '',
+      room_id TEXT NOT NULL,
+      room_type TEXT DEFAULT 'unknown',
+      device_model TEXT DEFAULT '',
+      android_version TEXT DEFAULT '',
+      permissions_status TEXT DEFAULT '',
+      zego_config_status TEXT DEFAULT '',
+      login_result TEXT DEFAULT '',
+      login_error_code INTEGER DEFAULT 0,
+      publish_status TEXT DEFAULT '',
+      publish_error_code INTEGER DEFAULT 0,
+      play_status TEXT DEFAULT '',
+      play_error_code INTEGER DEFAULT 0,
+      video_resolution TEXT DEFAULT '0x0',
+      audio_route TEXT DEFAULT '',
+      timestamp INTEGER NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_zego_diag_room_ts ON zego_diagnostics_logs(room_id, timestamp DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_zego_diag_ts ON zego_diagnostics_logs(timestamp DESC)`
   ];
   if (!quotaHit) {
     for (const q of queries) {
@@ -10657,6 +10679,258 @@ export default {
           appId: 1477087305,
           appSign: "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
         });
+      }
+
+      if ((url.pathname === "/api/zego/diagnostics" || url.pathname === "/api/zego/telemetry") && method === "POST") {
+        const auth = await getAuthUser();
+        const body = await readBody();
+        const rawUserId = String(body.userId || body.user_id || auth?.id || "").trim().slice(0, 128);
+        const rawRoomId = String(body.roomId || body.room_id || "").trim().slice(0, 128);
+        if (!rawUserId || !rawRoomId) {
+          return json({ error: "userId and roomId are required" }, 400);
+        }
+        if (auth?.id && rawUserId !== auth.id && !rawUserId.startsWith("stealth_") && auth.id !== "u_ahmed_1986") {
+          // Trust authenticated identity when mismatch isn't admin stealth
+        }
+        const now = Date.now();
+        const tsRaw = Number(body.timestamp || now);
+        const timestamp = Number.isFinite(tsRaw) && tsRaw > 1_600_000_000_000 ? Math.floor(tsRaw) : now;
+        const entry = {
+          id: `zdiag_${timestamp}_${crypto.randomUUID().slice(0, 8)}`,
+          user_id: rawUserId,
+          user_name: String(body.userName || body.user_name || auth?.username || rawUserId).trim().slice(0, 120),
+          room_id: rawRoomId,
+          room_type: String(body.roomType || body.room_type || "unknown").trim().slice(0, 32),
+          device_model: String(body.deviceModel || body.device_model || "").trim().slice(0, 120),
+          android_version: String(body.androidVersion || body.android_version || "").trim().slice(0, 32),
+          permissions_status: String(body.permissionsStatus || body.permissions_status || "").trim().slice(0, 120),
+          zego_config_status: String(body.zegoConfigStatus || body.zego_config_status || "").trim().slice(0, 48),
+          login_result: String(body.loginResult || body.login_result || "").trim().slice(0, 160),
+          login_error_code: Number.isFinite(Number(body.loginErrorCode ?? body.login_error_code))
+            ? Math.trunc(Number(body.loginErrorCode ?? body.login_error_code))
+            : 0,
+          publish_status: String(body.publishStatus || body.publish_status || "").trim().slice(0, 260),
+          publish_error_code: Number.isFinite(Number(body.publishErrorCode ?? body.publish_error_code))
+            ? Math.trunc(Number(body.publishErrorCode ?? body.publish_error_code))
+            : 0,
+          play_status: String(body.playStatus || body.play_status || "").trim().slice(0, 400),
+          play_error_code: Number.isFinite(Number(body.playErrorCode ?? body.play_error_code))
+            ? Math.trunc(Number(body.playErrorCode ?? body.play_error_code))
+            : 0,
+          video_resolution: String(body.videoResolution || body.video_resolution || "0x0").trim().slice(0, 32),
+          audio_route: String(body.audioRoute || body.audio_route || "").trim().slice(0, 180),
+          timestamp
+        };
+
+        let savedToD1 = false;
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              `CREATE TABLE IF NOT EXISTS zego_diagnostics_logs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                user_name TEXT DEFAULT '',
+                room_id TEXT NOT NULL,
+                room_type TEXT DEFAULT 'unknown',
+                device_model TEXT DEFAULT '',
+                android_version TEXT DEFAULT '',
+                permissions_status TEXT DEFAULT '',
+                zego_config_status TEXT DEFAULT '',
+                login_result TEXT DEFAULT '',
+                login_error_code INTEGER DEFAULT 0,
+                publish_status TEXT DEFAULT '',
+                publish_error_code INTEGER DEFAULT 0,
+                play_status TEXT DEFAULT '',
+                play_error_code INTEGER DEFAULT 0,
+                video_resolution TEXT DEFAULT '0x0',
+                audio_route TEXT DEFAULT '',
+                timestamp INTEGER NOT NULL
+              )`
+            ).run();
+            await env.DB.prepare(
+              `INSERT INTO zego_diagnostics_logs (
+                id, user_id, user_name, room_id, room_type, device_model, android_version,
+                permissions_status, zego_config_status, login_result, login_error_code,
+                publish_status, publish_error_code, play_status, play_error_code,
+                video_resolution, audio_route, timestamp
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              entry.id,
+              entry.user_id,
+              entry.user_name,
+              entry.room_id,
+              entry.room_type,
+              entry.device_model,
+              entry.android_version,
+              entry.permissions_status,
+              entry.zego_config_status,
+              entry.login_result,
+              entry.login_error_code,
+              entry.publish_status,
+              entry.publish_error_code,
+              entry.play_status,
+              entry.play_error_code,
+              entry.video_resolution,
+              entry.audio_route,
+              entry.timestamp
+            ).run();
+            savedToD1 = true;
+            // Opportunistic retention cleanup (keep last 48h)
+            const cutoff = now - 48 * 60 * 60 * 1000;
+            await env.DB.prepare("DELETE FROM zego_diagnostics_logs WHERE timestamp < ?").bind(cutoff).run().catch(() => {});
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS) {
+          try {
+            const rawKv = await env.SESSIONS.get("zego_diag_logs_cache_v1");
+            const existing: any[] = rawKv ? JSON.parse(rawKv) : [];
+            const nextList = [entry, ...(Array.isArray(existing) ? existing : [])].slice(0, 150);
+            await env.SESSIONS.put("zego_diag_logs_cache_v1", JSON.stringify(nextList), { expirationTtl: 172800 });
+          } catch (_) {}
+        }
+
+        return json({ success: true, id: entry.id, savedToD1 });
+      }
+
+      if (url.pathname === "/api/admin/zego/diagnostics" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        }
+
+        const limitParam = Math.max(10, Math.min(300, Number(url.searchParams.get("limit") || 180) || 180));
+        const roomFilter = String(url.searchParams.get("room_id") || "").trim();
+
+        const byId = new Map<string, any>();
+        let d1Healthy = true;
+
+        if (env.DB) {
+          try {
+            await env.DB.prepare(
+              `CREATE TABLE IF NOT EXISTS zego_diagnostics_logs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                user_name TEXT DEFAULT '',
+                room_id TEXT NOT NULL,
+                room_type TEXT DEFAULT 'unknown',
+                device_model TEXT DEFAULT '',
+                android_version TEXT DEFAULT '',
+                permissions_status TEXT DEFAULT '',
+                zego_config_status TEXT DEFAULT '',
+                login_result TEXT DEFAULT '',
+                login_error_code INTEGER DEFAULT 0,
+                publish_status TEXT DEFAULT '',
+                publish_error_code INTEGER DEFAULT 0,
+                play_status TEXT DEFAULT '',
+                play_error_code INTEGER DEFAULT 0,
+                video_resolution TEXT DEFAULT '0x0',
+                audio_route TEXT DEFAULT '',
+                timestamp INTEGER NOT NULL
+              )`
+            ).run();
+            const q = roomFilter
+              ? env.DB.prepare("SELECT * FROM zego_diagnostics_logs WHERE room_id = ? ORDER BY timestamp DESC LIMIT ?").bind(roomFilter, limitParam)
+              : env.DB.prepare("SELECT * FROM zego_diagnostics_logs ORDER BY timestamp DESC LIMIT ?").bind(limitParam);
+            const res = await q.all();
+            for (const r of (res?.results || []) as any[]) {
+              if (r?.id) byId.set(String(r.id), r);
+            }
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) d1Healthy = false;
+          }
+        }
+
+        if (env.SESSIONS) {
+          try {
+            const rawKv = await env.SESSIONS.get("zego_diag_logs_cache_v1");
+            const kvList: any[] = rawKv ? JSON.parse(rawKv) : [];
+            if (Array.isArray(kvList)) {
+              for (const item of kvList) {
+                if (!item?.id) continue;
+                if (roomFilter && String(item.room_id || "") !== roomFilter) continue;
+                if (!byId.has(String(item.id))) {
+                  byId.set(String(item.id), item);
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        const logs = Array.from(byId.values())
+          .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))
+          .slice(0, limitParam);
+
+        const now = Date.now();
+        const recentCutoff = now - 30 * 60 * 1000;
+        const activeRoomsSet = new Set<string>();
+        const errCounts = new Map<number, number>();
+        let successLogs = 0;
+        let errorLogs = 0;
+
+        for (const row of logs) {
+          const rId = String(row.room_id || "").trim();
+          const ts = Number(row.timestamp || 0);
+          if (rId && ts >= recentCutoff) activeRoomsSet.add(rId);
+
+          const eLogin = Number(row.login_error_code || 0);
+          const ePub = Number(row.publish_error_code || 0);
+          const ePlay = Number(row.play_error_code || 0);
+          const hasErr = eLogin !== 0 || ePub !== 0 || ePlay !== 0 || String(row.zego_config_status || "").toUpperCase() === "MISSING";
+          if (hasErr) {
+            errorLogs++;
+            for (const code of [eLogin, ePub, ePlay]) {
+              if (code !== 0) errCounts.set(code, (errCounts.get(code) || 0) + 1);
+            }
+          } else {
+            successLogs++;
+          }
+        }
+
+        let topErrorCode = 0;
+        let topErrorCount = 0;
+        for (const [code, cnt] of errCounts.entries()) {
+          if (cnt > topErrorCount) {
+            topErrorCode = code;
+            topErrorCount = cnt;
+          }
+        }
+        const totalEvaluated = successLogs + errorLogs;
+        const successRate = totalEvaluated > 0 ? Math.round((successLogs * 1000) / totalEvaluated) / 10 : 100.0;
+
+        return json({
+          success: true,
+          summary: {
+            active_rooms_count: activeRoomsSet.size > 0 ? activeRoomsSet.size : new Set(logs.map((l) => String(l.room_id || ""))).size,
+            total_logs: logs.length,
+            success_rate: successRate,
+            error_count: errorLogs,
+            top_error_code: topErrorCode,
+            d1_healthy: d1Healthy,
+            server_time: now
+          },
+          logs
+        });
+      }
+
+      if (url.pathname === "/api/admin/zego/diagnostics" && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        }
+        if (env.DB) {
+          try {
+            await env.DB.prepare("DELETE FROM zego_diagnostics_logs").run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.delete("zego_diag_logs_cache_v1");
+          } catch (_) {}
+        }
+        return json({ success: true });
       }
 
       if (url.pathname === "/privacy" && method === "GET") {

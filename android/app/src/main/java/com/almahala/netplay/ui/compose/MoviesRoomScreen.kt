@@ -323,8 +323,8 @@ fun MoviesRoomScreen(
         }
     }
 
-    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION IN SAFE AUDIENCE MODE
-    val zegoAudioRoomId = remember(roomId) { "mov_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}" }
+    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION (unified .trim() identifier)
+    val zegoAudioRoomId = remember(roomId) { roomId.trim() }
 
     // REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
     val syncSocket = remember(roomId) {
@@ -760,16 +760,60 @@ fun MoviesRoomScreen(
         }
     }
 
-    // Connect WebSocket and fetch authoritative initial state
-    LaunchedEffect(roomId, zegoAudioRoomId) {
+    var roomPermissionsReady by remember(roomId) {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val roomEntryPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        roomPermissionsReady = true
+        try {
+            ZegoCallManager.reportRoomPermissionsTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "movies"
+            )
+        } catch (_: Throwable) {}
+    }
+
+    LaunchedEffect(roomId) {
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic || !hasCam) {
+            roomEntryPermissionsLauncher.launch(
+                arrayOf(
+                    Manifest.permission.RECORD_AUDIO,
+                    Manifest.permission.CAMERA
+                )
+            )
+        } else {
+            roomPermissionsReady = true
+        }
+    }
+
+    LaunchedEffect(zegoAudioRoomId, roomPermissionsReady) {
+        if (!roomPermissionsReady) return@LaunchedEffect
         try {
             ZegoCallManager.joinWatchParty(
                 context = context.applicationContext,
                 roomId = zegoAudioRoomId,
                 userId = currentUserId,
                 userName = currentUserName,
-                isStealthMode = isStealthMode
+                isStealthMode = isStealthMode,
+                roomType = "movies"
             )
+        } catch (_: Throwable) {}
+    }
+
+    // Connect WebSocket and fetch authoritative initial state
+    LaunchedEffect(roomId) {
+        try {
             syncSocket.connect()
             MoviesRoomManager.getRoomLatest(context, roomId) { latestRoom: PublicMoviesRoom? ->
                 if (latestRoom != null && latestRoom.streamUrl.isNotBlank()) {

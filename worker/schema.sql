@@ -142,3 +142,29 @@ INSERT OR IGNORE INTO tv_channels (id, name, title, category, logo_url, stream_u
 ('ch_osn_movies', 'OSN Movies', 'قناة OSN Movies Action HD', 'قنوات سينمائية', 'https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80', 'http://maxshowplayer.site:2052/live/13968296781874/20098269331298/903.m3u8', 21),
 ('ch_zee_alwan', 'زي ألوان', 'قناة زي ألوان HD دراما هندية ومدبلجة', 'قنوات ترفيهية', 'https://images.unsplash.com/photo-1518791841217-8f162f1e1131?w=600&auto=format&fit=crop&q=80', 'http://maxshowplayer.site:2052/live/13968296781874/20098269331298/904.m3u8', 22);
 
+-- Independent Zego Audio/Video Diagnostics Logs Table (Does not alter any existing user or room schemas)
+CREATE TABLE IF NOT EXISTS zego_diagnostics_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    user_name TEXT DEFAULT '',
+    room_id TEXT NOT NULL,
+    room_type TEXT DEFAULT 'unknown',
+    device_model TEXT DEFAULT '',
+    android_version TEXT DEFAULT '',
+    permissions_status TEXT DEFAULT '',
+    zego_config_status TEXT DEFAULT '',
+    login_result TEXT DEFAULT '',
+    login_error_code INTEGER DEFAULT 0,
+    publish_status TEXT DEFAULT '',
+    publish_error_code INTEGER DEFAULT 0,
+    play_status TEXT DEFAULT '',
+    play_error_code INTEGER DEFAULT 0,
+    video_resolution TEXT DEFAULT '0x0',
+    audio_route TEXT DEFAULT '',
+    timestamp INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_zego_diag_room_ts ON zego_diagnostics_logs(room_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_zego_diag_ts ON zego_diagnostics_logs(timestamp DESC);
+
+

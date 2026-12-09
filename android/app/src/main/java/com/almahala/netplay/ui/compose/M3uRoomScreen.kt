@@ -20,6 +20,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -55,6 +57,8 @@ import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.UserProfile
 import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.RealVoipEngine
+import com.almahala.netplay.network.ZegoCallManager
 import kotlinx.coroutines.delay
 import java.net.URLEncoder
 
@@ -1277,6 +1281,10 @@ fun M3uRoomScreen(
 ) {
     val context = LocalContext.current
     val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
+    val isStealthMode = remember { RoomNavState.isStealthMode }
+    val currentUserId = remember { CloudflareClient.getCurrentUserId(context) }
+    val currentUserName = remember { CloudflareClient.getCurrentUsername(context) }
+    val zegoRoomId = remember(roomId) { roomId.trim().ifBlank { "m3u_default_room" } }
 
     val isDark = isAppInDarkTheme()
     val screenBg = getAppScreenBackground()
@@ -1290,6 +1298,62 @@ fun M3uRoomScreen(
     val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
 
     var accessVerified by remember { mutableStateOf(isAdmin) }
+    var roomPermissionsReady by remember(zegoRoomId) {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val roomEntryPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        roomPermissionsReady = true
+        try {
+            ZegoCallManager.reportRoomPermissionsTelemetry(
+                context = context.applicationContext,
+                roomId = zegoRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "m3u"
+            )
+        } catch (_: Throwable) {}
+    }
+    LaunchedEffect(zegoRoomId, accessVerified) {
+        if (!accessVerified) return@LaunchedEffect
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic || !hasCam) {
+            roomEntryPermissionsLauncher.launch(
+                arrayOf(
+                    Manifest.permission.RECORD_AUDIO,
+                    Manifest.permission.CAMERA
+                )
+            )
+        } else {
+            roomPermissionsReady = true
+        }
+    }
+    LaunchedEffect(zegoRoomId, accessVerified, roomPermissionsReady) {
+        if (!accessVerified || !roomPermissionsReady) return@LaunchedEffect
+        try {
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode,
+                roomType = "m3u"
+            )
+        } catch (_: Throwable) {}
+    }
+    DisposableEffect(zegoRoomId) {
+        onDispose {
+            try {
+                ZegoCallManager.endCall(context.applicationContext, zegoRoomId)
+                RealVoipEngine.stopVoipSession(context.applicationContext)
+            } catch (_: Throwable) {}
+        }
+    }
     var selectedTab by remember { mutableStateOf(0) } // 0 = Channels & Input, 1 = Saved Playlists
     var playlistTitleInput by remember { mutableStateOf(roomTitle.ifBlank { "" }) }
     var m3uUrlInput by remember { mutableStateOf(initialStreamUrl) }

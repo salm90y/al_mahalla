@@ -684,8 +684,8 @@ fun YouTubeRoomScreen(
         }
     }
 
-    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM ID (declared before syncSocket so callbacks can access it)
-    val zegoAudioRoomId = remember(roomId) { "yt_room_${roomId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)}" }
+    // REAL ZEGO WALKIE-TALKIE AUDIO ROOM ID (unified .trim() identifier matching server & telemetry)
+    val zegoAudioRoomId = remember(roomId) { roomId.trim() }
 
     // REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
     val syncSocket = remember(roomId) {
@@ -1218,23 +1218,67 @@ fun YouTubeRoomScreen(
         setIntercomTalkingState(!isIntercomTalking)
     }
 
-    // Connect WebSocket, join Zego Watch-Party room for live audio/video playback, and fetch authoritative initial state
-    LaunchedEffect(roomId, zegoAudioRoomId) {
+    var roomPermissionsReady by remember(roomId) {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val roomEntryPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        roomPermissionsReady = true
+        try {
+            ZegoCallManager.reportRoomPermissionsTelemetry(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                roomType = "youtube"
+            )
+        } catch (_: Throwable) {}
+    }
+
+    // Request RECORD_AUDIO and CAMERA permissions immediately on room entry BEFORE Zego initializes/joins
+    LaunchedEffect(roomId) {
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic || !hasCam) {
+            roomEntryPermissionsLauncher.launch(
+                arrayOf(
+                    Manifest.permission.RECORD_AUDIO,
+                    Manifest.permission.CAMERA
+                )
+            )
+        } else {
+            roomPermissionsReady = true
+        }
+    }
+
+    // Join Zego Watch-Party room ONLY after runtime permissions check finishes
+    LaunchedEffect(zegoAudioRoomId, roomPermissionsReady) {
+        if (!roomPermissionsReady || isRoomDisposed) return@LaunchedEffect
+        hasJoinedZegoAudio = true
+        try {
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode,
+                roomType = "youtube"
+            )
+        } catch (_: Throwable) {}
+    }
+
+    // Connect WebSocket, mount player, and fetch authoritative initial state
+    LaunchedEffect(roomId) {
         try {
             // Allow NavHost route transition to finish settling before attaching WebView surface
             delay(180)
             if (!isRoomDisposed) {
                 isWebViewMounted = true
-                hasJoinedZegoAudio = true
-                try {
-                    ZegoCallManager.joinWatchParty(
-                        context = context.applicationContext,
-                        roomId = zegoAudioRoomId,
-                        userId = currentUserId,
-                        userName = currentUserName,
-                        isStealthMode = isStealthMode
-                    )
-                } catch (_: Throwable) {}
             }
             syncSocket.connect()
             YouTubeRoomManager.recordVisitedRoom(

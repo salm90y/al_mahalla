@@ -2,7 +2,6 @@ package com.almahala.netplay.network
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
@@ -10,14 +9,14 @@ import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * RealVoipEngine: Audio device coordinator for voice and video calling.
- * Cooperates cleanly with Zego Express Calling Engine without resetting AudioManager mid-stream.
+ * RealVoipEngine: Lightweight session state tracker that lets Zego Express SDK
+ * exclusively own Android AudioManager (ZegoAudioDeviceMode.COMMUNICATION) without fighting it.
  */
 object RealVoipEngine {
     private const val TAG = "RealVoipEngine"
 
     private val isMuted = AtomicBoolean(false)
-    private val isSpeaker = AtomicBoolean(false)
+    private val isSpeaker = AtomicBoolean(true)
     private val hasActiveSession = AtomicBoolean(false)
     @Volatile private var currentRoomId: String = ""
     private var audioFocusRequest: Any? = null
@@ -103,45 +102,13 @@ object RealVoipEngine {
             val spk = am.isSpeakerphoneOn
             Log.d(
                 TAG,
-                "[ANDROID-PERM] AudioState($stage): micPerm=$hasMicPerm mode=${am.mode} micMute=${am.isMicrophoneMute} speaker=$spk commDev=$commDev voiceVol=$voiceVol/$voiceMax musicVol=$musicVol/$musicMax"
+                "[AUDIO-DIAG] $stage: micPerm=$hasMicPerm mode=${am.mode} micMute=${am.isMicrophoneMute} speaker=$spk commDev=$commDev voiceVol=$voiceVol/$voiceMax musicVol=$musicVol/$musicMax"
             )
         } catch (_: Throwable) {}
     }
 
-    private fun applyCommunicationRouting(audioManager: AudioManager?, speaker: Boolean) {
-        if (audioManager == null) return
-        try {
-            audioManager.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.80f)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                try {
-                    val devices = audioManager.availableCommunicationDevices
-                    val hasExternal = devices.any {
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-                    }
-                    if (!hasExternal || speaker) {
-                        val targetType = if (speaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                        val targetDev = devices.firstOrNull { it.type == targetType }
-                        if (targetDev != null) {
-                            audioManager.setCommunicationDevice(targetDev)
-                        }
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "[ANDROID-PERM] setCommunicationDevice warning: ${e.message}")
-                }
-            }
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = speaker
-        } catch (e: Throwable) {
-            Log.w(TAG, "Communication routing warning: ${e.message}")
-        }
-    }
-
     /**
-     * Start voice session once per roomId: prepares audible call volumes without fighting Zego's audio routing.
+     * Prepare call session state cleanly while letting Zego Express SDK manage AudioManager routing.
      */
     fun startVoipSession(
         context: Context,
@@ -161,35 +128,29 @@ object RealVoipEngine {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         requestVoiceAudioFocus(audioManager)
         try {
-            if (audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-            applyCommunicationRouting(audioManager, speakerOn)
+            audioManager?.isMicrophoneMute = false
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.80f)
             logAudioState(context, "startVoipSession(outgoing=$isOutgoing,speaker=$speakerOn)")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed setting audio manager mode: ${e.message}")
+            Log.w(TAG, "startVoipSession warning: ${e.message}")
         }
     }
 
     /**
-     * Prepare audio hardware cleanly for Watch-Party co-watch rooms without forcing VoIP earpiece mode.
+     * Never override AudioManager.mode to MODE_NORMAL or call clearCommunicationDevice() here —
+     * Zego Express SDK owns AudioManager under ZegoAudioDeviceMode.COMMUNICATION.
      */
     fun ensureWatchPartyAudioReady(context: Context, speakerOn: Boolean = true) {
         try {
             hasActiveSession.set(false)
             currentRoomId = ""
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            abandonVoiceAudioFocus(audioManager)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                try { audioManager.clearCommunicationDevice() } catch (_: Throwable) {}
+            isSpeaker.set(speakerOn)
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audioManager != null) {
+                audioManager.isMicrophoneMute = false
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.75f)
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
             }
-            if (audioManager.mode != AudioManager.MODE_NORMAL) {
-                audioManager.mode = AudioManager.MODE_NORMAL
-            }
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = speakerOn
-            audioManager.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
             logAudioState(context, "ensureWatchPartyAudioReady(speaker=$speakerOn)")
         } catch (e: Throwable) {
             Log.w(TAG, "ensureWatchPartyAudioReady warning: ${e.message}")
@@ -197,26 +158,20 @@ object RealVoipEngine {
     }
 
     /**
-     * Re-check audio capture cleanly after RECORD_AUDIO permission grant
+     * Unmute hardware mic and confirm audible volumes without fighting Zego AudioManager ownership.
      */
     fun ensureAudioCaptureStarted(context: Context) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         try {
             audioManager?.isMicrophoneMute = false
-            if (hasActiveSession.get()) {
-                if (audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
-                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                }
-                applyCommunicationRouting(audioManager, isSpeaker.get())
-            } else {
-                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
-            }
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.75f)
+            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
             logAudioState(context, "ensureAudioCaptureStarted")
         } catch (_: Exception) {}
     }
 
     /**
-     * Mute / Unmute local microphone
+     * Mute / Unmute local microphone via ZegoCallManager.
      */
     fun setMute(muted: Boolean) {
         isMuted.set(muted)
@@ -224,27 +179,20 @@ object RealVoipEngine {
     }
 
     /**
-     * Switch Speaker / Earpiece
+     * Switch Speaker / Earpiece cleanly via Zego Express SDK.
      */
     fun setSpeaker(context: Context, speaker: Boolean) {
         isSpeaker.set(speaker)
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (hasActiveSession.get()) {
-                applyCommunicationRouting(audioManager, speaker)
-            } else if (audioManager != null) {
-                audioManager.isMicrophoneMute = false
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = speaker
-                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
-            }
+            audioManager?.isMicrophoneMute = false
             logAudioState(context, "setSpeaker($speaker)")
         } catch (_: Throwable) {}
         ZegoCallManager.setSpeakerEnabled(context, speaker)
     }
 
     /**
-     * Stop and release audio device settings
+     * Release focus cleanly when leaving a session, without clobbering active Watch-Party Zego rooms.
      */
     fun stopVoipSession(context: Context) {
         hasActiveSession.set(false)
@@ -255,12 +203,14 @@ object RealVoipEngine {
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             abandonVoiceAudioFocus(audioManager)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                try { audioManager?.clearCommunicationDevice() } catch (_: Throwable) {}
+            if (!ZegoCallManager.isRoomActive()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try { audioManager?.clearCommunicationDevice() } catch (_: Throwable) {}
+                }
+                audioManager?.mode = AudioManager.MODE_NORMAL
+                @Suppress("DEPRECATION")
+                audioManager?.isSpeakerphoneOn = false
             }
-            audioManager?.mode = AudioManager.MODE_NORMAL
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = false
             audioManager?.isMicrophoneMute = false
             logAudioState(context, "stopVoipSession")
         } catch (_: Exception) {}

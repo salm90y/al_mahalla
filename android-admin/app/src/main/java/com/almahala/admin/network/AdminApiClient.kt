@@ -21,6 +21,9 @@ import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
+import com.almahala.admin.model.ZegoDiagnosticEntry
+import com.almahala.admin.model.ZegoDiagnosticsBundle
+import com.almahala.admin.model.ZegoDiagnosticsSummary
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType
@@ -1224,6 +1227,71 @@ object AdminApiClient {
             } catch (_: Exception) {
                 callback(false, emptyList(), "تعذر جلب سجل المكالمات")
             }
+        }
+    }
+
+    fun fetchZegoDiagnostics(
+        context: Context,
+        limit: Int = 200,
+        callback: (Boolean, ZegoDiagnosticsBundle?, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/zego/diagnostics?limit=$limit", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(body)
+                val sumObj = json.optJSONObject("summary") ?: JSONObject()
+                val summary = ZegoDiagnosticsSummary(
+                    activeRoomsCount = sumObj.optInt("active_rooms_count", 0),
+                    totalLogs = sumObj.optInt("total_logs", 0),
+                    successRate = sumObj.optDouble("success_rate", 100.0),
+                    errorCount = sumObj.optInt("error_count", 0),
+                    topErrorCode = sumObj.optInt("top_error_code", 0),
+                    d1Healthy = sumObj.optBoolean("d1_healthy", true),
+                    serverTime = sumObj.optLong("server_time", System.currentTimeMillis())
+                )
+                val arr = json.optJSONArray("logs") ?: JSONArray()
+                val entries = mutableListOf<ZegoDiagnosticEntry>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    entries.add(
+                        ZegoDiagnosticEntry(
+                            id = o.optString("id", ""),
+                            userId = o.optString("user_id", o.optString("userId", "")),
+                            userName = o.optString("user_name", o.optString("userName", "")),
+                            roomId = o.optString("room_id", o.optString("roomId", "")),
+                            roomType = o.optString("room_type", o.optString("roomType", "unknown")),
+                            deviceModel = o.optString("device_model", o.optString("deviceModel", "")),
+                            androidVersion = o.optString("android_version", o.optString("androidVersion", "")),
+                            permissionsStatus = o.optString("permissions_status", o.optString("permissionsStatus", "")),
+                            zegoConfigStatus = o.optString("zego_config_status", o.optString("zegoConfigStatus", "")),
+                            loginResult = o.optString("login_result", o.optString("loginResult", "")),
+                            loginErrorCode = o.optInt("login_error_code", o.optInt("loginErrorCode", 0)),
+                            publishStatus = o.optString("publish_status", o.optString("publishStatus", "")),
+                            publishErrorCode = o.optInt("publish_error_code", o.optInt("publishErrorCode", 0)),
+                            playStatus = o.optString("play_status", o.optString("playStatus", "")),
+                            playErrorCode = o.optInt("play_error_code", o.optInt("playErrorCode", 0)),
+                            videoResolution = o.optString("video_resolution", o.optString("videoResolution", "0x0")),
+                            audioRoute = o.optString("audio_route", o.optString("audioRoute", "")),
+                            timestamp = o.optLong("timestamp", 0L)
+                        )
+                    )
+                }
+                callback(true, ZegoDiagnosticsBundle(summary = summary, logs = entries), null)
+            } catch (_: Exception) {
+                callback(false, null, "تعذر قراءة تقارير تشخيص Zego")
+            }
+        }
+    }
+
+    fun clearZegoDiagnostics(
+        context: Context,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/zego/diagnostics", "DELETE") { ok, _, err ->
+            callback(ok, err)
         }
     }
 

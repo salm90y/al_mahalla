@@ -180,6 +180,42 @@ data class AppUpdateRelease(
     val createdAt: Long
 )
 
+data class ZegoDiagnosticEntry(
+    val id: String,
+    val userId: String,
+    val userName: String,
+    val roomId: String,
+    val roomType: String,
+    val deviceModel: String,
+    val androidVersion: String,
+    val permissionsStatus: String,
+    val zegoConfigStatus: String,
+    val loginResult: String,
+    val loginErrorCode: Int,
+    val publishStatus: String,
+    val publishErrorCode: Int,
+    val playStatus: String,
+    val playErrorCode: Int,
+    val videoResolution: String,
+    val audioRoute: String,
+    val timestamp: Long
+)
+
+data class ZegoDiagnosticsSummary(
+    val activeRoomsCount: Int = 0,
+    val totalLogs: Int = 0,
+    val successRate: Double = 100.0,
+    val errorCount: Int = 0,
+    val topErrorCode: Int = 0,
+    val d1Healthy: Boolean = true,
+    val serverTime: Long = 0L
+)
+
+data class ZegoDiagnosticsBundle(
+    val summary: ZegoDiagnosticsSummary = ZegoDiagnosticsSummary(),
+    val logs: List<ZegoDiagnosticEntry> = emptyList()
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0
