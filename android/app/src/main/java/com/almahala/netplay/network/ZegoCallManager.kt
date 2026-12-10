@@ -92,6 +92,8 @@ object ZegoCallManager {
     @Volatile private var activeZegoAuthMode: String = "appsign"
     @Volatile private var serverHasTokenSecret: Boolean = false
     @Volatile private var forceTokenOnlyEngine: Boolean = false
+    @Volatile private var overrideFallbackAppSign: String = ""
+    @Volatile private var lastConfigFetchMs: Long = 0L
     private val zegoNetworkExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     // 1-to-1 Call publish targets
@@ -209,7 +211,7 @@ object ZegoCallManager {
         lastAppIdPrefix = if (finalAppId > 0L) finalAppId.toString() else "EMPTY"
         lastAppSignStatus = when {
             forceTokenOnlyEngine || (activeZegoAuthMode.equals("token", ignoreCase = true) && activeZegoToken.isNotEmpty()) -> "TOKEN_AUTH"
-            finalAppSign.isNotEmpty() -> "PRESENT"
+            finalAppSign.isNotEmpty() -> "PRESENT(${finalAppSign.take(4)})"
             else -> "EMPTY"
         }
         lastZegoConfigStatus = if (finalAppId > 0L && (finalAppSign.isNotEmpty() || activeZegoToken.isNotEmpty())) "VALID" else "MISSING"
@@ -847,7 +849,12 @@ object ZegoCallManager {
             initializedForWatchParty != forWatchParty &&
             canModifyEngine
 
-        val shouldRefreshKeysBeforeReuse = canModifyEngine && (forceRecreate || activeZegoToken.isEmpty() || activeEngineAppId <= 0L)
+        val shouldRefreshKeysBeforeReuse = canModifyEngine && (
+            forceRecreate ||
+                activeEngineAppId <= 0L ||
+                (System.currentTimeMillis() - lastConfigFetchMs > 15_000L) ||
+                (activeZegoAuthMode.equals("token", ignoreCase = true) && activeZegoToken.isEmpty())
+            )
 
         if (!forceRecreate && !needsModeRecreate && !shouldRefreshKeysBeforeReuse && isInitialized.get() && zegoEngine != null) {
             callback?.invoke(true)
@@ -876,12 +883,19 @@ object ZegoCallManager {
                 forceFresh = true,
                 timeoutMs = 2500L
             )
+            if (liveAuth.fromServer) {
+                lastConfigFetchMs = System.currentTimeMillis()
+            }
 
             val resolvedAppId = if (liveAuth.appId > 0L) liveAuth.appId else fallbackAppId
-            val resolvedServerSign = liveAuth.appSign.trim().ifEmpty {
-                if (liveAuth.authMode.equals("token", ignoreCase = true)) "" else fallbackAppSign
+            val resolvedServerSign = if (overrideFallbackAppSign.isNotEmpty()) {
+                overrideFallbackAppSign
+            } else {
+                liveAuth.appSign.trim().ifEmpty {
+                    if (liveAuth.authMode.equals("token", ignoreCase = true)) "" else fallbackAppSign
+                }
             }
-            if (liveAuth.fromServer && resolvedAppId > 0L) {
+            if (liveAuth.fromServer && resolvedAppId > 0L && overrideFallbackAppSign.isEmpty()) {
                 zegoCachePrefs.edit()
                     .putLong("app_id", resolvedAppId)
                     .putString("app_sign", resolvedServerSign)
@@ -902,11 +916,11 @@ object ZegoCallManager {
             lastAppIdPrefix = if (finalAppId > 0L) finalAppId.toString() else "EMPTY"
             lastAppSignStatus = when {
                 useTokenOnlyEngine -> "TOKEN_AUTH"
-                finalEngineAppSign.isNotEmpty() -> "PRESENT"
+                finalEngineAppSign.isNotEmpty() -> "PRESENT(${finalEngineAppSign.take(4)})"
                 else -> "EMPTY"
             }
             lastZegoConfigStatus = if (finalAppId > 0L && (finalEngineAppSign.isNotEmpty() || activeZegoToken.isNotEmpty())) "VALID" else "MISSING"
-            syncDiagnosticStates("Zego keys ready (appId=$lastAppIdPrefix mode=$activeZegoAuthMode token=${activeZegoToken.isNotEmpty()})")
+            syncDiagnosticStates("Zego keys ready (appId=$lastAppIdPrefix auth=$lastAppSignStatus mode=$activeZegoAuthMode)")
 
             val performCreate = {
                 try {
@@ -1017,7 +1031,7 @@ object ZegoCallManager {
                     playingStreamHasCanvas.clear()
                     playingStreamViewIds.clear()
                     syncDiagnosticStates("Recreating Zego engine (appId=$lastAppIdPrefix auth=$lastAppSignStatus)")
-                    mainHandler.postDelayed({ performCreate() }, 350L)
+                    mainHandler.postDelayed({ performCreate() }, 500L)
                 } else {
                     performCreate()
                 }
@@ -1158,7 +1172,17 @@ object ZegoCallManager {
                                         activeZegoAuthMode = auth.authMode
                                         serverHasTokenSecret = auth.hasServerSecret
 
-                                        val shouldRecreate = (forceTokenOnlyEngine && hadAppSign && auth.token.isNotEmpty()) ||
+                                        val canTryBuiltInFallbackSign = !forceTokenOnlyEngine &&
+                                            auth.token.isEmpty() &&
+                                            overrideFallbackAppSign.isEmpty() &&
+                                            activeEngineAppSign.isNotEmpty() &&
+                                            activeEngineAppSign != DEFAULT_APP_SIGN
+                                        if (canTryBuiltInFallbackSign) {
+                                            overrideFallbackAppSign = DEFAULT_APP_SIGN
+                                        }
+
+                                        val shouldRecreate = canTryBuiltInFallbackSign ||
+                                            (forceTokenOnlyEngine && hadAppSign && auth.token.isNotEmpty()) ||
                                             (!forceTokenOnlyEngine && !hadAppSign && auth.appSign.isNotEmpty()) ||
                                             (auth.appId > 0L && auth.appId != activeEngineAppId) ||
                                             (!forceTokenOnlyEngine && auth.appSign.isNotEmpty() && auth.appSign != activeEngineAppSign)
@@ -2560,6 +2584,7 @@ object ZegoCallManager {
         activeZegoLoginTargetRoomId = ""
         currentSafeUserId = ""
         currentDisplayName = ""
+        overrideFallbackAppSign = ""
         roomLoginState = RoomLoginState.IDLE
         loginRetryCount = 0
         lastLoginResultText = "IDLE"
