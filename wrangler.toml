@@ -9,6 +9,7 @@ routes = [
 
 [vars]
 ZEGO_APP_ID = "1477087305"
+AGORA_APP_ID = "f48f8efb4fdb44aca888db963279468f"
 DOMAIN = "ahmed1986y.com"
 API_DOMAIN = "al-mahalla.ahmed1986y.com"
 

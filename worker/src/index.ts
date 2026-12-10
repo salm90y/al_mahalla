@@ -15,6 +15,8 @@ export interface Env {
   ZEGO_APP_ID?: string;
   ZEGO_APP_SIGN?: string;
   ZEGO_SERVER_SECRET?: string;
+  AGORA_APP_ID?: string;
+  AGORA_APP_CERTIFICATE?: string;
   DOMAIN?: string;
   API_DOMAIN?: string;
   WHATSAPP_PHONE_NUMBER_ID?: string;
@@ -1573,6 +1575,152 @@ async function generateZegoToken04(
     binary += String.fromCharCode(out[i]);
   }
   return "04" + btoa(binary);
+}
+
+const DEFAULT_AGORA_APP_ID = "f48f8efb4fdb44aca888db963279468f";
+
+function isAgoraHex32(value: string): boolean {
+  return /^[0-9a-fA-F]{32}$/.test(value.trim());
+}
+
+async function getAgoraRuntimeConfig(env: Env): Promise<{
+  appId: string;
+  appCertificate: string;
+  hasCertificate: boolean;
+  requiresToken: boolean;
+  source: "kv" | "env" | "default";
+  updatedAt: number;
+}> {
+  let kvCfg: any = null;
+  if (env?.SESSIONS) {
+    try {
+      const raw = await env.SESSIONS.get("agora_runtime_config_v1");
+      if (raw) kvCfg = JSON.parse(raw);
+    } catch (_) {}
+  }
+
+  const envAppId = String(env?.AGORA_APP_ID || "").trim();
+  const envCert = String(env?.AGORA_APP_CERTIFICATE || "").trim();
+  const kvAppId = typeof kvCfg?.appId === "string" ? kvCfg.appId.trim() : "";
+  const kvHasCertField = kvCfg && typeof kvCfg.appCertificate === "string";
+  const kvCert = kvHasCertField ? String(kvCfg.appCertificate).trim() : "";
+
+  const appId = isAgoraHex32(kvAppId)
+    ? kvAppId
+    : (isAgoraHex32(envAppId) ? envAppId : DEFAULT_AGORA_APP_ID);
+
+  const appCertificate = isAgoraHex32(kvCert)
+    ? kvCert
+    : (kvHasCertField && kvCert === "" ? (isAgoraHex32(envCert) ? envCert : "") : (isAgoraHex32(envCert) ? envCert : ""));
+
+  const hasCertificate = isAgoraHex32(appCertificate);
+  const source: "kv" | "env" | "default" = kvCfg
+    ? "kv"
+    : ((isAgoraHex32(envAppId) || isAgoraHex32(envCert)) ? "env" : "default");
+
+  return {
+    appId,
+    appCertificate,
+    hasCertificate,
+    requiresToken: hasCertificate,
+    source,
+    updatedAt: Number(kvCfg?.updatedAt || 0)
+  };
+}
+
+function agoraUint16LE(v: number): Uint8Array {
+  return new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
+}
+
+function agoraUint32LE(v: number): Uint8Array {
+  return new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+}
+
+function agoraConcatBytes(...arrays: Uint8Array[]): Uint8Array {
+  const total = arrays.reduce((acc, a) => acc + a.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const a of arrays) {
+    out.set(a, offset);
+    offset += a.length;
+  }
+  return out;
+}
+
+async function agoraHmacSha256(keyBytes: Uint8Array, msgBytes: Uint8Array): Promise<Uint8Array> {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, msgBytes);
+  return new Uint8Array(sig);
+}
+
+async function generateAgoraToken007(
+  appId: string,
+  appCertificate: string,
+  channelName: string,
+  userAccount: string,
+  expireSeconds = 3600
+): Promise<string> {
+  const cleanAppId = appId.trim();
+  const cleanCert = appCertificate.trim();
+  const cleanChannel = channelName.trim().slice(0, 64);
+  const cleanAccount = userAccount.trim().slice(0, 255);
+  if (!isAgoraHex32(cleanAppId) || !isAgoraHex32(cleanCert) || !cleanChannel || !cleanAccount) {
+    return "";
+  }
+
+  const encoder = new TextEncoder();
+  const putBytes = (b: Uint8Array) => agoraConcatBytes(agoraUint16LE(b.length), b);
+  const putStr = (s: string) => putBytes(encoder.encode(s));
+
+  const issueTs = Math.floor(Date.now() / 1000);
+  const expire = Math.max(60, Math.trunc(expireSeconds));
+  const randBytes = new Uint8Array(4);
+  crypto.getRandomValues(randBytes);
+  const randUint = new DataView(randBytes.buffer).getUint32(0, true);
+  const salt = (randUint % 99999999) + 1;
+
+  // Match official Agora AccessToken2: HMAC(key = Uint32LE(issueTs), msg = appCertificate) -> HMAC(key = Uint32LE(salt), msg = signing)
+  let signing = await agoraHmacSha256(agoraUint32LE(issueTs), encoder.encode(cleanCert));
+  signing = await agoraHmacSha256(agoraUint32LE(salt), signing);
+
+  // ServiceRtc = 1, privileges: 1=JoinChannel, 2=PublishAudio, 3=PublishVideo, 4=PublishData
+  const privParts: Uint8Array[] = [agoraUint16LE(4)];
+  for (const privKey of [1, 2, 3, 4]) {
+    privParts.push(agoraUint16LE(privKey), agoraUint32LE(expire));
+  }
+  const serviceRtc = agoraConcatBytes(
+    agoraUint16LE(1),
+    ...privParts,
+    putStr(cleanChannel),
+    putStr(cleanAccount)
+  );
+
+  const signingInfo = agoraConcatBytes(
+    putStr(cleanAppId),
+    agoraUint32LE(issueTs),
+    agoraUint32LE(expire),
+    agoraUint32LE(salt),
+    agoraUint16LE(1),
+    serviceRtc
+  );
+
+  const signature = await agoraHmacSha256(signing, signingInfo);
+  const content = agoraConcatBytes(putBytes(signature), signingInfo);
+
+  const compressedStream = new Response(content).body!.pipeThrough(new CompressionStream("deflate"));
+  const compressed = new Uint8Array(await new Response(compressedStream).arrayBuffer());
+
+  let binary = "";
+  for (let i = 0; i < compressed.length; i++) {
+    binary += String.fromCharCode(compressed[i]);
+  }
+  return "007" + btoa(binary);
 }
 
 function escapeHtml(raw: string): string {
@@ -11045,6 +11193,115 @@ export default {
           preferToken: cfg.preferToken,
           hasServerSecret: hasValidSecret,
           token
+        });
+      }
+
+      if ((url.pathname === "/api/agora/config" || url.pathname === "/agora/config") && method === "GET") {
+        const cfg = await getAgoraRuntimeConfig(env);
+        const reqChannelId = String(url.searchParams.get("channelId") || url.searchParams.get("roomId") || url.searchParams.get("channel") || "").trim();
+        const reqUserId = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || url.searchParams.get("account") || "").trim();
+        let token = "";
+        if (cfg.hasCertificate && reqChannelId && reqUserId) {
+          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, reqUserId, 3600).catch(() => "");
+        }
+        return json({
+          success: true,
+          appId: cfg.appId,
+          hasCertificate: cfg.hasCertificate,
+          requiresToken: cfg.hasCertificate,
+          token,
+          channelId: reqChannelId,
+          userAccount: reqUserId,
+          expireSeconds: 3600,
+          source: cfg.source
+        });
+      }
+
+      if (url.pathname === "/api/admin/agora/config" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        }
+        const cfg = await getAgoraRuntimeConfig(env);
+        const certMasked = cfg.appCertificate.length >= 8
+          ? `${cfg.appCertificate.slice(0, 4)}****${cfg.appCertificate.slice(-4)}`
+          : (cfg.appCertificate ? "****" : "");
+        return json({
+          success: true,
+          appId: cfg.appId,
+          hasCertificate: cfg.hasCertificate,
+          certificateMasked: certMasked,
+          requiresToken: cfg.requiresToken,
+          source: cfg.source,
+          updatedAt: cfg.updatedAt
+        });
+      }
+
+      if (url.pathname === "/api/admin/agora/config" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        }
+        if (!env.SESSIONS) {
+          return json({ error: "خدمة KV غير متصلة" }, 500);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        if (body.reset === true) {
+          await env.SESSIONS.delete("agora_runtime_config_v1").catch(() => {});
+          const cfg = await getAgoraRuntimeConfig(env);
+          const certMasked = cfg.appCertificate.length >= 8
+            ? `${cfg.appCertificate.slice(0, 4)}****${cfg.appCertificate.slice(-4)}`
+            : (cfg.appCertificate ? "****" : "");
+          return json({
+            success: true,
+            appId: cfg.appId,
+            hasCertificate: cfg.hasCertificate,
+            certificateMasked: certMasked,
+            requiresToken: cfg.requiresToken,
+            source: cfg.source,
+            updatedAt: cfg.updatedAt
+          });
+        }
+
+        const currentCfg = await getAgoraRuntimeConfig(env);
+        const nextAppId = body.appId !== undefined ? String(body.appId || "").trim() : currentCfg.appId;
+        if (!isAgoraHex32(nextAppId)) {
+          return json({ error: "Agora App ID غير صالح (يجب أن يتكون من 32 خانة Hex)" }, 400);
+        }
+        let nextCert = currentCfg.appCertificate;
+        if (body.clearCertificate === true) {
+          nextCert = "";
+        } else if (body.appCertificate !== undefined) {
+          const cand = String(body.appCertificate || "").trim();
+          if (cand.length > 0 && !isAgoraHex32(cand)) {
+            return json({ error: "App Certificate غير صالح (يجب أن يتكون من 32 خانة Hex)" }, 400);
+          }
+          if (cand.length > 0) nextCert = cand;
+        }
+
+        await env.SESSIONS.put(
+          "agora_runtime_config_v1",
+          JSON.stringify({
+            appId: nextAppId,
+            appCertificate: nextCert,
+            updatedAt: Date.now(),
+            updatedBy: auth?.username || auth?.id || "admin"
+          })
+        );
+        const savedCfg = await getAgoraRuntimeConfig(env);
+        const certMasked = savedCfg.appCertificate.length >= 8
+          ? `${savedCfg.appCertificate.slice(0, 4)}****${savedCfg.appCertificate.slice(-4)}`
+          : (savedCfg.appCertificate ? "****" : "");
+        return json({
+          success: true,
+          appId: savedCfg.appId,
+          hasCertificate: savedCfg.hasCertificate,
+          certificateMasked: certMasked,
+          requiresToken: savedCfg.requiresToken,
+          source: savedCfg.source,
+          updatedAt: savedCfg.updatedAt
         });
       }
 

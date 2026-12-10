@@ -985,6 +985,98 @@ fun clearAuthToken(context: Context) {
         })
     }
 
+    // ----------------- Agora RTC Config & Token007 Endpoint -----------------
+    data class AgoraRuntimeAuth(
+        val appId: String,
+        val hasCertificate: Boolean,
+        val requiresToken: Boolean,
+        val token: String,
+        val fromServer: Boolean
+    )
+
+    fun fetchAgoraAuthSync(
+        context: Context,
+        channelId: String = "",
+        userId: String = "",
+        forceFresh: Boolean = false,
+        timeoutMs: Long = 3500L
+    ): AgoraRuntimeAuth {
+        val fallbackAppId = "f48f8efb4fdb44aca888db963279468f"
+        val prefs = getPrefs(context)
+        val cachedAppId = prefs.getString("agora_app_id", fallbackAppId)
+            .orEmpty().trim()
+            .ifEmpty { fallbackAppId }
+        val cachedHasCert = prefs.getBoolean("agora_has_certificate", false)
+
+        val cleanUid = userId.trim()
+            .ifEmpty { getCurrentUserId(context).trim() }
+            .ifEmpty { getCurrentUsername(context).trim() }
+        val cleanChannel = channelId.trim()
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return AgoraRuntimeAuth(
+                appId = cachedAppId,
+                hasCertificate = cachedHasCert,
+                requiresToken = cachedHasCert,
+                token = "",
+                fromServer = false
+            )
+        }
+
+        return try {
+            val baseUrl = getBaseUrl(context).trimEnd('/')
+            val queryParts = mutableListOf<String>()
+            if (cleanChannel.isNotEmpty()) queryParts.add("channelId=${Uri.encode(cleanChannel)}")
+            if (cleanUid.isNotEmpty()) queryParts.add("userId=${Uri.encode(cleanUid)}")
+            if (forceFresh) queryParts.add("ts=${System.currentTimeMillis()}")
+            val querySuffix = if (queryParts.isNotEmpty()) "?${queryParts.joinToString("&")}" else ""
+            val url = "$baseUrl/api/agora/config$querySuffix"
+
+            val quickClient = httpClient.newBuilder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder().url(url).get().build()
+            quickClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string() ?: "{}")
+                    val srvAppId = obj.optString("appId", cachedAppId).trim().ifEmpty { cachedAppId }
+                    val srvHasCert = obj.optBoolean("hasCertificate", false)
+                    val srvRequiresToken = obj.optBoolean("requiresToken", srvHasCert)
+                    val srvToken = obj.optString("token", "").trim()
+                    prefs.edit()
+                        .putString("agora_app_id", srvAppId)
+                        .putBoolean("agora_has_certificate", srvHasCert)
+                        .apply()
+                    AgoraRuntimeAuth(
+                        appId = srvAppId,
+                        hasCertificate = srvHasCert || srvToken.isNotEmpty(),
+                        requiresToken = srvRequiresToken || srvToken.isNotEmpty(),
+                        token = srvToken,
+                        fromServer = true
+                    )
+                } else {
+                    AgoraRuntimeAuth(
+                        appId = cachedAppId,
+                        hasCertificate = cachedHasCert,
+                        requiresToken = cachedHasCert,
+                        token = "",
+                        fromServer = false
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            AgoraRuntimeAuth(
+                appId = cachedAppId,
+                hasCertificate = cachedHasCert,
+                requiresToken = cachedHasCert,
+                token = "",
+                fromServer = false
+            )
+        }
+    }
+
     private fun buildUserProfileFromJson(
         context: Context,
         userObj: JSONObject,

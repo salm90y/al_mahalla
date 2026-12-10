@@ -21,6 +21,7 @@ import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
+import com.almahala.admin.model.AdminAgoraConfig
 import com.almahala.admin.model.AdminZegoConfig
 import com.almahala.admin.model.ZegoDiagnosticEntry
 import com.almahala.admin.model.ZegoDiagnosticsBundle
@@ -1366,6 +1367,66 @@ object AdminApiClient {
             serverSecretMasked = obj.optString("serverSecretMasked", ""),
             preferToken = obj.optBoolean("preferToken", false),
             authMode = obj.optString("authMode", "appsign"),
+            source = obj.optString("source", "default"),
+            updatedAt = obj.optLong("updatedAt", 0L)
+        )
+    }
+
+    fun fetchAdminAgoraConfig(
+        context: Context,
+        callback: (Boolean, AdminAgoraConfig?, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/agora/config", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val obj = JSONObject(body)
+                callback(true, parseAdminAgoraConfig(obj), null)
+            } catch (_: Exception) {
+                callback(false, null, "تعذر قراءة إعدادات Agora")
+            }
+        }
+    }
+
+    fun updateAdminAgoraConfig(
+        context: Context,
+        appId: String? = null,
+        appCertificate: String? = null,
+        clearCertificate: Boolean = false,
+        reset: Boolean = false,
+        callback: (Boolean, AdminAgoraConfig?, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            if (reset) {
+                put("reset", true)
+            } else {
+                if (!appId.isNullOrBlank()) put("appId", appId.trim())
+                if (!appCertificate.isNullOrBlank()) put("appCertificate", appCertificate.trim())
+                if (clearCertificate) put("clearCertificate", true)
+            }
+        }
+        executeWithFallback(context, "/api/admin/agora/config", "POST", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val obj = JSONObject(resp)
+                callback(true, parseAdminAgoraConfig(obj), null)
+            } catch (_: Exception) {
+                callback(false, null, "تم الحفظ لكن تعذر قراءة الاستجابة")
+            }
+        }
+    }
+
+    private fun parseAdminAgoraConfig(obj: JSONObject): AdminAgoraConfig {
+        return AdminAgoraConfig(
+            appId = obj.optString("appId", "f48f8efb4fdb44aca888db963279468f"),
+            hasCertificate = obj.optBoolean("hasCertificate", false),
+            certificateMasked = obj.optString("certificateMasked", ""),
+            requiresToken = obj.optBoolean("requiresToken", false),
             source = obj.optString("source", "default"),
             updatedAt = obj.optLong("updatedAt", 0L)
         )

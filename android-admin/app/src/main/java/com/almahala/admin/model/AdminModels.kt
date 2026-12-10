@@ -228,6 +228,15 @@ data class AdminZegoConfig(
     val updatedAt: Long = 0L
 )
 
+data class AdminAgoraConfig(
+    val appId: String = "f48f8efb4fdb44aca888db963279468f",
+    val hasCertificate: Boolean = false,
+    val certificateMasked: String = "",
+    val requiresToken: Boolean = false,
+    val source: String = "default",
+    val updatedAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

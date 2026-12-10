@@ -45,6 +45,10 @@
 -keep class org.webrtc.** { *; }
 -keepclassmembers class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
+# Agora RTC Video & Audio Calling Engine (JNI & R8 Full Mode protection)
+-keep class io.agora.** { *; }
+-keepclassmembers class io.agora.** { *; }
+-dontwarn io.agora.**
 -keepclassmembers public class * extends java.lang.Enum {
     public static **[] values();
     public static ** valueOf(java.lang.String);

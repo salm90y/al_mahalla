@@ -53,7 +53,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.almahala.admin.model.AdminZegoConfig
+import com.almahala.admin.model.AdminAgoraConfig
 import com.almahala.admin.model.ZegoDiagnosticEntry
 import com.almahala.admin.model.ZegoDiagnosticsBundle
 import com.almahala.admin.model.formatTimestampArabic
@@ -96,12 +96,16 @@ private fun analyzeRoomAnomalies(participants: List<ZegoDiagnosticEntry>): List<
     for (p in participants) {
         val label = p.userName.ifBlank { p.userId }
         if (p.zegoConfigStatus.equals("MISSING", ignoreCase = true)) {
-            alerts.add("نقص إعدادات Zego (AppID / AppSign) لدى ($label)")
+            alerts.add("نقص إعدادات Agora (App ID / Token) لدى ($label)")
         }
-        if (p.loginErrorCode == 1001005) {
-            alerts.add("فشل مصادقة Zego (1001005) لدى ($label): تحقق من تطابق AppID و AppSign أو أضف ServerSecret (32 حرف) وفعّل Token أدناه")
+        if (p.loginErrorCode == 109 || p.loginErrorCode == 110) {
+            alerts.add("فشل توكن Agora (${p.loginErrorCode}) لدى ($label): تأكد من حفظ App Certificate (32 حرف) من console.agora.io في إعدادات Agora أدناه")
+        } else if (p.loginErrorCode == 101) {
+            alerts.add("معرّف Agora App ID غير صالح (101) لدى ($label)")
+        } else if (p.loginErrorCode == 1001005 || p.loginErrorCode == 1002033) {
+            alerts.add("النسخة القديمة على جهاز ($label) ما زالت على Zego (${p.loginErrorCode}) — يرجى التحديث لآخر نسخة Agora")
         } else if (p.loginErrorCode != 0) {
-            alerts.add("فشل تسجيل دخول Zego للطرف ($label) بسبب خطأ رقم ${p.loginErrorCode} (${p.loginResult})")
+            alerts.add("فشل دخول قناة الصوت للطرف ($label) بسبب خطأ رقم ${p.loginErrorCode} (${p.loginResult})")
         }
         if (p.publishErrorCode != 0) {
             alerts.add("فشل بث الصوت/الفيديو من الطرف ($label) — خطأ رقم ${p.publishErrorCode}")
@@ -247,22 +251,18 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
     var selectedTypeFilter by remember { mutableStateOf("all") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // Live Cloud Zego Credentials State
-    var zegoConfig by remember { mutableStateOf<AdminZegoConfig?>(null) }
+    // Live Cloud Agora Credentials State
+    var agoraConfig by remember { mutableStateOf<AdminAgoraConfig?>(null) }
     var isConfigExpanded by remember { mutableStateOf(false) }
     var isSavingConfig by remember { mutableStateOf(false) }
-    var editAppId by remember { mutableStateOf("") }
-    var editAppSign by remember { mutableStateOf("") }
-    var editServerSecret by remember { mutableStateOf("") }
-    var editPreferToken by remember { mutableStateOf(false) }
+    var editAgoraAppId by remember { mutableStateOf("") }
+    var editAppCertificate by remember { mutableStateOf("") }
 
-    fun loadZegoConfig() {
-        AdminApiClient.fetchAdminZegoConfig(context) { ok, cfg, _ ->
+    fun loadAgoraConfig() {
+        AdminApiClient.fetchAdminAgoraConfig(context) { ok, cfg, _ ->
             if (ok && cfg != null) {
-                zegoConfig = cfg
-                if (editAppId.isBlank()) editAppId = cfg.appId.toString()
-                if (editAppSign.isBlank()) editAppSign = cfg.appSign
-                editPreferToken = cfg.preferToken
+                agoraConfig = cfg
+                if (editAgoraAppId.isBlank()) editAgoraAppId = cfg.appId
             }
         }
     }
@@ -282,7 +282,7 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
     }
 
     LaunchedEffect(Unit) {
-        loadZegoConfig()
+        loadAgoraConfig()
         loadDiagnostics(showSpinner = true)
     }
 
@@ -342,7 +342,7 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                             }
                             Column {
                                 Text(
-                                    text = "تشخيص الصوت والكاميرا (Zego Monitor)",
+                                    text = "تشخيص الصوت والكاميرا (Agora RTC)",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     fontFamily = TajawalFontFamily,
@@ -530,15 +530,18 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
             }
         }
 
-        // Live Zego Credentials & Token04 Config Card
+        // Live Agora Credentials & Token007 Config Card
         item {
-            val cfg = zegoConfig
-            val has1001005 = bundle.summary.topErrorCode == 1001005 ||
-                bundle.logs.any { it.loginErrorCode == 1001005 }
+            val cfg = agoraConfig
+            val hasAuthError = cfg?.hasCertificate == false ||
+                bundle.summary.topErrorCode == 101 ||
+                bundle.summary.topErrorCode == 109 ||
+                bundle.summary.topErrorCode == 110 ||
+                bundle.logs.any { it.loginErrorCode in listOf(101, 109, 110) }
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = panel,
-                border = BorderStroke(1.dp, if (has1001005) CommandGold.copy(alpha = 0.6f) else border),
+                border = BorderStroke(1.dp, if (hasAuthError) CommandGold.copy(alpha = 0.6f) else border),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -562,12 +565,12 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                             Icon(
                                 imageVector = Icons.Default.VpnKey,
                                 contentDescription = null,
-                                tint = if (has1001005) CommandGold else primaryAccent,
+                                tint = if (hasAuthError) CommandGold else primaryAccent,
                                 modifier = Modifier.size(18.dp)
                             )
                             Column {
                                 Text(
-                                    text = "إعدادات مفاتيح Zego السحابية (AppID / AppSign / Token)",
+                                    text = "إعدادات مفاتيح Agora السحابية (App ID / Certificate)",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     fontFamily = TajawalFontFamily,
@@ -575,9 +578,9 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                                 )
                                 Text(
                                     text = if (cfg != null) {
-                                        "AppID: ${cfg.appId} | الوضع: ${cfg.authMode} | Secret: ${if (cfg.hasServerSecret) cfg.serverSecretMasked else "غير مضاف"}"
+                                        "AppID: ${cfg.appId.take(10)}... | Certificate: ${if (cfg.hasCertificate) cfg.certificateMasked else "غير مضاف (مطلوب للتوكن)"}"
                                     } else {
-                                        "جاري تحميل إعدادات Zego الحالية..."
+                                        "جاري تحميل إعدادات Agora الحالية..."
                                     },
                                     fontSize = 10.sp,
                                     fontFamily = TajawalFontFamily,
@@ -594,11 +597,18 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                         )
                     }
 
-                    if (isConfigExpanded || has1001005) {
+                    if (isConfigExpanded || hasAuthError) {
                         HorizontalDivider(color = border, thickness = 0.8.dp)
-                        if (has1001005) {
+                        if (cfg?.hasCertificate == false) {
                             Text(
-                                text = "سبب الخطأ 1001005: عدم تطابق AppID / AppSign مع لوحة ZEGOCLOUD أو تفعيل Token Auth بالمشروع. يمكنك تحديث المفاتيح أو إضافة ServerSecret (32 حرف) هنا مباشرة دون إعادة بناء التطبيق.",
+                                text = "مطلوب لتشغيل التوكن (10,000 دقيقة شهرياً مجاناً): الصق Primary Certificate (32 حرفاً) من لوحة console.agora.io واحفظه أدناه ليقوم السيرفر بتوليد Token007 تلقائياً.",
+                                fontSize = 10.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = CommandGold
+                            )
+                        } else if (hasAuthError) {
+                            Text(
+                                text = "سبب الخطأ 109 / 110: التوكن منتهي أو شهادة المشروع تغيرت. تأكد من صحة App ID و App Certificate أدناه واضغط حفظ وتفعيل فوري.",
                                 fontSize = 10.5.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = CommandGold
@@ -606,24 +616,9 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                         }
 
                         OutlinedTextField(
-                            value = editAppId,
-                            onValueChange = { editAppId = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("Zego AppID", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = textPrimary,
-                                unfocusedTextColor = textPrimary,
-                                focusedBorderColor = primaryAccent,
-                                unfocusedBorderColor = border
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        OutlinedTextField(
-                            value = editAppSign,
-                            onValueChange = { editAppSign = it.trim() },
-                            label = { Text("Zego AppSign (64 Hex)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            value = editAgoraAppId,
+                            onValueChange = { editAgoraAppId = it.trim() },
+                            label = { Text("Agora App ID (32 Hex)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
                             singleLine = true,
                             textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -636,11 +631,11 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                         )
 
                         OutlinedTextField(
-                            value = editServerSecret,
-                            onValueChange = { editServerSecret = it.trim() },
+                            value = editAppCertificate,
+                            onValueChange = { editAppCertificate = it.trim() },
                             label = {
                                 Text(
-                                    if (cfg?.hasServerSecret == true) "ServerSecret جديد (اختياري - الحالي محفوظ ${cfg.serverSecretMasked})" else "Zego ServerSecret (32 char لتوليد Token04)",
+                                    if (cfg?.hasCertificate == true) "App Certificate جديد (الحالي محفوظ ${cfg.certificateMasked})" else "Agora Primary Certificate (32 Hex لتوليد Token007)",
                                     fontFamily = TajawalFontFamily,
                                     fontSize = 11.sp
                                 )
@@ -658,52 +653,35 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "تفضيل مصادقة Token04 تلقائياً",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = textPrimary
-                            )
-                            Switch(
-                                checked = editPreferToken,
-                                onCheckedChange = { editPreferToken = it }
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
                                 enabled = !isSavingConfig,
                                 onClick = {
-                                    val parsedId = editAppId.trim().toLongOrNull()
-                                    if (parsedId == null || parsedId <= 0L) {
-                                        Toast.makeText(context, "يرجى إدخال AppID صحيح", Toast.LENGTH_SHORT).show()
+                                    val cleanAppId = editAgoraAppId.trim()
+                                    if (cleanAppId.length != 32) {
+                                        Toast.makeText(context, "Agora App ID يجب أن يتكون من 32 خانة", Toast.LENGTH_SHORT).show()
+                                        return@Button
+                                    }
+                                    val cleanCert = editAppCertificate.trim()
+                                    if (cleanCert.isNotEmpty() && cleanCert.length != 32) {
+                                        Toast.makeText(context, "App Certificate يجب أن يتكون من 32 خانة", Toast.LENGTH_SHORT).show()
                                         return@Button
                                     }
                                     isSavingConfig = true
-                                    AdminApiClient.updateAdminZegoConfig(
+                                    AdminApiClient.updateAdminAgoraConfig(
                                         context = context,
-                                        appId = parsedId,
-                                        appSign = editAppSign.trim(),
-                                        serverSecret = editServerSecret.trim().takeIf { it.isNotEmpty() },
-                                        preferToken = editPreferToken
+                                        appId = cleanAppId,
+                                        appCertificate = cleanCert.takeIf { it.isNotEmpty() }
                                     ) { ok, updated, err ->
                                         isSavingConfig = false
                                         if (ok && updated != null) {
-                                            zegoConfig = updated
-                                            editAppId = updated.appId.toString()
-                                            editAppSign = updated.appSign
-                                            editServerSecret = ""
-                                            editPreferToken = updated.preferToken
-                                            Toast.makeText(context, "تم حفظ مفاتيح Zego وتفعيلها فوراً", Toast.LENGTH_SHORT).show()
+                                            agoraConfig = updated
+                                            editAgoraAppId = updated.appId
+                                            editAppCertificate = ""
+                                            Toast.makeText(context, "تم حفظ مفاتيح Agora وتفعيل التوكن فوراً", Toast.LENGTH_SHORT).show()
                                         } else {
-                                            Toast.makeText(context, err ?: "فشل حفظ إعدادات Zego", Toast.LENGTH_LONG).show()
+                                            Toast.makeText(context, err ?: "فشل حفظ إعدادات Agora", Toast.LENGTH_LONG).show()
                                         }
                                     }
                                 },
@@ -725,18 +703,16 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                                 enabled = !isSavingConfig,
                                 onClick = {
                                     isSavingConfig = true
-                                    AdminApiClient.updateAdminZegoConfig(
+                                    AdminApiClient.updateAdminAgoraConfig(
                                         context = context,
                                         reset = true
                                     ) { ok, updated, err ->
                                         isSavingConfig = false
                                         if (ok && updated != null) {
-                                            zegoConfig = updated
-                                            editAppId = updated.appId.toString()
-                                            editAppSign = updated.appSign
-                                            editServerSecret = ""
-                                            editPreferToken = updated.preferToken
-                                            Toast.makeText(context, "تمت إعادة تعيين مفاتيح Zego للافتراضي", Toast.LENGTH_SHORT).show()
+                                            agoraConfig = updated
+                                            editAgoraAppId = updated.appId
+                                            editAppCertificate = ""
+                                            Toast.makeText(context, "تمت إعادة تعيين إعدادات Agora للافتراضي", Toast.LENGTH_SHORT).show()
                                         } else {
                                             Toast.makeText(context, err ?: "تعذر إعادة التعيين", Toast.LENGTH_SHORT).show()
                                         }

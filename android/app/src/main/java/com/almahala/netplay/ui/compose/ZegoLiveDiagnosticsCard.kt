@@ -131,7 +131,7 @@ fun ZegoLiveDiagnosticsCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "تشخيص البث الصوتي المباشر (Zego)",
+                        text = "تشخيص البث الصوتي المباشر (Agora RTC)",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
@@ -199,7 +199,7 @@ fun ZegoLiveDiagnosticsCard(
                 }
             }
 
-            if (loginErrorCode == 1001005) {
+            if (loginErrorCode == 101 || loginErrorCode == 109 || loginErrorCode == 110 || loginErrorCode == 17) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = Color(0xFFEF4444).copy(alpha = 0.12f),
@@ -207,7 +207,11 @@ fun ZegoLiveDiagnosticsCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "تنبيه 1001005: تأكد من تطابق AppSign أو إضافة ServerSecret وتفعيل Token من تبويب Zego في تطبيق الإدارة.",
+                        text = when (loginErrorCode) {
+                            109, 110 -> "تنبيه Agora ($loginErrorCode): التوكن مفقود أو غير صالح — تأكد من حفظ App Certificate (32 حرف) من console.agora.io في إعدادات البث بتطبيق الإدارة."
+                            101 -> "تنبيه Agora (101): App ID غير صالح — تحقق من Agora App ID في إعدادات البث بتطبيق الإدارة."
+                            else -> "تنبيه Agora ($loginErrorCode): تعذر الانضمام للقناة الصوتية، يتم تحديث التوكن وإعادة المحاولة."
+                        },
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFamily = TajawalFontFamily,
