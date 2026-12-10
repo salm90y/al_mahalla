@@ -14,6 +14,7 @@ export interface Env {
   JWT_SECRET?: string;
   ZEGO_APP_ID?: string;
   ZEGO_APP_SIGN?: string;
+  ZEGO_SERVER_SECRET?: string;
   DOMAIN?: string;
   API_DOMAIN?: string;
   WHATSAPP_PHONE_NUMBER_ID?: string;
@@ -448,10 +449,11 @@ function buildUserDirMetadata(cleanUser: any) {
   };
 }
 
-async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 25): Promise<Map<string, string>> {
+async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 60): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   if (!env?.SESSIONS || keys.length === 0) return result;
   const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+  let singleReadsUsed = 0;
   for (let i = 0; i < uniqueKeys.length; i += 100) {
     const chunk = uniqueKeys.slice(i, i + 100);
     if (chunk.length > 1) {
@@ -466,9 +468,10 @@ async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 25): Pro
         }
       } catch (_) {}
     }
-    const remainingBudget = Math.max(0, maxSingleReads - result.size);
+    const remainingBudget = Math.max(0, maxSingleReads - singleReadsUsed);
     if (remainingBudget <= 0) break;
     const bounded = chunk.slice(0, remainingBudget);
+    singleReadsUsed += bounded.length;
     const vals = await Promise.all(bounded.map((k) => env.SESSIONS!.get(k).catch(() => null)));
     bounded.forEach((k, idx) => {
       const v = vals[idx];
@@ -606,12 +609,17 @@ async function upsertUserRowInD1(
 ): Promise<{ ok: boolean; quotaError: boolean; username: string }> {
   if (!db || !u?.id) return { ok: false, quotaError: !db, username: String(u?.username || "") };
   const now = Date.now();
-  const baseUsername = String(u.username || (u.email ? String(u.email).split("@")[0] : "") || `u_${String(u.id).slice(0, 8)}`)
+  const rawUnameCandidate = String(u.username || (u.email ? String(u.email).split("@")[0] : "") || "")
     .trim()
     .toLowerCase()
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const asciiSanitized = rawUnameCandidate
     .replace(/[^a-z0-9_]/g, "_")
     .replace(/_+/g, "_")
-    .replace(/^_+|_+$/g, "") || `u_${String(u.id).slice(0, 8)}`;
+    .replace(/^_+|_+$/g, "");
+  const baseUsername = (rawUnameCandidate.length >= 2 ? rawUnameCandidate : asciiSanitized) || `u_${String(u.id).slice(0, 8)}`;
 
   const resolvedEmail = u.email ? String(u.email).trim().toLowerCase() : null;
   const resolvedRole = normalizeUserRole(u.role, resolvedEmail, baseUsername);
@@ -1035,17 +1043,19 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
 
   let cachedDirRaw: string | null = null;
   let cachedAdminRaw: string | null = null;
+  let previousCachedCount = 0;
   const presByAlias = new Map<string, any>();
 
   // Always check ALL KV user registries + active sessions + live presence
   if (env.SESSIONS) {
     try {
-      const [dirRaw, cacheRaw, userDirList, oauthList, emailList, profileList, sessionList, presList] = await Promise.all([
+      const [dirRaw, cacheRaw, userDirList, oauthList, emailList, phoneList, profileList, sessionList, presList] = await Promise.all([
         env.SESSIONS.get("users_directory_v1").catch(() => null),
         env.SESSIONS.get("admin_users_cache").catch(() => null),
         env.SESSIONS.list({ prefix: "user_dir:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
         env.SESSIONS.list({ prefix: "oauth_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
         env.SESSIONS.list({ prefix: "email_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
+        env.SESSIONS.list({ prefix: "phone_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
         env.SESSIONS.list({ prefix: "user_profile:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
         env.SESSIONS.list({ prefix: "session:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
         env.SESSIONS.list({ prefix: "presence:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true }))
@@ -1056,13 +1066,19 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
       if (dirRaw) {
         try {
           const dirArr = JSON.parse(dirRaw);
-          if (Array.isArray(dirArr)) mergeIntoMap(dirArr, "kv_dir");
+          if (Array.isArray(dirArr)) {
+            previousCachedCount = Math.max(previousCachedCount, dirArr.length);
+            mergeIntoMap(dirArr, "kv_dir");
+          }
         } catch (_) {}
       }
       if (cacheRaw) {
         try {
           const cacheArr = JSON.parse(cacheRaw);
-          if (Array.isArray(cacheArr)) mergeIntoMap(cacheArr, "kv_dir");
+          if (Array.isArray(cacheArr)) {
+            previousCachedCount = Math.max(previousCachedCount, cacheArr.length);
+            mergeIntoMap(cacheArr, "kv_dir");
+          }
         } catch (_) {}
       }
 
@@ -1079,23 +1095,9 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
         mergeIntoMap(dirMetaUsers, "kv_dir");
       }
 
-      // Discover any Google / email / profile / active session records missing from D1 or user_dir
-      const keysToFetch: string[] = [];
-      for (const k of (oauthList?.keys || []) as any[]) {
-        const name = String(k?.name || "");
-        const oauthPart = name.slice("oauth_user:".length);
-        const oauthPartLower = oauthPart.toLowerCase();
-        if (oauthPart && !oauthToKey.has(oauthPartLower) && !deletedMap[oauthPartLower]) {
-          keysToFetch.push(name);
-        }
-      }
-      for (const k of (emailList?.keys || []) as any[]) {
-        const name = String(k?.name || "");
-        const emailPart = name.slice("email_user:".length).toLowerCase();
-        if (emailPart && !emailToKey.has(emailPart) && !deletedMap[emailPart]) {
-          keysToFetch.push(name);
-        }
-      }
+      // Discover any Google / email / phone / profile / active session records missing from D1 or user_dir
+      // Prioritize permanent account records BEFORE volatile session/presence keys so budget is never starved
+      const accountKeysToFetch: string[] = [];
       const seenProfIds = new Set<string>();
       for (const k of (profileList?.keys || []) as any[]) {
         const name = String(k?.name || "");
@@ -1105,23 +1107,50 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
         seenProfIds.add(lowId);
         kvProfileExistingIds.add(lowId);
         if (!byKey.has(lowId) && !managerLegacySet.has(lowId) && !deletedMap[lowId]) {
-          keysToFetch.push(name);
+          accountKeysToFetch.push(name);
         }
       }
+      for (const k of (oauthList?.keys || []) as any[]) {
+        const name = String(k?.name || "");
+        const oauthPart = name.slice("oauth_user:".length);
+        const oauthPartLower = oauthPart.toLowerCase();
+        if (oauthPart && !oauthToKey.has(oauthPartLower) && !deletedMap[oauthPartLower]) {
+          accountKeysToFetch.push(name);
+        }
+      }
+      for (const k of (emailList?.keys || []) as any[]) {
+        const name = String(k?.name || "");
+        const emailPart = name.slice("email_user:".length).toLowerCase();
+        if (emailPart && !emailToKey.has(emailPart) && !deletedMap[emailPart]) {
+          accountKeysToFetch.push(name);
+        }
+      }
+      for (const k of (phoneList?.keys || []) as any[]) {
+        const name = String(k?.name || "");
+        const phonePart = name.slice("phone_user:".length).toLowerCase();
+        if (phonePart && !deletedMap[phonePart]) {
+          accountKeysToFetch.push(name);
+        }
+      }
+      const volatileKeysToFetch: string[] = [];
       for (const k of (sessionList?.keys || []) as any[]) {
         const name = String(k?.name || "");
-        if (name) keysToFetch.push(name);
+        if (name) volatileKeysToFetch.push(name);
       }
       const presKeyNames = ((presList?.keys || []) as any[]).map((k) => String(k?.name || "")).filter(Boolean);
-      const allBatchKeys = [...keysToFetch, ...presKeyNames];
 
-      if (allBatchKeys.length > 0) {
-        const fetchedMap = await kvBatchGetMap(env, allBatchKeys, 25);
+      const accountMap = accountKeysToFetch.length > 0 ? await kvBatchGetMap(env, accountKeysToFetch, 80) : new Map<string, string>();
+      const volatileMap = (volatileKeysToFetch.length + presKeyNames.length) > 0
+        ? await kvBatchGetMap(env, [...presKeyNames, ...volatileKeysToFetch], 40)
+        : new Map<string, string>();
+
+      const fetchedEntries = [...accountMap.entries(), ...volatileMap.entries()];
+      if (fetchedEntries.length > 0) {
         const oauthFound: any[] = [];
         const otherFound: any[] = [];
         const presRecovered: any[] = [];
 
-        for (const [kName, rawVal] of fetchedMap.entries()) {
+        for (const [kName, rawVal] of fetchedEntries) {
           try {
             const parsed = JSON.parse(rawVal);
             if (!parsed || typeof parsed !== "object") continue;
@@ -1202,7 +1231,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
       username: "ahmed",
       display_name: "أحمد الحلفي",
       email: ADMIN_MANAGER_EMAIL,
-      avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
+      avatar_url: "https://ooki-game.ahmed1986y5.workers.dev/media/avatars/ahmed.jpg",
       status: "offline",
       role: "admin",
       is_banned: 0,
@@ -1286,8 +1315,8 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
 
   finalList.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
 
-  // Protect Cloudflare KV free-tier 1,000 writes/day limit: only rewrite users_directory_v1 when missing or user identities/roles/bans actually changed
-  if (env.SESSIONS && finalList.length > 0) {
+  // Protect Cloudflare KV free-tier 1,000 writes/day limit and never overwrite directory with a shrunken partial snapshot
+  if (env.SESSIONS && finalList.length > 0 && (d1Healthy || finalList.length >= previousCachedCount)) {
     const structSig = finalList
       .map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.auth_provider}`)
       .join(";");
@@ -1430,6 +1459,120 @@ async function signHmacText(text: string, secret: string): Promise<string> {
     .replace(/=/g, "")
     .replace(/\+/g, "-")
     .replace(/\//g, "_");
+}
+
+const DEFAULT_ZEGO_APP_ID = 1477087305;
+const DEFAULT_ZEGO_APP_SIGN = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d";
+
+async function getZegoRuntimeConfig(env: Env): Promise<{
+  appId: number;
+  appSign: string;
+  serverSecret: string;
+  preferToken: boolean;
+  authMode: "token" | "dual" | "appsign";
+  source: "kv" | "env" | "default";
+}> {
+  let kvCfg: any = null;
+  if (env?.SESSIONS) {
+    try {
+      const raw = await env.SESSIONS.get("zego_runtime_config_v1");
+      if (raw) kvCfg = JSON.parse(raw);
+    } catch (_) {}
+  }
+
+  const envAppId = Number(env?.ZEGO_APP_ID || 0);
+  const envAppSign = String(env?.ZEGO_APP_SIGN || "").trim();
+  const envSecret = String(env?.ZEGO_SERVER_SECRET || "").trim();
+
+  const kvAppId = Number(kvCfg?.appId || 0);
+  const hasKvAppSign = kvCfg && typeof kvCfg.appSign === "string";
+  const hasKvSecret = kvCfg && typeof kvCfg.serverSecret === "string";
+
+  const appId = kvAppId > 0 ? kvAppId : (envAppId > 0 ? envAppId : DEFAULT_ZEGO_APP_ID);
+  const appSign = hasKvAppSign
+    ? String(kvCfg.appSign).trim()
+    : (envAppSign || DEFAULT_ZEGO_APP_SIGN);
+  const serverSecret = hasKvSecret
+    ? String(kvCfg.serverSecret).trim()
+    : envSecret;
+  const preferToken = !!(kvCfg?.preferToken);
+  const hasValidSecret = serverSecret.length === 16 || serverSecret.length === 24 || serverSecret.length === 32;
+  const authMode: "token" | "dual" | "appsign" =
+    hasValidSecret && (preferToken || !appSign)
+      ? "token"
+      : (hasValidSecret ? "dual" : "appsign");
+
+  const source: "kv" | "env" | "default" = kvCfg
+    ? "kv"
+    : ((envAppId > 0 || envAppSign || envSecret) ? "env" : "default");
+
+  return { appId, appSign, serverSecret, preferToken, authMode, source };
+}
+
+async function generateZegoToken04(
+  appId: number,
+  userId: string,
+  serverSecret: string,
+  effectiveTimeInSeconds = 3600,
+  payload = ""
+): Promise<string> {
+  if (!appId || !userId || !serverSecret) return "";
+  const secretBytes = new TextEncoder().encode(serverSecret.trim());
+  if (secretBytes.length !== 16 && secretBytes.length !== 24 && secretBytes.length !== 32) {
+    return "";
+  }
+  const ctime = Math.floor(Date.now() / 1000);
+  const expire = ctime + Math.max(60, effectiveTimeInSeconds);
+  const randBytes = new Uint8Array(4);
+  crypto.getRandomValues(randBytes);
+  const nonce = new DataView(randBytes.buffer).getInt32(0, false);
+
+  const tokenPayload = JSON.stringify({
+    app_id: appId,
+    user_id: userId,
+    nonce,
+    ctime,
+    expire,
+    payload: payload || ""
+  });
+
+  const ivChars = "0123456789abcdefghijklmnopqrstuvwxyz";
+  const ivRand = new Uint8Array(16);
+  crypto.getRandomValues(ivRand);
+  let ivStr = "";
+  for (let i = 0; i < 16; i++) {
+    ivStr += ivChars[ivRand[i] % ivChars.length];
+  }
+  const ivBytes = new TextEncoder().encode(ivStr);
+
+  const aesKey = await crypto.subtle.importKey(
+    "raw",
+    secretBytes,
+    { name: "AES-CBC" },
+    false,
+    ["encrypt"]
+  );
+  const encryptedBuf = await crypto.subtle.encrypt(
+    { name: "AES-CBC", iv: ivBytes },
+    aesKey,
+    new TextEncoder().encode(tokenPayload)
+  );
+  const encryptedBytes = new Uint8Array(encryptedBuf);
+
+  const totalLen = 8 + 2 + ivBytes.length + 2 + encryptedBytes.length;
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+  view.setBigInt64(0, BigInt(expire), false);
+  view.setUint16(8, ivBytes.length, false);
+  out.set(ivBytes, 10);
+  view.setUint16(10 + ivBytes.length, encryptedBytes.length, false);
+  out.set(encryptedBytes, 12 + ivBytes.length);
+
+  let binary = "";
+  for (let i = 0; i < out.length; i++) {
+    binary += String.fromCharCode(out[i]);
+  }
+  return "04" + btoa(binary);
 }
 
 function escapeHtml(raw: string): string {
@@ -2802,7 +2945,11 @@ export default {
           role_label: getArabicRoleLabel(resolvedRole),
           is_admin: resolvedRole === "admin",
           is_banned: 0,
+          ban_reason: "",
           auth_provider: "local",
+          email_verified: 0,
+          block_friend_search: 0,
+          exact_username_search_only: 1,
           created_at: now,
           last_seen: now
         };
@@ -2812,10 +2959,12 @@ export default {
           if (!regD1.ok) {
             if (regD1.quotaError) d1Available = false;
             else return json({ error: "اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً" }, 409);
+          } else if (regD1.username) {
+            regSnap.username = regD1.username;
           }
         }
 
-        const token = await signJwt({ id: userId, username: cleanUsername, email: cleanEmail || "", role: resolvedRole, iat: now }, jwtSecret);
+        const token = await signJwt({ id: userId, username: regSnap.username, email: cleanEmail || "", role: resolvedRole, iat: now }, jwtSecret);
         const expiry = now + (30 * 24 * 3600 * 1000);
 
         if (d1Available && env.DB) {
@@ -2831,11 +2980,12 @@ export default {
 
         await cacheUserProfileKv(env, finalUser, "local", undefined, passHash);
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: userId, username: cleanUsername, display_name: cleanDisplayName, email: cleanEmail || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
+          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: userId, username: finalUser.username, display_name: cleanDisplayName, email: cleanEmail || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
         }
 
         return json({
           success: true,
+          user_id: userId,
           token,
           is_new: true,
           user: finalUser
@@ -2861,7 +3011,7 @@ export default {
           username: "ahmed",
           display_name: "أحمد الحلفي",
           email: "ahmed1986y5@gmail.com",
-          avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
+          avatar_url: `${url.origin}/media/avatars/ahmed.jpg`,
           status: "online",
           role: "admin",
           role_label: "أدمن",
@@ -3801,34 +3951,103 @@ export default {
           } catch (_) {}
         }
 
-        // Active KV rooms summary (YouTube, Movies, TV)
+        // Active D1 + KV rooms summary (YouTube, Movies, TV, M3U)
+        const roomCutoff = now - 86_400_000;
+        const roomsMap = new Map<string, { type: string; viewers: number }>();
+
+        if (env.DB && d1Healthy) {
+          try {
+            await ensureMediaRoomsTable(env.DB);
+            const mrRes = await env.DB.prepare(
+              "SELECT room_id, room_type, payload_json, last_active FROM media_rooms WHERE is_live = 1 AND (room_type = 'm3u' OR last_active > ?) LIMIT 250"
+            ).bind(roomCutoff).all();
+            for (const row of (mrRes.results || []) as any[]) {
+              const rId = String(row?.room_id || "").trim();
+              if (!rId) continue;
+              let viewers = 1;
+              try {
+                const p = JSON.parse(String(row.payload_json || "{}"));
+                viewers = Math.max(1, Number(p?.viewersCount || p?.viewers || 1));
+              } catch (_) {}
+              roomsMap.set(rId, { type: String(row?.room_type || "youtube").toLowerCase(), viewers });
+            }
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS) {
+          try {
+            const roomBuckets: Array<{ keys: string[]; prefix: string; type: string }> = [
+              { keys: ["yt_all_rooms", "yt_public_rooms"], prefix: "yt_room:", type: "youtube" },
+              { keys: ["mov_all_rooms", "mov_public_rooms"], prefix: "mov_room:", type: "movies" },
+              { keys: ["tv_all_rooms", "tv_public_rooms"], prefix: "tv_room:", type: "tv" },
+              { keys: ["m3u_rooms_index_v1"], prefix: "m3u_room:", type: "m3u" }
+            ];
+            const rawLists = await Promise.all(
+              roomBuckets.flatMap((b) => b.keys.map((k) => env.SESSIONS!.get(k).catch(() => null)))
+            );
+            const kvRoomKeysToFetch: string[] = [];
+            const keyTypeHint = new Map<string, string>();
+            let cursorIdx = 0;
+            for (const b of roomBuckets) {
+              for (const _k of b.keys) {
+                const raw = rawLists[cursorIdx++];
+                if (!raw) continue;
+                try {
+                  const arr = JSON.parse(raw);
+                  if (!Array.isArray(arr)) continue;
+                  for (const item of arr) {
+                    if (typeof item === "string") {
+                      const rId = item.trim();
+                      if (rId && !roomsMap.has(rId)) {
+                        const rk = `${b.prefix}${rId}`;
+                        kvRoomKeysToFetch.push(rk);
+                        keyTypeHint.set(rk, b.type);
+                      }
+                    } else if (item && typeof item === "object") {
+                      const rId = String(item.id || item.room_id || item.roomId || "").trim();
+                      if (rId && (!item.expires_at || Number(item.expires_at) > now) && !roomsMap.has(rId)) {
+                        roomsMap.set(rId, {
+                          type: b.type,
+                          viewers: Math.max(1, Number(item.viewersCount || item.viewers || 1))
+                        });
+                      }
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+            if (kvRoomKeysToFetch.length > 0) {
+              const kvDetails = await kvBatchGetMap(env, kvRoomKeysToFetch, 40);
+              for (const [rk, rawDetail] of kvDetails.entries()) {
+                try {
+                  const r = JSON.parse(rawDetail);
+                  const rId = String(r?.roomId || r?.id || r?.room_id || "").trim();
+                  if (!rId || roomsMap.has(rId)) continue;
+                  if (r?.expires_at && Number(r.expires_at) <= now) continue;
+                  const lastAct = Number(r?.lastActive || r?.last_active || r?.createdAt || r?.created_at || now);
+                  const rType = keyTypeHint.get(rk) || "youtube";
+                  if (rType !== "m3u" && lastAct < roomCutoff) continue;
+                  roomsMap.set(rId, {
+                    type: rType,
+                    viewers: Math.max(1, Number(r?.viewersCount || r?.viewers || 1))
+                  });
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        }
+
         let activeYtRooms = 0;
         let activeMovieRooms = 0;
         let activeTvRooms = 0;
+        let activeM3uRooms = 0;
         let totalRoomViewers = 0;
-        if (env.SESSIONS) {
-          try {
-            const [ytRaw, movRaw, tvRaw] = await Promise.all([
-              env.SESSIONS.get("yt_public_rooms"),
-              env.SESSIONS.get("mov_public_rooms"),
-              env.SESSIONS.get("tv_public_rooms")
-            ]);
-            const parseRoomCnt = (raw: string | null) => {
-              if (!raw) return { cnt: 0, viewers: 0 };
-              const arr = JSON.parse(raw);
-              if (!Array.isArray(arr)) return { cnt: 0, viewers: 0 };
-              const active = arr.filter((r: any) => !r.expires_at || Number(r.expires_at) > now);
-              const viewers = active.reduce((acc: number, r: any) => acc + Number(r.viewers || 1), 0);
-              return { cnt: active.length, viewers };
-            };
-            const yt = parseRoomCnt(ytRaw);
-            const mov = parseRoomCnt(movRaw);
-            const tv = parseRoomCnt(tvRaw);
-            activeYtRooms = yt.cnt;
-            activeMovieRooms = mov.cnt;
-            activeTvRooms = tv.cnt;
-            totalRoomViewers = yt.viewers + mov.viewers + tv.viewers;
-          } catch (_) {}
+        for (const info of roomsMap.values()) {
+          totalRoomViewers += info.viewers;
+          if (info.type === "youtube") activeYtRooms++;
+          else if (info.type === "movies") activeMovieRooms++;
+          else if (info.type === "tv") activeTvRooms++;
+          else if (info.type === "m3u") activeM3uRooms++;
         }
 
         // Real R2 storage volume & file count breakdown
@@ -3881,10 +4100,11 @@ export default {
             active_calls: activeCalls,
             total_tv_channels: totalTvChannels,
             total_broadcasts: totalBroadcasts,
-            active_rooms_total: activeYtRooms + activeMovieRooms + activeTvRooms,
+            active_rooms_total: activeYtRooms + activeMovieRooms + activeTvRooms + activeM3uRooms,
             active_yt_rooms: activeYtRooms,
             active_movie_rooms: activeMovieRooms,
             active_tv_rooms: activeTvRooms,
+            active_m3u_rooms: activeM3uRooms,
             total_room_viewers: totalRoomViewers,
             r2_total_files: totalFiles,
             r2_total_bytes: totalBytes,
@@ -5505,82 +5725,216 @@ export default {
         return json({ success: true, deleted_id: msgId });
       }
 
-      // Admin: GET /api/admin/rooms - List active YouTube, Movies & TV rooms from KV
+      // Admin: GET /api/admin/rooms - List active YouTube, Movies, TV & M3U rooms from D1 + KV
       if (url.pathname === "/api/admin/rooms" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
 
         const now = Date.now();
-        const rooms: any[] = [];
+        const cutoff = now - 86_400_000;
+        const typeLabelMap: Record<string, string> = {
+          youtube: "يوتيوب",
+          movies: "أفلام",
+          tv: "تلفزيون",
+          m3u: "قنوات M3U"
+        };
+        const roomsById = new Map<string, any>();
+
+        const pushNormalizedRoom = (r: any, fallbackType: string) => {
+          if (!r || typeof r !== "object") return;
+          const id = String(r.roomId || r.room_id || r.id || "").trim();
+          if (!id) return;
+          if (r.expires_at && Number(r.expires_at) <= now) return;
+          const rType = String(r.room_type || r.type || fallbackType || "youtube").trim().toLowerCase();
+          const lastAct = Number(r.lastActive || r.last_active || r.createdAt || r.created_at || now);
+          if (rType !== "m3u" && lastAct < cutoff) return;
+          const privacyMode = String(r.privacyMode || r.privacy_mode || "PUBLIC").toUpperCase();
+          const isPrivate = typeof r.is_private === "boolean"
+            ? r.is_private
+            : (privacyMode !== "PUBLIC");
+
+          const normalized = {
+            id,
+            room_id: id,
+            room_code: String(r.roomCode || r.room_code || ""),
+            title: String(r.title || r.video_title || r.currentVideoTitle || r.room_name || "غرفة نشطة"),
+            host: String(r.hostName || r.host_name || r.host || r.creator || "مضيف"),
+            host_id: String(r.hostId || r.host_id || ""),
+            type: rType,
+            type_label: typeLabelMap[rType] || "غرفة",
+            viewers: Math.max(1, Number(r.viewersCount || r.viewers || 1)),
+            created_at: Number(r.createdAt || r.created_at || lastAct || now),
+            last_active: lastAct,
+            is_private: isPrivate
+          };
+          if (!roomsById.has(id)) {
+            roomsById.set(id, normalized);
+          }
+        };
+
+        if (env.DB) {
+          try {
+            await ensureMediaRoomsTable(env.DB);
+            const res = await env.DB.prepare(
+              "SELECT room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, created_at, last_active FROM media_rooms WHERE is_live = 1 AND (room_type = 'm3u' OR last_active > ?) ORDER BY last_active DESC LIMIT 250"
+            ).bind(cutoff).all();
+            for (const row of (res.results || []) as any[]) {
+              let parsedPayload: any = {};
+              try {
+                parsedPayload = JSON.parse(String(row.payload_json || "{}"));
+              } catch (_) {}
+              pushNormalizedRoom({
+                ...parsedPayload,
+                room_id: row.room_id,
+                room_type: row.room_type,
+                room_code: row.room_code || parsedPayload.roomCode,
+                title: row.title || parsedPayload.title,
+                host_id: row.host_id || parsedPayload.hostId,
+                host_name: row.host_name || parsedPayload.hostName,
+                privacy_mode: row.privacy_mode || parsedPayload.privacyMode,
+                created_at: row.created_at || parsedPayload.createdAt,
+                last_active: row.last_active || parsedPayload.lastActive
+              }, String(row.room_type || "youtube"));
+            }
+          } catch (_) {}
+        }
+
         if (env.SESSIONS) {
-          const buckets: Array<{ kvKey: string; type: string; label: string }> = [
-            { kvKey: "yt_public_rooms", type: "youtube", label: "يوتيوب" },
-            { kvKey: "mov_public_rooms", type: "movies", label: "أفلام" },
-            { kvKey: "tv_public_rooms", type: "tv", label: "تلفزيون" }
+          const buckets: Array<{ keys: string[]; prefix: string; type: string }> = [
+            { keys: ["yt_all_rooms", "yt_public_rooms"], prefix: "yt_room:", type: "youtube" },
+            { keys: ["mov_all_rooms", "mov_public_rooms"], prefix: "mov_room:", type: "movies" },
+            { keys: ["tv_all_rooms", "tv_public_rooms"], prefix: "tv_room:", type: "tv" },
+            { keys: ["m3u_rooms_index_v1"], prefix: "m3u_room:", type: "m3u" }
           ];
-          for (const b of buckets) {
-            try {
-              const raw = await env.SESSIONS.get(b.kvKey);
-              if (raw) {
-                const arr = JSON.parse(raw);
-                if (Array.isArray(arr)) {
-                  for (const r of arr) {
-                    if (!r.expires_at || Number(r.expires_at) > now) {
-                      rooms.push({
-                        id: r.id || r.room_id || "",
-                        title: r.title || r.video_title || r.room_name || "غرفة نشطة",
-                        host: r.host || r.host_name || r.creator || "مضيف",
-                        type: b.type,
-                        type_label: b.label,
-                        viewers: Number(r.viewers || 1),
-                        created_at: Number(r.created_at || now),
-                        is_private: !!r.is_private
-                      });
+          try {
+            const rawLists = await Promise.all(
+              buckets.flatMap((b) => b.keys.map((k) => env.SESSIONS!.get(k).catch(() => null)))
+            );
+            const kvKeysToFetch: string[] = [];
+            const typeHint = new Map<string, string>();
+            let cursor = 0;
+            for (const b of buckets) {
+              for (const _k of b.keys) {
+                const raw = rawLists[cursor++];
+                if (!raw) continue;
+                try {
+                  const arr = JSON.parse(raw);
+                  if (!Array.isArray(arr)) continue;
+                  for (const item of arr) {
+                    if (typeof item === "string") {
+                      const rid = item.trim();
+                      if (rid && !roomsById.has(rid)) {
+                        const rk = `${b.prefix}${rid}`;
+                        kvKeysToFetch.push(rk);
+                        typeHint.set(rk, b.type);
+                      }
+                    } else if (item && typeof item === "object") {
+                      pushNormalizedRoom(item, b.type);
                     }
                   }
-                }
+                } catch (_) {}
               }
-            } catch (_) {}
-          }
+            }
+            if (kvKeysToFetch.length > 0) {
+              const kvDetails = await kvBatchGetMap(env, kvKeysToFetch, 60);
+              for (const [rk, rawVal] of kvDetails.entries()) {
+                try {
+                  const parsed = JSON.parse(rawVal);
+                  pushNormalizedRoom(parsed, typeHint.get(rk) || "youtube");
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
         }
-        rooms.sort((a, b) => b.created_at - a.created_at);
+
+        const rooms = Array.from(roomsById.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
         return json({ success: true, rooms });
       }
 
-      // Admin: POST /api/admin/rooms/close - Close/remove an active room
+      // Admin: POST /api/admin/rooms/close - Close/remove an active room across D1, KV & Durable Object
       if (url.pathname === "/api/admin/rooms/close" && method === "POST") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
 
         const body = await request.json<any>().catch(() => ({}));
-        const roomId = String(body.room_id || body.id || "").trim();
-        const roomType = String(body.type || "").trim().toLowerCase();
+        const roomId = String(body.room_id || body.roomId || body.id || "").trim();
+        const roomType = String(body.type || body.room_type || "").trim().toLowerCase();
         if (!roomId) return json({ error: "معرف الغرفة مطلوب" }, 400);
 
-        const kvKeys = roomType === "youtube"
-          ? ["yt_public_rooms"]
-          : roomType === "movies"
-          ? ["mov_public_rooms"]
-          : roomType === "tv"
-          ? ["tv_public_rooms"]
-          : ["yt_public_rooms", "mov_public_rooms", "tv_public_rooms"];
+        let knownCodeDigits = "";
+        if (env.DB) {
+          try {
+            await ensureMediaRoomsTable(env.DB);
+            const row = await env.DB.prepare("SELECT room_code FROM media_rooms WHERE room_id = ? LIMIT 1").bind(roomId).first<any>();
+            if (row?.room_code) {
+              knownCodeDigits = String(row.room_code).replace(/[^0-9A-Za-z]/g, "");
+            }
+            await env.DB.prepare("DELETE FROM room_invites WHERE room_id = ?").bind(roomId).run().catch(() => {});
+            await env.DB.prepare("DELETE FROM media_rooms WHERE room_id = ?").bind(roomId).run();
+          } catch (_) {}
+        }
+
+        const bucketConfigs: Array<{ listKeys: string[]; roomPrefix: string; codePrefix: string }> =
+          roomType === "youtube"
+            ? [{ listKeys: ["yt_all_rooms", "yt_public_rooms"], roomPrefix: "yt_room:", codePrefix: "yt_code:" }]
+            : roomType === "movies"
+            ? [{ listKeys: ["mov_all_rooms", "mov_public_rooms"], roomPrefix: "mov_room:", codePrefix: "mov_code:" }]
+            : roomType === "tv"
+            ? [{ listKeys: ["tv_all_rooms", "tv_public_rooms"], roomPrefix: "tv_room:", codePrefix: "tv_code:" }]
+            : roomType === "m3u"
+            ? [{ listKeys: ["m3u_rooms_index_v1"], roomPrefix: "m3u_room:", codePrefix: "" }]
+            : [
+                { listKeys: ["yt_all_rooms", "yt_public_rooms"], roomPrefix: "yt_room:", codePrefix: "yt_code:" },
+                { listKeys: ["mov_all_rooms", "mov_public_rooms"], roomPrefix: "mov_room:", codePrefix: "mov_code:" },
+                { listKeys: ["tv_all_rooms", "tv_public_rooms"], roomPrefix: "tv_room:", codePrefix: "tv_code:" },
+                { listKeys: ["m3u_rooms_index_v1"], roomPrefix: "m3u_room:", codePrefix: "" }
+              ];
 
         if (env.SESSIONS) {
-          for (const kvKey of kvKeys) {
+          for (const cfg of bucketConfigs) {
             try {
-              const raw = await env.SESSIONS.get(kvKey);
-              if (raw) {
+              const roomKey = `${cfg.roomPrefix}${roomId}`;
+              const rRaw = await env.SESSIONS.get(roomKey).catch(() => null);
+              if (rRaw) {
+                try {
+                  const rObj = JSON.parse(rRaw);
+                  const digits = String(rObj?.roomCode || rObj?.room_code || "").replace(/[^0-9A-Za-z]/g, "");
+                  if (digits && cfg.codePrefix) {
+                    await env.SESSIONS.delete(`${cfg.codePrefix}${digits}`).catch(() => {});
+                  }
+                } catch (_) {}
+              }
+              if (knownCodeDigits && cfg.codePrefix) {
+                await env.SESSIONS.delete(`${cfg.codePrefix}${knownCodeDigits}`).catch(() => {});
+              }
+              await env.SESSIONS.delete(roomKey).catch(() => {});
+
+              for (const listKey of cfg.listKeys) {
+                const raw = await env.SESSIONS.get(listKey).catch(() => null);
+                if (!raw) continue;
                 const arr = JSON.parse(raw);
-                if (Array.isArray(arr)) {
-                  const filtered = arr.filter((r: any) => String(r.id || r.room_id || "") !== roomId);
-                  await env.SESSIONS.put(kvKey, JSON.stringify(filtered), { expirationTtl: 86400 });
-                }
+                if (!Array.isArray(arr)) continue;
+                const filtered = arr.filter((item: any) => {
+                  if (typeof item === "string") return item.trim() !== roomId;
+                  if (item && typeof item === "object") {
+                    return String(item.id || item.room_id || item.roomId || "").trim() !== roomId;
+                  }
+                  return true;
+                });
+                await env.SESSIONS.put(listKey, JSON.stringify(filtered), { expirationTtl: 86400 }).catch(() => {});
               }
             } catch (_) {}
           }
         }
+
+        try {
+          const doId = env.CHAT_ROOM.idFromName(roomId);
+          const doStub = env.CHAT_ROOM.get(doId);
+          await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
+        } catch (_) {}
+
         return json({ success: true, closed_room_id: roomId });
       }
 
@@ -5617,8 +5971,10 @@ export default {
           customMetadata: { uploader: auth.id, type: "avatar" }
         });
 
-        const avatarUrl = `https://api.ahmed1986y.com/media/${key}`;
-        await env.DB.prepare("UPDATE users SET avatar_url = ? WHERE id = ?").bind(avatarUrl, auth.id).run();
+        const avatarUrl = `${url.origin}/media/${key}`;
+        if (env.DB) {
+          await env.DB.prepare("UPDATE users SET avatar_url = ? WHERE id = ?").bind(avatarUrl, auth.id).run().catch(() => {});
+        }
 
         return json({
           success: true,
@@ -10674,10 +11030,115 @@ export default {
       }
 
       if ((url.pathname === "/api/zego/config" || url.pathname === "/zego/config") && method === "GET") {
+        const cfg = await getZegoRuntimeConfig(env);
+        const reqUserId = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || "").trim();
+        const hasValidSecret = cfg.serverSecret.length === 16 || cfg.serverSecret.length === 24 || cfg.serverSecret.length === 32;
+        let token = "";
+        if (hasValidSecret && reqUserId) {
+          token = await generateZegoToken04(cfg.appId, reqUserId, cfg.serverSecret, 3600, "").catch(() => "");
+        }
         return json({
           success: true,
-          appId: 1477087305,
-          appSign: "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
+          appId: cfg.appId,
+          appSign: cfg.appSign,
+          authMode: cfg.authMode,
+          preferToken: cfg.preferToken,
+          hasServerSecret: hasValidSecret,
+          token
+        });
+      }
+
+      if (url.pathname === "/api/admin/zego/config" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        }
+        const cfg = await getZegoRuntimeConfig(env);
+        const hasValidSecret = cfg.serverSecret.length === 16 || cfg.serverSecret.length === 24 || cfg.serverSecret.length === 32;
+        const secretMasked = cfg.serverSecret.length >= 8
+          ? `${cfg.serverSecret.slice(0, 4)}****${cfg.serverSecret.slice(-4)}`
+          : (cfg.serverSecret ? "****" : "");
+        return json({
+          success: true,
+          appId: cfg.appId,
+          appSign: cfg.appSign,
+          authMode: cfg.authMode,
+          preferToken: cfg.preferToken,
+          hasServerSecret: hasValidSecret,
+          serverSecretMasked: secretMasked,
+          source: cfg.source
+        });
+      }
+
+      if (url.pathname === "/api/admin/zego/config" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) {
+          return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        }
+        if (!env.SESSIONS) {
+          return json({ error: "خدمة KV غير متصلة" }, 500);
+        }
+        const body = await request.json<any>().catch(() => ({}));
+        if (body.reset === true) {
+          await env.SESSIONS.delete("zego_runtime_config_v1").catch(() => {});
+          const cfg = await getZegoRuntimeConfig(env);
+          return json({
+            success: true,
+            appId: cfg.appId,
+            appSign: cfg.appSign,
+            authMode: cfg.authMode,
+            preferToken: cfg.preferToken,
+            hasServerSecret: cfg.serverSecret.length === 32 || cfg.serverSecret.length === 24 || cfg.serverSecret.length === 16,
+            source: cfg.source
+          });
+        }
+
+        const currentCfg = await getZegoRuntimeConfig(env);
+        const nextAppId = body.appId !== undefined ? Number(body.appId) : currentCfg.appId;
+        if (!Number.isFinite(nextAppId) || nextAppId <= 0) {
+          return json({ error: "AppID غير صالح" }, 400);
+        }
+        const nextAppSign = body.appSign !== undefined ? String(body.appSign || "").trim() : currentCfg.appSign;
+        if (nextAppSign && nextAppSign.length < 32) {
+          return json({ error: "AppSign غير صالح (يجب أن يكون 64 حرفاً أو فارغاً في وضع Token)" }, 400);
+        }
+        let nextSecret = currentCfg.serverSecret;
+        if (body.clearServerSecret === true) {
+          nextSecret = "";
+        } else if (body.serverSecret !== undefined) {
+          const cand = String(body.serverSecret || "").trim();
+          if (cand.length > 0 && cand.length !== 16 && cand.length !== 24 && cand.length !== 32) {
+            return json({ error: "ServerSecret يجب أن يكون 32 حرفاً بالضبط" }, 400);
+          }
+          if (cand.length > 0) nextSecret = cand;
+        }
+        const nextPreferToken = body.preferToken !== undefined ? !!body.preferToken : currentCfg.preferToken;
+        if (!nextAppSign && !nextSecret) {
+          return json({ error: "يجب إدخال AppSign أو ServerSecret على الأقل" }, 400);
+        }
+
+        await env.SESSIONS.put(
+          "zego_runtime_config_v1",
+          JSON.stringify({
+            appId: Math.trunc(nextAppId),
+            appSign: nextAppSign,
+            serverSecret: nextSecret,
+            preferToken: nextPreferToken,
+            updatedAt: Date.now(),
+            updatedBy: auth?.username || auth?.id || "admin"
+          })
+        );
+        const savedCfg = await getZegoRuntimeConfig(env);
+        return json({
+          success: true,
+          appId: savedCfg.appId,
+          appSign: savedCfg.appSign,
+          authMode: savedCfg.authMode,
+          preferToken: savedCfg.preferToken,
+          hasServerSecret: savedCfg.serverSecret.length === 16 || savedCfg.serverSecret.length === 24 || savedCfg.serverSecret.length === 32,
+          source: savedCfg.source
         });
       }
 

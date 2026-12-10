@@ -21,6 +21,7 @@ import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
+import com.almahala.admin.model.AdminZegoConfig
 import com.almahala.admin.model.ZegoDiagnosticEntry
 import com.almahala.admin.model.ZegoDiagnosticsBundle
 import com.almahala.admin.model.ZegoDiagnosticsSummary
@@ -50,7 +51,7 @@ object AdminApiClient {
     private const val KEY_USER_JSON = "admin_user_json"
 
     const val DEFAULT_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
-    const val FALLBACK_BASE_URL = "https://al-mahalla.ahmed1986y.com"
+    const val FALLBACK_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val jsonMediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
@@ -628,7 +629,7 @@ object AdminApiClient {
         thread(name = "AdminApkUpload") {
             val appCtx = context.applicationContext
             val primaryBase = getBaseUrl(appCtx)
-            val candidateBases = listOf(primaryBase, DEFAULT_BASE_URL, FALLBACK_BASE_URL).distinct()
+            val candidateBases = listOf(primaryBase, DEFAULT_BASE_URL).distinct()
             try {
                 val (_, detectedSize, validZip) = inspectPickedApk(appCtx, apkUri)
                 if (!validZip) {
@@ -1303,6 +1304,73 @@ object AdminApiClient {
         }
     }
 
+    fun fetchAdminZegoConfig(
+        context: Context,
+        callback: (Boolean, AdminZegoConfig?, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/zego/config", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val obj = JSONObject(body)
+                callback(true, parseAdminZegoConfig(obj), null)
+            } catch (_: Exception) {
+                callback(false, null, "تعذر قراءة إعدادات Zego")
+            }
+        }
+    }
+
+    fun updateAdminZegoConfig(
+        context: Context,
+        appId: Long? = null,
+        appSign: String? = null,
+        serverSecret: String? = null,
+        preferToken: Boolean? = null,
+        clearServerSecret: Boolean = false,
+        reset: Boolean = false,
+        callback: (Boolean, AdminZegoConfig?, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            if (reset) {
+                put("reset", true)
+            } else {
+                if (appId != null && appId > 0L) put("appId", appId)
+                if (appSign != null) put("appSign", appSign.trim())
+                if (!serverSecret.isNullOrBlank()) put("serverSecret", serverSecret.trim())
+                if (preferToken != null) put("preferToken", preferToken)
+                if (clearServerSecret) put("clearServerSecret", true)
+            }
+        }
+        executeWithFallback(context, "/api/admin/zego/config", "POST", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val obj = JSONObject(resp)
+                callback(true, parseAdminZegoConfig(obj), null)
+            } catch (_: Exception) {
+                callback(false, null, "تم الحفظ لكن تعذر قراءة الاستجابة")
+            }
+        }
+    }
+
+    private fun parseAdminZegoConfig(obj: JSONObject): AdminZegoConfig {
+        return AdminZegoConfig(
+            appId = obj.optLong("appId", 1477087305L),
+            appSign = obj.optString("appSign", ""),
+            hasAppSign = obj.optBoolean("hasAppSign", obj.optString("appSign", "").isNotBlank()),
+            hasServerSecret = obj.optBoolean("hasServerSecret", false),
+            serverSecretMasked = obj.optString("serverSecretMasked", ""),
+            preferToken = obj.optBoolean("preferToken", false),
+            authMode = obj.optString("authMode", "appsign"),
+            source = obj.optString("source", "default"),
+            updatedAt = obj.optLong("updatedAt", 0L)
+        )
+    }
+
     private fun executeWithFallback(
         context: Context,
         path: String,
@@ -1312,7 +1380,7 @@ object AdminApiClient {
         callback: (Boolean, String, String?) -> Unit
     ) {
         val primary = getBaseUrl(context)
-        val altBase = if (primary.equals(DEFAULT_BASE_URL, ignoreCase = true)) FALLBACK_BASE_URL else DEFAULT_BASE_URL
+        val altBase = DEFAULT_BASE_URL
         executeSingle(context, primary, path, method, jsonBody, tokenOverride) { ok, resp, err, shouldRetryFallback ->
             if (!ok && shouldRetryFallback && !primary.equals(altBase, ignoreCase = true)) {
                 executeSingle(context, altBase, path, method, jsonBody, tokenOverride) { fOk, fResp, fErr, _ ->

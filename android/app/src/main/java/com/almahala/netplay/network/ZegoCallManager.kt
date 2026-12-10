@@ -85,6 +85,15 @@ object ZegoCallManager {
     @Volatile private var lastVideoResolutionText: String = "0x0"
     @Volatile private var lastDiagnosticNote: String = ""
 
+    // Live runtime credential & Token04 auth tracking
+    @Volatile private var activeEngineAppId: Long = 0L
+    @Volatile private var activeEngineAppSign: String = ""
+    @Volatile private var activeZegoToken: String = ""
+    @Volatile private var activeZegoAuthMode: String = "appsign"
+    @Volatile private var serverHasTokenSecret: Boolean = false
+    @Volatile private var forceTokenOnlyEngine: Boolean = false
+    private val zegoNetworkExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     // 1-to-1 Call publish targets
     @Volatile private var pendingPublishRoomId: String? = null
     @Volatile private var pendingPublishStreamId: String? = null
@@ -140,6 +149,8 @@ object ZegoCallManager {
         private set
     var lastDiagnosticNoteState by mutableStateOf("")
         private set
+    var zegoAuthModeState by mutableStateOf("appsign")
+        private set
 
     // 1-to-1 video views & bound caches
     @Volatile private var localVideoView: TextureView? = null
@@ -191,12 +202,33 @@ object ZegoCallManager {
         val cachedAppSign = clientPrefs.getString("zego_app_sign", "").orEmpty().trim().ifEmpty {
             zegoCachePrefs.getString("app_sign", "").orEmpty().trim()
         }
+        val cachedAuthMode = clientPrefs.getString("zego_auth_mode", activeZegoAuthMode).orEmpty().ifBlank { "appsign" }
+        if (activeZegoAuthMode.isBlank()) activeZegoAuthMode = cachedAuthMode
         val finalAppId = if (cachedAppId > 0L) cachedAppId else DEFAULT_APP_ID
-        val finalAppSign = (if (cachedAppSign.isNotEmpty()) cachedAppSign else DEFAULT_APP_SIGN).trim()
-        lastAppIdPrefix = if (finalAppId > 0L) finalAppId.toString().take(4) else "EMPTY"
-        lastAppSignStatus = if (finalAppSign.isNotEmpty()) "PRESENT" else "EMPTY"
-        lastZegoConfigStatus = if (finalAppId > 0L && finalAppSign.isNotEmpty()) "VALID" else "MISSING"
+        val finalAppSign = (if (cachedAppSign.isNotEmpty()) cachedAppSign else if (cachedAuthMode == "token") "" else DEFAULT_APP_SIGN).trim()
+        lastAppIdPrefix = if (finalAppId > 0L) finalAppId.toString() else "EMPTY"
+        lastAppSignStatus = when {
+            forceTokenOnlyEngine || (activeZegoAuthMode.equals("token", ignoreCase = true) && activeZegoToken.isNotEmpty()) -> "TOKEN_AUTH"
+            finalAppSign.isNotEmpty() -> "PRESENT"
+            else -> "EMPTY"
+        }
+        lastZegoConfigStatus = if (finalAppId > 0L && (finalAppSign.isNotEmpty() || activeZegoToken.isNotEmpty())) "VALID" else "MISSING"
         return Pair(finalAppId, finalAppSign)
+    }
+
+    private fun buildZegoRoomConfig(stealth: Boolean): ZegoRoomConfig {
+        return ZegoRoomConfig().apply {
+            isUserStatusNotify = !stealth
+            val tok = activeZegoToken.trim()
+            val shouldUseToken = tok.isNotEmpty() && (
+                forceTokenOnlyEngine ||
+                    activeEngineAppSign.isEmpty() ||
+                    activeZegoAuthMode.equals("token", ignoreCase = true)
+                )
+            if (shouldUseToken) {
+                token = tok
+            }
+        }
     }
 
     private fun syncDiagnosticStates(note: String? = null) {
@@ -204,12 +236,14 @@ object ZegoCallManager {
             lastDiagnosticNote = note
         }
         val snapshotNote = lastDiagnosticNote
+        val snapshotAuthMode = activeZegoAuthMode
         val snapshotStreams = remoteUserStreams.values.distinct()
         val streamsLabel = "${snapshotStreams.size} (${snapshotStreams.joinToString(", ").ifEmpty { "none" }})"
         runOnMain {
             engineCreatedState = zegoEngine != null && isInitialized.get()
             appIdPrefixState = lastAppIdPrefix
             appSignStatusState = lastAppSignStatus
+            zegoAuthModeState = snapshotAuthMode
             activeRoomIdState = currentRoomId.ifEmpty { loggedInRoomId }
             roomStateTextState = lastLoginResultText
             loginErrorCodeState = lastLoginErrorCode
@@ -801,156 +835,192 @@ object ZegoCallManager {
         context: Context,
         forWatchParty: Boolean = isWatchPartyMode,
         forVideoCall: Boolean = isCurrentCallVideoMode,
+        forceRecreate: Boolean = false,
         callback: ((Boolean) -> Unit)? = null
     ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
 
+        val canModifyEngine = loggedInRoomId.isEmpty() && !isPublishing.get() && remoteUserStreams.isEmpty()
         val needsModeRecreate = zegoEngine != null &&
             initializedForWatchParty != null &&
             initializedForWatchParty != forWatchParty &&
-            loggedInRoomId.isEmpty() &&
-            !isPublishing.get() &&
-            remoteUserStreams.isEmpty()
+            canModifyEngine
 
-        if (!needsModeRecreate && isInitialized.get() && zegoEngine != null) {
+        val shouldRefreshKeysBeforeReuse = canModifyEngine && (forceRecreate || activeZegoToken.isEmpty() || activeEngineAppId <= 0L)
+
+        if (!forceRecreate && !needsModeRecreate && !shouldRefreshKeysBeforeReuse && isInitialized.get() && zegoEngine != null) {
             callback?.invoke(true)
             return
         }
 
         val shouldStartInit = synchronized(initLock) {
-            if (needsModeRecreate) {
-                if (callback != null) pendingInitCallbacks.add(callback)
-                isInitializing.compareAndSet(false, true)
-            } else if (isInitialized.get() && zegoEngine != null) {
-                false
-            } else {
-                if (callback != null) pendingInitCallbacks.add(callback)
-                isInitializing.compareAndSet(false, true)
-            }
-        }
-
-        if (!needsModeRecreate && isInitialized.get() && zegoEngine != null && !shouldStartInit) {
-            synchronized(initLock) { pendingInitCallbacks.clear() }
-            callback?.invoke(true)
-            return
+            if (callback != null) pendingInitCallbacks.add(callback)
+            isInitializing.compareAndSet(false, true)
         }
 
         if (!shouldStartInit) return
 
-        val (finalAppId, finalAppSign) = resolveConfigKeysSnapshot(appCtx)
+        val (fallbackAppId, fallbackAppSign) = resolveConfigKeysSnapshot(appCtx)
         val zegoCachePrefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        syncDiagnosticStates("initEngine preparing keys (appId=$lastAppIdPrefix sign=$lastAppSignStatus)")
+        syncDiagnosticStates("initEngine fetching live Zego auth (appId=$lastAppIdPrefix)")
 
-        try {
-            CloudflareClient.getZegoConfig(appCtx) { ok, srvId, srvSign ->
-                val cleanSign = srvSign.trim()
-                if (ok && srvId > 0L && cleanSign.isNotEmpty()) {
-                    zegoCachePrefs.edit().putLong("app_id", srvId).putString("app_sign", cleanSign).apply()
-                    lastAppIdPrefix = srvId.toString().take(4)
-                    lastAppSignStatus = "PRESENT"
-                    lastZegoConfigStatus = "VALID"
-                    syncDiagnosticStates()
-                }
+        zegoNetworkExecutor.execute {
+            val uidForToken = currentSafeUserId.trim()
+                .ifEmpty { CloudflareClient.getCurrentUserId(appCtx).trim() }
+                .ifEmpty { CloudflareClient.getCurrentUsername(appCtx).trim() }
+            val liveAuth = CloudflareClient.fetchZegoAuthSync(
+                context = appCtx,
+                userId = uidForToken,
+                roomId = currentRoomId.trim(),
+                forceFresh = true,
+                timeoutMs = 2500L
+            )
+
+            val resolvedAppId = if (liveAuth.appId > 0L) liveAuth.appId else fallbackAppId
+            val resolvedServerSign = liveAuth.appSign.trim().ifEmpty {
+                if (liveAuth.authMode.equals("token", ignoreCase = true)) "" else fallbackAppSign
             }
-        } catch (_: Throwable) {}
-
-        val performCreate = {
-            try {
-                if (isInitialized.get() && zegoEngine != null) {
-                    syncDiagnosticStates("initEngine reused existing engine")
-                    dispatchInitCallbacks(true)
-                } else {
-                    val app = (appCtx as? Application)
-                        ?: (appCtx.applicationContext as? Application)
-                        ?: (context as? Application)
-                    if (app == null || finalAppId <= 0L || finalAppSign.isEmpty()) {
-                        lastZegoConfigStatus = "MISSING"
-                        lastLoginResultText = "INIT_FAILED"
-                        lastLoginErrorCode = -1
-                        Log.e(TAG, "[ZEGO-ERROR] Zego init aborted: app=$app appId=$finalAppId signEmpty=${finalAppSign.isEmpty()}")
-                        isInitialized.set(false)
-                        syncDiagnosticStates("init aborted: appNull=${app == null} appId=$finalAppId signEmpty=${finalAppSign.isEmpty()}")
-                        pushTelemetry(forceImmediate = true)
-                        dispatchInitCallbacks(false)
-                    } else {
-                        val targetScenario = if (forWatchParty) {
-                            ZegoScenario.STANDARD_VOICE_CALL
-                        } else if (forVideoCall) {
-                            ZegoScenario.STANDARD_VIDEO_CALL
-                        } else {
-                            ZegoScenario.STANDARD_VOICE_CALL
-                        }
-                        val profile = ZegoEngineProfile().apply {
-                            this.appID = finalAppId
-                            this.appSign = finalAppSign
-                            this.scenario = targetScenario
-                            this.application = app
-                        }
-
-                        val created = ZegoExpressEngine.createEngine(profile, createZegoEventHandler())
-                        zegoEngine = created
-                        initializedForWatchParty = forWatchParty
-                        initializedForVideo = forVideoCall
-                        if (created != null) {
-                            val initAudioMode = preferredCommunicationAudioDeviceMode()
-                            try {
-                                created.setAudioDeviceMode(initAudioMode)
-                                currentAudioDeviceMode = initAudioMode
-                            } catch (amErr: Throwable) {
-                                Log.w(TAG, "[ZEGO-AUDIO] initial setAudioDeviceMode warning: ${amErr.message}")
-                            }
-                            isInitialized.set(true)
-                            syncDiagnosticStates("Zego engine created ($targetScenario)")
-                        } else {
-                            isInitialized.set(false)
-                            lastLoginResultText = "ENGINE_CREATE_NULL"
-                            lastLoginErrorCode = -1
-                            syncDiagnosticStates("createEngine returned null (appId=$lastAppIdPrefix)")
-                            pushTelemetry(forceImmediate = true)
-                        }
-                        Log.d(
-                            TAG,
-                            "[ZEGO-INIT] initialized=${isInitialized.get()} appId=$finalAppId watchParty=$forWatchParty audioMode=$currentAudioDeviceMode scenario=$targetScenario"
-                        )
-                        dispatchInitCallbacks(isInitialized.get())
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.e(TAG, "[ZEGO-ERROR] Failed to initialize Zego engine: ${e.message}", e)
-                isInitialized.set(false)
-                lastLoginResultText = "INIT_EXCEPTION"
-                lastLoginErrorCode = -1
-                syncDiagnosticStates("initEngine exception: ${e.message}")
-                pushTelemetry(forceImmediate = true)
-                dispatchInitCallbacks(false)
+            if (liveAuth.fromServer && resolvedAppId > 0L) {
+                zegoCachePrefs.edit()
+                    .putLong("app_id", resolvedAppId)
+                    .putString("app_sign", resolvedServerSign)
+                    .apply()
             }
-        }
 
-        runOnMain {
-            val mustRecreateNow = zegoEngine != null &&
-                initializedForWatchParty != null &&
-                initializedForWatchParty != forWatchParty &&
-                loggedInRoomId.isEmpty() &&
-                !isPublishing.get() &&
-                remoteUserStreams.isEmpty()
+            activeZegoToken = liveAuth.token
+            activeZegoAuthMode = liveAuth.authMode
+            serverHasTokenSecret = liveAuth.hasServerSecret
 
-            if (mustRecreateNow) {
-                Log.d(TAG, "[ZEGO-INIT] Recreating Zego engine for mode switch watchParty=$forWatchParty")
+            val useTokenOnlyEngine = (forceTokenOnlyEngine && liveAuth.token.isNotEmpty()) ||
+                ((liveAuth.preferToken || liveAuth.authMode.equals("token", ignoreCase = true)) && liveAuth.token.isNotEmpty()) ||
+                (resolvedServerSign.isEmpty() && liveAuth.token.isNotEmpty())
+
+            val finalAppId = resolvedAppId
+            val finalEngineAppSign = if (useTokenOnlyEngine) "" else resolvedServerSign
+
+            lastAppIdPrefix = if (finalAppId > 0L) finalAppId.toString() else "EMPTY"
+            lastAppSignStatus = when {
+                useTokenOnlyEngine -> "TOKEN_AUTH"
+                finalEngineAppSign.isNotEmpty() -> "PRESENT"
+                else -> "EMPTY"
+            }
+            lastZegoConfigStatus = if (finalAppId > 0L && (finalEngineAppSign.isNotEmpty() || activeZegoToken.isNotEmpty())) "VALID" else "MISSING"
+            syncDiagnosticStates("Zego keys ready (appId=$lastAppIdPrefix mode=$activeZegoAuthMode token=${activeZegoToken.isNotEmpty()})")
+
+            val performCreate = {
                 try {
-                    ZegoExpressEngine.destroyEngine(null)
-                } catch (_: Throwable) {}
-                zegoEngine = null
-                isInitialized.set(false)
-                currentAudioDeviceMode = null
-                initializedForWatchParty = null
-                activePlayingStreams.clear()
-                playingStreamHasCanvas.clear()
-                playingStreamViewIds.clear()
-                syncDiagnosticStates("Recreating Zego engine for watchParty=$forWatchParty")
-                mainHandler.postDelayed({ performCreate() }, 350L)
-            } else {
-                performCreate()
+                    val credentialsMatch = zegoEngine != null &&
+                        isInitialized.get() &&
+                        activeEngineAppId == finalAppId &&
+                        activeEngineAppSign == finalEngineAppSign &&
+                        (initializedForWatchParty == null || initializedForWatchParty == forWatchParty)
+
+                    if (!forceRecreate && credentialsMatch) {
+                        syncDiagnosticStates("initEngine reused live engine (appId=$lastAppIdPrefix)")
+                        dispatchInitCallbacks(true)
+                    } else {
+                        val app = (appCtx as? Application)
+                            ?: (appCtx.applicationContext as? Application)
+                            ?: (context as? Application)
+                        if (app == null || finalAppId <= 0L || (finalEngineAppSign.isEmpty() && activeZegoToken.isEmpty())) {
+                            lastZegoConfigStatus = "MISSING"
+                            lastLoginResultText = "INIT_FAILED"
+                            lastLoginErrorCode = -1
+                            Log.e(TAG, "[ZEGO-ERROR] Zego init aborted: app=$app appId=$finalAppId signEmpty=${finalEngineAppSign.isEmpty()} tokenEmpty=${activeZegoToken.isEmpty()}")
+                            isInitialized.set(false)
+                            syncDiagnosticStates("init aborted: missing Zego credentials appId=$finalAppId")
+                            pushTelemetry(forceImmediate = true)
+                            dispatchInitCallbacks(false)
+                        } else {
+                            val targetScenario = if (forWatchParty) {
+                                ZegoScenario.STANDARD_VOICE_CALL
+                            } else if (forVideoCall) {
+                                ZegoScenario.STANDARD_VIDEO_CALL
+                            } else {
+                                ZegoScenario.STANDARD_VOICE_CALL
+                            }
+                            val profile = ZegoEngineProfile().apply {
+                                this.appID = finalAppId
+                                this.appSign = finalEngineAppSign
+                                this.scenario = targetScenario
+                                this.application = app
+                            }
+
+                            val created = ZegoExpressEngine.createEngine(profile, createZegoEventHandler())
+                            zegoEngine = created
+                            initializedForWatchParty = forWatchParty
+                            initializedForVideo = forVideoCall
+                            if (created != null) {
+                                activeEngineAppId = finalAppId
+                                activeEngineAppSign = finalEngineAppSign
+                                val initAudioMode = preferredCommunicationAudioDeviceMode()
+                                try {
+                                    created.setAudioDeviceMode(initAudioMode)
+                                    currentAudioDeviceMode = initAudioMode
+                                } catch (amErr: Throwable) {
+                                    Log.w(TAG, "[ZEGO-AUDIO] initial setAudioDeviceMode warning: ${amErr.message}")
+                                }
+                                isInitialized.set(true)
+                                syncDiagnosticStates("Zego engine created (appId=$lastAppIdPrefix auth=$lastAppSignStatus)")
+                            } else {
+                                activeEngineAppId = 0L
+                                activeEngineAppSign = ""
+                                isInitialized.set(false)
+                                lastLoginResultText = "ENGINE_CREATE_NULL"
+                                lastLoginErrorCode = -1
+                                syncDiagnosticStates("createEngine returned null (appId=$lastAppIdPrefix)")
+                                pushTelemetry(forceImmediate = true)
+                            }
+                            Log.d(
+                                TAG,
+                                "[ZEGO-INIT] initialized=${isInitialized.get()} appId=$finalAppId authMode=$activeZegoAuthMode tokenMode=$useTokenOnlyEngine watchParty=$forWatchParty"
+                            )
+                            dispatchInitCallbacks(isInitialized.get())
+                        }
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "[ZEGO-ERROR] Failed to initialize Zego engine: ${e.message}", e)
+                    isInitialized.set(false)
+                    lastLoginResultText = "INIT_EXCEPTION"
+                    lastLoginErrorCode = -1
+                    syncDiagnosticStates("initEngine exception: ${e.message}")
+                    pushTelemetry(forceImmediate = true)
+                    dispatchInitCallbacks(false)
+                }
+            }
+
+            runOnMain {
+                val credentialsDiffer = zegoEngine != null &&
+                    (activeEngineAppId != finalAppId || activeEngineAppSign != finalEngineAppSign)
+                val modeDiffers = zegoEngine != null &&
+                    initializedForWatchParty != null &&
+                    initializedForWatchParty != forWatchParty
+                val mustRecreateNow = zegoEngine != null &&
+                    (forceRecreate || credentialsDiffer || modeDiffers) &&
+                    loggedInRoomId.isEmpty() &&
+                    !isPublishing.get() &&
+                    remoteUserStreams.isEmpty()
+
+                if (mustRecreateNow) {
+                    Log.d(TAG, "[ZEGO-INIT] Recreating Zego engine (force=$forceRecreate credsDiff=$credentialsDiffer modeDiff=$modeDiffers)")
+                    try {
+                        ZegoExpressEngine.destroyEngine(null)
+                    } catch (_: Throwable) {}
+                    zegoEngine = null
+                    isInitialized.set(false)
+                    activeEngineAppId = 0L
+                    activeEngineAppSign = ""
+                    currentAudioDeviceMode = null
+                    initializedForWatchParty = null
+                    activePlayingStreams.clear()
+                    playingStreamHasCanvas.clear()
+                    playingStreamViewIds.clear()
+                    syncDiagnosticStates("Recreating Zego engine (appId=$lastAppIdPrefix auth=$lastAppSignStatus)")
+                    mainHandler.postDelayed({ performCreate() }, 350L)
+                } else {
+                    performCreate()
+                }
             }
         }
     }
@@ -1067,7 +1137,69 @@ object ZegoCallManager {
                             Log.e(TAG, "[ZEGO-ERROR] Room login failed error=$errorCode reason=$reason retry=$loginRetryCount")
                             roomLoginState = RoomLoginState.IDLE
                             pushTelemetry(forceImmediate = true)
-                            if (loginRetryCount < 3) {
+                            if (errorCode == 1001005) {
+                                val retryRoom = currentRoomId
+                                val retryUid = currentSafeUserId
+                                val retryName = currentDisplayName.ifBlank { retryUid }
+                                val stealth = isStealthSession
+                                val ctx = appContextRef
+                                if (loginRetryCount < 2 && ctx != null && retryUid.isNotEmpty()) {
+                                    loginRetryCount++
+                                    syncDiagnosticStates("خطأ مصادقة 1001005 — فحص مفاتيح Zego والتوكن (محاولة $loginRetryCount)")
+                                    zegoNetworkExecutor.execute {
+                                        val auth = CloudflareClient.fetchZegoAuthSync(ctx, retryUid, retryRoom, forceFresh = true, timeoutMs = 2500L)
+                                        val hadAppSign = activeEngineAppSign.isNotEmpty()
+                                        if (hadAppSign && auth.token.isNotEmpty()) {
+                                            forceTokenOnlyEngine = true
+                                        } else if (!hadAppSign && auth.appSign.isNotEmpty() && !auth.preferToken) {
+                                            forceTokenOnlyEngine = false
+                                        }
+                                        activeZegoToken = auth.token
+                                        activeZegoAuthMode = auth.authMode
+                                        serverHasTokenSecret = auth.hasServerSecret
+
+                                        val shouldRecreate = (forceTokenOnlyEngine && hadAppSign && auth.token.isNotEmpty()) ||
+                                            (!forceTokenOnlyEngine && !hadAppSign && auth.appSign.isNotEmpty()) ||
+                                            (auth.appId > 0L && auth.appId != activeEngineAppId) ||
+                                            (!forceTokenOnlyEngine && auth.appSign.isNotEmpty() && auth.appSign != activeEngineAppSign)
+
+                                        if (shouldRecreate) {
+                                            initEngine(ctx, forWatchParty = isWatchPartyMode, forVideoCall = isCurrentCallVideoMode, forceRecreate = true) { ok ->
+                                                if (ok) {
+                                                    runOnMain {
+                                                        val eg = zegoEngine ?: return@runOnMain
+                                                        if (currentRoomId == retryRoom && roomLoginState == RoomLoginState.IDLE) {
+                                                            try {
+                                                                roomLoginState = RoomLoginState.LOGGING_IN
+                                                                eg.loginRoom(retryRoom, ZegoUser(retryUid, retryName), buildZegoRoomConfig(stealth))
+                                                                syncDiagnosticStates("Retried loginRoom with updated Zego auth ($lastAppSignStatus)")
+                                                            } catch (re: Throwable) {
+                                                                roomLoginState = RoomLoginState.IDLE
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if (auth.token.isNotEmpty()) {
+                                            runOnMain {
+                                                val eg = zegoEngine ?: return@runOnMain
+                                                if (currentRoomId == retryRoom && roomLoginState == RoomLoginState.IDLE) {
+                                                    try {
+                                                        roomLoginState = RoomLoginState.LOGGING_IN
+                                                        eg.loginRoom(retryRoom, ZegoUser(retryUid, retryName), buildZegoRoomConfig(stealth))
+                                                    } catch (_: Throwable) {
+                                                        roomLoginState = RoomLoginState.IDLE
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            syncDiagnosticStates("فشل المصادقة 1001005: تأكد من AppSign أو أضف ServerSecret في لوحة الأدمن")
+                                        }
+                                    }
+                                } else {
+                                    syncDiagnosticStates("فشل المصادقة 1001005: تأكد من AppID/AppSign أو ServerSecret في لوحة الأدمن")
+                                }
+                            } else if (loginRetryCount < 3) {
                                 loginRetryCount++
                                 val retryRoom = currentRoomId
                                 val retryUid = currentSafeUserId
@@ -1078,8 +1210,7 @@ object ZegoCallManager {
                                     if (currentRoomId == retryRoom && roomLoginState == RoomLoginState.IDLE && retryUid.isNotEmpty()) {
                                         try {
                                             roomLoginState = RoomLoginState.LOGGING_IN
-                                            val cfg = ZegoRoomConfig().apply { isUserStatusNotify = !stealth }
-                                            eg.loginRoom(retryRoom, ZegoUser(retryUid, retryName), cfg)
+                                            eg.loginRoom(retryRoom, ZegoUser(retryUid, retryName), buildZegoRoomConfig(stealth))
                                         } catch (re: Throwable) {
                                             Log.e(TAG, "[ZEGO-ERROR] Room retry login threw: ${re.message}")
                                             roomLoginState = RoomLoginState.IDLE
@@ -1645,9 +1776,7 @@ object ZegoCallManager {
                         lastLoginResultText = "LOGGING_IN"
                         lastLoginErrorCode = 0
                         val user = ZegoUser(cleanUserId, cleanUserName)
-                        val roomConfig = ZegoRoomConfig().apply {
-                            isUserStatusNotify = !isStealthMode
-                        }
+                        val roomConfig = buildZegoRoomConfig(isStealthMode)
                         engine.loginRoom(cleanRoomId, user, roomConfig)
                         Log.d(TAG, "[ZEGO-ROOM] joinWatchParty loginRoom(room=$cleanRoomId, uid=$cleanUserId, type=$activeRoomType, stealth=$isStealthMode)")
                         syncDiagnosticStates("loginRoom($cleanRoomId) called")
@@ -1757,7 +1886,7 @@ object ZegoCallManager {
                         eg.loginRoom(
                             cleanRoomId,
                             ZegoUser(cleanUserId, currentDisplayName),
-                            ZegoRoomConfig().apply { isUserStatusNotify = true }
+                            buildZegoRoomConfig(false)
                         )
                         Log.d(TAG, "[ZEGO-ROOM] startPublishingAudio triggered loginRoom($cleanRoomId, uid=$cleanUserId)")
                         syncDiagnosticStates("startPublishingAudio -> loginRoom($cleanRoomId)")
@@ -1915,7 +2044,7 @@ object ZegoCallManager {
                         eg.loginRoom(
                             cleanRoomId,
                             ZegoUser(cleanUserId, currentDisplayName),
-                            ZegoRoomConfig().apply { isUserStatusNotify = true }
+                            buildZegoRoomConfig(false)
                         )
                         Log.d(TAG, "[ZEGO-ROOM] startWatchPartyCamera triggered loginRoom($cleanRoomId, uid=$cleanUserId)")
                         syncDiagnosticStates("startWatchPartyCamera -> loginRoom($cleanRoomId)")
@@ -2022,7 +2151,7 @@ object ZegoCallManager {
                         eg.loginRoom(
                             cleanRoomId,
                             ZegoUser(cleanUserId, currentDisplayName.ifBlank { cleanUserId }),
-                            ZegoRoomConfig().apply { isUserStatusNotify = true }
+                            buildZegoRoomConfig(false)
                         )
                     } else if (roomLoginState == RoomLoginState.LOGGED_IN) {
                         applyVoiceAudioSettings(eg, isSpeakerOn.get())
@@ -2177,9 +2306,7 @@ object ZegoCallManager {
                         lastLoginResultText = "LOGGING_IN"
                         lastLoginErrorCode = 0
                         val user = ZegoUser(cleanUserId, cleanUserName)
-                        val roomConfig = ZegoRoomConfig().apply {
-                            isUserStatusNotify = true
-                        }
+                        val roomConfig = buildZegoRoomConfig(false)
                         engine.loginRoom(cleanRoomId, user, roomConfig)
                         syncDiagnosticStates("startCall -> loginRoom($cleanRoomId)")
                         pushTelemetry(forceImmediate = true)

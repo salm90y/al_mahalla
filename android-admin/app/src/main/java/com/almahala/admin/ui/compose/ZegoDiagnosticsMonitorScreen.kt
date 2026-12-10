@@ -13,22 +13,33 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MeetingRoom
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -36,10 +47,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.almahala.admin.model.AdminZegoConfig
 import com.almahala.admin.model.ZegoDiagnosticEntry
 import com.almahala.admin.model.ZegoDiagnosticsBundle
 import com.almahala.admin.model.formatTimestampArabic
@@ -84,7 +98,9 @@ private fun analyzeRoomAnomalies(participants: List<ZegoDiagnosticEntry>): List<
         if (p.zegoConfigStatus.equals("MISSING", ignoreCase = true)) {
             alerts.add("نقص إعدادات Zego (AppID / AppSign) لدى ($label)")
         }
-        if (p.loginErrorCode != 0) {
+        if (p.loginErrorCode == 1001005) {
+            alerts.add("فشل مصادقة Zego (1001005) لدى ($label): تحقق من تطابق AppID و AppSign أو أضف ServerSecret (32 حرف) وفعّل Token أدناه")
+        } else if (p.loginErrorCode != 0) {
             alerts.add("فشل تسجيل دخول Zego للطرف ($label) بسبب خطأ رقم ${p.loginErrorCode} (${p.loginResult})")
         }
         if (p.publishErrorCode != 0) {
@@ -231,6 +247,26 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
     var selectedTypeFilter by remember { mutableStateOf("all") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    // Live Cloud Zego Credentials State
+    var zegoConfig by remember { mutableStateOf<AdminZegoConfig?>(null) }
+    var isConfigExpanded by remember { mutableStateOf(false) }
+    var isSavingConfig by remember { mutableStateOf(false) }
+    var editAppId by remember { mutableStateOf("") }
+    var editAppSign by remember { mutableStateOf("") }
+    var editServerSecret by remember { mutableStateOf("") }
+    var editPreferToken by remember { mutableStateOf(false) }
+
+    fun loadZegoConfig() {
+        AdminApiClient.fetchAdminZegoConfig(context) { ok, cfg, _ ->
+            if (ok && cfg != null) {
+                zegoConfig = cfg
+                if (editAppId.isBlank()) editAppId = cfg.appId.toString()
+                if (editAppSign.isBlank()) editAppSign = cfg.appSign
+                editPreferToken = cfg.preferToken
+            }
+        }
+    }
+
     fun loadDiagnostics(showSpinner: Boolean = false) {
         if (showSpinner) isRefreshing = true
         AdminApiClient.fetchZegoDiagnostics(context, limit = 220) { ok, result, err ->
@@ -246,6 +282,7 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
     }
 
     LaunchedEffect(Unit) {
+        loadZegoConfig()
         loadDiagnostics(showSpinner = true)
     }
 
@@ -489,6 +526,228 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
                         textMuted = textMuted,
                         modifier = Modifier.weight(1f)
                     )
+                }
+            }
+        }
+
+        // Live Zego Credentials & Token04 Config Card
+        item {
+            val cfg = zegoConfig
+            val has1001005 = bundle.summary.topErrorCode == 1001005 ||
+                bundle.logs.any { it.loginErrorCode == 1001005 }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = panel,
+                border = BorderStroke(1.dp, if (has1001005) CommandGold.copy(alpha = 0.6f) else border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { isConfigExpanded = !isConfigExpanded }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VpnKey,
+                                contentDescription = null,
+                                tint = if (has1001005) CommandGold else primaryAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "إعدادات مفاتيح Zego السحابية (AppID / AppSign / Token)",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary
+                                )
+                                Text(
+                                    text = if (cfg != null) {
+                                        "AppID: ${cfg.appId} | الوضع: ${cfg.authMode} | Secret: ${if (cfg.hasServerSecret) cfg.serverSecretMasked else "غير مضاف"}"
+                                    } else {
+                                        "جاري تحميل إعدادات Zego الحالية..."
+                                    },
+                                    fontSize = 10.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = if (isConfigExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = textMuted
+                        )
+                    }
+
+                    if (isConfigExpanded || has1001005) {
+                        HorizontalDivider(color = border, thickness = 0.8.dp)
+                        if (has1001005) {
+                            Text(
+                                text = "سبب الخطأ 1001005: عدم تطابق AppID / AppSign مع لوحة ZEGOCLOUD أو تفعيل Token Auth بالمشروع. يمكنك تحديث المفاتيح أو إضافة ServerSecret (32 حرف) هنا مباشرة دون إعادة بناء التطبيق.",
+                                fontSize = 10.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = CommandGold
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = editAppId,
+                            onValueChange = { editAppId = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("Zego AppID", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = textPrimary,
+                                unfocusedTextColor = textPrimary,
+                                focusedBorderColor = primaryAccent,
+                                unfocusedBorderColor = border
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = editAppSign,
+                            onValueChange = { editAppSign = it.trim() },
+                            label = { Text("Zego AppSign (64 Hex)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = textPrimary,
+                                unfocusedTextColor = textPrimary,
+                                focusedBorderColor = primaryAccent,
+                                unfocusedBorderColor = border
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = editServerSecret,
+                            onValueChange = { editServerSecret = it.trim() },
+                            label = {
+                                Text(
+                                    if (cfg?.hasServerSecret == true) "ServerSecret جديد (اختياري - الحالي محفوظ ${cfg.serverSecretMasked})" else "Zego ServerSecret (32 char لتوليد Token04)",
+                                    fontFamily = TajawalFontFamily,
+                                    fontSize = 11.sp
+                                )
+                            },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = textPrimary,
+                                unfocusedTextColor = textPrimary,
+                                focusedBorderColor = CommandCyan,
+                                unfocusedBorderColor = border
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "تفضيل مصادقة Token04 تلقائياً",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Switch(
+                                checked = editPreferToken,
+                                onCheckedChange = { editPreferToken = it }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                enabled = !isSavingConfig,
+                                onClick = {
+                                    val parsedId = editAppId.trim().toLongOrNull()
+                                    if (parsedId == null || parsedId <= 0L) {
+                                        Toast.makeText(context, "يرجى إدخال AppID صحيح", Toast.LENGTH_SHORT).show()
+                                        return@Button
+                                    }
+                                    isSavingConfig = true
+                                    AdminApiClient.updateAdminZegoConfig(
+                                        context = context,
+                                        appId = parsedId,
+                                        appSign = editAppSign.trim(),
+                                        serverSecret = editServerSecret.trim().takeIf { it.isNotEmpty() },
+                                        preferToken = editPreferToken
+                                    ) { ok, updated, err ->
+                                        isSavingConfig = false
+                                        if (ok && updated != null) {
+                                            zegoConfig = updated
+                                            editAppId = updated.appId.toString()
+                                            editAppSign = updated.appSign
+                                            editServerSecret = ""
+                                            editPreferToken = updated.preferToken
+                                            Toast.makeText(context, "تم حفظ مفاتيح Zego وتفعيلها فوراً", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, err ?: "فشل حفظ إعدادات Zego", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryAccent),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isSavingConfig) "جاري الحفظ..." else "حفظ وتفعيل فوري",
+                                    fontFamily = TajawalFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            OutlinedButton(
+                                enabled = !isSavingConfig,
+                                onClick = {
+                                    isSavingConfig = true
+                                    AdminApiClient.updateAdminZegoConfig(
+                                        context = context,
+                                        reset = true
+                                    ) { ok, updated, err ->
+                                        isSavingConfig = false
+                                        if (ok && updated != null) {
+                                            zegoConfig = updated
+                                            editAppId = updated.appId.toString()
+                                            editAppSign = updated.appSign
+                                            editServerSecret = ""
+                                            editPreferToken = updated.preferToken
+                                            Toast.makeText(context, "تمت إعادة تعيين مفاتيح Zego للافتراضي", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, err ?: "تعذر إعادة التعيين", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("افتراضي", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = textMuted)
+                            }
+                        }
+                    }
                 }
             }
         }

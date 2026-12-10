@@ -30,7 +30,7 @@ object CloudflareClient {
     private const val KEY_AUTH_TOKEN = "auth_token"
     private const val KEY_BASE_URL = "api_base_url"
     private const val DEFAULT_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
-    private const val FALLBACK_BASE_URL = "https://al-mahalla.ahmed1986y.com"
+    private const val FALLBACK_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
     init {
         Log.i(TAG, "CHECK: D1 EXISTS? R2 EXISTS? KV EXISTS? GITHUB CONNECTED? DOMAIN CONNECTED? -> D1: true, R2: true, KV: true, GITHUB: true, DOMAIN: true")
     }
@@ -316,7 +316,11 @@ private val mediaHttpClient = OkHttpClient.Builder()
 
     private fun effectiveApiBaseUrl(context: Context): String {
         val pref = runtimePreferredBaseUrl
-        if (!pref.isNullOrBlank() && !pref.contains("al-mahalla.ahmed1986y.com") && !pref.contains("api.ahmed1986y.com")) {
+        if (!pref.isNullOrBlank() &&
+            !pref.contains("al-mahalla.ahmed1986y5.workers.dev") &&
+            !pref.contains("al-mahalla.ahmed1986y.com") &&
+            !pref.contains("api.ahmed1986y.com")
+        ) {
             return pref
         }
         return getBaseUrl(context)
@@ -822,6 +826,120 @@ fun clearAuthToken(context: Context) {
     }
 
     // ----------------- Zego Config Endpoint -----------------
+    data class ZegoRuntimeAuth(
+        val appId: Long,
+        val appSign: String,
+        val authMode: String,
+        val preferToken: Boolean,
+        val hasServerSecret: Boolean,
+        val token: String,
+        val fromServer: Boolean
+    )
+
+    fun fetchZegoAuthSync(
+        context: Context,
+        userId: String = "",
+        roomId: String = "",
+        forceFresh: Boolean = false,
+        timeoutMs: Long = 2500L
+    ): ZegoRuntimeAuth {
+        val fallbackAppId = 1477087305L
+        val fallbackAppSign = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
+        val prefs = getPrefs(context)
+        val cachedAppId = prefs.getLong("zego_app_id", fallbackAppId).let { if (it > 0L) it else fallbackAppId }
+        val cachedAppSign = prefs.getString("zego_app_sign", fallbackAppSign).orEmpty().trim().ifEmpty { fallbackAppSign }
+        val cachedAuthMode = prefs.getString("zego_auth_mode", "appsign").orEmpty().ifBlank { "appsign" }
+        val cachedPreferToken = prefs.getBoolean("zego_prefer_token", false)
+        val cachedHasSecret = prefs.getBoolean("zego_has_server_secret", false)
+
+        val cleanUid = userId.trim().ifEmpty { getCurrentUserId(context).trim() }.ifEmpty { getCurrentUsername(context).trim() }
+        val cleanRid = roomId.trim()
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return ZegoRuntimeAuth(
+                appId = cachedAppId,
+                appSign = cachedAppSign,
+                authMode = cachedAuthMode,
+                preferToken = cachedPreferToken,
+                hasServerSecret = cachedHasSecret,
+                token = "",
+                fromServer = false
+            )
+        }
+
+        return try {
+            val baseUrl = getBaseUrl(context).trimEnd('/')
+            val queryParts = mutableListOf<String>()
+            if (cleanUid.isNotEmpty()) queryParts.add("userId=${Uri.encode(cleanUid)}")
+            if (cleanRid.isNotEmpty()) queryParts.add("roomId=${Uri.encode(cleanRid)}")
+            if (forceFresh) queryParts.add("ts=${System.currentTimeMillis()}")
+            val querySuffix = if (queryParts.isNotEmpty()) "?${queryParts.joinToString("&")}" else ""
+            val url = "$baseUrl/api/zego/config$querySuffix"
+
+            val quickClient = httpClient.newBuilder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder().url(url).get().build()
+            quickClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string() ?: "{}")
+                    val srvAppId = obj.optLong("appId", cachedAppId).let { if (it > 0L) it else cachedAppId }
+                    val srvAppSign = obj.optString("appSign", "").trim()
+                    val srvToken = obj.optString("token", "").trim()
+                    val srvPreferToken = obj.optBoolean("preferToken", false)
+                    val srvHasSecret = obj.optBoolean("hasServerSecret", false) || srvToken.isNotEmpty()
+                    val srvAuthMode = obj.optString("authMode", "").trim().ifBlank {
+                        when {
+                            srvPreferToken && srvToken.isNotEmpty() -> "token"
+                            srvAppSign.isNotEmpty() && srvHasSecret -> "dual"
+                            srvHasSecret -> "token"
+                            else -> "appsign"
+                        }
+                    }
+                    val finalSign = srvAppSign.ifEmpty { if (srvAuthMode == "token") "" else cachedAppSign }
+                    prefs.edit()
+                        .putLong("zego_app_id", srvAppId)
+                        .putString("zego_app_sign", finalSign)
+                        .putString("zego_auth_mode", srvAuthMode)
+                        .putBoolean("zego_prefer_token", srvPreferToken)
+                        .putBoolean("zego_has_server_secret", srvHasSecret)
+                        .apply()
+                    ZegoRuntimeAuth(
+                        appId = srvAppId,
+                        appSign = finalSign,
+                        authMode = srvAuthMode,
+                        preferToken = srvPreferToken,
+                        hasServerSecret = srvHasSecret,
+                        token = srvToken,
+                        fromServer = true
+                    )
+                } else {
+                    ZegoRuntimeAuth(
+                        appId = cachedAppId,
+                        appSign = cachedAppSign,
+                        authMode = cachedAuthMode,
+                        preferToken = cachedPreferToken,
+                        hasServerSecret = cachedHasSecret,
+                        token = "",
+                        fromServer = false
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            ZegoRuntimeAuth(
+                appId = cachedAppId,
+                appSign = cachedAppSign,
+                authMode = cachedAuthMode,
+                preferToken = cachedPreferToken,
+                hasServerSecret = cachedHasSecret,
+                token = "",
+                fromServer = false
+            )
+        }
+    }
+
     fun getZegoConfig(context: Context, callback: (Boolean, Long, String) -> Unit) {
         val fallbackAppId = 1477087305L
         val fallbackAppSign = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
@@ -849,10 +967,16 @@ fun clearAuthToken(context: Context) {
                         val obj = JSONObject(respStr)
                         val appId = obj.optLong("appId", fallbackAppId)
                         val appSign = obj.optString("appSign", fallbackAppSign).ifEmpty { fallbackAppSign }
+                        val authMode = obj.optString("authMode", "appsign")
+                        val preferToken = obj.optBoolean("preferToken", false)
+                        val hasSecret = obj.optBoolean("hasServerSecret", false)
                         if (appId > 0L && appSign.isNotEmpty()) {
                             prefs.edit()
                                 .putLong("zego_app_id", appId)
                                 .putString("zego_app_sign", appSign)
+                                .putString("zego_auth_mode", authMode)
+                                .putBoolean("zego_prefer_token", preferToken)
+                                .putBoolean("zego_has_server_secret", hasSecret)
                                 .apply()
                         }
                     } catch (_: Exception) {}
@@ -915,11 +1039,11 @@ fun clearAuthToken(context: Context) {
     fun login(context: Context, username: String, pass: String, callback: (Boolean, String?, com.almahala.netplay.UserProfile?) -> Unit) {
         val currentBase = getBaseUrl(context)
         performLogin(context, currentBase, username, pass) { success, errorMsg, user ->
-            if (!success && currentBase == DEFAULT_BASE_URL && (errorMsg?.contains("404") == true || errorMsg?.contains("المسار غير موجود") == true || errorMsg?.contains("تعذر الاتصال") == true)) {
-                Log.w(TAG, "Custom domain not reachable, trying fallback: $FALLBACK_BASE_URL")
-                performLogin(context, FALLBACK_BASE_URL, username, pass) { fSuccess, fError, fUser ->
+            if (!success && currentBase != DEFAULT_BASE_URL && (errorMsg?.contains("404") == true || errorMsg?.contains("المسار غير موجود") == true || errorMsg?.contains("تعذر الاتصال") == true)) {
+                Log.w(TAG, "Primary domain not reachable, retrying default worker: $DEFAULT_BASE_URL")
+                performLogin(context, DEFAULT_BASE_URL, username, pass) { fSuccess, fError, fUser ->
                     if (fSuccess) {
-                        setBaseUrl(context, FALLBACK_BASE_URL)
+                        setBaseUrl(context, DEFAULT_BASE_URL)
                     }
                     callback(fSuccess, fError, fUser)
                 }
@@ -994,10 +1118,10 @@ val userObj = json.optJSONObject("user")
     ) {
         val currentBase = getBaseUrl(context)
         performRegister(context, currentBase, username, pass, email, avatarUrl, phone) { success, errorMsg, user ->
-            if (!success && currentBase == DEFAULT_BASE_URL && (errorMsg?.contains("404") == true || errorMsg?.contains("المسار غير موجود") == true || errorMsg?.contains("تعذر الاتصال") == true)) {
-                performRegister(context, FALLBACK_BASE_URL, username, pass, email, avatarUrl, phone) { fSuccess, fError, fUser ->
+            if (!success && currentBase != DEFAULT_BASE_URL && (errorMsg?.contains("404") == true || errorMsg?.contains("المسار غير موجود") == true || errorMsg?.contains("تعذر الاتصال") == true)) {
+                performRegister(context, DEFAULT_BASE_URL, username, pass, email, avatarUrl, phone) { fSuccess, fError, fUser ->
                     if (fSuccess) {
-                        setBaseUrl(context, FALLBACK_BASE_URL)
+                        setBaseUrl(context, DEFAULT_BASE_URL)
                     }
                     callback(fSuccess, fError, fUser)
                 }
@@ -1397,13 +1521,13 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
 
         val currentBase = getBaseUrl(context)
         performRequestWhatsAppOtp(context, currentBase, digits, displayName) { ok, phoneOut, expSec, senderHint, err ->
-            if (!ok && currentBase == DEFAULT_BASE_URL && err?.contains("تعذر الاتصال بالخادم") == true) {
-                performRequestWhatsAppOtp(context, FALLBACK_BASE_URL, digits, displayName) { fOk, fPhone, fExp, fSender, fErr ->
+            if (!ok && currentBase != DEFAULT_BASE_URL && err?.contains("تعذر الاتصال بالخادم") == true) {
+                performRequestWhatsAppOtp(context, DEFAULT_BASE_URL, digits, displayName) { fOk, fPhone, fExp, fSender, fErr ->
                     if (fOk) {
-                        setBaseUrl(context, FALLBACK_BASE_URL)
+                        setBaseUrl(context, DEFAULT_BASE_URL)
                         callback(fOk, fPhone, fExp, fSender, fErr)
                     } else {
-                        callback(false, "", 0, "", err)
+                        callback(false, "", 0, "", fErr ?: err)
                     }
                 }
             } else {
@@ -1487,13 +1611,13 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
 
         val currentBase = getBaseUrl(context)
         performVerifyWhatsAppOtp(context, currentBase, digits, cleanOtp, displayName) { ok, err, user ->
-            if (!ok && currentBase == DEFAULT_BASE_URL && err?.contains("تعذر الاتصال بالسيرفر") == true) {
-                performVerifyWhatsAppOtp(context, FALLBACK_BASE_URL, digits, cleanOtp, displayName) { fOk, fErr, fUser ->
+            if (!ok && currentBase != DEFAULT_BASE_URL && err?.contains("تعذر الاتصال بالسيرفر") == true) {
+                performVerifyWhatsAppOtp(context, DEFAULT_BASE_URL, digits, cleanOtp, displayName) { fOk, fErr, fUser ->
                     if (fOk) {
-                        setBaseUrl(context, FALLBACK_BASE_URL)
+                        setBaseUrl(context, DEFAULT_BASE_URL)
                         callback(fOk, fErr, fUser)
                     } else {
-                        callback(false, err, null)
+                        callback(false, fErr ?: err, null)
                     }
                 }
             } else {
@@ -1775,8 +1899,8 @@ clearAuthToken(context)
             if (token != null) requestBuilder.addHeader("Authorization", "Bearer $token")
             httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (allowRetry && baseUrl != FALLBACK_BASE_URL) {
-                        executeFriends(FALLBACK_BASE_URL, false)
+                    if (allowRetry && baseUrl != DEFAULT_BASE_URL) {
+                        executeFriends(DEFAULT_BASE_URL, false)
                     } else {
                         mainHandler.post { callback(getLocalFriends(context)) }
                     }
@@ -1805,8 +1929,8 @@ clearAuthToken(context)
                                 mainHandler.post { callback(if (list.isNotEmpty()) list else getLocalFriends(context)) }
                                 return
                             } catch (_: Exception) {}
-                        } else if (allowRetry && baseUrl != FALLBACK_BASE_URL && (it.code == 404 || it.code >= 500)) {
-                            executeFriends(FALLBACK_BASE_URL, false)
+                        } else if (allowRetry && baseUrl != DEFAULT_BASE_URL && (it.code == 404 || it.code >= 500)) {
+                            executeFriends(DEFAULT_BASE_URL, false)
                             return
                         }
                         mainHandler.post { callback(getLocalFriends(context)) }
@@ -2688,8 +2812,8 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
             val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $token").get().build()
             httpClient.newCall(request).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (allowRetry && baseUrl != FALLBACK_BASE_URL) {
-                        executeSearch(FALLBACK_BASE_URL, false)
+                    if (allowRetry && baseUrl != DEFAULT_BASE_URL) {
+                        executeSearch(DEFAULT_BASE_URL, false)
                     } else {
                         mainHandler.post { callback(false, null) }
                     }
@@ -2740,8 +2864,8 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
                                 mainHandler.post { callback(true, list) }
                                 return
                             } catch (_: Exception) {}
-                        } else if (allowRetry && baseUrl != FALLBACK_BASE_URL && (resp.code == 404 || resp.code >= 500)) {
-                            executeSearch(FALLBACK_BASE_URL, false)
+                        } else if (allowRetry && baseUrl != DEFAULT_BASE_URL && (resp.code == 404 || resp.code >= 500)) {
+                            executeSearch(DEFAULT_BASE_URL, false)
                             return
                         }
                         mainHandler.post { callback(false, null) }

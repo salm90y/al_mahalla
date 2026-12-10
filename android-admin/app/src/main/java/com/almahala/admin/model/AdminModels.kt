@@ -216,6 +216,18 @@ data class ZegoDiagnosticsBundle(
     val logs: List<ZegoDiagnosticEntry> = emptyList()
 )
 
+data class AdminZegoConfig(
+    val appId: Long = 1477087305L,
+    val appSign: String = "",
+    val hasAppSign: Boolean = false,
+    val hasServerSecret: Boolean = false,
+    val serverSecretMasked: String = "",
+    val preferToken: Boolean = false,
+    val authMode: String = "appsign",
+    val source: String = "default",
+    val updatedAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

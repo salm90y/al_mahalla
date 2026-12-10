@@ -38,7 +38,7 @@ data class AppUpdateInfo(
 object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
     private const val PRIMARY_WORKER_URL = "https://ooki-game.ahmed1986y5.workers.dev"
-    private const val SECONDARY_WORKER_URL = "https://al-mahalla.ahmed1986y.com"
+    private const val SECONDARY_WORKER_URL = "https://ooki-game.ahmed1986y5.workers.dev"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -71,7 +71,6 @@ object AppUpdateManager {
             list.add(configured)
         }
         list.add(PRIMARY_WORKER_URL)
-        list.add(SECONDARY_WORKER_URL)
         return list.toList()
     }
 
@@ -87,7 +86,6 @@ object AppUpdateManager {
                 ""
             }
             host == "ooki-game.ahmed1986y5.workers.dev" ||
-                host == "al-mahalla.ahmed1986y.com" ||
                 (configuredHost.isNotEmpty() && host == configuredHost)
         } catch (_: Exception) {
             false

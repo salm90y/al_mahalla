@@ -52,6 +52,7 @@ fun ZegoLiveDiagnosticsCard(
     val engineCreated = ZegoCallManager.engineCreatedState
     val appIdPrefix = ZegoCallManager.appIdPrefixState
     val appSignStatus = ZegoCallManager.appSignStatusState
+    val zegoAuthMode = ZegoCallManager.zegoAuthModeState
     val activeRoomId = ZegoCallManager.activeRoomIdState.ifBlank { roomId.trim() }
     val roomState = ZegoCallManager.roomStateTextState
     val loginErrorCode = ZegoCallManager.loginErrorCodeState
@@ -94,7 +95,7 @@ fun ZegoLiveDiagnosticsCard(
     val fullReportText = buildString {
         appendLine("=== Zego Live Diagnostic Report ===")
         appendLine("RoomType: $roomType")
-        appendLine("1) حالة المحرك والمفاتيح: EngineCreated=$engineCreated | AppID=$appIdPrefix | AppSign=$appSignStatus")
+        appendLine("1) حالة المحرك والمفاتيح: EngineCreated=$engineCreated | AppID=$appIdPrefix | Auth=$appSignStatus ($zegoAuthMode)")
         appendLine("2) حالة الغرفة: RoomID=$activeRoomId | RoomState=$roomState | LoginErrorCode=$loginErrorCode")
         appendLine("3) حالة الإرسال (Publish): LocalStreamID=$localStreamId | PublishState=$publishState | MicPermission=$micPermText | MicMuted=$micMuted | PublishErrorCode=$publishErrorCode")
         appendLine("4) حالة الاستقبال (Play): RemoteStreams=$remoteStreams | PlayerState=$playerState | PlayErrorCode=$playErrorCode")
@@ -160,7 +161,7 @@ fun ZegoLiveDiagnosticsCard(
             ) {
                 DiagItemRow(
                     label = "1. حالة المحرك والمفاتيح:",
-                    value = "EngineCreated=$engineCreated | AppID=$appIdPrefix | AppSign=$appSignStatus",
+                    value = "EngineCreated=$engineCreated | AppID=$appIdPrefix | Auth=$appSignStatus ($zegoAuthMode)",
                     titleColor = titleColor,
                     valueColor = if (!engineCreated || appIdPrefix == "EMPTY" || appSignStatus == "EMPTY") Color(0xFFEF4444) else subColor
                 )
@@ -194,6 +195,24 @@ fun ZegoLiveDiagnosticsCard(
                         value = note,
                         titleColor = titleColor,
                         valueColor = subColor
+                    )
+                }
+            }
+
+            if (loginErrorCode == 1001005) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFEF4444).copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "تنبيه 1001005: تأكد من تطابق AppSign أو إضافة ServerSecret وتفعيل Token من تبويب Zego في تطبيق الإدارة.",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color(0xFFEF4444),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
             }
