@@ -1405,7 +1405,9 @@ async function signJwt(payload: any, secret: string): Promise<string> {
     btoa(JSON.stringify(obj)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 
   const headerB64 = encodeBase64Url(header);
-  const payloadB64 = encodeBase64Url(payload);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const claims = { ...payload, iat: Number(payload?.iat || nowSeconds), exp: Number(payload?.exp || nowSeconds + 30 * 24 * 60 * 60) };
+  const payloadB64 = encodeBase64Url(claims);
   const data = `${headerB64}.${payloadB64}`;
 
   const key = await crypto.subtle.importKey(
@@ -1450,7 +1452,10 @@ async function verifyJwt(token: string, secret: string): Promise<any | null> {
     if (!valid) return null;
 
     const payloadStr = atob(payloadB64.replace(/-/g, "+").replace(/_/g, "/"));
-    return JSON.parse(payloadStr);
+    const payload = JSON.parse(payloadStr);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (!payload || !Number.isFinite(Number(payload.exp)) || Number(payload.exp) <= nowSeconds) return null;
+    return payload;
   } catch {
     return null;
   }
@@ -3065,7 +3070,7 @@ export default {
       return getAuthUserForRequest(request);
     }
 
-    async function getAuthUserForRequest(authRequest: Request): Promise<{ id: string; username: string; email?: string; role?: string; iat?: number } | null> {
+    async function getAuthUserForRequest(authHeaders: Headers): Promise<{ id: string; username: string; email?: string; role?: string; iat?: number } | null> {
       if (!jwtSecret) return null;
       const normalizeAuthIdentity = (raw: { id: string; username?: string; email?: string; role?: string; iat?: number }) => {
         const em = String(raw.email || "").trim().toLowerCase();
@@ -3088,7 +3093,7 @@ export default {
         };
       };
 
-      const authHeader = authRequest.headers.get("Authorization") || authRequest.headers.get("authorization");
+      const authHeader = authHeaders.get("Authorization") || authHeaders.get("authorization");
       if (authHeader && authHeader.startsWith("Bearer ")) {
         const token = authHeader.substring(7).trim();
         // Verify stateless HMAC JWT first (zero KV/D1 reads)
@@ -3173,8 +3178,7 @@ export default {
         const queryToken = String(wsUrl.searchParams.get("token") || "").trim();
         const authHeaders = new Headers(request.headers);
         if (!authHeaders.has("Authorization") && queryToken) authHeaders.set("Authorization", `Bearer ${queryToken}`);
-        const authRequest = new Request(request, { headers: authHeaders });
-        const auth = await getAuthUserForRequest(authRequest);
+        const auth = await getAuthUserForRequest(authHeaders);
         if (!auth) return json({ error: "يلزم تسجيل الدخول للانضمام إلى الغرفة" }, 401);
         wsUrl.pathname = "/websocket";
         wsUrl.searchParams.set("userId", auth.id);
