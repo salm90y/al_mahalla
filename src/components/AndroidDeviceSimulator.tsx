@@ -662,7 +662,7 @@ export const AndroidDeviceSimulator: React.FC<AndroidDeviceSimulatorProps> = ({
                       setLoginError(null);
                       (async () => {
                         try {
-                          const apiBase = String((import.meta as any).env?.VITE_API_BASE_URL || '').replace(/\\/$/, '');
+                          const apiBase = String((import.meta.env as any)?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
                           const response = await fetch(`${apiBase}/api/auth/login`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
