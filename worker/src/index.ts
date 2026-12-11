@@ -6354,11 +6354,19 @@ export default {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
 
-        const contentType = request.headers.get("Content-Type") || "image/jpeg";
-        const filename = request.headers.get("X-File-Name") || `avatar_${Date.now()}.jpg`;
+        const contentType = String(request.headers.get("Content-Type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+        if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(contentType)) {
+          return json({ error: "صيغة صورة الحساب غير مسموحة" }, 415);
+        }
+        const declaredLength = Number(request.headers.get("Content-Length") || 0);
+        const maxAvatarBytes = 8 * 1024 * 1024;
+        if (declaredLength > maxAvatarBytes) return json({ error: "حجم الصورة يتجاوز 8 MB" }, 413);
+        const rawFilename = request.headers.get("X-File-Name") || `avatar_${Date.now()}.jpg`;
+        const filename = String(rawFilename).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
         const key = `avatars/${auth.id}/${Date.now()}_${filename}`;
 
         const buffer = await request.arrayBuffer();
+        if (buffer.byteLength > maxAvatarBytes) return json({ error: "حجم الصورة يتجاوز 8 MB" }, 413);
         await env.MEDIA_BUCKET.put(key, buffer, {
           httpMetadata: { contentType },
           customMetadata: { uploader: auth.id, type: "avatar" }
@@ -6915,8 +6923,13 @@ export default {
         if (!object) return new Response("File not found in R2 bucket", { status: 404 });
 
         if (isAvatar) {
+          const safeAvatarTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+          const storedType = String(object.httpMetadata?.contentType || "").split(";")[0].trim().toLowerCase();
+          if (!safeAvatarTypes.has(storedType)) return new Response("Unsupported media type", { status: 415 });
           const headers = new Headers();
           object.writeHttpMetadata(headers);
+          headers.set("Content-Type", storedType);
+          headers.set("Content-Disposition", "inline");
           headers.set("etag", object.httpEtag);
           headers.set("X-Content-Type-Options", "nosniff");
           headers.set("Cache-Control", "public, max-age=3600");
