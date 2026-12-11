@@ -11486,31 +11486,35 @@ export default {
       }
 
       if ((url.pathname === "/api/zego/config" || url.pathname === "/zego/config") && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ error: "يلزم تسجيل الدخول لإنشاء رمز اتصال Zego" }, 401);
         const cfg = await getZegoRuntimeConfig(env);
-        const reqUserId = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || "").trim();
         const hasValidSecret = cfg.serverSecret.length === 16 || cfg.serverSecret.length === 24 || cfg.serverSecret.length === 32;
-        let token = "";
-        if (hasValidSecret && reqUserId) {
-          token = await generateZegoToken04(cfg.appId, reqUserId, cfg.serverSecret, 3600, "").catch(() => "");
-        }
+        if (!hasValidSecret) return json({ error: "يجب ضبط ZEGO_SERVER_SECRET في Cloudflare Worker Secrets" }, 503);
+        const token = await generateZegoToken04(cfg.appId, auth.id, cfg.serverSecret, 3600, "").catch(() => "");
+        if (!token) return json({ error: "تعذر إنشاء رمز اتصال Zego" }, 503);
         return json({
           success: true,
           appId: cfg.appId,
-          appSign: cfg.appSign,
-          authMode: cfg.authMode,
-          preferToken: cfg.preferToken,
-          hasServerSecret: hasValidSecret,
+          authMode: "token",
+          preferToken: true,
+          requiresToken: true,
+          hasServerSecret: true,
+          userId: auth.id,
           token
         });
       }
 
       if ((url.pathname === "/api/agora/config" || url.pathname === "/agora/config") && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ error: "يلزم تسجيل الدخول لإنشاء رمز اتصال Agora" }, 401);
         const cfg = await getAgoraRuntimeConfig(env);
         const reqChannelId = String(url.searchParams.get("channelId") || url.searchParams.get("roomId") || url.searchParams.get("channel") || "").trim();
-        const reqUserId = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || url.searchParams.get("account") || "").trim();
+        if (!reqChannelId || reqChannelId.length > 128) return json({ error: "معرف القناة غير صالح" }, 400);
         let token = "";
-        if (cfg.hasCertificate && reqChannelId && reqUserId) {
-          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, reqUserId, 3600).catch(() => "");
+        if (cfg.hasCertificate) {
+          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, auth.id, 3600).catch(() => "");
+          if (!token) return json({ error: "تعذر إنشاء رمز اتصال Agora" }, 503);
         }
         return json({
           success: true,
@@ -11519,7 +11523,7 @@ export default {
           requiresToken: cfg.hasCertificate,
           token,
           channelId: reqChannelId,
-          userAccount: reqUserId,
+          userAccount: auth.id,
           expireSeconds: 3600,
           source: cfg.source
         });
