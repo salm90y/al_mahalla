@@ -343,6 +343,7 @@ object AdminApiClient {
         role: String?,
         isBanned: Boolean?,
         banReason: String?,
+        hiddenFromSearch: Boolean? = null,
         callback: (Boolean, String?) -> Unit
     ) {
         val body = JSONObject().apply {
@@ -354,6 +355,9 @@ object AdminApiClient {
             if (isBanned != null) {
                 put("is_banned", if (isBanned) 1 else 0)
                 if (isBanned) put("ban_reason", banReason?.trim().orEmpty())
+            }
+            if (hiddenFromSearch != null) {
+                put("hidden_from_search", if (hiddenFromSearch) 1 else 0)
             }
         }
         val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
@@ -1206,6 +1210,24 @@ object AdminApiClient {
         }
     }
 
+    fun closeAllLiveRooms(
+        context: Context,
+        type: String = "all",
+        callback: (Boolean, Int, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("type", type)
+        }
+        executeWithFallback(context, "/api/admin/rooms/close-all", "POST", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, 0, err)
+                return@executeWithFallback
+            }
+            val closedCount = runCatching { JSONObject(resp).optInt("closed_count", 0) }.getOrDefault(0)
+            callback(true, closedCount, null)
+        }
+    }
+
     fun fetchRecentCalls(
         context: Context,
         callback: (Boolean, List<AdminCallActivity>, String?) -> Unit
@@ -1536,7 +1558,8 @@ object AdminApiClient {
             authProvider = resolvedProvider,
             emailVerified = u.optInt("email_verified", 0) == 1 || u.optBoolean("email_verified", false),
             createdAt = u.optLong("created_at", 0L),
-            lastSeen = u.optLong("last_seen", 0L)
+            lastSeen = u.optLong("last_seen", 0L),
+            hiddenFromSearch = u.optInt("hidden_from_search", 0) == 1 || u.optBoolean("hidden_from_search", false)
         )
     }
 

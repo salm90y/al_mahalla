@@ -18,7 +18,8 @@ data class AdminUser(
     val authProvider: String,
     val emailVerified: Boolean,
     val createdAt: Long,
-    val lastSeen: Long
+    val lastSeen: Long,
+    val hiddenFromSearch: Boolean = false
 ) {
     val isOnline: Boolean
         get() = status.equals("online", ignoreCase = true) ||

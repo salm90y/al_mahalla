@@ -1969,6 +1969,11 @@ fun TvChannelsRoomScreen(
                                 ) {
                                     // 1. My Camera Box (hidden in stealth mode)
                                     if (!isStealthMode) {
+                                        val localAvatarModel = remember(currentUserId, currentUserName) {
+                                            val rawAvatar = com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar.orEmpty()
+                                            CloudflareClient.resolveAvatarModel(context, rawAvatar, currentUserId, currentUserName)
+                                        }
+                                        val hasLocalPhoto = localAvatarModel.toString().isNotBlank()
                                         item {
                                             Box(
                                                 modifier = Modifier
@@ -2007,20 +2012,45 @@ fun TvChannelsRoomScreen(
                                                     )
                                                 }
                                             } else {
-                                                Column(
-                                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(Color(0xFF0284C7).copy(alpha = 0.14f)),
+                                                    contentAlignment = Alignment.Center
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.VideocamOff,
-                                                        contentDescription = null,
-                                                        tint = Color(0xFF94A3B8),
-                                                        modifier = Modifier.size(24.dp)
-                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(32.dp)
+                                                            .background(Color(0xFF0284C7).copy(alpha = 0.25f), CircleShape),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Text(
+                                                            text = currentUserName.take(1).ifBlank { "أ" },
+                                                            color = Color(0xFF0284C7),
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                    if (hasLocalPhoto) {
+                                                        AsyncImage(
+                                                            model = localAvatarModel,
+                                                            contentDescription = currentUserName,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+                                                    }
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(4.dp),
+                                                    color = Color(0xCC000000),
+                                                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 3.dp)
+                                                ) {
                                                     Text(
-                                                        text = "كاميرتك مغلقة",
-                                                        fontSize = 9.sp,
-                                                        color = Color(0xFF94A3B8)
+                                                        text = "أنت",
+                                                        fontSize = 8.sp,
+                                                        color = Color.White,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                                     )
                                                 }
                                             }

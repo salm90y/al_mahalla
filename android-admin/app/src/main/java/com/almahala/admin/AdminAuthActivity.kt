@@ -1,6 +1,7 @@
 package com.almahala.admin
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -111,10 +112,49 @@ class AdminAuthActivity : AppCompatActivity() {
                         errorMessage = null
                         try {
                             val url = AdminApiClient.getGoogleOAuthStartUrl(this)
-                            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            val uri = Uri.parse(url)
+                            val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://accounts.google.com")).apply {
+                                addCategory(Intent.CATEGORY_BROWSABLE)
                             }
-                            startActivity(browserIntent)
+                            val defaultPkg = runCatching {
+                                packageManager.resolveActivity(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+                            }.getOrNull()?.takeIf {
+                                it.isNotBlank() &&
+                                    it != "android" &&
+                                    it != packageName &&
+                                    !it.contains("resolver", ignoreCase = true) &&
+                                    !it.contains("chooser", ignoreCase = true)
+                            }
+                            val preferredPkg = defaultPkg ?: runCatching {
+                                val candidates = packageManager.queryIntentActivities(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                                    .mapNotNull { it.activityInfo?.packageName }
+                                    .filter { it.isNotBlank() && it != packageName && it != "android" }
+                                listOf(
+                                    "com.android.chrome",
+                                    "com.chrome.beta",
+                                    "com.sec.android.app.sbrowser",
+                                    "org.mozilla.firefox",
+                                    "com.microsoft.emmx"
+                                ).firstOrNull { it in candidates } ?: candidates.firstOrNull()
+                            }.getOrNull()
+
+                            val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                addCategory(Intent.CATEGORY_BROWSABLE)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                if (!preferredPkg.isNullOrBlank()) {
+                                    setPackage(preferredPkg)
+                                }
+                            }
+                            try {
+                                startActivity(browserIntent)
+                            } catch (_: Exception) {
+                                startActivity(
+                                    Intent(Intent.ACTION_VIEW, uri).apply {
+                                        addCategory(Intent.CATEGORY_BROWSABLE)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
                         } catch (_: Exception) {
                             Toast.makeText(this, "تعذر فتح المتصفح لتسجيل الدخول", Toast.LENGTH_SHORT).show()
                         }

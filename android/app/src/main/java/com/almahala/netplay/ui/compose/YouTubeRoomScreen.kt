@@ -5499,12 +5499,8 @@ private fun YouTubeCameraTileWithVoiceBar(
                     else if (isDark) DarkSurface else Color(0xFFF1F5F9)
                 )
                 .border(if (isActiveSpeaking || isCamActive) 2.dp else 1.dp, borderColor, boxShape)
-                .clickable(enabled = isMe) {
-                    if (isLocalCameraOn) {
-                        onFlipLocalCamera()
-                    } else {
-                        onToggleLocalCamera()
-                    }
+                .clickable(enabled = isMe && isLocalCameraOn) {
+                    onFlipLocalCamera()
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -5536,41 +5532,32 @@ private fun YouTubeCameraTileWithVoiceBar(
                             .border(1.dp, Color.White, CircleShape)
                     )
                 } else {
-                    // Camera is OFF: show user's profile picture if available with center turn-on button
-                    if (hasProfilePhoto) {
-                        AsyncImage(
-                            model = resolvedAvatarModel,
-                            contentDescription = entry.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color(0x45000000))
-                        )
-                    }
-                    Surface(
-                        onClick = onToggleLocalCamera,
-                        shape = CircleShape,
-                        color = Color.Transparent,
-                        shadowElevation = 4.dp,
-                        modifier = Modifier.size(if (isLarge) 48.dp else 34.dp)
+                    // Camera is OFF: cleanly display user's profile picture or initial without any open-camera prompt box
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(entry.avatarBg.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.linearGradient(listOf(Color(0xFF10B981), Color(0xFF059669))),
-                                    CircleShape
-                                ),
+                                .size(if (isLarge) 50.dp else 30.dp)
+                                .background(entry.avatarBg.copy(alpha = 0.22f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Videocam,
-                                contentDescription = "تشغيل الكاميرا",
-                                tint = Color.White,
-                                modifier = Modifier.size(if (isLarge) 24.dp else 17.dp)
+                            Text(
+                                text = entry.name.take(1).ifBlank { "أ" },
+                                color = entry.avatarBg,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isLarge) 19.sp else 12.sp
+                            )
+                        }
+                        if (hasProfilePhoto) {
+                            AsyncImage(
+                                model = resolvedAvatarModel,
+                                contentDescription = entry.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
                     }

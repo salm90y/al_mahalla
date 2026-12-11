@@ -1011,6 +1011,21 @@ private fun AccountsConsoleTab(
                                                         )
                                                     }
                                                 }
+                                                if (user.hiddenFromSearch) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(4.dp),
+                                                        color = CommandGold.copy(alpha = 0.2f)
+                                                    ) {
+                                                        Text(
+                                                            text = "مخفي",
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = CommandGold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
                                             Text(
                                                 text = "@${user.username} • ${if (user.isOnline) "متصل الآن" else "غير متصل"}",
@@ -1383,6 +1398,7 @@ private fun EditUserDialog(
     var phone by remember { mutableStateOf(user.phone) }
     var newPassword by remember { mutableStateOf("") }
     var selectedRole by remember { mutableStateOf(user.role) }
+    var hiddenFromSearch by remember { mutableStateOf(user.hiddenFromSearch) }
     var isSaving by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -1429,6 +1445,40 @@ private fun EditUserDialog(
                     enabled = !user.isSuperManager,
                     onSelectRole = { selectedRole = it }
                 )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CommandGold.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, CommandGold.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { hiddenFromSearch = !hiddenFromSearch }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "إخفاء الحساب عن الآخرين",
+                                fontFamily = TajawalFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            )
+                            Text(
+                                text = "لن يظهر هذا الحساب لأي مستخدم ولا يمكن العثور عليه في البحث",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 10.5.sp,
+                                color = Color(0xFF94A3B8)
+                            )
+                        }
+                        Switch(
+                            checked = hiddenFromSearch,
+                            onCheckedChange = { hiddenFromSearch = it }
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -1445,7 +1495,8 @@ private fun EditUserDialog(
                         newPassword = newPassword.ifBlank { null },
                         role = selectedRole,
                         isBanned = null,
-                        banReason = null
+                        banReason = null,
+                        hiddenFromSearch = hiddenFromSearch
                     ) { ok, err ->
                         isSaving = false
                         if (ok) {

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
@@ -692,13 +693,82 @@ fun CategorizedMonitorTab(
                     item {
                         CategoryStorageHeader(
                             title = "الغرف النشطة (${liveRooms.size})",
-                            subtitle = "غرف اليوتيوب والأفلام والقنوات التلفزيونية الجارية الآن",
+                            subtitle = "غرف اليوتيوب والأفلام والتلفزيون وقنوات M3U الجارية الآن",
                             accent = ContentCategory.ROOMS.accent,
                             panel = panel,
                             border = border,
                             textPrimary = textPrimary,
                             textMuted = textMuted
                         )
+                    }
+                    if (liveRooms.isNotEmpty()) {
+                        item {
+                            var showCloseAllConfirm by remember { mutableStateOf(false) }
+                            var isClosingAll by remember { mutableStateOf(false) }
+                            Button(
+                                onClick = { showCloseAllConfirm = true },
+                                enabled = !isClosingAll,
+                                colors = ButtonDefaults.buttonColors(containerColor = CommandRose),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isClosingAll) "جارٍ حذف جميع الغرف..." else "حذف جميع الغرف (${liveRooms.size})",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color.White
+                                )
+                            }
+                            if (showCloseAllConfirm) {
+                                AlertDialog(
+                                    onDismissRequest = { if (!isClosingAll) showCloseAllConfirm = false },
+                                    title = {
+                                        Text(
+                                            text = "حذف جميع الغرف النشطة",
+                                            fontFamily = TajawalFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            color = CommandRose
+                                        )
+                                    },
+                                    text = {
+                                        Text(
+                                            text = "هل تريد حذف وإغلاق جميع الغرف (${liveRooms.size}) في التلفزيون والقنوات واليوتيوب والأفلام نهائياً؟",
+                                            fontFamily = TajawalFontFamily,
+                                            fontSize = 13.sp
+                                        )
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            enabled = !isClosingAll,
+                                            onClick = {
+                                                isClosingAll = true
+                                                AdminApiClient.closeAllLiveRooms(context, "all") { ok, count, err ->
+                                                    isClosingAll = false
+                                                    showCloseAllConfirm = false
+                                                    if (ok) {
+                                                        Toast.makeText(context, "تم حذف وإغلاق جميع الغرف ($count)", Toast.LENGTH_SHORT).show()
+                                                        onRefresh()
+                                                    } else {
+                                                        Toast.makeText(context, err ?: "تعذر حذف الغرف", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = CommandRose)
+                                        ) {
+                                            Text("حذف الكل", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(enabled = !isClosingAll, onClick = { showCloseAllConfirm = false }) {
+                                            Text("إلغاء", fontFamily = TajawalFontFamily)
+                                        }
+                                    }
+                                )
+                            }
+                        }
                     }
                     if (liveRooms.isEmpty()) {
                         item { EmptyCategoryPlaceholder("لا توجد غرف بث نشطة حالياً", textMuted) }

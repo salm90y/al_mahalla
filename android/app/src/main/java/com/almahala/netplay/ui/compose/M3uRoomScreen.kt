@@ -5,12 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Matrix
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.net.Uri
 import android.util.Log
-import android.view.Surface
 import android.view.TextureView
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -22,7 +18,17 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -990,10 +996,13 @@ fun M3uLobbyScreen(
 
 /**
  * Multi-engine M3U video player:
- * Stage 0: Native Android MediaPlayer + TextureView playing direct URL with VLC User-Agent.
- * Stage 1: Native Android MediaPlayer + TextureView via Worker HTTPS proxy (/api/tv/stream/proxy).
+ * Stage 0: Media3 ExoPlayer (HLS + MPEG-TS + Progressive) + TextureView playing direct URL with VLC User-Agent.
+ * Stage 1: Media3 ExoPlayer + TextureView via Worker HTTPS proxy (/api/tv/stream/proxy).
  * Stage 2: Proxied WebView + hls.js loaded over HTTPS Worker proxy (eliminates CORS & HTTP mixed-content blocks).
+ * Includes a video-frame watchdog: if audio starts playing with no rendered video frame / 0x0 video size,
+ * it automatically switches to the next playback stage instead of leaving a black screen.
  */
+@OptIn(UnstableApi::class)
 @Composable
 private fun M3uMultiEngineVideoPlayer(
     streamUrl: String,
@@ -1007,14 +1016,14 @@ private fun M3uMultiEngineVideoPlayer(
     val context = LocalContext.current
     val cleanUrl = streamUrl.trim()
 
-    // Fallback engine stage: 0 = MediaPlayer Direct, 1 = MediaPlayer Worker Proxy, 2 = WebView HLS Worker Proxy
+    // Fallback engine stage: 0 = ExoPlayer Direct, 1 = ExoPlayer Worker Proxy, 2 = WebView HLS Worker Proxy
     var engineStage by remember(cleanUrl, reloadToken) { mutableIntStateOf(0) }
-    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
-    var surfaceRef by remember { mutableStateOf<Surface?>(null) }
+    var exoPlayerRef by remember { mutableStateOf<ExoPlayer?>(null) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
+    var hasRenderedVideoFrame by remember(cleanUrl, engineStage, reloadToken) { mutableStateOf(false) }
 
     fun adjustAspectRatio(tv: TextureView, vw: Int, vh: Int) {
         if (vw <= 0 || vh <= 0 || tv.width <= 0 || tv.height <= 0) return
@@ -1036,86 +1045,116 @@ private fun M3uMultiEngineVideoPlayer(
         tv.setTransform(matrix)
     }
 
-    LaunchedEffect(isMuted, mediaPlayerRef, webViewRef, engineStage) {
+    LaunchedEffect(isMuted, exoPlayerRef, webViewRef, engineStage) {
         val vol = if (isMuted) 0f else 1f
-        runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+        runCatching { exoPlayerRef?.volume = vol }
         webViewRef?.evaluateJavascript("if (window.toggleM3uMute) toggleM3uMute($isMuted);", null)
     }
 
-    LaunchedEffect(isPaused, mediaPlayerRef, webViewRef, engineStage) {
+    LaunchedEffect(isPaused, exoPlayerRef, webViewRef, engineStage) {
         runCatching {
-            val mp = mediaPlayerRef
-            if (mp != null) {
-                if (isPaused && mp.isPlaying) mp.pause()
-                else if (!isPaused && !mp.isPlaying) mp.start()
-            }
+            exoPlayerRef?.playWhenReady = !isPaused
         }
         webViewRef?.evaluateJavascript("if (window.toggleM3uPlayPause) toggleM3uPlayPause($isPaused);", null)
     }
 
-    DisposableEffect(cleanUrl, engineStage, reloadToken, surfaceRef) {
-        val surface = surfaceRef
-        if (cleanUrl.isBlank() || engineStage >= 2 || surface == null) {
+    // Video-frame watchdog: prevents audio-only black screens on incompatible streams
+    LaunchedEffect(cleanUrl, engineStage, reloadToken, exoPlayerRef, hasRenderedVideoFrame) {
+        if (cleanUrl.isBlank() || engineStage >= 2 || hasRenderedVideoFrame || exoPlayerRef == null) return@LaunchedEffect
+        delay(6500)
+        if (!hasRenderedVideoFrame && engineStage < 2) {
+            Log.w("M3uRoomScreen", "Video frame watchdog triggered on stage $engineStage (vw=$videoWidth, vh=$videoHeight); advancing engine.")
+            engineStage++
+        }
+    }
+
+    DisposableEffect(cleanUrl, engineStage, reloadToken) {
+        if (cleanUrl.isBlank() || engineStage >= 2) {
             onDispose { }
         } else {
             val targetUrl = if (engineStage == 0) cleanUrl else buildWorkerProxyUrl(context, cleanUrl)
+            videoWidth = 0
+            videoHeight = 0
+            hasRenderedVideoFrame = false
             onBufferingChanged(true)
             onErrorMessage(null)
 
-            val mp = MediaPlayer()
-            mediaPlayerRef = mp
+            val player = ExoPlayer.Builder(context).build()
+            exoPlayerRef = player
             var released = false
 
-            try {
-                mp.setSurface(surface)
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
-                val headers = mapOf(
-                    "User-Agent" to "VLC/3.0.18 LibVLC/3.0.18",
-                    "Accept" to "*/*"
-                )
-                mp.setDataSource(context, Uri.parse(targetUrl), headers)
-                mp.setOnVideoSizeChangedListener { _, w, h ->
-                    videoWidth = w
-                    videoHeight = h
-                    textureViewRef?.let { tv -> adjustAspectRatio(tv, w, h) }
+            val listener = object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (released) return
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        videoWidth = videoSize.width
+                        videoHeight = videoSize.height
+                        hasRenderedVideoFrame = true
+                        textureViewRef?.let { tv -> adjustAspectRatio(tv, videoSize.width, videoSize.height) }
+                    }
                 }
-                mp.setOnPreparedListener { player ->
-                    if (released) return@setOnPreparedListener
+
+                override fun onRenderedFirstFrame() {
+                    if (released) return
+                    hasRenderedVideoFrame = true
                     onBufferingChanged(false)
                     onErrorMessage(null)
-                    val vol = if (isMuted) 0f else 1f
-                    runCatching { player.setVolume(vol, vol) }
-                    if (!isPaused) {
-                        runCatching { player.start() }
-                    }
+                    textureViewRef?.let { tv -> adjustAspectRatio(tv, videoWidth, videoHeight) }
                 }
-                mp.setOnInfoListener { _, what, _ ->
-                    when (what) {
-                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> onBufferingChanged(true)
-                        MediaPlayer.MEDIA_INFO_BUFFERING_END,
-                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> onBufferingChanged(false)
-                    }
-                    false
-                }
-                mp.setOnErrorListener { _, _, _ ->
-                    if (!released) {
-                        onBufferingChanged(false)
-                        if (engineStage == 0) {
-                            engineStage = 1
-                        } else if (engineStage == 1) {
-                            engineStage = 2
-                        } else {
-                            onErrorMessage("تعذر تشغيل رابط البث")
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (released) return
+                    when (playbackState) {
+                        Player.STATE_BUFFERING -> onBufferingChanged(true)
+                        Player.STATE_READY -> {
+                            onBufferingChanged(false)
+                            onErrorMessage(null)
                         }
+                        Player.STATE_ENDED -> onBufferingChanged(false)
                     }
-                    true
                 }
-                mp.prepareAsync()
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (released) return
+                    onBufferingChanged(false)
+                    if (engineStage == 0) {
+                        engineStage = 1
+                    } else if (engineStage == 1) {
+                        engineStage = 2
+                    } else {
+                        onErrorMessage("تعذر تشغيل رابط البث")
+                    }
+                }
+            }
+
+            try {
+                player.addListener(listener)
+                player.volume = if (isMuted) 0f else 1f
+                player.playWhenReady = !isPaused
+                textureViewRef?.let { tv -> player.setVideoTextureView(tv) }
+
+                val httpFactory = DefaultHttpDataSource.Factory()
+                    .setUserAgent("VLC/3.0.18 LibVLC/3.0.18")
+                    .setAllowCrossProtocolRedirects(true)
+                    .setConnectTimeoutMs(15000)
+                    .setReadTimeoutMs(15000)
+                    .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
+
+                val mediaItem = MediaItem.fromUri(Uri.parse(targetUrl))
+                val cleanLower = cleanUrl.lowercase()
+                val mediaSource = if (
+                    cleanLower.contains(".m3u8") ||
+                    cleanLower.contains("output=hls")
+                ) {
+                    HlsMediaSource.Factory(httpFactory)
+                        .setAllowChunklessPreparation(true)
+                        .createMediaSource(mediaItem)
+                } else {
+                    DefaultMediaSourceFactory(httpFactory).createMediaSource(mediaItem)
+                }
+
+                player.setMediaSource(mediaSource)
+                player.prepare()
             } catch (_: Throwable) {
                 onBufferingChanged(false)
                 if (engineStage == 0) engineStage = 1
@@ -1125,10 +1164,10 @@ private fun M3uMultiEngineVideoPlayer(
 
             onDispose {
                 released = true
-                if (mediaPlayerRef == mp) mediaPlayerRef = null
-                runCatching { mp.setSurface(null) }
-                runCatching { mp.reset() }
-                runCatching { mp.release() }
+                if (exoPlayerRef == player) exoPlayerRef = null
+                runCatching { player.removeListener(listener) }
+                runCatching { textureViewRef?.let { tv -> player.clearVideoTextureView(tv) } }
+                runCatching { player.release() }
             }
         }
     }
@@ -1139,29 +1178,20 @@ private fun M3uMultiEngineVideoPlayer(
                 factory = { ctx ->
                     TextureView(ctx).apply {
                         textureViewRef = this
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                surfaceRef?.release()
-                                surfaceRef = Surface(st)
-                                adjustAspectRatio(this@apply, videoWidth, videoHeight)
-                            }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                adjustAspectRatio(this@apply, videoWidth, videoHeight)
-                            }
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                runCatching { mediaPlayerRef?.setSurface(null) }
-                                surfaceRef?.release()
-                                surfaceRef = null
-                                return true
-                            }
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                            adjustAspectRatio(this, videoWidth, videoHeight)
                         }
+                        exoPlayerRef?.setVideoTextureView(this)
                     }
                 },
+                update = { tv ->
+                    if (textureViewRef != tv) textureViewRef = tv
+                    exoPlayerRef?.setVideoTextureView(tv)
+                    adjustAspectRatio(tv, videoWidth, videoHeight)
+                },
                 onRelease = { tv ->
+                    exoPlayerRef?.clearVideoTextureView(tv)
                     if (textureViewRef == tv) textureViewRef = null
-                    surfaceRef?.release()
-                    surfaceRef = null
                 },
                 modifier = Modifier.fillMaxSize()
             )

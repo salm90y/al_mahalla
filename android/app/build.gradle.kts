@@ -195,8 +195,13 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    // Agora RTC Voice & Video Calling Engine (10,000 free monthly minutes)
-    implementation("io.agora.rtc:full-sdk:4.6.4")
+    // Agora RTC Voice & Video Calling Engine (modular core + AINS + video encoder to save ~20MB APK size)
+    implementation("io.agora.rtc:full-rtc-basic:4.6.4")
+    implementation("io.agora.rtc:ains:4.6.4")
+    implementation("io.agora.rtc:full-video-codec-enc:4.6.4")
+    // Media3 ExoPlayer + HLS for reliable M3U / IPTV video + audio decoding
+    implementation("androidx.media3:media3-exoplayer:1.3.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
     
     // Compose
     val composeBom = platform("androidx.compose:compose-bom:2024.02.00")

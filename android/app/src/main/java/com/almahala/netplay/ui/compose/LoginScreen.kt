@@ -3,6 +3,7 @@ package com.almahala.netplay.ui.compose
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -88,10 +89,52 @@ fun LoginScreen(
         errorMessage = null
         focusManager.clearFocus()
         try {
-            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val uri = Uri.parse(targetUrl)
+            val pm = context.packageManager
+            val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://accounts.google.com")).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
             }
-            context.startActivity(browserIntent)
+            val defaultPkg = runCatching {
+                pm.resolveActivity(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+            }.getOrNull()?.takeIf {
+                it.isNotBlank() &&
+                    it != "android" &&
+                    it != context.packageName &&
+                    !it.contains("resolver", ignoreCase = true) &&
+                    !it.contains("chooser", ignoreCase = true)
+            }
+            val preferredPkg = defaultPkg ?: runCatching {
+                val candidates = pm.queryIntentActivities(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                    .mapNotNull { it.activityInfo?.packageName }
+                    .filter { it.isNotBlank() && it != context.packageName && it != "android" }
+                listOf(
+                    "com.android.chrome",
+                    "com.chrome.beta",
+                    "com.sec.android.app.sbrowser",
+                    "org.mozilla.firefox",
+                    "com.microsoft.emmx",
+                    "com.opera.browser",
+                    "com.brave.browser"
+                ).firstOrNull { it in candidates } ?: candidates.firstOrNull()
+            }.getOrNull()
+
+            val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!preferredPkg.isNullOrBlank()) {
+                    setPackage(preferredPkg)
+                }
+            }
+            try {
+                context.startActivity(browserIntent)
+            } catch (_: Exception) {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, uri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            }
         } catch (_: Exception) {
             Toast.makeText(context, "تعذر فتح المتصفح", Toast.LENGTH_SHORT).show()
         }

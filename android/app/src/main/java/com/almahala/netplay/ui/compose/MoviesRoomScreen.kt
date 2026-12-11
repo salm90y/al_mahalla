@@ -1892,6 +1892,11 @@ fun MoviesRoomScreen(
                                 ) {
                                     // 1. Local User's Camera Box (hidden in stealth mode)
                                     if (!isStealthMode) {
+                                        val localAvatarModel = remember(currentUserId, currentUserName) {
+                                            val rawAvatar = com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar.orEmpty()
+                                            CloudflareClient.resolveAvatarModel(context, rawAvatar, currentUserId, currentUserName)
+                                        }
+                                        val hasLocalPhoto = localAvatarModel.toString().isNotBlank()
                                         item {
                                             Box(
                                                 modifier = Modifier
@@ -1903,62 +1908,7 @@ fun MoviesRoomScreen(
                                                         if (isCameraActive) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)),
                                                         activeBoxShape
                                                     )
-                                                    .clickable {
-                                                        if (isCameraActive) {
-                                                            isFrontCamera = !isFrontCamera
-                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
-                                                            syncSocket.broadcastCameraState(true, isFrontCamera)
-                                                            Toast.makeText(
-                                                                context,
-                                                                if (isFrontCamera) "تحويل إلى الكاميرا الأمامية 🤳" else "تحويل إلى الكاميرا الخلفية 📸",
-                                                                Toast.LENGTH_SHORT
-                                                            ).show()
-                                                        } else {
-                                                            toggleCameraWithPermission()
-                                                        }
-                                                    },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            if (isCameraActive) {
-                                                AndroidView(
-                                                    factory = { ctx ->
-                                                        TextureView(ctx).also { tv ->
-                                                            ZegoCallManager.attachWatchPartyLocalView(tv)
-                                                        }
-                                                    },
-                                                    update = { tv ->
-                                                        ZegoCallManager.attachWatchPartyLocalView(tv)
-                                                    },
-                                                    onRelease = {
-                                                        ZegoCallManager.attachWatchPartyLocalView(null)
-                                                    },
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-
-                                                // Top-Start: Direct ON/OFF Button inside the box
-                                                IconButton(
-                                                    onClick = {
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        toggleCameraWithPermission()
-                                                    },
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopStart)
-                                                        .padding(3.dp)
-                                                        .size(24.dp)
-                                                        .background(Color(0xD9DC2626), CircleShape)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.VideocamOff,
-                                                        contentDescription = "إطفاء الكاميرا",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(13.dp)
-                                                    )
-                                                }
-
-                                                // Top-End: Flip indicator/button
-                                                IconButton(
-                                                    onClick = {
+                                                    .clickable(enabled = isCameraActive) {
                                                         isFrontCamera = !isFrontCamera
                                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                         ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
@@ -1969,68 +1919,134 @@ fun MoviesRoomScreen(
                                                             Toast.LENGTH_SHORT
                                                         ).show()
                                                     },
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopEnd)
-                                                        .padding(3.dp)
-                                                        .size(24.dp)
-                                                        .background(Color(0xB3000000), CircleShape)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.FlipCameraAndroid,
-                                                        contentDescription = "تبديل الكاميرا",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(13.dp)
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (isCameraActive) {
+                                                    AndroidView(
+                                                        factory = { ctx ->
+                                                            TextureView(ctx).also { tv ->
+                                                                ZegoCallManager.attachWatchPartyLocalView(tv)
+                                                            }
+                                                        },
+                                                        update = { tv ->
+                                                            ZegoCallManager.attachWatchPartyLocalView(tv)
+                                                        },
+                                                        onRelease = {
+                                                            ZegoCallManager.attachWatchPartyLocalView(null)
+                                                        },
+                                                        modifier = Modifier.fillMaxSize()
                                                     )
-                                                }
 
-                                                // Bottom name tag
-                                                Surface(
-                                                    shape = RoundedCornerShape(4.dp),
-                                                    color = Color(0xCC000000),
-                                                    modifier = Modifier
-                                                        .align(Alignment.BottomCenter)
-                                                        .padding(bottom = 3.dp)
-                                                ) {
-                                                    Text(
-                                                        text = if (isFrontCamera) "أنت (أمامي) 🤳" else "أنت (خلفي) 📸",
-                                                        fontSize = 8.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color.White,
-                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                                    )
-                                                }
-                                            } else {
-                                                Column(
-                                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                                                    modifier = Modifier.padding(4.dp)
-                                                ) {
-                                                    Surface(
-                                                        onClick = { toggleCameraWithPermission() },
-                                                        shape = CircleShape,
-                                                        color = Color(0xFF10B981),
-                                                        modifier = Modifier.size(30.dp)
+                                                    // Top-Start: Direct ON/OFF Button inside the box
+                                                    IconButton(
+                                                        onClick = {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            toggleCameraWithPermission()
+                                                        },
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopStart)
+                                                            .padding(3.dp)
+                                                            .size(24.dp)
+                                                            .background(Color(0xD9DC2626), CircleShape)
                                                     ) {
-                                                        Box(contentAlignment = Alignment.Center) {
-                                                            Icon(
-                                                                imageVector = Icons.Default.Videocam,
-                                                                contentDescription = "تشغيل الكاميرا",
-                                                                tint = Color.White,
-                                                                modifier = Modifier.size(16.dp)
+                                                        Icon(
+                                                            imageVector = Icons.Default.VideocamOff,
+                                                            contentDescription = "إطفاء الكاميرا",
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                    }
+
+                                                    // Top-End: Flip indicator/button
+                                                    IconButton(
+                                                        onClick = {
+                                                            isFrontCamera = !isFrontCamera
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
+                                                            syncSocket.broadcastCameraState(true, isFrontCamera)
+                                                            Toast.makeText(
+                                                                context,
+                                                                if (isFrontCamera) "تحويل إلى الكاميرا الأمامية 🤳" else "تحويل إلى الكاميرا الخلفية 📸",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        },
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopEnd)
+                                                            .padding(3.dp)
+                                                            .size(24.dp)
+                                                            .background(Color(0xB3000000), CircleShape)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.FlipCameraAndroid,
+                                                            contentDescription = "تبديل الكاميرا",
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                    }
+
+                                                    // Bottom name tag
+                                                    Surface(
+                                                        shape = RoundedCornerShape(4.dp),
+                                                        color = Color(0xCC000000),
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomCenter)
+                                                            .padding(bottom = 3.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (isFrontCamera) "أنت (أمامي) 🤳" else "أنت (خلفي) 📸",
+                                                            fontSize = 8.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color.White,
+                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(Color(0xFF2563EB).copy(alpha = 0.12f)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(30.dp)
+                                                                .background(Color(0xFF2563EB).copy(alpha = 0.22f), CircleShape),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Text(
+                                                                text = currentUserName.take(1).ifBlank { "أ" },
+                                                                color = Color(0xFF2563EB),
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontSize = 12.sp
+                                                            )
+                                                        }
+                                                        if (hasLocalPhoto) {
+                                                            AsyncImage(
+                                                                model = localAvatarModel,
+                                                                contentDescription = currentUserName,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize()
                                                             )
                                                         }
                                                     }
-                                                    Text(
-                                                        text = "تشغيل الكاميرا",
-                                                        fontSize = 9.sp,
-                                                        fontFamily = TajawalFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (isDark) DarkTextPrimary else Color(0xFF475569)
-                                                    )
+                                                    Surface(
+                                                        shape = RoundedCornerShape(4.dp),
+                                                        color = Color(0xCC000000),
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomCenter)
+                                                            .padding(bottom = 3.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "أنت",
+                                                            fontSize = 8.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color.White,
+                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
                                     }
 
                                     // 2. All Other Room Participants' Cameras Side-by-Side

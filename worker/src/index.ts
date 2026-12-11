@@ -420,6 +420,7 @@ function buildCompactUserSnapshot(user: any, provider?: string, sub?: string) {
     exact_username_search_only: user.exact_username_search_only === undefined || user.exact_username_search_only === null
       ? 1
       : (Number(user.exact_username_search_only) === 1 || user.exact_username_search_only === true ? 1 : 0),
+    hidden_from_search: Number(user.hidden_from_search || 0) === 1 || user.hidden_from_search === true ? 1 : 0,
     needs_d1_sync: !!user.needs_d1_sync,
   };
 }
@@ -446,6 +447,7 @@ function buildUserDirMetadata(cleanUser: any) {
     prevent_room_screenshot: cleanUser.prevent_room_screenshot ? 1 : 0,
     block_friend_search: cleanUser.block_friend_search ? 1 : 0,
     exact_username_search_only: cleanUser.exact_username_search_only === 0 ? 0 : 1,
+    hidden_from_search: cleanUser.hidden_from_search ? 1 : 0,
     created_at: Number(cleanUser.created_at || Date.now()),
     last_seen: Number(cleanUser.last_seen || Date.now()),
   };
@@ -635,10 +637,11 @@ async function upsertUserRowInD1(
   const exactUsernameSearchOnly = (u.exact_username_search_only === undefined || u.exact_username_search_only === null)
     ? 1
     : (Number(u.exact_username_search_only) === 1 || u.exact_username_search_only === true ? 1 : 0);
+  const hiddenFromSearch = Number(u.hidden_from_search || 0) === 1 || u.hidden_from_search === true ? 1 : 0;
 
   const fullSql = forceOverwriteFields
-    ? `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ? `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, hidden_from_search, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          display_name = excluded.display_name,
          email = COALESCE(excluded.email, users.email),
@@ -649,12 +652,13 @@ async function upsertUserRowInD1(
          ban_reason = excluded.ban_reason,
          block_friend_search = excluded.block_friend_search,
          exact_username_search_only = excluded.exact_username_search_only,
+         hidden_from_search = excluded.hidden_from_search,
          status = excluded.status,
          auth_provider = CASE WHEN excluded.auth_provider != 'local' THEN excluded.auth_provider ELSE users.auth_provider END,
          oauth_sub = COALESCE(NULLIF(excluded.oauth_sub, ''), users.oauth_sub),
          last_seen = MAX(COALESCE(users.last_seen, 0), excluded.last_seen)`
-    : `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    : `INSERT INTO users (id, username, display_name, email, phone, password_hash, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, hidden_from_search, auth_provider, oauth_sub, email_verified, created_at, last_seen, livekit_identity)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          status = CASE WHEN excluded.status = 'online' THEN 'online' ELSE users.status END,
          display_name = COALESCE(NULLIF(users.display_name, ''), excluded.display_name),
@@ -663,6 +667,7 @@ async function upsertUserRowInD1(
          role = CASE WHEN users.role IS NULL OR users.role = '' THEN excluded.role ELSE users.role END,
          block_friend_search = COALESCE(users.block_friend_search, excluded.block_friend_search),
          exact_username_search_only = COALESCE(users.exact_username_search_only, excluded.exact_username_search_only),
+         hidden_from_search = COALESCE(users.hidden_from_search, excluded.hidden_from_search),
          auth_provider = CASE WHEN excluded.auth_provider != 'local' THEN excluded.auth_provider ELSE COALESCE(NULLIF(users.auth_provider, ''), excluded.auth_provider) END,
          oauth_sub = COALESCE(NULLIF(users.oauth_sub, ''), excluded.oauth_sub),
          email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE COALESCE(users.email_verified, 0) END,
@@ -705,6 +710,7 @@ async function upsertUserRowInD1(
         u.ban_reason || "",
         blockFriendSearch,
         exactUsernameSearchOnly,
+        hiddenFromSearch,
         resolvedProvider,
         u.oauth_sub || "",
         u.email_verified ? 1 : 0,
@@ -973,6 +979,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
           ban_reason: existing.ban_reason || snap.ban_reason || "",
           block_friend_search: sourceKind === "d1" ? snap.block_friend_search : ((existing.block_friend_search || snap.block_friend_search) ? 1 : 0),
           exact_username_search_only: sourceKind === "d1" ? snap.exact_username_search_only : ((existing.exact_username_search_only === 0 || snap.exact_username_search_only === 0) ? 0 : 1),
+          hidden_from_search: sourceKind === "d1" ? snap.hidden_from_search : ((existing.hidden_from_search || snap.hidden_from_search) ? 1 : 0),
           status: mergedStatus,
           last_seen: Math.max(exSeen, snapSeen),
           created_at: Math.min(
@@ -990,7 +997,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
   };
 
   if (env.DB) {
-    const fullUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, block_friend_search, exact_username_search_only, created_at, last_seen
+    const fullUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, block_friend_search, exact_username_search_only, hidden_from_search, created_at, last_seen
          FROM users
          WHERE COALESCE(password_hash, '') != 'auto_gen'
          ORDER BY created_at DESC
@@ -2240,7 +2247,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v12");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v13");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -2270,6 +2277,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       prevent_room_screenshot INTEGER DEFAULT 0,
       block_friend_search INTEGER DEFAULT 0,
       exact_username_search_only INTEGER DEFAULT 1,
+      hidden_from_search INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL,
       last_seen INTEGER NOT NULL,
       livekit_identity TEXT
@@ -2299,6 +2307,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       ["prevent_room_screenshot", "INTEGER DEFAULT 0"],
       ["block_friend_search", "INTEGER DEFAULT 0"],
       ["exact_username_search_only", "INTEGER DEFAULT 1"],
+      ["hidden_from_search", "INTEGER DEFAULT 0"],
       ["email", "TEXT"],
       ["phone", "TEXT"],
       ["avatar_url", "TEXT DEFAULT ''"],
@@ -2606,7 +2615,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v12", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v13", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
@@ -4379,7 +4388,7 @@ export default {
         if (env.DB) {
           try {
             const row = await env.DB.prepare(
-              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, auth_provider, oauth_sub, email_verified, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
+              "SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, block_friend_search, exact_username_search_only, hidden_from_search, auth_provider, oauth_sub, email_verified, created_at, last_seen FROM users WHERE username = ? COLLATE NOCASE OR id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1"
             ).bind(clean, clean, clean).first<any>();
             if (row) return row;
           } catch (e: any) {
@@ -4767,6 +4776,12 @@ export default {
           updates.push("exact_username_search_only = ?");
           params.push(nextExactOnly);
           updatedSnapshot.exact_username_search_only = nextExactOnly;
+        }
+        if (body.hidden_from_search !== undefined) {
+          const nextHidden = (body.hidden_from_search === true || Number(body.hidden_from_search) === 1) ? 1 : 0;
+          updates.push("hidden_from_search = ?");
+          params.push(nextHidden);
+          updatedSnapshot.hidden_from_search = nextHidden;
         }
 
         if (updates.length > 0) {
@@ -6086,6 +6101,121 @@ export default {
         return json({ success: true, closed_room_id: roomId });
       }
 
+      // Admin: POST /api/admin/rooms/close-all - Close/delete ALL active rooms (TV, M3U channels, YouTube, Movies) across D1, KV & Durable Objects
+      if (url.pathname === "/api/admin/rooms/close-all" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const rawType = String(body.type || body.room_type || "all").trim().toLowerCase();
+        const targetType = (rawType === "youtube" || rawType === "movies" || rawType === "tv" || rawType === "m3u") ? rawType : "all";
+
+        const allBuckets: Array<{ type: string; listKeys: string[]; roomPrefix: string; codePrefix: string }> = [
+          { type: "youtube", listKeys: ["yt_all_rooms", "yt_public_rooms"], roomPrefix: "yt_room:", codePrefix: "yt_code:" },
+          { type: "movies", listKeys: ["mov_all_rooms", "mov_public_rooms"], roomPrefix: "mov_room:", codePrefix: "mov_code:" },
+          { type: "tv", listKeys: ["tv_all_rooms", "tv_public_rooms"], roomPrefix: "tv_room:", codePrefix: "tv_code:" },
+          { type: "m3u", listKeys: ["m3u_rooms_index_v1"], roomPrefix: "m3u_room:", codePrefix: "" }
+        ];
+        const selectedBuckets = targetType === "all"
+          ? allBuckets
+          : allBuckets.filter((b) => b.type === targetType);
+
+        const roomIdsToClose = new Set<string>();
+        let deletedCount = 0;
+
+        if (env.DB) {
+          try {
+            await ensureMediaRoomsTable(env.DB);
+            const rowsRes = targetType === "all"
+              ? await env.DB.prepare("SELECT room_id FROM media_rooms").all()
+              : await env.DB.prepare("SELECT room_id FROM media_rooms WHERE room_type = ?").bind(targetType).all();
+            for (const r of (rowsRes?.results || []) as any[]) {
+              const rid = String(r?.room_id || "").trim();
+              if (rid) roomIdsToClose.add(rid);
+            }
+            if (targetType === "all") {
+              await env.DB.prepare("DELETE FROM room_invites").run().catch(() => {});
+              const delRes = await env.DB.prepare("DELETE FROM media_rooms").run();
+              deletedCount += Number(delRes?.meta?.changes || 0);
+            } else {
+              await env.DB.prepare("DELETE FROM room_invites WHERE room_id IN (SELECT room_id FROM media_rooms WHERE room_type = ?)").bind(targetType).run().catch(() => {});
+              const delRes = await env.DB.prepare("DELETE FROM media_rooms WHERE room_type = ?").bind(targetType).run();
+              deletedCount += Number(delRes?.meta?.changes || 0);
+            }
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS) {
+          const kvKeysToDelete = new Set<string>();
+          for (const cfg of selectedBuckets) {
+            for (const listKey of cfg.listKeys) {
+              try {
+                const raw = await env.SESSIONS.get(listKey).catch(() => null);
+                if (raw) {
+                  const arr = JSON.parse(raw);
+                  if (Array.isArray(arr)) {
+                    for (const item of arr) {
+                      const rid = typeof item === "string"
+                        ? item.trim()
+                        : String(item?.id || item?.room_id || item?.roomId || "").trim();
+                      if (rid) {
+                        roomIdsToClose.add(rid);
+                        kvKeysToDelete.add(`${cfg.roomPrefix}${rid}`);
+                      }
+                    }
+                  }
+                }
+                await env.SESSIONS.delete(listKey).catch(() => {});
+              } catch (_) {}
+            }
+
+            // Scan prefixes to clear any unindexed or orphaned KV room/code keys
+            for (const prefix of [cfg.roomPrefix, cfg.codePrefix].filter(Boolean)) {
+              try {
+                let cursor: string | undefined = undefined;
+                for (let page = 0; page < 5; page++) {
+                  const listed = await env.SESSIONS.list({ prefix, limit: 1000, ...(cursor ? { cursor } : {}) });
+                  for (const k of listed.keys || []) {
+                    kvKeysToDelete.add(k.name);
+                    if (prefix === cfg.roomPrefix && k.name.startsWith(cfg.roomPrefix)) {
+                      const rid = k.name.slice(cfg.roomPrefix.length).trim();
+                      if (rid) roomIdsToClose.add(rid);
+                    }
+                  }
+                  if (listed.list_complete || !listed.cursor) break;
+                  cursor = listed.cursor;
+                }
+              } catch (_) {}
+            }
+          }
+
+          const allKvDeletes = Array.from(kvKeysToDelete);
+          for (let i = 0; i < allKvDeletes.length; i += 40) {
+            const batch = allKvDeletes.slice(i, i + 40);
+            await Promise.all(batch.map((k) => env.SESSIONS!.delete(k).catch(() => {})));
+          }
+          deletedCount = Math.max(deletedCount, roomIdsToClose.size);
+        }
+
+        // Notify live room Durable Objects so connected viewers exit immediately
+        const notifyList = Array.from(roomIdsToClose).slice(0, 120);
+        for (let i = 0; i < notifyList.length; i += 20) {
+          const batch = notifyList.slice(i, i + 20);
+          await Promise.all(
+            batch.map(async (rid) => {
+              try {
+                const doId = env.CHAT_ROOM.idFromName(rid);
+                const doStub = env.CHAT_ROOM.get(doId);
+                await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
+              } catch (_) {}
+            })
+          );
+        }
+
+        return json({ success: true, type: targetType, closed_count: deletedCount });
+      }
+
       // Admin: GET /api/admin/activity - Recent active calls & system activity
       if (url.pathname === "/api/admin/activity" && method === "GET") {
         const auth = await getAuthUser();
@@ -6343,6 +6473,8 @@ export default {
           if (!uid) return false;
           if (uid === myIdLower || (myUsernameLower && uname === myUsernameLower)) return false;
           if (isMyManager && (uid === "u_ahmed_1986" || uname === "ahmed")) return false;
+          const isHidden = Number(u.hidden_from_search || 0) === 1 || u.hidden_from_search === true;
+          if (!callerAdmin && isHidden) return false;
           if (!callerAdmin && callerExactUsernameOnly) {
             // Regular accounts ONLY match the exact complete username (never partial match or display_name)
             return !!rawQuery && uname === rawQuery;
@@ -8469,11 +8601,12 @@ export default {
           return json({ error: "يرجى اختيار مستخدم مسجل لإرسال الطلب" }, 400);
         }
 
+        const callerAdminCheck = await checkAdminAuthorized(auth);
         let targetUser: any = null;
         if (env.DB) {
           try {
             targetUser = await env.DB.prepare(
-              `SELECT id, username, display_name, email, avatar_url, status, last_seen FROM users
+              `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
                WHERE (LOWER(id) = ? OR LOWER(username) = ? OR LOWER(COALESCE(email, '')) = ?)
                  AND COALESCE(password_hash, '') != 'auto_gen'
                LIMIT 1`
@@ -8489,7 +8622,8 @@ export default {
           ) || null;
         }
 
-        if (!targetUser?.id) {
+        const isTargetHidden = Number(targetUser?.hidden_from_search || 0) === 1 || targetUser?.hidden_from_search === true;
+        if (!targetUser?.id || (!callerAdminCheck.allowed && isTargetHidden)) {
           return json({ error: "لا يوجد حساب مسجل بهذا الاسم أو المعرّف" }, 404);
         }
 
