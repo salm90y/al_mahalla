@@ -153,6 +153,7 @@ object ZegoCallManager {
     @Volatile private var remoteVideoView: TextureView? = null
     @Volatile private var attachedRemoteSurface: TextureView? = null
     @Volatile private var attachedRemoteUid: Int = 0
+    @Volatile private var attachedRemoteStreamId: String? = null
     @Volatile private var activeRemoteUid: Int = 0
     @Volatile private var activeRemoteStreamId: String? = null
     @Volatile private var isRemoteVideoOn: Boolean = false
