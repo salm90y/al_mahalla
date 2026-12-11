@@ -84,7 +84,7 @@ function assertPublicHttpUrl(raw: string): URL {
   const parsed = new URL(raw);
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("Only HTTP(S) URLs are allowed");
   if (parsed.username || parsed.password) throw new Error("URL credentials are not allowed");
-  const host = parsed.hostname.toLowerCase().replace(/^\\[|\\]$/g, "");
+  const host = parsed.hostname.toLowerCase();
   if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
       host.endsWith(".internal") || host === "metadata.google.internal" ||
       /^[0-9.]+$/.test(host) || host.includes(":")) throw new Error("Private, local, and IP-literal hosts are not allowed");
@@ -444,7 +444,6 @@ async function startServer() {
       return res.status(404).send("File not found in R2 bucket");
     }
     res.setHeader("Content-Type", item.contentType || "application/octet-stream");
-    res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=31536000");
     res.send(item.data);
   });
@@ -1397,13 +1396,11 @@ async function startServer() {
         });
 
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-        res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cache-Control', 'public, max-age=2');
         return res.send(lines.join('\n'));
       }
 
       res.setHeader('Content-Type', contentType || 'video/MP2T');
-      res.setHeader('Access-Control-Allow-Origin', '*');
       if (response.body) {
         const nodeStream = (response.body as any);
         if (typeof nodeStream.pipe === 'function') {
@@ -1439,7 +1436,6 @@ async function startServer() {
         }
       });
       res.setHeader('Content-Type', response.headers.get('content-type') || 'video/MP2T');
-      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cache-Control', 'public, max-age=30, immutable');
       if (response.body) {
         const reader = response.body.getReader();
