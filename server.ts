@@ -277,10 +277,13 @@ async function startServer() {
 
   // ----------------- ZegoCloud Config -----------------
   app.get(['/api/zego/config', '/zego/config'], (req, res) => {
-    res.json({
-      success: true,
+    const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "يلزم تسجيل الدخول" });
+    return res.status(503).json({
+      success: false,
       appId: Number(process.env.ZEGO_APP_ID || 1477087305),
-      appSign: process.env.ZEGO_APP_SIGN || ""
+      requiresServerToken: true,
+      error: "استخدم خدمة Worker لإصدار رمز Zego؛ لا يتم إرسال AppSign إلى العميل"
     });
   });
 
