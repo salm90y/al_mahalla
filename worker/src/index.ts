@@ -10436,19 +10436,30 @@ export default {
 
       // 3. Create Real Movies & Series Room (D1 + KV)
       if ((url.pathname === "/api/movies/rooms/create" || url.pathname === "/movies/rooms/create") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const title = (body.title || "سينما الأفلام والمسلسلات").trim();
-        const hostName = (body.hostName || "المضيف").trim();
-        const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
-        const streamUrl = body.streamUrl || "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4";
-        const movieTitle = body.movieTitle || "ولاد رزق 3: القاضية";
-        const posterUrl = body.posterUrl || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80";
+        const title = String(body.title || "سينما الأفلام والمسلسلات").trim().slice(0, 100) || "سينما الأفلام والمسلسلات";
+        const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
+        const hostId = String(auth.id);
+        const streamUrl = String(body.streamUrl || "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4").trim();
+        const posterUrl = String(body.posterUrl || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80").trim();
+        try {
+          assertPublicHttpUrl(streamUrl);
+          assertPublicHttpUrl(posterUrl);
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الصورة غير صالح" }, 400);
+        }
+        const movieTitle = String(body.movieTitle || "ولاد رزق 3: القاضية").trim().slice(0, 160);
         const privacy = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
+          return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
+        }
 
         const codeNum = Math.floor(100000 + Math.random() * 900000);
-        const roomCode = (body.roomCode && String(body.roomCode).trim()) ? String(body.roomCode).trim() : `#MOV-${codeNum}`;
-        const roomId = (body.roomId && String(body.roomId).trim()) ? String(body.roomId).trim() : `mov_room_${codeNum}`;
+        const roomCode = `#MOV-${codeNum}`;
+        const roomId = `mov_room_${crypto.randomUUID().replace(/-/g, "")}`;
         const codeDigits = roomCode.replace(/[^0-9]/g, "") || String(codeNum);
         const now = Date.now();
 
