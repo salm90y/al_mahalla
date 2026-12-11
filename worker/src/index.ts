@@ -8110,8 +8110,9 @@ export default {
 
       if (url.pathname === "/calls/incoming" && method === "GET") {
         const auth = await getAuthUser();
-        const myId = String(auth?.id || request.headers.get("x-user-id") || url.searchParams.get("userId") || "").trim().toLowerCase();
-        const myUsername = String(auth?.username || request.headers.get("x-user-name") || url.searchParams.get("username") || "").trim().toLowerCase();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const myId = String(auth.id).trim().toLowerCase();
+        const myUsername = String(auth.username || "").trim().toLowerCase();
         const myEmail = String(auth?.email || "").trim().toLowerCase();
         const now = Date.now();
 
