@@ -8235,8 +8235,26 @@ export default {
 
       if (url.pathname === "/calls/respond" && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>().catch(() => ({}));
         const { room_id, action, duration = "" } = body;
+        if (!room_id || !["ringing", "accept", "decline", "end"].includes(String(action))) {
+          return json({ error: "بيانات الاستجابة للمكالمة غير صالحة" }, 400);
+        }
+        if (!env.DB) return json({ error: "خدمة المكالمات غير متاحة" }, 503);
+        const callRow = await env.DB.prepare(
+          "SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1"
+        ).bind(room_id).first<any>();
+        if (!callRow) return json({ error: "المكالمة غير موجودة" }, 404);
+        const myAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const callerId = String(callRow.caller_id || "").trim().toLowerCase();
+        const receiverId = String(callRow.receiver_id || "").trim().toLowerCase();
+        if (!myAliases.has(callerId) && !myAliases.has(receiverId)) {
+          return json({ error: "لا تملك صلاحية الرد على هذه المكالمة" }, 403);
+        }
         const now = Date.now();
         let newStatus = "ended";
         if (action === "ringing") newStatus = "ringing";
@@ -8244,14 +8262,8 @@ export default {
         if (action === "decline") newStatus = "declined";
         if (action === "end") newStatus = "ended";
 
-        const reqUid = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        const reqUname = String(auth?.username || request.headers.get("x-user-name") || "").trim();
-        let callRow: any = null;
-        if (env.DB && room_id) {
-          try {
-            callRow = await env.DB.prepare("SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1").bind(room_id).first();
-          } catch (_) {}
-        }
+        const reqUid = String(auth.id).trim();
+        const reqUname = String(auth.username || "").trim();
 
         if (env.SESSIONS && room_id) {
           if (action === "ringing") {
