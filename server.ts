@@ -652,16 +652,11 @@ async function startServer() {
     const auth = getAuth(req);
     if (!auth) return res.status(401).json({ error: "Unauthorized" });
     const convId = req.params.convId;
-    const parts = convId.split('_');
-    const u1 = parts[0] || '';
-    const u2 = parts.slice(1).join('_') || '';
-    const altConvId = `${u2}_${u1}`;
-    const isParticipant = [u1, u2].includes(auth.id);
-    if (!isParticipant) return res.status(403).json({ error: "Forbidden" });
     const msgs = dbMessages.filter(m =>
-      (m.conversation_id === convId || m.conversation_id === altConvId) &&
+      m.conversation_id === convId &&
       (m.sender_id === auth.id || m.receiver_id === auth.id)
     );
+    if (msgs.length === 0) return res.status(403).json({ error: "Forbidden" });
     res.json({ messages: msgs });
   });
 
