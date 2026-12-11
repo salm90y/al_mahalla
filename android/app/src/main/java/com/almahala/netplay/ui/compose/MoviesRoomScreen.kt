@@ -1892,12 +1892,12 @@ fun MoviesRoomScreen(
                                 ) {
                                     // 1. Local User's Camera Box (hidden in stealth mode)
                                     if (!isStealthMode) {
-                                        val localAvatarModel = remember(currentUserId, currentUserName) {
-                                            val rawAvatar = com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar.orEmpty()
-                                            CloudflareClient.resolveAvatarModel(context, rawAvatar, currentUserId, currentUserName)
-                                        }
-                                        val hasLocalPhoto = localAvatarModel.toString().isNotBlank()
                                         item {
+                                            val localAvatarModel = remember(currentUserId, currentUserName) {
+                                                val rawAvatar = com.almahala.netplay.UserManager.getCurrentUser(context)?.avatar.orEmpty()
+                                                CloudflareClient.resolveAvatarModel(context, rawAvatar, currentUserId, currentUserName)
+                                            }
+                                            val hasLocalPhoto = localAvatarModel.toString().isNotBlank()
                                             Box(
                                                 modifier = Modifier
                                                     .size(cameraBoxSize.sizeDp)
