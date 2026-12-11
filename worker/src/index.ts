@@ -8195,7 +8195,23 @@ export default {
       }
 
       if (url.pathname === "/calls/status" && method === "GET") {
-        const roomId = url.searchParams.get("room_id") || "";
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const roomId = String(url.searchParams.get("room_id") || "").trim();
+        if (!roomId || !env.DB) return json({ error: "معرف المكالمة غير صالح" }, 400);
+        const callRow = await env.DB.prepare(
+          "SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1"
+        ).bind(roomId).first<any>();
+        if (!callRow) return json({ error: "المكالمة غير موجودة" }, 404);
+        const myAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const callerId = String(callRow.caller_id || "").trim().toLowerCase();
+        const receiverId = String(callRow.receiver_id || "").trim().toLowerCase();
+        if (!myAliases.has(callerId) && !myAliases.has(receiverId)) {
+          return json({ error: "لا تملك صلاحية الاطلاع على هذه المكالمة" }, 403);
+        }
         if (env.SESSIONS && roomId) {
           const [endedFlag, liveSt] = await Promise.all([
             env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null),
@@ -8214,15 +8230,7 @@ export default {
             return json({ success: true, status: "ringing" });
           }
         }
-        if (env.DB && roomId) {
-          try {
-            const res: any = await env.DB.prepare("SELECT * FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
-            if (res) {
-              return json({ success: true, status: res.status, call: res });
-            }
-          } catch (_) {}
-        }
-        return json({ success: true, status: "calling" });
+        return json({ success: true, status: callRow.status || "calling" });
       }
 
       if (url.pathname === "/calls/respond" && method === "POST") {
