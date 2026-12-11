@@ -8949,6 +8949,24 @@ export default {
           } catch (_) {}
         }
         if (!reqItem) return json({ error: "الطلب غير موجود" }, 404);
+        if (action !== "accept" && action !== "reject") {
+          return json({ error: "إجراء طلب الصداقة غير صالح" }, 400);
+        }
+        const recipient = await resolveUserFast(String(reqItem.to_user_id || "")).catch(() => null);
+        const callerAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const recipientAliases = await getExpandedPresenceAliases(
+          env,
+          recipient?.id || String(reqItem.to_user_id || ""),
+          recipient?.username || "",
+          recipient?.email || ""
+        );
+        const isIntendedRecipient = recipient?.id
+          ? String(recipient.id).toLowerCase() === String(auth.id).toLowerCase()
+          : recipientAliases.some((value) => callerAliases.has(String(value).trim().toLowerCase()));
+        if (!isIntendedRecipient) return json({ error: "لا تملك صلاحية الرد على طلب الصداقة هذا" }, 403);
 
         const now = Date.now();
         if (env.SESSIONS) {
