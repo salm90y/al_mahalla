@@ -313,8 +313,9 @@ async function startServer() {
   // ----------------- User Heartbeat -----------------
   app.post(['/users/heartbeat', '/api/users/heartbeat'], (req, res) => {
     const auth = getAuth(req);
-    const userId = auth?.id || (req.headers['x-user-id'] as string);
-    const username = auth?.username || (req.headers['x-user-name'] as string);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    const userId = auth.id;
+    const username = auth.username;
     const now = Date.now();
 
     if (userId || username) {
@@ -330,8 +331,9 @@ async function startServer() {
   // ----------------- User Offline -----------------
   app.post(['/users/offline', '/api/users/offline'], (req, res) => {
     const auth = getAuth(req);
-    const userId = auth?.id || (req.headers['x-user-id'] as string);
-    const username = auth?.username || (req.headers['x-user-name'] as string);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    const userId = auth.id;
+    const username = auth.username;
     if (userId || username) {
       const u = findDbUser(userId || username || "");
       if (u) {
@@ -345,7 +347,8 @@ async function startServer() {
   // ----------------- R2: POST /upload/avatar -----------------
   app.post(['/upload/avatar', '/api/upload/avatar'], (req, res) => {
     const auth = getAuth(req);
-    const userId = auth?.id || "guest";
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    const userId = auth.id;
     const filename = req.headers['x-file-name'] as string || `avatar_${Date.now()}.jpg`;
     const key = `avatars/${userId}/${Date.now()}_${filename}`;
     
@@ -375,7 +378,8 @@ async function startServer() {
   // ----------------- R2: POST /media/upload -----------------
   app.post(['/media/upload', '/api/media/upload'], (req, res) => {
     const auth = getAuth(req);
-    const userId = auth?.id || (req.headers['x-user-id'] as string) || "guest";
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    const userId = auth.id;
     const filename = req.headers['x-file-name'] as string || `file_${Date.now()}`;
     const contentType = (req.headers['content-type'] as string) || "application/octet-stream";
     
@@ -617,8 +621,9 @@ async function startServer() {
   // ----------------- Messages: POST /messages/send -----------------
   app.post(['/messages/send', '/api/messages/send'], (req, res) => {
     const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
     const { receiver_id, type = "text", content = "", media_url = "", file_name = "", file_size = 0, id } = req.body;
-    const senderId = auth?.id || req.body.sender_id || (req.headers['x-user-id'] as string) || "user_me";
+    const senderId = auth.id;
     const messageId = id || req.body.message_id || crypto.randomUUID();
     const now = Date.now();
     const [u1, u2] = [senderId, receiver_id || "user_target"].sort();
@@ -644,16 +649,18 @@ async function startServer() {
   });
 
   app.get(['/messages/:convId', '/api/messages/:convId'], (req, res) => {
+    const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
     const convId = req.params.convId;
     const parts = convId.split('_');
     const u1 = parts[0] || '';
     const u2 = parts.slice(1).join('_') || '';
     const altConvId = `${u2}_${u1}`;
-    const msgs = dbMessages.filter(m => 
-      m.conversation_id === convId || 
-      m.conversation_id === altConvId || 
-      (m.sender_id === u1 && m.receiver_id === u2) || 
-      (m.sender_id === u2 && m.receiver_id === u1)
+    const isParticipant = [u1, u2].includes(auth.id);
+    if (!isParticipant) return res.status(403).json({ error: "Forbidden" });
+    const msgs = dbMessages.filter(m =>
+      (m.conversation_id === convId || m.conversation_id === altConvId) &&
+      (m.sender_id === auth.id || m.receiver_id === auth.id)
     );
     res.json({ messages: msgs });
   });
@@ -677,9 +684,10 @@ async function startServer() {
   // POST /calls/signal - Broadcast signal
   app.post(['/calls/signal', '/api/calls/signal'], (req, res) => {
     const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
     const body = req.body || {};
-    const senderId = auth?.id || body.caller_id || (req.headers['x-user-id'] as string) || "user_me";
-    const senderName = auth?.username || body.caller_name || senderId;
+    const senderId = auth.id;
+    const senderName = auth.username || senderId;
     const receiverId = String(body.receiver_id || "").trim().toLowerCase();
     const roomId = String(body.room_id || `call_${Date.now()}`).trim();
     const isVideo = !!body.is_video;
@@ -740,8 +748,9 @@ async function startServer() {
   // GET /calls/incoming - Check if there is an active incoming call for the current user
   app.get(['/calls/incoming', '/api/calls/incoming'], (req, res) => {
     const auth = getAuth(req);
-    const myId = String(auth?.id || (req.headers['x-user-id'] as string) || "").trim().toLowerCase();
-    const myUsername = String(auth?.username || "").trim().toLowerCase();
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    const myId = String(auth.id || "").trim().toLowerCase();
+    const myUsername = String(auth.username || "").trim().toLowerCase();
     const now = Date.now();
 
     // Clean up calls older than 3 minutes
@@ -778,8 +787,11 @@ async function startServer() {
 
   // GET /calls/status - Check call status for caller
   app.get(['/calls/status', '/api/calls/status'], (req, res) => {
+    const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
     const roomId = String(req.query.room_id || "").trim();
     const call = activeServerCalls.get(roomId);
+    if (call && call.caller_id !== auth.id && call.receiver_id !== auth.id) return res.status(403).json({ error: "Forbidden" });
     if (call) {
       res.json({ success: true, status: call.status, call });
     } else {
@@ -789,8 +801,11 @@ async function startServer() {
 
   // POST /calls/respond - Answer, Decline, or Ringing ack
   app.post(['/calls/respond', '/api/calls/respond'], (req, res) => {
+    const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
     const { room_id, action, duration } = req.body || {};
     const call = activeServerCalls.get(String(room_id || ""));
+    if (call && call.caller_id !== auth.id && call.receiver_id !== auth.id) return res.status(403).json({ error: "Forbidden" });
     const now = Date.now();
     if (call) {
       call.updated_at = now;
@@ -809,7 +824,8 @@ async function startServer() {
 
   app.get(['/conversations', '/api/conversations'], (req, res) => {
     const auth = getAuth(req);
-    const myId = auth?.id || (req.headers['x-user-id'] as string) || "u_ahmed_1986";
+    if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    const myId = auth.id;
     const convMap = new Map<string, any>();
 
     for (let i = dbMessages.length - 1; i >= 0; i--) {
