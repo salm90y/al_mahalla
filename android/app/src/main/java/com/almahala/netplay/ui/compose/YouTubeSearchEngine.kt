@@ -3,8 +3,13 @@ package com.almahala.netplay.ui.compose
 import android.content.Context
 import android.util.Log
 import com.almahala.netplay.network.CloudflareClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -408,7 +413,7 @@ object YouTubeSearchEngine {
         context: Context?,
         cleanId: String,
         youtubeCookies: String?
-    ): ResolvedYouTubeStream? = kotlinx.coroutines.coroutineScope {
+    ): ResolvedYouTubeStream? = coroutineScope {
         val visitorData = cachedVisitorData ?: getOrFetchVisitorData(forceRefresh = false)
         val rawCookies = youtubeCookies?.trim().orEmpty()
         val sapisidHash = if (rawCookies.isNotEmpty()) computeSapisidHash(rawCookies) else null
@@ -493,13 +498,13 @@ object YouTubeSearchEngine {
         }
 
         // Race Tier 1 InnerTube clients + Worker Edge Resolver concurrently
-        val winner = kotlinx.coroutines.CompletableDeferred<ResolvedYouTubeStream?>()
-        val tasks = mutableListOf<kotlinx.coroutines.Job>()
+        val winner = CompletableDeferred<ResolvedYouTubeStream?>()
+        val tasks = mutableListOf<Job>()
         val remaining = java.util.concurrent.atomic.AtomicInteger(tier1Clients.size + if (context != null) 1 else 0)
 
         for (client in tier1Clients) {
             tasks.add(
-                kotlinx.coroutines.launch {
+                launch {
                     val res = try {
                         fetchPlayerStreamForClient(cleanId, client, authenticatedCookies, sapisidHash, visitorData).stream
                     } catch (_: Throwable) {
@@ -515,7 +520,7 @@ object YouTubeSearchEngine {
         }
         if (context != null) {
             tasks.add(
-                kotlinx.coroutines.launch {
+                launch {
                     val res = try {
                         resolveViaWorkerEdge(context, cleanId)
                     } catch (_: Throwable) {
@@ -530,7 +535,7 @@ object YouTubeSearchEngine {
             )
         }
 
-        val firstWinner = kotlinx.coroutines.withTimeoutOrNull(6500L) { winner.await() }
+        val firstWinner = withTimeoutOrNull(6500L) { winner.await() }
         tasks.forEach { it.cancel() }
         if (firstWinner != null) {
             return@coroutineScope firstWinner
@@ -538,10 +543,10 @@ object YouTubeSearchEngine {
 
         // Tier 2 parallel fallback with refreshed visitorData
         val freshVisitor = getOrFetchVisitorData(forceRefresh = true)
-        val tier2Winner = kotlinx.coroutines.CompletableDeferred<ResolvedYouTubeStream?>()
+        val tier2Winner = CompletableDeferred<ResolvedYouTubeStream?>()
         val tier2Remaining = java.util.concurrent.atomic.AtomicInteger(tier2Clients.size)
         val tier2Tasks = tier2Clients.map { client ->
-            kotlinx.coroutines.launch {
+            launch {
                 val res = try {
                     fetchPlayerStreamForClient(cleanId, client, authenticatedCookies, sapisidHash, freshVisitor).stream
                 } catch (_: Throwable) {
@@ -554,7 +559,7 @@ object YouTubeSearchEngine {
                 }
             }
         }
-        val secondWinner = kotlinx.coroutines.withTimeoutOrNull(5500L) { tier2Winner.await() }
+        val secondWinner = withTimeoutOrNull(5500L) { tier2Winner.await() }
         tier2Tasks.forEach { it.cancel() }
         return@coroutineScope secondWinner
     }

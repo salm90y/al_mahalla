@@ -1692,6 +1692,7 @@ object ZegoCallManager {
         val hasCamPerm = hasCameraPermission(appContextRef)
         val wantAudio = isWatchPartyAudioOn.get() && hasAudioPerm
         val wantCam = isWatchPartyCameraOn.get() && hasCamPerm
+        val wantCustomAudio = isVideoAudioBroadcastEnabled.get()
 
         val streamId = pendingPublishStreamId ?: buildStreamId(currentRoomId, currentSafeUserId)
         pendingPublishRoomId = currentRoomId
