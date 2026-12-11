@@ -9156,18 +9156,26 @@ export default {
       // --- YOUTUBE ROOMS API ---
       // 1. Create real room with unique code (Strongly consistent in D1 + KV mirror)
       if ((url.pathname === "/api/youtube/rooms/create" || url.pathname === "/youtube/rooms/create") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const title = (body.title || "غرفة سينما").trim();
-        const hostName = (body.hostName || "المضيف").trim();
-        const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
+        const title = String(body.title || "غرفة سينما").trim().slice(0, 100) || "غرفة سينما";
+        const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
+        const hostId = String(auth.id);
         const videoId = String(body.videoId || "").trim();
-        const videoTitle = String(body.videoTitle || "").trim() || (videoId ? "فيديو يوتيوب" : "بانتظار اختيار فيديو");
+        if (videoId && !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+          return json({ success: false, error: "معرف فيديو يوتيوب غير صالح" }, 400);
+        }
+        const videoTitle = String(body.videoTitle || "").trim().slice(0, 160) || (videoId ? "فيديو يوتيوب" : "بانتظار اختيار فيديو");
         const privacyMode = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacyMode)) {
+          return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
+        }
 
         const codeNum = Math.floor(100000 + Math.random() * 900000);
-        const roomCode = (body.roomCode && String(body.roomCode).trim()) ? String(body.roomCode).trim() : `#YT-${codeNum}`;
-        const roomId = (body.roomId && String(body.roomId).trim()) ? String(body.roomId).trim() : `yt_room_${codeNum}`;
+        const roomCode = `#YT-${codeNum}`;
+        const roomId = `yt_room_${crypto.randomUUID().replace(/-/g, "")}`;
         const codeDigits = roomCode.replace(/[^0-9]/g, "") || String(codeNum);
         const now = Date.now();
 
@@ -9224,8 +9232,7 @@ export default {
       if ((url.pathname === "/api/youtube/rooms/public" || url.pathname === "/youtube/rooms/public") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
-        const requesterId = (auth?.id || url.searchParams.get("userId") || "").trim();
-        const requesterAliases = auth ? getIdentityAliases(auth) : (requesterId ? [requesterId] : []);
+        const requesterAliases = auth?.id ? getIdentityAliases(auth) : [];
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
@@ -9399,45 +9406,56 @@ export default {
 
       // 4. Update room video and state in real-time
       if ((url.pathname === "/api/youtube/rooms/update" || url.pathname === "/youtube/rooms/update") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
-        const videoId = body.videoId;
-        const videoTitle = body.videoTitle;
+        const roomId = String(body.roomId || "").trim();
+        const videoId = String(body.videoId || "").trim();
+        const videoTitle = String(body.videoTitle || "").trim().slice(0, 160);
+        if (!roomId || roomId.length > 128 || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+          return json({ success: false, error: "بيانات تحديث الغرفة غير صالحة" }, 400);
+        }
+        let updatedRoom: any = null;
+        let storedHostId = "";
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              "SELECT host_id, payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1"
+            ).bind(roomId).first<any>();
+            if (row?.payload_json) {
+              updatedRoom = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get(`yt_room:${roomId}`);
+            if (raw) {
+              updatedRoom = JSON.parse(raw);
+              storedHostId = String(updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        const myAliases = new Set(getIdentityAliases(auth).map((value) => String(value).toLowerCase()));
+        const isHost = myAliases.has(storedHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "التحديث متاح لمضيف الغرفة أو المدير فقط" }, 403);
+        }
         const now = Date.now();
-        if (roomId && videoId) {
-          let updatedRoom: any = null;
-          if (env.DB) {
-            try {
-              const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
-              if (row?.payload_json) {
-                updatedRoom = JSON.parse(row.payload_json);
-                updatedRoom.videoId = videoId;
-                if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
-                updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-                updatedRoom.lastActive = now;
-                await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
-                  .bind(JSON.stringify(updatedRoom), now, roomId).run();
-              }
-            } catch (_) {}
-          }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  updatedRoom.videoId = videoId;
-                  if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
-                  updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
-          }
+        updatedRoom.videoId = videoId;
+        updatedRoom.currentVideoTitle = videoTitle || "فيديو يوتيوب";
+        updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+        updatedRoom.lastActive = now;
+        if (env.DB) {
+          await env.DB.prepare("UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?")
+            .bind(JSON.stringify(updatedRoom), now, roomId).run();
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
         }
         return json({ success: true });
       }
