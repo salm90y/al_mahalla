@@ -7215,22 +7215,35 @@ export default {
       // POST /messages/edit or /api/messages/edit - Edit existing message content across D1, KV, and R2
       if ((url.pathname === "/messages/edit" || url.pathname === "/api/messages/edit") && method === "POST") {
         const auth = await getAuthUser();
-        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = String(auth.id).trim();
         const body = await request.json<any>().catch(() => ({}));
         const messageId = String(body.message_id || body.id || "").trim();
         const newContent = String(body.content || "").trim();
         if (!messageId || !newContent) return json({ error: "message_id and content are required" }, 400);
+        if (!env.DB) return json({ error: "خدمة الرسائل غير متاحة" }, 503);
+        const storedMessage = await env.DB.prepare(
+          "SELECT id, conversation_id, sender_id, receiver_id FROM private_messages WHERE id = ? LIMIT 1"
+        ).bind(messageId).first<any>();
+        if (!storedMessage) return json({ error: "الرسالة غير موجودة" }, 404);
+        const myAliases = await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || "");
+        const myAliasSet = new Set(myAliases.map((value) => String(value).trim().toLowerCase()));
+        const storedSender = String(storedMessage.sender_id || "").trim().toLowerCase();
+        const storedReceiver = String(storedMessage.receiver_id || "").trim().toLowerCase();
+        if (!storedSender || !myAliasSet.has(storedSender)) {
+          return json({ error: "يمكن تعديل رسائلك الصادرة فقط" }, 403);
+        }
+        const otherRaw = storedReceiver;
+        if (!otherRaw) return json({ error: "طرف المحادثة غير صالح" }, 409);
+        const resolvedOther = await resolveUserFast(otherRaw).catch(() => null);
+        const otherId = resolvedOther?.id || otherRaw;
+        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "");
+        const convSet = new Set<string>();
+        const storedConversationId = String(storedMessage.conversation_id || "").trim().toLowerCase();
+        if (storedConversationId) convSet.add(storedConversationId);
+        if (convSet.size === 0) return json({ error: "معرف المحادثة غير صالح" }, 409);
 
         const editedAt = Date.now();
-        const otherRaw = String(body.other_user_id || "").trim();
-        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || "", auth?.email || "");
-        const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
-        const otherId = resolvedOther?.id || otherRaw;
-        const otherAliases = otherId ? await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "") : [];
-        const convSet = new Set<string>();
-        const clientConv = String(body.conversation_id || "").trim().toLowerCase();
-        if (clientConv) convSet.add(clientConv);
         for (const ma of myAliases) {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
