@@ -3342,7 +3342,12 @@ export default {
         }
 
         const cleanUsername = String(username).trim().toLowerCase();
-        const lookupKey = (cleanUsername === "ahemd" || cleanUsername === "ahmed") ? "ahmed" : cleanUsername;
+        const lookupKey = cleanUsername;
+
+        // Explicitly invalidate the historical built-in manager credential.
+        if (lookupKey === "ahmed" && String(password) === "123456") {
+          return json({ error: "بيانات الدخول غير صحيحة. كلمة المرور الافتراضية القديمة معطلة؛ استخدم كلمة مرور جديدة." }, 401);
+        }
 
         let user: any = null;
         if (env.DB) {
