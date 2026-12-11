@@ -215,7 +215,6 @@ async function startServer() {
     }
 
     // Compare hash
-    const passHash = hashPassword(password);
     if (!verifyPassword(password, user.password_hash)) {
       return res.status(401).json({ error: "بيانات الدخول غير صحيحة" });
     }
@@ -273,7 +272,7 @@ async function startServer() {
     res.json({
       success: true,
       appId: Number(process.env.ZEGO_APP_ID || 1477087305),
-      appSign: process.env.ZEGO_APP_SIGN || "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
+      appSign: process.env.ZEGO_APP_SIGN || ""
     });
   });
 
