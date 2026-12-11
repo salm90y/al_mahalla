@@ -38,6 +38,7 @@ class AuthActivity : AppCompatActivity() {
     private var isVerifyingOAuth by mutableStateOf(false)
     private var showProfileSetup by mutableStateOf(false)
     private var setupUser by mutableStateOf<UserProfile?>(null)
+    private var oauthErrorMessage by mutableStateOf<String?>(null)
 
     private fun proceedToDashboard() {
         IncomingCallMonitorService.start(this)
@@ -97,7 +98,9 @@ class AuthActivity : AppCompatActivity() {
 
         val oauthError = uri.getQueryParameter("error")
         if (!oauthError.isNullOrBlank()) {
+            intent?.data = null
             isVerifyingOAuth = false
+            oauthErrorMessage = oauthError
             Toast.makeText(this, oauthError, Toast.LENGTH_LONG).show()
             return true
         }
@@ -105,7 +108,9 @@ class AuthActivity : AppCompatActivity() {
         val token = uri.getQueryParameter("token")?.trim().orEmpty()
         if (token.isEmpty()) return false
         val isNewFromOAuth = uri.getQueryParameter("is_new") == "1"
+        intent?.data = null
 
+        oauthErrorMessage = null
         isVerifyingOAuth = true
         CloudflareClient.completeOAuthTokenLogin(this, token, isNewAccount = isNewFromOAuth) { success, errMsg, user ->
             isVerifyingOAuth = false
@@ -122,11 +127,9 @@ class AuthActivity : AppCompatActivity() {
                     proceedToDashboard()
                 }
             } else {
-                Toast.makeText(
-                    this,
-                    errMsg ?: "تعذر تأكيد الحساب، يرجى المحاولة مرة أخرى",
-                    Toast.LENGTH_LONG
-                ).show()
+                val msg = errMsg ?: "تعذر تأكيد الحساب، يرجى المحاولة مرة أخرى"
+                oauthErrorMessage = msg
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
         }
         return true
@@ -168,6 +171,7 @@ class AuthActivity : AppCompatActivity() {
                     } else {
                         LoginScreen(
                             onLoginSuccess = { loggedUser ->
+                                oauthErrorMessage = null
                                 if (CloudflareClient.needsProfileSetup(this@AuthActivity)) {
                                     setupUser = loggedUser
                                     showProfileSetup = true
@@ -176,9 +180,11 @@ class AuthActivity : AppCompatActivity() {
                                 }
                             },
                             onRegisterSuccess = { newUser ->
+                                oauthErrorMessage = null
                                 setupUser = newUser
                                 showProfileSetup = true
-                            }
+                            },
+                            externalErrorMessage = oauthErrorMessage
                         )
                     }
                     if (isVerifyingOAuth) {

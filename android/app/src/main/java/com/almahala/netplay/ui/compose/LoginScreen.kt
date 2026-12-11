@@ -63,7 +63,8 @@ private const val KEY_SAVED_PASSWORD = "saved_password"
 @Composable
 fun LoginScreen(
     onLoginSuccess: (UserProfile) -> Unit,
-    onRegisterSuccess: ((UserProfile) -> Unit)? = null
+    onRegisterSuccess: ((UserProfile) -> Unit)? = null,
+    externalErrorMessage: String? = null
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -100,6 +101,7 @@ fun LoginScreen(
                 it.isNotBlank() &&
                     it != "android" &&
                     it != context.packageName &&
+                    !it.contains("googlequicksearchbox", ignoreCase = true) &&
                     !it.contains("resolver", ignoreCase = true) &&
                     !it.contains("chooser", ignoreCase = true)
             }
@@ -525,12 +527,13 @@ fun LoginScreen(
                             )
                         }
 
+                        val activeError = errorMessage ?: externalErrorMessage
                         AnimatedVisibility(
-                            visible = errorMessage != null,
+                            visible = activeError != null,
                             enter = fadeIn(),
                             exit = fadeOut()
                         ) {
-                            errorMessage?.let { msg ->
+                            activeError?.let { msg ->
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text(
                                     text = msg,

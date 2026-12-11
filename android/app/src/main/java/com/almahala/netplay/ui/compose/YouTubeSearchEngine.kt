@@ -309,6 +309,35 @@ object YouTubeSearchEngine {
         val fallbackProxyUrl: String = ""
     )
 
+    private data class CachedStreamEntry(
+        val stream: ResolvedYouTubeStream,
+        val cachedAtMs: Long
+    )
+
+    private const val STREAM_CACHE_TTL_MS = 20 * 60 * 1000L
+    private val streamCache = java.util.concurrent.ConcurrentHashMap<String, CachedStreamEntry>()
+    private val inFlightResolves = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<ResolvedYouTubeStream?>>()
+
+    private val fastPlayerHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    private val fastProbeHttpClient = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .callTimeout(3500, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .build()
+
+    fun invalidateCachedStream(videoId: String) {
+        val cleanId = videoId.trim()
+        if (cleanId.isNotEmpty()) {
+            streamCache.remove(cleanId)
+        }
+    }
+
     private data class InnerTubePlayerClient(
         val clientName: String,
         val clientVersion: String,
@@ -327,7 +356,7 @@ object YouTubeSearchEngine {
         youtubeCookies: String? = null
     ): ResolvedYouTubeStream? = resolveDirectStreamUrl(null, videoId, youtubeCookies)
 
-    // 3. Resolve a direct playable stream URL from device IP or Cloudflare edge without sign-in walls
+    // 3. Resolve a direct playable stream URL quickly via parallel client races + cache + Worker Edge
     suspend fun resolveDirectStreamUrl(
         context: Context?,
         videoId: String,
@@ -336,47 +365,88 @@ object YouTubeSearchEngine {
         val cleanId = videoId.trim()
         if (cleanId.isEmpty()) return@withContext null
 
-        var visitorData = getOrFetchVisitorData(forceRefresh = false)
+        val cached = streamCache[cleanId]
+        if (cached != null && (System.currentTimeMillis() - cached.cachedAtMs) < STREAM_CACHE_TTL_MS) {
+            return@withContext cached.stream
+        }
+
+        val existingInFlight = inFlightResolves[cleanId]
+        if (existingInFlight != null) {
+            return@withContext try {
+                existingInFlight.await()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        val deferred = kotlinx.coroutines.CompletableDeferred<ResolvedYouTubeStream?>()
+        val raced = inFlightResolves.putIfAbsent(cleanId, deferred)
+        if (raced != null) {
+            return@withContext try {
+                raced.await()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        try {
+            val resolved = resolveDirectStreamUrlInternal(context, cleanId, youtubeCookies)
+            if (resolved != null) {
+                streamCache[cleanId] = CachedStreamEntry(resolved, System.currentTimeMillis())
+            }
+            deferred.complete(resolved)
+            resolved
+        } catch (t: Throwable) {
+            deferred.complete(null)
+            null
+        } finally {
+            inFlightResolves.remove(cleanId, deferred)
+        }
+    }
+
+    private suspend fun resolveDirectStreamUrlInternal(
+        context: Context?,
+        cleanId: String,
+        youtubeCookies: String?
+    ): ResolvedYouTubeStream? = kotlinx.coroutines.coroutineScope {
+        val visitorData = cachedVisitorData ?: getOrFetchVisitorData(forceRefresh = false)
         val rawCookies = youtubeCookies?.trim().orEmpty()
         val sapisidHash = if (rawCookies.isNotEmpty()) computeSapisidHash(rawCookies) else null
         // NEVER send unauthenticated/bot-flagged WebView cookies to mobile/VR InnerTube APIs
         val authenticatedCookies = if (sapisidHash != null) rawCookies else null
 
-        val clients = buildList {
-            add(
-                InnerTubePlayerClient(
-                    clientName = "ANDROID_VR",
-                    clientVersion = "1.62.27",
-                    clientIdHeader = "28",
-                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                    osName = "Android",
-                    osVersion = "12L",
-                    deviceMake = "Oculus",
-                    deviceModel = "Quest 3",
-                    androidSdkVersion = 32
-                )
+        val tier1Clients = listOf(
+            InnerTubePlayerClient(
+                clientName = "ANDROID_VR",
+                clientVersion = "1.62.27",
+                clientIdHeader = "28",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                osName = "Android",
+                osVersion = "12L",
+                deviceMake = "Oculus",
+                deviceModel = "Quest 3",
+                androidSdkVersion = 32
+            ),
+            InnerTubePlayerClient(
+                clientName = "IOS",
+                clientVersion = "20.11.6",
+                clientIdHeader = "5",
+                userAgent = "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                osName = "iPhone",
+                osVersion = "18.3.2.22D82",
+                deviceMake = "Apple",
+                deviceModel = "iPhone16,2"
+            ),
+            InnerTubePlayerClient(
+                clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientVersion = "2.0",
+                clientIdHeader = "85",
+                userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                includeThirdPartyEmbed = true
             )
-            add(
-                InnerTubePlayerClient(
-                    clientName = "IOS",
-                    clientVersion = "20.11.6",
-                    clientIdHeader = "5",
-                    userAgent = "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-                    osName = "iPhone",
-                    osVersion = "18.3.2.22D82",
-                    deviceMake = "Apple",
-                    deviceModel = "iPhone16,2"
-                )
-            )
-            add(
-                InnerTubePlayerClient(
-                    clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                    clientVersion = "2.0",
-                    clientIdHeader = "85",
-                    userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-                    includeThirdPartyEmbed = true
-                )
-            )
+        )
+
+        val tier2Clients = buildList {
             add(
                 InnerTubePlayerClient(
                     clientName = "ANDROID_VR",
@@ -410,22 +480,6 @@ object YouTubeSearchEngine {
                     androidSdkVersion = 35
                 )
             )
-            add(
-                InnerTubePlayerClient(
-                    clientName = "TVHTML5",
-                    clientVersion = "7.20250312.16.00",
-                    clientIdHeader = "7",
-                    userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
-                )
-            )
-            add(
-                InnerTubePlayerClient(
-                    clientName = "MWEB",
-                    clientVersion = "2.20250312.01.00",
-                    clientIdHeader = "2",
-                    userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
-                )
-            )
             if (sapisidHash != null) {
                 add(
                     InnerTubePlayerClient(
@@ -438,27 +492,71 @@ object YouTubeSearchEngine {
             }
         }
 
-        var rotatedVisitorOnBlock = false
-        for (client in clients) {
-            try {
-                val attempt = fetchPlayerStreamForClient(cleanId, client, authenticatedCookies, sapisidHash, visitorData)
-                if (attempt.stream != null) {
-                    return@withContext attempt.stream
+        // Race Tier 1 InnerTube clients + Worker Edge Resolver concurrently
+        val winner = kotlinx.coroutines.CompletableDeferred<ResolvedYouTubeStream?>()
+        val tasks = mutableListOf<kotlinx.coroutines.Job>()
+        val remaining = java.util.concurrent.atomic.AtomicInteger(tier1Clients.size + if (context != null) 1 else 0)
+
+        for (client in tier1Clients) {
+            tasks.add(
+                kotlinx.coroutines.launch {
+                    val res = try {
+                        fetchPlayerStreamForClient(cleanId, client, authenticatedCookies, sapisidHash, visitorData).stream
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (res != null) {
+                        winner.complete(res)
+                    } else if (remaining.decrementAndGet() == 0) {
+                        winner.complete(null)
+                    }
                 }
-                if (attempt.botBlocked && !rotatedVisitorOnBlock) {
-                    rotatedVisitorOnBlock = true
-                    visitorData = getOrFetchVisitorData(forceRefresh = true)
+            )
+        }
+        if (context != null) {
+            tasks.add(
+                kotlinx.coroutines.launch {
+                    val res = try {
+                        resolveViaWorkerEdge(context, cleanId)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (res != null) {
+                        winner.complete(res)
+                    } else if (remaining.decrementAndGet() == 0) {
+                        winner.complete(null)
+                    }
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Player client ${client.clientName} failed: ${e.message}")
-            }
+            )
         }
 
-        // Fallback: Server-side Worker Edge Resolver (/api/youtube/resolve) + Proxy Relay
-        if (context != null) {
-            resolveViaWorkerEdge(context, cleanId)?.let { return@withContext it }
+        val firstWinner = kotlinx.coroutines.withTimeoutOrNull(6500L) { winner.await() }
+        tasks.forEach { it.cancel() }
+        if (firstWinner != null) {
+            return@coroutineScope firstWinner
         }
-        return@withContext null
+
+        // Tier 2 parallel fallback with refreshed visitorData
+        val freshVisitor = getOrFetchVisitorData(forceRefresh = true)
+        val tier2Winner = kotlinx.coroutines.CompletableDeferred<ResolvedYouTubeStream?>()
+        val tier2Remaining = java.util.concurrent.atomic.AtomicInteger(tier2Clients.size)
+        val tier2Tasks = tier2Clients.map { client ->
+            kotlinx.coroutines.launch {
+                val res = try {
+                    fetchPlayerStreamForClient(cleanId, client, authenticatedCookies, sapisidHash, freshVisitor).stream
+                } catch (_: Throwable) {
+                    null
+                }
+                if (res != null) {
+                    tier2Winner.complete(res)
+                } else if (tier2Remaining.decrementAndGet() == 0) {
+                    tier2Winner.complete(null)
+                }
+            }
+        }
+        val secondWinner = kotlinx.coroutines.withTimeoutOrNull(5500L) { tier2Winner.await() }
+        tier2Tasks.forEach { it.cancel() }
+        return@coroutineScope secondWinner
     }
 
     private fun resolveViaWorkerEdge(context: Context, videoId: String): ResolvedYouTubeStream? {
@@ -468,7 +566,7 @@ object YouTubeSearchEngine {
                 .url("$baseUrl/api/youtube/resolve?v=${URLEncoder.encode(videoId, "UTF-8")}")
                 .get()
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
+            fastPlayerHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string() ?: return null)
                 if (!json.optBoolean("success", false)) return null
@@ -587,7 +685,7 @@ object YouTubeSearchEngine {
             reqBuilder.header("Authorization", sapisidHash)
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { response ->
+        fastPlayerHttpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) return ClientAttemptResult()
             val raw = response.body?.string() ?: return ClientAttemptResult()
             val json = JSONObject(raw)
@@ -643,11 +741,6 @@ object YouTubeSearchEngine {
 
     private fun probeStreamPlayable(streamUrl: String, userAgent: String, isHls: Boolean): Boolean {
         return try {
-            val probeClient = httpClient.newBuilder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(5, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
             val reqBuilder = Request.Builder()
                 .url(streamUrl)
                 .get()
@@ -656,7 +749,7 @@ object YouTubeSearchEngine {
             if (!isHls) {
                 reqBuilder.header("Range", "bytes=0-1023")
             }
-            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+            fastProbeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 resp.code in 200..299
             }
         } catch (_: Exception) {

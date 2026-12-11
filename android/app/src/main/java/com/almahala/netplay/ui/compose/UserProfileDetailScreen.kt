@@ -197,11 +197,20 @@ fun UserProfileDetailScreen(
             Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
             return
         }
+        if (CloudflareClient.isSelfUserIdentifier(context, userId, resolvedUsername.ifBlank { userName })) {
+            Toast.makeText(context, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (com.almahala.netplay.CallActivity.isCallActive || com.almahala.netplay.network.CallSignalingManager.currentSession != null) {
+            Toast.makeText(context, "توجد مكالمة نشطة حالياً", Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val myUserId = CloudflareClient.getCurrentUserId(context)
             val callRoomId = "call_" + listOf(myUserId, userId.ifBlank { "partner" }).sorted().joinToString("_") + "_" + System.currentTimeMillis()
 
             val intent = Intent(context, CallActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra("callID", callRoomId)
                 putExtra("isVideo", isVideo)
                 putExtra("isIncoming", false)

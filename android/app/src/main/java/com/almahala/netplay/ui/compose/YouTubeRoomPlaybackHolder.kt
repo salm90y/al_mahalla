@@ -1,0 +1,796 @@
+package com.almahala.netplay.ui.compose
+
+import android.content.Context
+import android.media.AudioAttributes as AndroidAudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebView
+import androidx.annotation.OptIn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.almahala.netplay.network.RealVoipEngine
+import com.almahala.netplay.network.YouTubePlaybackService
+import com.almahala.netplay.network.ZegoCallManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * WebView subclass that keeps HTML5 audio and YouTube IFrame JS timers active
+ * when the room goes to background or the Activity loses window visibility.
+ */
+class BackgroundKeepAliveWebView(context: Context) : WebView(context) {
+    @Volatile
+    var keepAliveInBackground: Boolean = true
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        if (keepAliveInBackground && visibility != View.VISIBLE) {
+            super.onWindowVisibilityChanged(View.VISIBLE)
+        } else {
+            super.onWindowVisibilityChanged(visibility)
+        }
+    }
+}
+
+/**
+ * Retained Watch-Party YouTube Playback Controller.
+ * Survives background/foreground transitions, rotation, tab switches, and recompositions
+ * without tearing down or re-preparing ExoPlayer / WebView until explicit room exit.
+ */
+object YouTubeRoomPlaybackHolder {
+    private const val TAG = "YouTubePlaybackHolder"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val pcmExecutor = Executors.newSingleThreadExecutor()
+    private val queuedPcmChunks = AtomicInteger(0)
+
+    var activeRoomId by mutableStateOf("")
+        private set
+    var activeRoomTitle by mutableStateOf("")
+        private set
+    var currentVideo by mutableStateOf(
+        YouTubeVideoItem(
+            id = "",
+            title = "بانتظار اختيار فيديو",
+            channelTitle = "الغرفة فارغة",
+            duration = "",
+            viewCount = "",
+            publishedTime = "",
+            thumbnailUrl = ""
+        )
+    )
+        private set
+
+    var resolvedDirectStream by mutableStateOf<YouTubeSearchEngine.ResolvedYouTubeStream?>(null)
+        private set
+    var isResolvingStream by mutableStateOf(false)
+        private set
+    var useWebViewFallback by mutableStateOf(false)
+        private set
+    var webViewCrashFallback by mutableStateOf(false)
+    var isMediaPrepared by mutableStateOf(false)
+        private set
+    var isPlaying by mutableStateOf(true)
+        private set
+    var userVolume by mutableFloatStateOf(1.0f)
+        private set
+    var currentPositionSec by mutableFloatStateOf(0f)
+        private set
+    var totalDurationSec by mutableFloatStateOf(100f)
+        private set
+    var pendingSeekSec by mutableFloatStateOf(0f)
+    var lastVideoSizeWidth by mutableIntStateOf(0)
+        private set
+    var lastVideoSizeHeight by mutableIntStateOf(0)
+        private set
+
+    // Room video audio sharing states
+    var shareVideoAudioEnabled by mutableStateOf(false)
+        private set
+    var isRemoteVideoAudioShared by mutableStateOf(false)
+        private set
+    var isHostForCurrentRoom by mutableStateOf(false)
+        private set
+
+    private var exoPlayer: ExoPlayer? = null
+    private var retainedWebView: BackgroundKeepAliveWebView? = null
+    private var currentTextureView: TextureView? = null
+    private var resolveJob: Job? = null
+    private var progressJob: Job? = null
+    private var audioFocusRequest: Any? = null
+    private var appContextRef: Context? = null
+    private var wasPlayingBeforeVoipCall = false
+    private val pcmChunkPendingBuffer = ByteArrayOutputStream(8192)
+    @Volatile private var pcmSampleRate = 44100
+    @Volatile private var pcmChannelCount = 2
+    @Volatile private var pcmEncoding = C.ENCODING_PCM_16BIT
+    @Volatile private var fallbackProxyAttemptedForId = ""
+    @Volatile private var isReleasedExplicitly = false
+
+    private val voipHookInstalled = AtomicBoolean(false)
+
+    private fun installVoipCallHookIfNeeded() {
+        if (!voipHookInstalled.compareAndSet(false, true)) return
+        RealVoipEngine.onVoipCallSessionStateChanged = { callActive ->
+            mainHandler.post {
+                val ctx = appContextRef ?: return@post
+                if (callActive) {
+                    if (activeRoomId.isNotBlank() && isPlaying) {
+                        wasPlayingBeforeVoipCall = true
+                        setPlaybackPlaying(ctx, false, fromSystemInterrupt = true)
+                    }
+                    abandonMediaAudioFocus(ctx)
+                } else {
+                    if (wasPlayingBeforeVoipCall && activeRoomId.isNotBlank()) {
+                        wasPlayingBeforeVoipCall = false
+                        setPlaybackPlaying(ctx, true, fromSystemInterrupt = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mutableIntStateOf(initial: Int) = androidx.compose.runtime.mutableIntStateOf(initial)
+
+    fun isHoldingRoom(roomId: String): Boolean {
+        return activeRoomId == roomId && !isReleasedExplicitly
+    }
+
+    fun ensureRoomSession(context: Context, roomId: String, roomTitle: String, isHost: Boolean) {
+        val appCtx = context.applicationContext ?: context
+        appContextRef = appCtx
+        installVoipCallHookIfNeeded()
+        if (activeRoomId.isNotBlank() && activeRoomId != roomId) {
+            releaseRoom(appCtx, activeRoomId)
+        }
+        isReleasedExplicitly = false
+        activeRoomId = roomId
+        if (roomTitle.isNotBlank()) activeRoomTitle = roomTitle
+        isHostForCurrentRoom = isHost
+        if (isHost && shareVideoAudioEnabled) {
+            ZegoCallManager.setWatchPartyVideoAudioBroadcast(true)
+        }
+    }
+
+    fun updateHostRole(isHost: Boolean) {
+        isHostForCurrentRoom = isHost
+        applyEffectivePlayerVolume()
+    }
+
+    fun setRemoteVideoAudioShared(shared: Boolean) {
+        if (isRemoteVideoAudioShared == shared) return
+        isRemoteVideoAudioShared = shared
+        applyEffectivePlayerVolume()
+    }
+
+    fun setShareVideoAudio(enabled: Boolean): Boolean {
+        if (enabled && (useWebViewFallback || resolvedDirectStream == null)) {
+            shareVideoAudioEnabled = false
+            ZegoCallManager.setWatchPartyVideoAudioBroadcast(false)
+            return false
+        }
+        shareVideoAudioEnabled = enabled
+        ZegoCallManager.setWatchPartyVideoAudioBroadcast(enabled)
+        return true
+    }
+
+    fun getEffectiveLocalVolume(): Float {
+        return if (!isHostForCurrentRoom && isRemoteVideoAudioShared) 0f else userVolume.coerceIn(0f, 1f)
+    }
+
+    fun setUserVolume(volume: Float) {
+        userVolume = volume.coerceIn(0f, 1f)
+        applyEffectivePlayerVolume()
+    }
+
+    private fun applyEffectivePlayerVolume() {
+        val eff = getEffectiveLocalVolume()
+        try {
+            exoPlayer?.volume = eff
+        } catch (_: Throwable) {}
+        val volInt = (eff * 100f).toInt().coerceIn(0, 100)
+        evaluateJsInRetainedWebView("if (typeof setPlayerVolume === 'function') { setPlayerVolume($volInt); }")
+    }
+
+    private fun requestMediaAudioFocus(context: Context) {
+        try {
+            if (RealVoipEngine.isSessionActive()) return
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val existing = audioFocusRequest as? AudioFocusRequest
+                if (existing != null) {
+                    am.requestAudioFocus(existing)
+                    return
+                }
+                val attrs = AndroidAudioAttributes.Builder()
+                    .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+                    .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener { focusChange ->
+                        when (focusChange) {
+                            AudioManager.AUDIOFOCUS_LOSS -> {
+                                // Only pause on permanent loss if another call/media takes over
+                                if (RealVoipEngine.isSessionActive()) {
+                                    appContextRef?.let { setPlaybackPlaying(it, false, fromSystemInterrupt = true) }
+                                }
+                            }
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                                try { exoPlayer?.volume = (getEffectiveLocalVolume() * 0.35f) } catch (_: Throwable) {}
+                            }
+                            AudioManager.AUDIOFOCUS_GAIN -> {
+                                applyEffectivePlayerVolume()
+                            }
+                        }
+                    }
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "requestMediaAudioFocus warning: ${e.message}")
+        }
+    }
+
+    private fun abandonMediaAudioFocus(context: Context) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                (audioFocusRequest as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun selectAndLoadVideo(
+        context: Context,
+        roomId: String,
+        video: YouTubeVideoItem,
+        autoPlay: Boolean = true,
+        seekSec: Float = 0f,
+        onStreamResolved: ((resolvedDirect: Boolean) -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext ?: context
+        appContextRef = appCtx
+        val cleanId = video.id.trim()
+        if (cleanId.isEmpty()) return
+
+        val sameVideoAlreadyLoaded = activeRoomId == roomId &&
+            currentVideo.id.equals(cleanId, ignoreCase = false) &&
+            (isResolvingStream || resolvedDirectStream != null || useWebViewFallback)
+
+        if (sameVideoAlreadyLoaded) {
+            if (video.title.isNotBlank() && currentVideo.title != video.title) {
+                currentVideo = currentVideo.copy(title = video.title)
+            }
+            if (seekSec > 0f) {
+                seekTo(seekSec)
+            }
+            if (autoPlay != isPlaying) {
+                setPlaybackPlaying(appCtx, autoPlay)
+            }
+            return
+        }
+
+        isReleasedExplicitly = false
+        resolveJob?.cancel()
+        resolveJob = null
+        releaseExoPlayerOnly()
+        releaseRetainedWebViewOnly()
+        fallbackProxyAttemptedForId = ""
+
+        currentVideo = video.copy(
+            id = cleanId,
+            thumbnailUrl = video.thumbnailUrl.ifBlank { "https://img.youtube.com/vi/$cleanId/hqdefault.jpg" }
+        )
+        resolvedDirectStream = null
+        useWebViewFallback = false
+        webViewCrashFallback = false
+        isMediaPrepared = false
+        isPlaying = autoPlay
+        currentPositionSec = seekSec.coerceAtLeast(0f)
+        pendingSeekSec = seekSec.coerceAtLeast(0f)
+        isResolvingStream = true
+
+        resolveJob = scope.launch {
+            val ytCookies = try {
+                CookieManager.getInstance().getCookie("https://www.youtube.com")
+            } catch (_: Throwable) {
+                null
+            }
+            val stream = withContext(Dispatchers.IO) {
+                try {
+                    YouTubeSearchEngine.resolveDirectStreamUrl(appCtx, cleanId, ytCookies)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (isReleasedExplicitly || activeRoomId != roomId || currentVideo.id != cleanId) {
+                return@launch
+            }
+            isResolvingStream = false
+            if (stream != null) {
+                resolvedDirectStream = stream
+                useWebViewFallback = false
+                prepareExoPlayer(appCtx, stream, cleanId)
+                onStreamResolved?.invoke(true)
+            } else {
+                useWebViewFallback = true
+                if (shareVideoAudioEnabled) {
+                    setShareVideoAudio(false)
+                }
+                if (isPlaying) {
+                    YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
+                }
+                onStreamResolved?.invoke(false)
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun prepareExoPlayer(
+        appCtx: Context,
+        stream: YouTubeSearchEngine.ResolvedYouTubeStream,
+        videoId: String
+    ) {
+        releaseExoPlayerOnly()
+        try {
+            val audioBufferSink = object : TeeAudioProcessor.AudioBufferSink {
+                override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+                    pcmSampleRate = if (sampleRateHz > 0) sampleRateHz else 44100
+                    pcmChannelCount = if (channelCount in 1..2) channelCount else 2
+                    pcmEncoding = encoding
+                    pcmChunkPendingBuffer.reset()
+                }
+
+                override fun handleBuffer(buffer: ByteBuffer) {
+                    if (!shareVideoAudioEnabled || !isHostForCurrentRoom || isReleasedExplicitly) return
+                    val remaining = buffer.remaining()
+                    if (remaining <= 0) return
+                    // Copy bytes out quickly without blocking ExoPlayer's audio thread
+                    val dup = buffer.slice().order(ByteOrder.LITTLE_ENDIAN)
+                    val raw = ByteArray(remaining)
+                    dup.get(raw)
+                    val sr = pcmSampleRate
+                    val ch = pcmChannelCount
+                    val enc = pcmEncoding
+                    if (queuedPcmChunks.get() > 24) {
+                        // Prevent backlog under slow CPU
+                        return
+                    }
+                    queuedPcmChunks.incrementAndGet()
+                    pcmExecutor.execute {
+                        try {
+                            dispatchPcmChunkToAgora(raw, sr, ch, enc)
+                        } finally {
+                            queuedPcmChunks.decrementAndGet()
+                        }
+                    }
+                }
+            }
+
+            val teeProcessor = TeeAudioProcessor(audioBufferSink)
+            val renderersFactory = object : DefaultRenderersFactory(appCtx) {
+                override fun buildAudioSink(
+                    context: Context,
+                    enableFloatOutput: Boolean,
+                    enableAudioOutputPlaybackParameters: Boolean
+                ): AudioSink {
+                    return DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(false)
+                        .setAudioProcessors(arrayOf<AudioProcessor>(teeProcessor))
+                        .build()
+                }
+            }
+
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setUserAgent(stream.userAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(8000)
+                .setReadTimeoutMs(10000)
+
+            val mediaSourceFactory = if (stream.isHls) {
+                HlsMediaSource.Factory(httpFactory)
+            } else {
+                DefaultMediaSourceFactory(httpFactory)
+            }
+
+            val player = ExoPlayer.Builder(appCtx, renderersFactory)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .build()
+
+            val exoAudioAttrs = AudioAttributes.Builder()
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .setUsage(C.USAGE_MEDIA)
+                .build()
+            player.setAudioAttributes(exoAudioAttrs, false)
+            player.setWakeMode(C.WAKE_MODE_NETWORK)
+            player.volume = getEffectiveLocalVolume()
+
+            player.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (exoPlayer !== player) return
+                    when (playbackState) {
+                        Player.STATE_READY -> {
+                            isMediaPrepared = true
+                            val durMs = player.duration
+                            if (durMs > 0L && durMs != C.TIME_UNSET) {
+                                totalDurationSec = durMs / 1000f
+                            }
+                            if (pendingSeekSec > 1.2f) {
+                                val targetMs = (pendingSeekSec * 1000f).toLong()
+                                player.seekTo(targetMs)
+                                currentPositionSec = pendingSeekSec
+                                pendingSeekSec = 0f
+                            }
+                        }
+                        Player.STATE_ENDED -> {
+                            isPlaying = false
+                            YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, false)
+                        }
+                    }
+                }
+
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    lastVideoSizeWidth = videoSize.width
+                    lastVideoSizeHeight = videoSize.height
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    Log.w(TAG, "ExoPlayer error for $videoId: ${error.errorCodeName} - ${error.message}")
+                    if (exoPlayer !== player) return
+                    val fallback = stream.fallbackProxyUrl
+                    if (fallback.isNotBlank() && fallback != stream.url && fallbackProxyAttemptedForId != videoId) {
+                        fallbackProxyAttemptedForId = videoId
+                        val nextStream = stream.copy(url = fallback, fallbackProxyUrl = "")
+                        resolvedDirectStream = nextStream
+                        prepareExoPlayer(appCtx, nextStream, videoId)
+                    } else {
+                        YouTubeSearchEngine.invalidateCachedStream(videoId)
+                        releaseExoPlayerOnly()
+                        resolvedDirectStream = null
+                        useWebViewFallback = true
+                        if (shareVideoAudioEnabled) {
+                            setShareVideoAudio(false)
+                        }
+                    }
+                }
+            })
+
+            currentTextureView?.let { tv ->
+                try { player.setVideoTextureView(tv) } catch (_: Throwable) {}
+            }
+
+            val mediaItem = MediaItem.fromUri(stream.url)
+            player.setMediaItem(mediaItem)
+            if (pendingSeekSec > 1.2f) {
+                player.seekTo((pendingSeekSec * 1000f).toLong())
+            }
+            player.playWhenReady = isPlaying
+            if (isPlaying) {
+                requestMediaAudioFocus(appCtx)
+                YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
+            }
+            player.prepare()
+            exoPlayer = player
+            startProgressLoop()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to initialize ExoPlayer: ${t.message}", t)
+            releaseExoPlayerOnly()
+            val fallback = stream.fallbackProxyUrl
+            if (fallback.isNotBlank() && fallback != stream.url && fallbackProxyAttemptedForId != videoId) {
+                fallbackProxyAttemptedForId = videoId
+                val nextStream = stream.copy(url = fallback, fallbackProxyUrl = "")
+                resolvedDirectStream = nextStream
+                prepareExoPlayer(appCtx, nextStream, videoId)
+            } else {
+                resolvedDirectStream = null
+                useWebViewFallback = true
+                if (shareVideoAudioEnabled) {
+                    setShareVideoAudio(false)
+                }
+            }
+        }
+    }
+
+    private fun dispatchPcmChunkToAgora(
+        rawBytes: ByteArray,
+        sampleRate: Int,
+        channels: Int,
+        encoding: Int
+    ) {
+        if (!shareVideoAudioEnabled || !isHostForCurrentRoom) return
+        val pcm16Bytes = if (encoding == C.ENCODING_PCM_FLOAT) {
+            val samples = rawBytes.size / 4
+            val out = ByteArray(samples * 2)
+            val inBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until samples) {
+                val f = inBuf.getFloat().coerceIn(-1.0f, 1.0f)
+                outBuf.putShort((f * 32767f).toInt().toShort())
+            }
+            out
+        } else {
+            rawBytes
+        }
+
+        // Push exact 10ms PCM frames for cleanest Agora mixing
+        val safeRate = if (sampleRate > 0) sampleRate else 44100
+        val safeCh = if (channels in 1..2) channels else 2
+        val frame10MsBytes = (safeRate / 100) * safeCh * 2
+        if (frame10MsBytes <= 0) return
+
+        synchronized(pcmChunkPendingBuffer) {
+            pcmChunkPendingBuffer.write(pcm16Bytes, 0, pcm16Bytes.size)
+            val accumulated = pcmChunkPendingBuffer.toByteArray()
+            if (accumulated.size < frame10MsBytes) return
+            var offset = 0
+            while (offset + frame10MsBytes <= accumulated.size) {
+                val frame = accumulated.copyOfRange(offset, offset + frame10MsBytes)
+                ZegoCallManager.pushWatchPartyVideoAudioFrame(frame, safeRate, safeCh)
+                offset += frame10MsBytes
+            }
+            pcmChunkPendingBuffer.reset()
+            if (offset < accumulated.size) {
+                pcmChunkPendingBuffer.write(accumulated, offset, accumulated.size - offset)
+            }
+        }
+    }
+
+    private fun startProgressLoop() {
+        progressJob?.cancel()
+        progressJob = scope.launch {
+            while (isActive && exoPlayer != null && !isReleasedExplicitly) {
+                val player = exoPlayer ?: break
+                try {
+                    val durMs = player.duration
+                    val posMs = player.currentPosition
+                    if (durMs > 0L && durMs != C.TIME_UNSET) {
+                        totalDurationSec = durMs / 1000f
+                    }
+                    if (posMs >= 0L) {
+                        val posSec = posMs / 1000f
+                        if (pendingSeekSec > 1.5f && posSec < pendingSeekSec - 3f && isMediaPrepared) {
+                            player.seekTo((pendingSeekSec * 1000f).toLong())
+                        } else {
+                            if (pendingSeekSec > 0f && kotlin.math.abs(posSec - pendingSeekSec) <= 3f) {
+                                pendingSeekSec = 0f
+                            }
+                            currentPositionSec = if (totalDurationSec > 0f) {
+                                posSec.coerceIn(0f, totalDurationSec)
+                            } else {
+                                posSec.coerceAtLeast(0f)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+                delay(350)
+            }
+        }
+    }
+
+    fun attachTextureView(textureView: TextureView) {
+        currentTextureView = textureView
+        try {
+            exoPlayer?.setVideoTextureView(textureView)
+        } catch (_: Throwable) {}
+    }
+
+    fun detachTextureView(textureView: TextureView) {
+        if (currentTextureView === textureView) {
+            currentTextureView = null
+        }
+        try {
+            exoPlayer?.clearVideoTextureView(textureView)
+        } catch (_: Throwable) {}
+    }
+
+    fun getOrCreateRetainedWebView(
+        context: Context,
+        configureAndLoad: (BackgroundKeepAliveWebView) -> Unit
+    ): BackgroundKeepAliveWebView {
+        val existing = retainedWebView
+        if (existing != null && existing.tag != "wv_destroyed") {
+            (existing.parent as? ViewGroup)?.removeView(existing)
+            return existing
+        }
+        val created = BackgroundKeepAliveWebView(context.applicationContext ?: context).apply {
+            keepAliveInBackground = true
+            configureAndLoad(this)
+        }
+        retainedWebView = created
+        return created
+    }
+
+    fun detachRetainedWebView(webView: WebView?) {
+        if (webView == null) return
+        try {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+        } catch (_: Throwable) {}
+    }
+
+    fun evaluateJsInRetainedWebView(js: String) {
+        if (isReleasedExplicitly) return
+        try {
+            val wv = retainedWebView ?: return
+            if (wv.tag != "wv_destroyed") {
+                wv.evaluateJavascript(js, null)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
+        if (pendingSeekSec > 2f && currSec < pendingSeekSec - 3f) {
+            evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }")
+        } else {
+            if (pendingSeekSec > 0f && kotlin.math.abs(currSec - pendingSeekSec) <= 3f) {
+                pendingSeekSec = 0f
+            }
+            currentPositionSec = currSec.coerceAtLeast(0f)
+        }
+        if (durSec > 0f) totalDurationSec = durSec
+    }
+
+    fun setPlaybackPlaying(context: Context, play: Boolean, fromSystemInterrupt: Boolean = false) {
+        val appCtx = context.applicationContext ?: context
+        appContextRef = appCtx
+        if (!fromSystemInterrupt) {
+            wasPlayingBeforeVoipCall = false
+        }
+        isPlaying = play
+        if (play) {
+            requestMediaAudioFocus(appCtx)
+            if (currentVideo.id.isNotBlank()) {
+                YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
+            }
+        } else {
+            if (currentVideo.id.isNotBlank()) {
+                YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, false)
+            }
+        }
+        val player = exoPlayer
+        if (player != null && !useWebViewFallback) {
+            try {
+                player.playWhenReady = play
+                if (play) player.play() else player.pause()
+            } catch (_: Throwable) {}
+        }
+        if (useWebViewFallback) {
+            if (play) {
+                evaluateJsInRetainedWebView("if (typeof playVideo === 'function') { playVideo(); }")
+            } else {
+                evaluateJsInRetainedWebView("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+            }
+        }
+    }
+
+    fun seekTo(targetSec: Float) {
+        val safeSec = targetSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
+        currentPositionSec = safeSec
+        pendingSeekSec = safeSec
+        val player = exoPlayer
+        if (player != null && !useWebViewFallback) {
+            if (isMediaPrepared) {
+                try {
+                    player.seekTo((safeSec * 1000f).toLong())
+                    pendingSeekSec = 0f
+                } catch (_: Throwable) {}
+            }
+        } else {
+            evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($safeSec); }")
+        }
+    }
+
+    private fun releaseExoPlayerOnly() {
+        progressJob?.cancel()
+        progressJob = null
+        isMediaPrepared = false
+        val old = exoPlayer
+        exoPlayer = null
+        if (old != null) {
+            try { old.stop() } catch (_: Throwable) {}
+            try { old.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun releaseRetainedWebViewOnly() {
+        val wv = retainedWebView
+        retainedWebView = null
+        if (wv != null) {
+            try {
+                wv.keepAliveInBackground = false
+                if (wv.tag != "wv_destroyed") {
+                    wv.tag = "wv_destroyed"
+                    wv.stopLoading()
+                    wv.onPause()
+                    wv.loadUrl("about:blank")
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.removeAllViews()
+                    wv.destroy()
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun releaseRoom(context: Context, roomId: String? = null) {
+        if (roomId != null && activeRoomId.isNotBlank() && activeRoomId != roomId) {
+            return
+        }
+        val appCtx = context.applicationContext ?: context
+        isReleasedExplicitly = true
+        resolveJob?.cancel()
+        resolveJob = null
+        shareVideoAudioEnabled = false
+        isRemoteVideoAudioShared = false
+        wasPlayingBeforeVoipCall = false
+        ZegoCallManager.setWatchPartyVideoAudioBroadcast(false)
+        releaseExoPlayerOnly()
+        releaseRetainedWebViewOnly()
+        abandonMediaAudioFocus(appCtx)
+        YouTubePlaybackService.stop(appCtx)
+        currentTextureView = null
+        activeRoomId = ""
+        activeRoomTitle = ""
+        resolvedDirectStream = null
+        useWebViewFallback = false
+        isResolvingStream = false
+        currentVideo = YouTubeVideoItem(
+            id = "",
+            title = "بانتظار اختيار فيديو",
+            channelTitle = "الغرفة فارغة",
+            duration = "",
+            viewCount = "",
+            publishedTime = "",
+            thumbnailUrl = ""
+        )
+        currentPositionSec = 0f
+        totalDurationSec = 100f
+        pendingSeekSec = 0f
+    }
+}

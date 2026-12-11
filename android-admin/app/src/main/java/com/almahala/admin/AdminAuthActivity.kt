@@ -60,6 +60,7 @@ class AdminAuthActivity : AppCompatActivity() {
 
         val oauthError = uri.getQueryParameter("error")
         if (!oauthError.isNullOrBlank()) {
+            intent?.data = null
             isVerifying = false
             errorMessage = oauthError
             Toast.makeText(this, oauthError, Toast.LENGTH_LONG).show()
@@ -68,6 +69,7 @@ class AdminAuthActivity : AppCompatActivity() {
 
         val token = uri.getQueryParameter("token")?.trim().orEmpty()
         if (token.isEmpty()) return false
+        intent?.data = null
 
         isVerifying = true
         errorMessage = null
@@ -122,6 +124,7 @@ class AdminAuthActivity : AppCompatActivity() {
                                 it.isNotBlank() &&
                                     it != "android" &&
                                     it != packageName &&
+                                    !it.contains("googlequicksearchbox", ignoreCase = true) &&
                                     !it.contains("resolver", ignoreCase = true) &&
                                     !it.contains("chooser", ignoreCase = true)
                             }

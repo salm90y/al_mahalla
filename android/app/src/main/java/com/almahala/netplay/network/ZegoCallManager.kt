@@ -20,8 +20,10 @@ import io.agora.rtc2.IRtcEngineEventHandler
 import io.agora.rtc2.RtcEngine
 import io.agora.rtc2.RtcEngineConfig
 import io.agora.rtc2.UserInfo
+import io.agora.rtc2.audio.AudioTrackConfig
 import io.agora.rtc2.video.CameraCapturerConfiguration
 import io.agora.rtc2.video.VideoCanvas
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,6 +65,13 @@ object ZegoCallManager {
     @Volatile private var isIntentionalLogout: Boolean = false
     @Volatile private var loginRetryCount: Int = 0
     @Volatile private var sessionTokenId: Long = 0L
+    private val pendingIntentionalLeaveChannels: MutableSet<String> = Collections.synchronizedSet(HashSet())
+
+    // Watch-Party Custom Video Audio Track (for sharing decoded ExoPlayer video audio into channel)
+    @Volatile private var customVideoAudioTrackId: Int = -1
+    private val isVideoAudioBroadcastEnabled = AtomicBoolean(false)
+    @Volatile private var lastCustomAudioSampleRate: Int = 44100
+    @Volatile private var lastCustomAudioChannels: Int = 2
 
     // Telemetry & live diagnostic state fields
     @Volatile private var lastZegoConfigStatus: String = "VALID"
@@ -488,6 +497,15 @@ object ZegoCallManager {
             engine.enableAudio()
         } catch (_: Throwable) {}
         try {
+            if (isWatchPartyMode) {
+                engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
+                engine.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
+            } else {
+                engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
+                engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
+            }
+        } catch (_: Throwable) {}
+        try {
             engine.setAINSMode(ansEnabled.get(), 0)
         } catch (_: Throwable) {}
         try {
@@ -496,8 +514,86 @@ object ZegoCallManager {
         } catch (_: Throwable) {}
         try {
             engine.adjustRecordingSignalVolume(100)
+            engine.adjustPlaybackSignalVolume(100)
             engine.muteAllRemoteAudioStreams(false)
             engine.muteAllRemoteVideoStreams(false)
+        } catch (_: Throwable) {}
+    }
+
+    private fun ensureCustomVideoAudioTrackCreated(engine: RtcEngine): Int {
+        if (customVideoAudioTrackId >= 0) return customVideoAudioTrackId
+        return try {
+            val cfg = AudioTrackConfig().apply {
+                enableLocalPlayback = false
+            }
+            val tid = engine.createCustomAudioTrack(Constants.AudioTrackType.AUDIO_TRACK_MIXABLE, cfg)
+            if (tid >= 0) {
+                customVideoAudioTrackId = tid
+                Log.d(TAG, "[AGORA-CUSTOM-AUDIO] Created custom video audio track id=$tid")
+            } else {
+                Log.w(TAG, "[AGORA-CUSTOM-AUDIO] createCustomAudioTrack returned error code=$tid")
+            }
+            tid
+        } catch (e: Throwable) {
+            Log.w(TAG, "[AGORA-CUSTOM-AUDIO] createCustomAudioTrack failed: ${e.message}")
+            -1
+        }
+    }
+
+    private fun destroyCustomVideoAudioTrack(engine: RtcEngine? = agoraEngine) {
+        val tid = customVideoAudioTrackId
+        customVideoAudioTrackId = -1
+        isVideoAudioBroadcastEnabled.set(false)
+        if (tid >= 0 && engine != null) {
+            try {
+                engine.destroyCustomAudioTrack(tid)
+                Log.d(TAG, "[AGORA-CUSTOM-AUDIO] Destroyed custom video audio track id=$tid")
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Enable or disable broadcasting the Watch-Party ExoPlayer PCM video audio into Agora channel.
+     */
+    fun setWatchPartyVideoAudioBroadcast(enabled: Boolean) {
+        isVideoAudioBroadcastEnabled.set(enabled)
+        runOnMain {
+            try {
+                val engine = agoraEngine ?: return@runOnMain
+                if (isWatchPartyMode && !isStealthSession) {
+                    if (enabled) {
+                        ensureCustomVideoAudioTrackCreated(engine)
+                    }
+                    syncWatchPartyPublishingOnMain(engine)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "[AGORA-CUSTOM-AUDIO] setWatchPartyVideoAudioBroadcast error: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Push decoded 16-bit PCM audio frames (from ExoPlayer TeeAudioProcessor) into the Watch-Party Agora channel.
+     */
+    fun pushWatchPartyVideoAudioFrame(pcmData: ByteArray, sampleRate: Int, channels: Int) {
+        if (!isWatchPartyMode || isStealthSession || !isVideoAudioBroadcastEnabled.get()) return
+        if (roomLoginState != RoomLoginState.LOGGED_IN || pcmData.isEmpty()) return
+        val engine = agoraEngine ?: return
+        val tid = customVideoAudioTrackId
+        if (tid < 0) return
+        val safeRate = if (sampleRate in 8000..96000) sampleRate else 44100
+        val safeChannels = channels.coerceIn(1, 2)
+        lastCustomAudioSampleRate = safeRate
+        lastCustomAudioChannels = safeChannels
+        try {
+            engine.pushExternalAudioFrame(
+                pcmData,
+                0L,
+                safeRate,
+                safeChannels,
+                Constants.BytesPerSample.TWO_BYTES_PER_SAMPLE,
+                tid
+            )
         } catch (_: Throwable) {}
     }
 
@@ -507,6 +603,7 @@ object ZegoCallManager {
         pubAudio: Boolean,
         pubVideo: Boolean
     ): ChannelMediaOptions {
+        val wantCustomAudio = isWatchParty && !stealth && isVideoAudioBroadcastEnabled.get() && customVideoAudioTrackId >= 0
         return ChannelMediaOptions().apply {
             channelProfile = if (isWatchParty) {
                 Constants.CHANNEL_PROFILE_LIVE_BROADCASTING
@@ -520,6 +617,10 @@ object ZegoCallManager {
             }
             publishMicrophoneTrack = !stealth && pubAudio
             publishCameraTrack = !stealth && pubVideo
+            publishCustomAudioTrack = wantCustomAudio
+            if (wantCustomAudio) {
+                publishCustomAudioTrackId = customVideoAudioTrackId
+            }
             autoSubscribeAudio = true
             autoSubscribeVideo = true
             enableAudioRecordingOrPlayout = true
@@ -900,8 +1001,17 @@ object ZegoCallManager {
                                 activeEngineAppId = finalAppId
                                 try {
                                     created.enableAudio()
-                                    created.enableVideo()
-                                    created.setDefaultAudioRoutetoSpeakerphone(true)
+                                    if (forWatchParty) {
+                                        created.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
+                                        created.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
+                                    } else {
+                                        created.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
+                                        created.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
+                                    }
+                                    if (forVideoCall) {
+                                        created.enableVideo()
+                                    }
+                                    created.setDefaultAudioRoutetoSpeakerphone(forWatchParty || forVideoCall)
                                     created.setAINSMode(ansEnabled.get(), 0)
                                 } catch (amErr: Throwable) {
                                     Log.w(TAG, "[AGORA-AUDIO] initial config warning: ${amErr.message}")
@@ -947,6 +1057,7 @@ object ZegoCallManager {
 
                 if (mustRecreateNow) {
                     Log.d(TAG, "[AGORA-INIT] Recreating Agora engine (force=$forceRecreate credsDiff=$credentialsDiffer modeDiff=$modeDiffers)")
+                    destroyCustomVideoAudioTrack(agoraEngine)
                     try {
                         RtcEngine.destroy()
                     } catch (_: Throwable) {}
@@ -983,15 +1094,36 @@ object ZegoCallManager {
                 }
                 val eg = agoraEngine ?: return@runOnMain
                 try {
+                    // Re-evaluate live runtime permissions right before join so a prompt granted during token fetch works immediately!
+                    val liveHasMic = hasRecordAudioPermission(appContextRef)
+                    val liveHasCam = hasCameraPermission(appContextRef)
+                    val effectivePubAudio = if (isWatchParty) {
+                        !stealth && (isWatchPartyAudioOn.get() || pubAudio) && liveHasMic
+                    } else {
+                        !stealth && !isMicMuted.get() && (pendingMicUnmute || pubAudio) && liveHasMic
+                    }
+                    val effectivePubVideo = if (isWatchParty) {
+                        !stealth && (isWatchPartyCameraOn.get() || pubVideo) && liveHasCam
+                    } else {
+                        !stealth && (isCameraOn.get() || pubVideo) && liveHasCam
+                    }
+                    if (!stealth && effectivePubAudio) {
+                        eg.enableLocalAudio(true)
+                        eg.muteLocalAudioStream(false)
+                        isMicMuted.set(false)
+                    }
+                    if (isWatchParty && !stealth && isVideoAudioBroadcastEnabled.get()) {
+                        ensureCustomVideoAudioTrackCreated(eg)
+                    }
                     val options = buildChannelMediaOptions(
                         isWatchParty = isWatchParty,
                         stealth = stealth,
-                        pubAudio = pubAudio,
-                        pubVideo = pubVideo
+                        pubAudio = effectivePubAudio,
+                        pubVideo = effectivePubVideo
                     )
                     val tokenParam: String? = resolvedToken.trim().ifEmpty { null }
                     val res = eg.joinChannelWithUserAccount(tokenParam, cleanRoomId, cleanUserId, options)
-                    Log.d(TAG, "[AGORA-ROOM] joinChannelWithUserAccount(room=$cleanRoomId, account=$cleanUserId, hasToken=${tokenParam != null}, res=$res)")
+                    Log.d(TAG, "[AGORA-ROOM] joinChannelWithUserAccount(room=$cleanRoomId, account=$cleanUserId, hasToken=${tokenParam != null}, pubAudio=$effectivePubAudio, res=$res)")
                     if (res != 0) {
                         lastLoginResultText = "JOIN_CALL_ERR_$res"
                         lastLoginErrorCode = res
@@ -1432,6 +1564,8 @@ object ZegoCallManager {
                                     runOnMain {
                                         val eg = agoraEngine ?: return@runOnMain
                                         if (currentRoomId == rId) {
+                                            isIntentionalLogout = true
+                                            pendingIntentionalLeaveChannels.add(rId)
                                             try { eg.leaveChannel() } catch (_: Throwable) {}
                                             roomLoginState = RoomLoginState.LOGGING_IN
                                             joinChannelWithFreshToken(eg, rId, uId, wp, st, pubA, pubV)
@@ -1457,14 +1591,35 @@ object ZegoCallManager {
                 }
             }
 
+            override fun onAudioRouteChanged(routing: Int) {
+                Log.d(TAG, "[AGORA-ROUTE] onAudioRouteChanged routing=$routing")
+                if (!isWatchPartyMode) {
+                    appContextRef?.let { ctx ->
+                        if (RealVoipEngine.isSessionActive()) {
+                            RealVoipEngine.ensureAudioCaptureStarted(ctx)
+                        }
+                    }
+                }
+            }
+
             override fun onLeaveChannel(stats: RtcStats?) {
                 runOnMain {
                     val wasIntentional = isIntentionalLogout
                     isIntentionalLogout = false
+                    val hadPendingIntentional = pendingIntentionalLeaveChannels.isNotEmpty()
+                    if (hadPendingIntentional) {
+                        pendingIntentionalLeaveChannels.clear()
+                    }
+                    // If we are currently in LOGGING_IN for a new room after leaving an old room,
+                    // ignore the delayed onLeaveChannel from the previous room so we don't break the new join!
+                    if ((wasIntentional || hadPendingIntentional) && roomLoginState == RoomLoginState.LOGGING_IN && currentRoomId.isNotEmpty()) {
+                        Log.d(TAG, "[AGORA-ROOM] Ignoring delayed intentional onLeaveChannel while joining $currentRoomId")
+                        return@runOnMain
+                    }
                     loggedInRoomId = ""
                     roomLoginState = RoomLoginState.IDLE
                     isPublishing.set(false)
-                    if (!wasIntentional && !isWatchPartyMode && currentRoomId.isNotEmpty()) {
+                    if (!wasIntentional && !hadPendingIntentional && !isWatchPartyMode && currentRoomId.isNotEmpty()) {
                         onCallDisconnected?.invoke("تم إنهاء جلسة Agora")
                     }
                 }
@@ -1476,6 +1631,8 @@ object ZegoCallManager {
         val roomToLeave = loggedInRoomId.ifEmpty { activeLoginTargetRoomId }
         if (roomToLeave.isNotEmpty() && roomToLeave != targetRoomId) {
             isIntentionalLogout = true
+            pendingIntentionalLeaveChannels.add(roomToLeave)
+            destroyCustomVideoAudioTrack(engine)
             try {
                 engine.stopPreview()
                 engine.enableLocalVideo(false)
@@ -1581,6 +1738,10 @@ object ZegoCallManager {
                 isCameraOn.set(false)
             }
 
+            if (wantCustomAudio) {
+                ensureCustomVideoAudioTrackCreated(engine)
+            }
+
             val options = buildChannelMediaOptions(
                 isWatchParty = true,
                 stealth = false,
@@ -1589,11 +1750,11 @@ object ZegoCallManager {
             )
             engine.updateChannelMediaOptions(options)
 
-            if (wantAudio || wantCam) {
+            if (wantAudio || wantCam || wantCustomAudio) {
                 isPublishing.set(true)
                 lastPublishStateText = "PUBLISHING"
                 lastPublishErrorCode = 0
-                syncDiagnosticStates("Agora Watch-Party active audio=$wantAudio cam=$wantCam")
+                syncDiagnosticStates("Agora Watch-Party active audio=$wantAudio cam=$wantCam videoAudio=$wantCustomAudio")
             } else {
                 isPublishing.set(false)
                 lastPublishStateText = "NO_PUBLISH"
@@ -1681,6 +1842,9 @@ object ZegoCallManager {
         pushTelemetry(forceImmediate = true)
 
         RealVoipEngine.ensureWatchPartyAudioReady(appCtx, true)
+        agoraEngine?.let { eg ->
+            switchOutOfCurrentRoomIfNeeded(eg, cleanRoomId)
+        }
 
         initEngine(appCtx, forWatchParty = true, forVideoCall = false) { success ->
             if (!success || agoraEngine == null) {
@@ -2174,6 +2338,11 @@ object ZegoCallManager {
         syncDiagnosticStates("startCall initializing room=$cleanRoomId")
         pushTelemetry(forceImmediate = true)
 
+        // Leave any active Watch-Party or older channel BEFORE initEngine so mode recreate (COMMUNICATION) can succeed cleanly
+        agoraEngine?.let { eg ->
+            switchOutOfCurrentRoomIfNeeded(eg, cleanRoomId)
+        }
+
         initEngine(appCtx, forWatchParty = false, forVideoCall = isVideo) { success ->
             if (!success || agoraEngine == null) {
                 Log.e(TAG, "[AGORA-ERROR] startCall failed: Agora init unsuccessful")
@@ -2205,7 +2374,7 @@ object ZegoCallManager {
                     val streamId = buildStreamId(cleanRoomId, cleanUserIdEarly)
                     pendingPublishRoomId = cleanRoomId
                     pendingPublishStreamId = streamId
-                    pendingMicUnmute = hasAudioPerm
+                    pendingMicUnmute = true
 
                     val enableCam = isVideo && hasCameraPerm
                     try {
@@ -2213,17 +2382,20 @@ object ZegoCallManager {
                         engine.muteLocalAudioStream(!hasAudioPerm)
                         isMicMuted.set(!hasAudioPerm)
 
-                        engine.enableVideo()
-                        applyCameraDirection(engine, isFrontCamera.get(), forceSwitchIfActive = false)
-                        engine.enableLocalVideo(enableCam)
-                        engine.muteLocalVideoStream(!enableCam)
-                        isCameraOn.set(enableCam)
                         if (enableCam) {
+                            engine.enableVideo()
+                            applyCameraDirection(engine, isFrontCamera.get(), forceSwitchIfActive = false)
+                            engine.enableLocalVideo(true)
+                            engine.muteLocalVideoStream(false)
+                            isCameraOn.set(true)
                             localVideoView?.let { tv -> bindLocalPreviewSafe(engine, tv, isWatchParty = false) }
                         } else {
                             isPreviewActive = false
                             attachedLocalSurface = null
+                            isCameraOn.set(false)
                             engine.stopPreview()
+                            engine.enableLocalVideo(false)
+                            engine.muteLocalVideoStream(true)
                         }
                     } catch (_: Throwable) {}
 
@@ -2303,6 +2475,9 @@ object ZegoCallManager {
         isSpeakerOn.set(enabled)
         runOnMain {
             try {
+                if (!isWatchPartyMode && RealVoipEngine.isSessionActive()) {
+                    RealVoipEngine.applyCommunicationRoute(context, enabled)
+                }
                 agoraEngine?.let { engine ->
                     engine.setDefaultAudioRoutetoSpeakerphone(enabled)
                     engine.setEnableSpeakerphone(enabled)
@@ -2407,6 +2582,14 @@ object ZegoCallManager {
     }
 
     fun endCall(context: Context? = null, roomId: String = currentRoomId) {
+        val requestedRoom = if (roomId.isBlank()) "" else sanitizeAgoraChannelName(roomId)
+        val activeRoom = currentRoomId.ifEmpty { loggedInRoomId }
+        // CRITICAL: Never allow an old screen's onDispose (e.g. YouTube room) to terminate a DIFFERENT live VoIP call!
+        if (requestedRoom.isNotEmpty() && activeRoom.isNotEmpty() && requestedRoom != activeRoom) {
+            Log.d(TAG, "[AGORA-ROOM] Ignoring endCall for stale room=$requestedRoom while activeRoom=$activeRoom")
+            return
+        }
+
         onCallConnected = null
         onCallDisconnected = null
         onRemoteUserJoined = null
@@ -2418,13 +2601,17 @@ object ZegoCallManager {
         val targetRoom = when {
             currentRoomId.isNotEmpty() -> currentRoomId
             loggedInRoomId.isNotEmpty() -> loggedInRoomId
-            else -> roomId.trim()
+            else -> requestedRoom
         }
         val wasPublishing = isPublishing.getAndSet(false)
         val prevRemoteCount = remoteActiveUids.size
 
         sessionTokenId++
         isIntentionalLogout = true
+        if (targetRoom.isNotEmpty()) {
+            pendingIntentionalLeaveChannels.add(targetRoom)
+        }
+        destroyCustomVideoAudioTrack(agoraEngine)
         pendingMicUnmute = false
         pendingPublishStreamId = null
         pendingPublishRoomId = null

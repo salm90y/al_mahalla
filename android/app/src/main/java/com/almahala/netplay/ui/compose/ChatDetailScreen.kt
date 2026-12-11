@@ -696,7 +696,11 @@ fun ChatDetailScreen(
                         val isCallType = message.type in listOf("audio_call", "video_call", "call", "call_init")
                         val callAgeMs = CloudflareClient.estimatedServerNowMs() - message.createdAt
                         val callRoomCandidate = message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
-                        if (isCallType && !message.isMe && !CallActivity.isCallActive &&
+                        if (isCallType && !message.isMe &&
+                            !CloudflareClient.isSelfUserIdentifier(context, message.senderId, null) &&
+                            !CloudflareClient.isSelfUserIdentifier(context, effectiveTargetId, resolvedDisplayName) &&
+                            !CallActivity.isCallActive &&
+                            CallSignalingManager.currentSession == null &&
                             CallSignalingManager.currentSession?.roomId != callRoomCandidate &&
                             CallSignalingManager.globalIncomingCall?.callRoomId != callRoomCandidate &&
                             (callAgeMs < 35_000L) &&
@@ -1092,7 +1096,7 @@ fun ChatDetailScreen(
                                     if (freshLastSeen > 0L) targetLastSeenMs = freshLastSeen
 
                                     // Check for recent incoming call signals & surface via global ringer controller
-                                    if (!CallActivity.isCallActive) {
+                                    if (!CallActivity.isCallActive && CallSignalingManager.currentSession == null) {
                                         val estNow = CloudflareClient.estimatedServerNowMs()
                                         val endedOrHandledRooms = loaded
                                             .filter { it.type == "call_ended" || it.type == "call_declined" || it.type == "call_accepted" }
@@ -1102,9 +1106,8 @@ fun ChatDetailScreen(
                                             val candidateRoom = m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }
                                             (m.type == "audio_call" || m.type == "video_call" || m.type == "call" || m.type == "call_init") &&
                                             !m.isOutgoing &&
-                                            m.senderId != myId &&
-                                            m.senderId != myUsername &&
-                                            !m.senderId.startsWith("user_me") &&
+                                            !CloudflareClient.isSelfUserIdentifier(context, m.senderId, null) &&
+                                            !CloudflareClient.isSelfUserIdentifier(context, effectiveTargetId, resolvedDisplayName) &&
                                             CallSignalingManager.currentSession?.roomId != candidateRoom &&
                                             CallSignalingManager.globalIncomingCall?.callRoomId != candidateRoom &&
                                             (estNow - m.createdAt < 35_000L) &&
@@ -1830,6 +1833,10 @@ fun ChatDetailScreen(
                                     toggleMessageSelection(message)
                                 } else if (!canCommunicate) {
                                     Toast.makeText(context, "يجب قبول طلب الصداقة أولاً للمراسلة والاتصال", Toast.LENGTH_SHORT).show()
+                                } else if (CloudflareClient.isSelfUserIdentifier(context, effectiveTargetId, resolvedDisplayName)) {
+                                    Toast.makeText(context, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+                                } else if (CallActivity.isCallActive || CallSignalingManager.currentSession != null) {
+                                    Toast.makeText(context, "توجد مكالمة نشطة حالياً", Toast.LENGTH_SHORT).show()
                                 } else {
                                     val freshRoomId = "call_${System.currentTimeMillis()}"
                                     val intent = Intent(context, CallActivity::class.java).apply {
@@ -2701,9 +2708,18 @@ fun ChatTopBar(
                         Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
                         return@IconButton
                     }
+                    if (CloudflareClient.isSelfUserIdentifier(context, targetUserId, userName)) {
+                        Toast.makeText(context, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
+                    if (CallActivity.isCallActive || CallSignalingManager.currentSession != null) {
+                        Toast.makeText(context, "توجد مكالمة نشطة حالياً", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
                     val myUserId = CloudflareClient.getCurrentUserId(context)
                     val callRoomId = "call_" + listOf(myUserId, targetUserId).sorted().joinToString("_") + "_" + System.currentTimeMillis()
                     val intent = Intent(context, CallActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                         putExtra("callID", callRoomId)
                         putExtra("isVideo", false)
                         putExtra("isIncoming", false)
@@ -2734,9 +2750,18 @@ fun ChatTopBar(
                         Toast.makeText(context, "تعذر بدء المكالمة: معرف المستخدم غير متاح", Toast.LENGTH_SHORT).show()
                         return@IconButton
                     }
+                    if (CloudflareClient.isSelfUserIdentifier(context, targetUserId, userName)) {
+                        Toast.makeText(context, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
+                    if (CallActivity.isCallActive || CallSignalingManager.currentSession != null) {
+                        Toast.makeText(context, "توجد مكالمة نشطة حالياً", Toast.LENGTH_SHORT).show()
+                        return@IconButton
+                    }
                     val myUserId = CloudflareClient.getCurrentUserId(context)
                     val callRoomId = "call_" + listOf(myUserId, targetUserId).sorted().joinToString("_") + "_" + System.currentTimeMillis()
                     val intent = Intent(context, CallActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                         putExtra("callID", callRoomId)
                         putExtra("isVideo", true)
                         putExtra("isIncoming", false)

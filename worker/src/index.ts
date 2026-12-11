@@ -1749,12 +1749,150 @@ function htmlResponse(html: string, status = 200): Response {
   });
 }
 
+function buildAndroidIntentUrl(deepLinkUrl: string): { customUrl: string; intentUrl: string; isAdminApp: boolean; isSuccess: boolean; errorMsg: string } {
+  const safeDeep = deepLinkUrl.trim();
+  const isAdminApp = safeDeep.startsWith("almahala-admin://");
+  const isMainApp = safeDeep.startsWith("almahala://");
+  if (!isAdminApp && !isMainApp) {
+    return {
+      customUrl: "almahala://auth/callback",
+      intentUrl: "intent://auth/callback#Intent;scheme=almahala;package=com.almahala.netplay;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end",
+      isAdminApp: false,
+      isSuccess: false,
+      errorMsg: "رابط عودة غير صالح"
+    };
+  }
+  const scheme = isAdminApp ? "almahala-admin" : "almahala";
+  const pkg = isAdminApp ? "com.almahala.admin" : "com.almahala.netplay";
+  const cleanDeep = safeDeep.split("#")[0];
+  const afterScheme = cleanDeep.slice(`${scheme}://`.length);
+  const intentUrl = `intent://${afterScheme}#Intent;scheme=${scheme};package=${pkg};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end`;
+  let isSuccess = false;
+  let errorMsg = "";
+  try {
+    const qIdx = safeDeep.indexOf("?");
+    if (qIdx !== -1) {
+      const sp = new URLSearchParams(safeDeep.slice(qIdx + 1));
+      isSuccess = !!(sp.get("token") || "").trim();
+      errorMsg = (sp.get("error") || "").trim();
+    }
+  } catch (_) {}
+  return { customUrl: safeDeep, intentUrl, isAdminApp, isSuccess, errorMsg };
+}
+
 function redirectToApp(deepLinkUrl: string): Response {
-  return new Response(null, {
-    status: 302,
+  const { customUrl, intentUrl, isAdminApp, isSuccess, errorMsg } = buildAndroidIntentUrl(deepLinkUrl);
+  const appTitle = isAdminApp ? "المحله جات - الإدارة" : "المحله جات";
+  const statusTitle = isSuccess
+    ? "تم التحقق من حساب Google بنجاح"
+    : (errorMsg ? "تعذر إكمال تسجيل الدخول" : "جاري العودة إلى التطبيق");
+  const statusSubtitle = isSuccess
+    ? "يتم الآن فتح التطبيق وإدخالك إلى حسابك. إذا لم ينتقل المتصفح تلقائياً، اضغط الزر أدناه:"
+    : (errorMsg || "اضغط الزر أدناه للعودة إلى التطبيق.");
+  const primaryLabel = isSuccess ? "العودة إلى التطبيق وإكمال الدخول" : "العودة إلى التطبيق";
+
+  const html = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>${escapeHtml(appTitle)}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: linear-gradient(160deg, #eff6ff 0%, #dbeafe 100%);
+      color: #0f172a;
+      margin: 0;
+      padding: 20px;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border-radius: 24px;
+      padding: 28px 22px;
+      text-align: center;
+      border: 1px solid #bfdbfe;
+      box-shadow: 0 14px 36px rgba(37, 99, 235, 0.14);
+    }
+    .badge {
+      width: 64px;
+      height: 64px;
+      margin: 0 auto 16px;
+      border-radius: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 30px;
+      background: ${isSuccess ? "#dcfce7" : "#fee2e2"};
+      color: ${isSuccess ? "#16a34a" : "#dc2626"};
+    }
+    h1 { font-size: 20px; margin: 0 0 10px; color: #0f172a; }
+    p { font-size: 14px; line-height: 1.7; color: #475569; margin: 0 0 22px; }
+    .btn {
+      display: block;
+      width: 100%;
+      background: #2563eb;
+      color: #ffffff;
+      text-decoration: none;
+      padding: 15px 18px;
+      border-radius: 16px;
+      font-size: 16px;
+      font-weight: 700;
+      box-shadow: 0 6px 16px rgba(37, 99, 235, 0.28);
+    }
+    .sub-btn {
+      display: inline-block;
+      margin-top: 14px;
+      color: #2563eb;
+      text-decoration: underline;
+      font-size: 13px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${isSuccess ? "✓" : "!"}</div>
+    <h1>${escapeHtml(statusTitle)}</h1>
+    <p>${escapeHtml(statusSubtitle)}</p>
+    <a id="openIntentBtn" class="btn" href="${escapeHtml(intentUrl)}">${escapeHtml(primaryLabel)}</a>
+    <a id="openDirectBtn" class="sub-btn" href="${escapeHtml(customUrl)}">فتح عبر الرابط المباشر</a>
+  </div>
+  <script>
+    (function () {
+      var intentTarget = ${JSON.stringify(intentUrl).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")};
+      var customTarget = ${JSON.stringify(customUrl).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")};
+      function launchApp() {
+        try {
+          window.location.replace(intentTarget);
+        } catch (e) {
+          try { window.location.href = customTarget; } catch (_) {}
+        }
+      }
+      setTimeout(launchApp, 80);
+      setTimeout(function () {
+        if (document.visibilityState !== "hidden") {
+          try { window.location.href = customTarget; } catch (_) {}
+        }
+      }, 900);
+    })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
     headers: {
-      Location: deepLinkUrl,
-      "Cache-Control": "no-store"
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      "Pragma": "no-cache",
+      "X-Content-Type-Options": "nosniff"
     }
   });
 }
@@ -3478,28 +3616,36 @@ export default {
         }
 
         const redirectUri = `${url.origin}${url.pathname}`;
-        const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            code,
-            client_id: googleClientId,
-            client_secret: googleClientSecret,
-            redirect_uri: redirectUri,
-            grant_type: "authorization_code"
-          }).toString()
-        });
-        const tokenJson = await tokenResp.json<any>().catch(() => ({}));
-        if (!tokenResp.ok || !tokenJson.access_token) {
-          return redirectToApp(`${deepBase}?error=${encodeURIComponent("تعذر تبادل رمز التحقق مع Google")}`);
-        }
+        let tokenJson: any = {};
+        let userInfo: any = {};
+        try {
+          const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              code,
+              client_id: googleClientId,
+              client_secret: googleClientSecret,
+              redirect_uri: redirectUri,
+              grant_type: "authorization_code"
+            }).toString(),
+            signal: AbortSignal.timeout(12000)
+          });
+          tokenJson = await tokenResp.json<any>().catch(() => ({}));
+          if (!tokenResp.ok || !tokenJson.access_token) {
+            return redirectToApp(`${deepBase}?error=${encodeURIComponent("تعذر تبادل رمز التحقق مع Google")}`);
+          }
 
-        const userInfoResp = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
-          headers: { Authorization: `Bearer ${tokenJson.access_token}` }
-        });
-        const userInfo = await userInfoResp.json<any>().catch(() => ({}));
-        if (!userInfoResp.ok || !userInfo.sub || !userInfo.email) {
-          return redirectToApp(`${deepBase}?error=${encodeURIComponent("لم يتم استلام بيانات حساب Google الموثقة")}`);
+          const userInfoResp = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+            headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+            signal: AbortSignal.timeout(12000)
+          });
+          userInfo = await userInfoResp.json<any>().catch(() => ({}));
+          if (!userInfoResp.ok || !userInfo.sub || !userInfo.email) {
+            return redirectToApp(`${deepBase}?error=${encodeURIComponent("لم يتم استلام بيانات حساب Google الموثقة")}`);
+          }
+        } catch (_) {
+          return redirectToApp(`${deepBase}?error=${encodeURIComponent("انتهت مهلة الاتصال بخوادم Google، يرجى المحاولة مرة أخرى")}`);
         }
 
         const verifiedEmail = String(userInfo.email).trim().toLowerCase();
@@ -7760,6 +7906,24 @@ export default {
           resolvedReceiverName = resolvedReceiver.username.toLowerCase();
         }
 
+        const callerAliases = await getExpandedPresenceAliases(
+          env,
+          String(senderId).toLowerCase(),
+          String(resolvedCaller?.username || auth?.username || ""),
+          String(resolvedCaller?.email || auth?.email || "")
+        );
+        const receiverAliases = await getExpandedPresenceAliases(
+          env,
+          receiverId,
+          resolvedReceiver?.username || resolvedReceiverName,
+          String(resolvedReceiver?.email || "")
+        );
+        const callerAliasSet = new Set(callerAliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean));
+        const isSelfCallTarget = receiverAliases.some((a) => callerAliasSet.has(String(a).trim().toLowerCase()));
+        if (signalType === "call_init" && isSelfCallTarget) {
+          return json({ success: false, error: "لا يمكنك الاتصال بنفسك" }, 400);
+        }
+
         // Enforce friendship gate on outgoing call initiation (Admin exempt)
         if (signalType === "call_init") {
           const callFriendCheck = await (async (): Promise<{ allowed: boolean; reason?: string }> => {
@@ -7767,8 +7931,8 @@ export default {
             if (sAdmin.allowed) return { allowed: true };
             const rAdmin = await checkAdminAuthorized({ id: receiverId, username: resolvedReceiver?.username || resolvedReceiverName, email: resolvedReceiver?.email || "", role: "" });
             if (rAdmin.allowed) return { allowed: true };
-            const sKeys = Array.from(new Set([String(senderId).toLowerCase(), String(resolvedCaller?.id || "").toLowerCase(), String(resolvedCaller?.username || "").toLowerCase(), String(auth?.username || "").toLowerCase()].filter(Boolean)));
-            const rKeys = Array.from(new Set([receiverId, resolvedReceiverName, String(body.receiver_id || "").trim().toLowerCase()].filter(Boolean)));
+            const sKeys = callerAliases;
+            const rKeys = receiverAliases;
             if (env.DB) {
               try {
                 const sPh = sKeys.map(() => "?").join(",");
@@ -7891,7 +8055,11 @@ export default {
               for (const a of list) kvKeysSet.add(`incoming_call:${a}`);
             };
             await addAliases(receiverId, resolvedReceiverName);
-            if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
+            if (signalType === "call_init") {
+              for (const ca of callerAliasSet) {
+                kvKeysSet.delete(`incoming_call:${ca}`);
+              }
+            } else if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
               await addAliases(String(senderId), senderName);
               if (env.DB && roomId) {
                 try {
@@ -7964,14 +8132,23 @@ export default {
         const now = Date.now();
 
         const myIdentifiers = await getExpandedPresenceAliases(env, myId, myUsername, myEmail);
+        const myIdSet = new Set(myIdentifiers.map((x) => String(x).trim().toLowerCase()).filter(Boolean));
+        const isSelfCallerId = (rawCallerId: any): boolean => {
+          const c = String(rawCallerId || "").trim().toLowerCase();
+          return c.length > 0 && myIdSet.has(c);
+        };
 
-        // 1. Check KV FIRST while validating against ended_call / active_call_status
+        // 1. Check KV FIRST while validating against ended_call / active_call_status / self-caller
         if (myIdentifiers.length > 0 && env.SESSIONS) {
           for (const ident of myIdentifiers) {
             try {
               const kvCallRaw = await env.SESSIONS.get(`incoming_call:${ident}`);
               if (kvCallRaw) {
                 const kvCall = JSON.parse(kvCallRaw);
+                if (kvCall && isSelfCallerId(kvCall.caller_id)) {
+                  await env.SESSIONS.delete(`incoming_call:${ident}`).catch(() => {});
+                  continue;
+                }
                 if (kvCall && kvCall.room_id) {
                   const [endedFlag, liveSt] = await Promise.all([
                     env.SESSIONS.get(`ended_call:${kvCall.room_id}`).catch(() => null),
@@ -7997,15 +8174,17 @@ export default {
           isolateIncomingCallD1Check.set(throttleKey, now);
           try {
             const recvClause = myIdentifiers.map(() => 'receiver_id = ? COLLATE NOCASE').join(' OR ');
+            const callerExcludeClause = myIdentifiers.map(() => 'caller_id != ? COLLATE NOCASE').join(' AND ');
             const res = await env.DB.prepare(
               `SELECT * FROM active_calls 
                WHERE (${recvClause})
+                 AND (${callerExcludeClause})
                  AND (status = 'calling' OR status = 'ringing') 
                  AND created_at > ?
                ORDER BY created_at DESC LIMIT 1`
-            ).bind(...myIdentifiers, now - 55000).first<any>();
+            ).bind(...myIdentifiers, ...myIdentifiers, now - 55000).first<any>();
 
-            if (res) {
+            if (res && !isSelfCallerId(res.caller_id)) {
               const [endedFlag, liveSt] = env.SESSIONS
                 ? await Promise.all([
                     env.SESSIONS.get(`ended_call:${res.room_id}`).catch(() => null),
@@ -9526,9 +9705,19 @@ export default {
           } catch (_) {}
         }
 
+        const fetchWithTimeout = async (input: string, init: RequestInit, timeoutMs: number): Promise<Response> => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+          try {
+            return await fetch(input, { ...init, signal: ctrl.signal });
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+
         const fetchFreshVisitorData = async (): Promise<string> => {
           try {
-            const vdRes = await fetch("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", {
+            const vdRes = await fetchWithTimeout("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
@@ -9539,7 +9728,7 @@ export default {
               body: JSON.stringify({
                 context: { client: { clientName: "ANDROID_VR", clientVersion: "1.62.27", hl: "ar", gl: "IQ" } }
               })
-            });
+            }, 1800);
             if (vdRes.ok) {
               const vdJson: any = await vdRes.json();
               const vd = String(vdJson?.responseContext?.visitorData || "").trim();
@@ -9547,12 +9736,12 @@ export default {
             }
           } catch (_) {}
           try {
-            const embRes = await fetch(`https://www.youtube-nocookie.com/embed/${videoId}`, {
+            const embRes = await fetchWithTimeout(`https://www.youtube-nocookie.com/embed/${videoId}`, {
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
                 "Accept-Language": "en-US,en;q=0.9"
               }
-            });
+            }, 1800);
             if (embRes.ok) {
               const html = await embRes.text();
               const m = html.match(/"visitorData"\s*:\s*"([^"]+)"/);
@@ -9614,138 +9803,139 @@ export default {
         ];
 
         const visitorData = await fetchFreshVisitorData();
-        let picked: { directUrl: string; userAgent: string; isHls: boolean; qualityLabel: string } | null = null;
+        type PickedStream = { directUrl: string; userAgent: string; isHls: boolean; qualityLabel: string };
+        let picked: PickedStream | null = null;
 
-        for (const cl of ytClients) {
-          try {
-            const payload: any = {
-              context: {
-                client: {
-                  clientName: cl.clientName,
-                  clientVersion: cl.clientVersion,
-                  hl: "ar",
-                  gl: "IQ",
-                  ...(visitorData ? { visitorData } : {}),
-                  ...cl.extraClient
-                },
-                ...(cl.thirdParty ? { thirdParty: { embedUrl: "https://www.youtube-nocookie.com/" } } : {})
+        const tryInnerTubeClient = async (cl: typeof ytClients[number]): Promise<PickedStream | null> => {
+          const payload: any = {
+            context: {
+              client: {
+                clientName: cl.clientName,
+                clientVersion: cl.clientVersion,
+                hl: "ar",
+                gl: "IQ",
+                ...(visitorData ? { visitorData } : {}),
+                ...cl.extraClient
               },
-              videoId,
-              contentCheckOk: true,
-              racyCheckOk: true
-            };
-            const headers: Record<string, string> = {
-              "Content-Type": "application/json",
-              "User-Agent": cl.ua,
-              "X-YouTube-Client-Name": cl.clientIdHeader,
-              "X-YouTube-Client-Version": cl.clientVersion,
-              "Origin": "https://www.youtube.com",
-              "Accept-Language": "ar,en;q=0.9"
-            };
-            if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
+              ...(cl.thirdParty ? { thirdParty: { embedUrl: "https://www.youtube-nocookie.com/" } } : {})
+            },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true
+          };
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+            "User-Agent": cl.ua,
+            "X-YouTube-Client-Name": cl.clientIdHeader,
+            "X-YouTube-Client-Version": cl.clientVersion,
+            "Origin": "https://www.youtube.com",
+            "Accept-Language": "ar,en;q=0.9"
+          };
+          if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
 
-            const resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-              method: "POST",
-              headers,
-              body: JSON.stringify(payload)
+          const resp = await fetchWithTimeout("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload)
+          }, 2600);
+          if (!resp.ok) return null;
+          const data: any = await resp.json();
+          const status = String(data?.playabilityStatus?.status || "").toUpperCase();
+          if (status !== "OK") return null;
+          const sd = data?.streamingData;
+          if (!sd) return null;
+
+          const fmts: any[] = Array.isArray(sd.formats) ? sd.formats : [];
+          const mp4s = fmts
+            .filter((f: any) => f?.url && String(f?.mimeType || "").toLowerCase().includes("video/mp4"))
+            .sort((a: any, b: any) => {
+              const sa = a.itag === 22 ? 100 : (a.itag === 18 ? 80 : (Number(a.audioChannels || 0) > 0 ? 60 : 10));
+              const sb = b.itag === 22 ? 100 : (b.itag === 18 ? 80 : (Number(b.audioChannels || 0) > 0 ? 60 : 10));
+              return sb - sa;
             });
-            if (!resp.ok) continue;
-            const data: any = await resp.json();
-            const status = String(data?.playabilityStatus?.status || "").toUpperCase();
-            if (status !== "OK") continue;
-            const sd = data?.streamingData;
-            if (!sd) continue;
 
-            const fmts: any[] = Array.isArray(sd.formats) ? sd.formats : [];
-            const mp4s = fmts
-              .filter((f: any) => f?.url && String(f?.mimeType || "").toLowerCase().includes("video/mp4"))
-              .sort((a: any, b: any) => {
-                const sa = a.itag === 22 ? 100 : (a.itag === 18 ? 80 : (Number(a.audioChannels || 0) > 0 ? 60 : 10));
-                const sb = b.itag === 22 ? 100 : (b.itag === 18 ? 80 : (Number(b.audioChannels || 0) > 0 ? 60 : 10));
-                return sb - sa;
-              });
+          if (mp4s.length > 0 && mp4s[0].url) {
+            return {
+              directUrl: String(mp4s[0].url),
+              userAgent: cl.ua,
+              isHls: false,
+              qualityLabel: String(mp4s[0].qualityLabel || "HD")
+            };
+          }
+          if (sd.hlsManifestUrl) {
+            return {
+              directUrl: String(sd.hlsManifestUrl),
+              userAgent: cl.ua,
+              isHls: true,
+              qualityLabel: "HLS"
+            };
+          }
+          return null;
+        };
 
-            if (mp4s.length > 0 && mp4s[0].url) {
-              picked = {
-                directUrl: String(mp4s[0].url),
-                userAgent: cl.ua,
-                isHls: false,
-                qualityLabel: String(mp4s[0].qualityLabel || "HD")
-              };
-              break;
-            }
-            if (sd.hlsManifestUrl) {
-              picked = {
-                directUrl: String(sd.hlsManifestUrl),
-                userAgent: cl.ua,
-                isHls: true,
-                qualityLabel: "HLS"
-              };
-              break;
-            }
-          } catch (_) {}
+        const raceFirstTruthy = async (tasks: Array<Promise<PickedStream | null>>): Promise<PickedStream | null> => {
+          try {
+            return await Promise.any(
+              tasks.map((p) => p.then((res) => (res ? res : Promise.reject(new Error("empty")))))
+            );
+          } catch (_) {
+            return null;
+          }
+        };
+
+        picked = await raceFirstTruthy(ytClients.slice(0, 3).map((cl) => tryInnerTubeClient(cl)));
+        if (!picked) {
+          picked = await raceFirstTruthy(ytClients.slice(3).map((cl) => tryInnerTubeClient(cl)));
         }
 
-        // Public Invidious / Piped fallback if InnerTube edge returns LOGIN_REQUIRED
+        // Parallel Public Invidious + Piped race if InnerTube edge returns LOGIN_REQUIRED
         if (!picked) {
           const pipedInstances = [
             "https://pipedapi.kavin.rocks",
             "https://pipedapi.adminforge.de",
             "https://api.piped.private.coffee"
           ];
-          for (const base of pipedInstances) {
-            try {
-              const ctrl = new AbortController();
-              const timer = setTimeout(() => ctrl.abort(), 3500);
-              const r = await fetch(`${base}/streams/${videoId}`, {
-                signal: ctrl.signal,
-                headers: { "User-Agent": "Mozilla/5.0" }
-              });
-              clearTimeout(timer);
-              if (!r.ok) continue;
-              const j: any = await r.json();
-              if (j?.hls) {
-                picked = { directUrl: String(j.hls), userAgent: "Mozilla/5.0", isHls: true, qualityLabel: "HLS" };
-                break;
-              }
-              const vs: any[] = Array.isArray(j?.videoStreams) ? j.videoStreams : [];
-              const muxed = vs.find((s: any) => s?.url && s?.videoOnly === false && String(s?.mimeType || "").includes("mp4"));
-              if (muxed?.url) {
-                picked = { directUrl: String(muxed.url), userAgent: "Mozilla/5.0", isHls: false, qualityLabel: String(muxed.quality || "360p") };
-                break;
-              }
-            } catch (_) {}
-          }
-        }
-
-        if (!picked) {
           const invidiousInstances = [
             "https://inv.nadeko.net",
             "https://invidious.nerdvpn.de"
           ];
-          for (const base of invidiousInstances) {
+          const pipedTasks = pipedInstances.map(async (base): Promise<PickedStream | null> => {
             try {
-              const ctrl = new AbortController();
-              const timer = setTimeout(() => ctrl.abort(), 3500);
-              const r = await fetch(`${base}/api/v1/videos/${videoId}?fields=formatStreams,hlsUrl`, {
-                signal: ctrl.signal,
+              const r = await fetchWithTimeout(`${base}/streams/${videoId}`, {
                 headers: { "User-Agent": "Mozilla/5.0" }
-              });
-              clearTimeout(timer);
-              if (!r.ok) continue;
+              }, 2800);
+              if (!r.ok) return null;
+              const j: any = await r.json();
+              if (j?.hls) {
+                return { directUrl: String(j.hls), userAgent: "Mozilla/5.0", isHls: true, qualityLabel: "HLS" };
+              }
+              const vs: any[] = Array.isArray(j?.videoStreams) ? j.videoStreams : [];
+              const muxed = vs.find((s: any) => s?.url && s?.videoOnly === false && String(s?.mimeType || "").includes("mp4"));
+              if (muxed?.url) {
+                return { directUrl: String(muxed.url), userAgent: "Mozilla/5.0", isHls: false, qualityLabel: String(muxed.quality || "360p") };
+              }
+            } catch (_) {}
+            return null;
+          });
+          const invTasks = invidiousInstances.map(async (base): Promise<PickedStream | null> => {
+            try {
+              const r = await fetchWithTimeout(`${base}/api/v1/videos/${videoId}?fields=formatStreams,hlsUrl`, {
+                headers: { "User-Agent": "Mozilla/5.0" }
+              }, 2800);
+              if (!r.ok) return null;
               const j: any = await r.json();
               const fmts: any[] = Array.isArray(j?.formatStreams) ? j.formatStreams : [];
               const mp4 = fmts.find((f: any) => f?.url && String(f?.container || f?.type || "").toLowerCase().includes("mp4"));
               if (mp4?.url) {
-                picked = { directUrl: String(mp4.url), userAgent: "Mozilla/5.0", isHls: false, qualityLabel: String(mp4.qualityLabel || "HD") };
-                break;
+                return { directUrl: String(mp4.url), userAgent: "Mozilla/5.0", isHls: false, qualityLabel: String(mp4.qualityLabel || "HD") };
               }
               if (j?.hlsUrl) {
-                picked = { directUrl: String(j.hlsUrl), userAgent: "Mozilla/5.0", isHls: true, qualityLabel: "HLS" };
-                break;
+                return { directUrl: String(j.hlsUrl), userAgent: "Mozilla/5.0", isHls: true, qualityLabel: "HLS" };
               }
             } catch (_) {}
-          }
+            return null;
+          });
+          picked = await raceFirstTruthy([...pipedTasks, ...invTasks]);
         }
 
         if (!picked) {

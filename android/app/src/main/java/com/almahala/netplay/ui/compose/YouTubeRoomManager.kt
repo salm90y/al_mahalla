@@ -1022,7 +1022,8 @@ class YouTubeSyncWebSocket(
     private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null,
     private val onCameraLayoutReceived: ((layoutMode: String, boxSize: String, boxShape: String) -> Unit)? = null,
     private val onRoomClosed: (() -> Unit)? = null,
-    private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null
+    private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null,
+    private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1213,6 +1214,13 @@ class YouTubeSyncWebSocket(
                             val preventShot = obj.optBoolean("preventRoomScreenshot", false)
                             if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
                                 mainHandler.post { onRoomPrivacyReceived?.invoke(uId, preventShot) }
+                            }
+                        }
+                        "yt_video_audio_state" -> {
+                            val uId = obj.optString("userId", senderId)
+                            val isShared = obj.optBoolean("isShared", false)
+                            if (uId != myId) {
+                                mainHandler.post { onVideoAudioShareStateReceived?.invoke(isShared, uId) }
                             }
                         }
                         "yt_room_closed" -> {
@@ -1410,6 +1418,16 @@ class YouTubeSyncWebSocket(
             put("isFront", isFront)
             put("userId", CloudflareClient.getCurrentUserId(context))
             put("username", CloudflareClient.getCurrentUsername(context))
+        }
+        safeSend(payload)
+    }
+
+    fun broadcastVideoAudioShareState(isShared: Boolean) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "yt_video_audio_state")
+            put("isShared", isShared)
+            put("userId", CloudflareClient.getCurrentUserId(context))
         }
         safeSend(payload)
     }

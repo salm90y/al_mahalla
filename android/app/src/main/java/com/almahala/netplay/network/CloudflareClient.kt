@@ -225,6 +225,25 @@ private val mediaHttpClient = OkHttpClient.Builder()
         return false
     }
 
+    fun isSelfUserIdentifier(context: Context, candidateId: String?, candidateName: String? = null): Boolean {
+        val appCtx = context.applicationContext ?: context
+        val myId = getCurrentUserId(appCtx).trim()
+        val myUsername = getCurrentUsername(appCtx).trim()
+        val myUser = UserManager.getCurrentUser(appCtx)
+        val myEmail = myUser?.email?.trim().orEmpty()
+        val myFullName = myUser?.fullName?.trim().orEmpty()
+        val candidates = listOfNotNull(
+            candidateId?.trim()?.takeIf { it.isNotEmpty() },
+            candidateName?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        if (candidates.isEmpty()) return false
+        for (c in candidates) {
+            if (isSenderMatchingMe(c, myId, myUsername, myEmail)) return true
+            if (myFullName.isNotBlank() && c.equals(myFullName, ignoreCase = true)) return true
+        }
+        return false
+    }
+
     fun updateServerClockFromResponse(response: Response) {
         try {
             val serverDate = response.headers.getDate("Date")
@@ -1311,7 +1330,27 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
             mainHandler.post { callback(false, "رمز المصادقة مفقود", null) }
             return
         }
-        val url = "${getBaseUrl(context)}/auth/me"
+        val currentBase = getBaseUrl(context)
+        performCompleteOAuthTokenLogin(context, currentBase, cleanToken, isNewAccount) { ok, err, profile ->
+            if (!ok && currentBase != DEFAULT_BASE_URL && (err?.contains("تعذر الاتصال") == true || err?.contains("404") == true)) {
+                performCompleteOAuthTokenLogin(context, DEFAULT_BASE_URL, cleanToken, isNewAccount) { fOk, fErr, fProf ->
+                    if (fOk) setBaseUrl(context, DEFAULT_BASE_URL)
+                    callback(fOk, fErr, fProf)
+                }
+            } else {
+                callback(ok, err, profile)
+            }
+        }
+    }
+
+    private fun performCompleteOAuthTokenLogin(
+        context: Context,
+        baseUrl: String,
+        cleanToken: String,
+        isNewAccount: Boolean,
+        callback: (Boolean, String?, com.almahala.netplay.UserProfile?) -> Unit
+    ) {
+        val url = "${baseUrl.trimEnd('/')}/auth/me"
         val request = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $cleanToken")
@@ -1345,7 +1384,7 @@ var errorMsg = if (resp.code == 404) "المسار غير موجود (404)" else
                             }
                         } catch (_: Exception) {}
                     }
-                    var errMsg = "فشل التحقق من الحساب"
+                    var errMsg = if (resp.code == 404) "المسار غير موجود (404)" else "فشل التحقق من الحساب"
                     try {
                         val errJson = JSONObject(respStr)
                         val raw = errJson.optString("error", "")
@@ -4007,8 +4046,10 @@ override fun onResponse(call: Call, response: Response) {
                                         true
                                     } else if (isSenderMatchingMe(receiverId, myId, myUsername, myEmail)) {
                                         false
+                                    } else if (receiverId.equals(targetUserId, ignoreCase = true)) {
+                                        true
                                     } else {
-                                        !senderId.equals(targetUserId, ignoreCase = true)
+                                        !senderId.equals(targetUserId, ignoreCase = true) && senderId.isBlank()
                                     }
                                     val rawRead = m.optInt("is_read", 0) == 1 || m.optBoolean("is_read", false)
                                     val rawDelivered = m.optInt("is_delivered", 1) == 1 || m.optBoolean("is_delivered", true)

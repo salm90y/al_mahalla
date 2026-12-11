@@ -67,7 +67,7 @@ data class ActiveCallSession(
 
 object CallSignalingManager {
     private const val TAG = "CallSignalingManager"
-    private const val NOTIFICATION_CHANNEL_ID = "almahalla_calls_channel_v2"
+    private const val NOTIFICATION_CHANNEL_ID = "almahalla_calls_channel_v3"
     private const val NOTIFICATION_SILENT_CHANNEL_ID = "almahalla_calls_silent_v2"
     private const val CALL_NOTIFICATION_ID = 998811
 
@@ -108,6 +108,16 @@ object CallSignalingManager {
     private var incomingMediaPlayer: MediaPlayer? = null
     private var ringAudioFocusRequest: Any? = null
     private var vibrator: Vibrator? = null
+    @Volatile private var activeRingingRoomId: String? = null
+
+    private fun isTerminalCallState(state: CallState): Boolean {
+        return state == CallState.IDLE ||
+            state == CallState.ENDED ||
+            state == CallState.REJECTED ||
+            state == CallState.BUSY ||
+            state == CallState.TIMEOUT ||
+            state == CallState.FAILED
+    }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
@@ -148,12 +158,9 @@ object CallSignalingManager {
     private fun handleIncomingCallDetected(appCtx: Context, incData: IncomingCallData) {
         val roomId = incData.callRoomId
         val activeConnected = CallActivity.isCallActive && !CallActivity.isRingingOnly
-        if (roomId.isBlank() || activeConnected || isCallDismissed(roomId) || currentSession?.roomId == roomId) return
-        val myId = CloudflareClient.getCurrentUserId(appCtx)
-        val myUsername = CloudflareClient.getCurrentUsername(appCtx)
-        if ((myId.isNotBlank() && myId != "user_me" && incData.callerId.equals(myId, ignoreCase = true)) ||
-            (myUsername.isNotBlank() && myUsername != "أنا" && incData.callerId.equals(myUsername, ignoreCase = true))
-        ) {
+        val hasLiveSession = currentSession != null && !isTerminalCallState(callState)
+        if (roomId.isBlank() || activeConnected || hasLiveSession || isCallDismissed(roomId) || currentSession?.roomId == roomId) return
+        if (CloudflareClient.isSelfUserIdentifier(appCtx, incData.callerId, incData.callerName)) {
             return
         }
         consecutiveEmptyIncomingCount = 0
@@ -172,7 +179,7 @@ object CallSignalingManager {
                     }
                 }
             }
-            startRecipientRingtone(appCtx)
+            startRecipientRingtone(appCtx, roomId)
             showIncomingCallNotification(appCtx, enrichedData)
             sendRingingAck(appCtx, enrichedData.callerId, roomId, enrichedData.isVideo)
 
@@ -330,6 +337,27 @@ object CallSignalingManager {
         roomId: String = "call_${System.currentTimeMillis()}"
     ) {
         val appCtx = context.applicationContext ?: context
+        val resolvedTargetId = CloudflareClient.resolveCallTargetId(appCtx, targetUserId, targetUserName).ifBlank { targetUserId }
+        if (CloudflareClient.isSelfUserIdentifier(appCtx, targetUserId, targetUserName) ||
+            CloudflareClient.isSelfUserIdentifier(appCtx, resolvedTargetId, targetUserName)
+        ) {
+            try {
+                Toast.makeText(appCtx, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
+            if (currentSession == null) {
+                resetCallState()
+            }
+            return
+        }
+        val existing = currentSession
+        if (existing != null && !isEndingCall.get() && !isTerminalCallState(callState)) {
+            if (existing.roomId == roomId) {
+                return
+            }
+            Log.w(TAG, "Ignoring duplicate startOutgoingCall($roomId) while active session ${existing.roomId} is $callState")
+            return
+        }
+
         isEndingCall.set(false)
         stopAllSounds(appCtx)
         timeoutJob?.cancel()
@@ -338,7 +366,6 @@ object CallSignalingManager {
         reinforcementJob = null
         globalIncomingCall = null
 
-        val resolvedTargetId = CloudflareClient.resolveCallTargetId(appCtx, targetUserId, targetUserName).ifBlank { targetUserId }
         val cleanAvatar = CloudflareClient.normalizeAvatarUrl(appCtx, targetUserAvatar)
             .ifBlank { CloudflareClient.getCachedUserAvatar(appCtx, resolvedTargetId, targetUserName) }
         val session = ActiveCallSession(
@@ -663,7 +690,7 @@ object CallSignalingManager {
         globalIncomingCall = null
 
         ZegoCallManager.endCall(context, roomId)
-        RealVoipEngine.stopVoipSession(context)
+        RealVoipEngine.stopVoipSession(context, roomId)
 
         CloudflareClient.respondToCall(context, roomId, "decline")
         CloudflareClient.sendCallSignal(
@@ -718,7 +745,7 @@ object CallSignalingManager {
         stopAllSounds(context)
         dismissCallNotification(context)
         ZegoCallManager.endCall(context, session?.roomId ?: "")
-        RealVoipEngine.stopVoipSession(context)
+        RealVoipEngine.stopVoipSession(context, session?.roomId)
 
         if (session != null) {
             CloudflareClient.respondToCall(context, session.roomId, "end", formattedTime)
@@ -783,7 +810,7 @@ object CallSignalingManager {
         stopAllSounds(context)
         dismissCallNotification(context)
         ZegoCallManager.endCall(context, session?.roomId ?: "")
-        RealVoipEngine.stopVoipSession(context)
+        RealVoipEngine.stopVoipSession(context, session?.roomId)
         callState = reason
         endCallNoticeMessage = notice
         isZegoConnected = false
@@ -894,6 +921,7 @@ object CallSignalingManager {
         }
 
         synchronized(ringLock) {
+            activeRingingRoomId = null
             try {
                 incomingRingtone?.stop()
             } catch (_: Exception) {}
@@ -931,22 +959,33 @@ object CallSignalingManager {
     }
 
     fun ensureRecipientRingtonePlaying(context: Context) {
-        val alreadyPlaying = synchronized(ringLock) {
-            (incomingRingtone?.isPlaying == true) || (incomingMediaPlayer?.isPlaying == true)
-        }
+        val inc = globalIncomingCall ?: return
         val canRing = !CallActivity.isCallActive || CallActivity.isRingingOnly
-        if (!alreadyPlaying && globalIncomingCall != null && canRing) {
-            startRecipientRingtone(context)
+        if (!canRing || isCallDismissed(inc.callRoomId)) return
+        val alreadyPlaying = synchronized(ringLock) {
+            activeRingingRoomId == inc.callRoomId &&
+                ((incomingRingtone?.isPlaying == true) || (incomingMediaPlayer?.isPlaying == true))
+        }
+        if (!alreadyPlaying) {
+            startRecipientRingtone(context, inc.callRoomId)
         }
     }
 
     /**
      * Start incoming ringtone on recipient device immediately before call is answered
      */
-    fun startRecipientRingtone(context: Context) {
+    fun startRecipientRingtone(context: Context, roomId: String = globalIncomingCall?.callRoomId.orEmpty()) {
         val appCtx = context.applicationContext ?: context
         if (!AppSettingsManager.shouldPlayCallSound(appCtx)) return
+        try {
+            RealVoipEngine.onVoipCallSessionStateChanged?.invoke(true)
+        } catch (_: Throwable) {}
         synchronized(ringLock) {
+            val alreadyPlayingSameRoom = roomId.isNotBlank() &&
+                activeRingingRoomId == roomId &&
+                ((incomingRingtone?.isPlaying == true) || (incomingMediaPlayer?.isPlaying == true))
+            if (alreadyPlayingSameRoom) return
+            activeRingingRoomId = roomId.ifBlank { null }
             try {
                 val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 if (am != null) {
@@ -1070,6 +1109,7 @@ object CallSignalingManager {
                                     stopAllSounds(context)
                                     callState = CallState.CONNECTED
                                     startLiveCallTimer()
+                                    RealVoipEngine.ensureAudioCaptureStarted(context)
                                     ZegoCallManager.setSpeakerEnabled(context, isSpeakerOn)
                                 }
                             }
@@ -1101,13 +1141,8 @@ object CallSignalingManager {
             val channel = NotificationChannel(NOTIFICATION_CHANNEL_ID, name, importance).apply {
                 description = descriptionText
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 800, 700, 800)
-                val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                setSound(soundUri, AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build())
+                enableVibration(false)
+                setSound(null, null)
             }
             notificationManager?.createNotificationChannel(channel)
 

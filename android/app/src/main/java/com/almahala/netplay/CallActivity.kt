@@ -199,8 +199,28 @@ class CallActivity : AppCompatActivity() {
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
 
         val existingSession = CallSignalingManager.currentSession
-        val isResumingExisting = existingSession != null &&
-            existingSession.roomId == callID &&
+        val hasDifferentLiveCall = existingSession != null &&
+            existingSession.roomId != callID &&
+            CallSignalingManager.callState !in listOf(
+                CallState.IDLE,
+                CallState.ENDED,
+                CallState.REJECTED,
+                CallState.DECLINED,
+                CallState.TIMEOUT,
+                CallState.FAILED
+            )
+        if (hasDifferentLiveCall && existingSession != null) {
+            callID = existingSession.roomId
+            isVideo = existingSession.isVideo
+            isIncoming = !existingSession.isOutgoing
+            targetUserId = existingSession.targetUserId
+            targetUserName = existingSession.targetUserName
+            targetUserAvatar = existingSession.targetUserAvatar
+        }
+
+        val currentSessionAfterAlign = CallSignalingManager.currentSession
+        val isResumingExisting = currentSessionAfterAlign != null &&
+            currentSessionAfterAlign.roomId == callID &&
             CallSignalingManager.callState != CallState.ENDED &&
             CallSignalingManager.callState != CallState.IDLE &&
             CallSignalingManager.callState != CallState.DECLINED &&
@@ -208,6 +228,15 @@ class CallActivity : AppCompatActivity() {
             CallSignalingManager.callState != CallState.FAILED
 
         if (!isResumingExisting && CallSignalingManager.isCallDismissed(callID)) {
+            isEnding = true
+            isCallActive = false
+            isRingingOnly = false
+            finish()
+            return
+        }
+
+        if (!isResumingExisting && !isIncoming && com.almahala.netplay.network.CloudflareClient.isSelfUserIdentifier(this, targetUserId, targetUserName)) {
+            android.widget.Toast.makeText(this, "لا يمكنك الاتصال بنفسك", android.widget.Toast.LENGTH_SHORT).show()
             isEnding = true
             isCallActive = false
             isRingingOnly = false
@@ -428,10 +457,10 @@ class CallActivity : AppCompatActivity() {
             } catch (_: Throwable) {}
             CallSignalingManager.stopAllSounds(this)
             ZegoCallManager.endCall(this, callID)
-            RealVoipEngine.stopVoipSession(this)
+            RealVoipEngine.stopVoipSession(this, callID)
         } else {
             CallSignalingManager.stopAllSounds(this)
-            RealVoipEngine.stopVoipSession(this)
+            RealVoipEngine.stopVoipSession(this, callID)
         }
     }
 

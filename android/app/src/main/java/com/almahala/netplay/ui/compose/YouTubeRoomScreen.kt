@@ -13,13 +13,12 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
-import android.os.PowerManager
 import android.util.Log
 import java.io.File
-import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -271,55 +270,36 @@ fun YouTubeRoomScreen(
         mutableStateListOf<YouTubeVideoItem>()
     }
 
-    // Active currently playing video
-    var currentVideo by remember(initialVideoId) {
-        val cleanInitId = initialVideoId.trim()
-        val found = if (cleanInitId.isNotEmpty()) videoCatalog.find { it.id == cleanInitId } else null
-        mutableStateOf(
-            found ?: YouTubeVideoItem(
-                id = cleanInitId,
-                title = if (cleanInitId.isNotEmpty()) roomTitle.ifBlank { "فيديو يوتيوب متزامن" } else "بانتظار اختيار فيديو",
-                channelTitle = if (cleanInitId.isNotEmpty()) "سحابة Cloudflare" else "الغرفة فارغة",
-                duration = if (cleanInitId.isNotEmpty()) "مباشر" else "",
-                viewCount = if (cleanInitId.isNotEmpty()) "متزامن" else "",
-                publishedTime = if (cleanInitId.isNotEmpty()) "الآن" else "",
-                thumbnailUrl = if (cleanInitId.isNotEmpty()) "https://img.youtube.com/vi/$cleanInitId/hqdefault.jpg" else ""
-            )
-        )
+    // Playback and Synchronization States (Retained across background/foreground & rotation via YouTubeRoomPlaybackHolder)
+    LaunchedEffect(roomId, roomTitle, isHost) {
+        YouTubeRoomPlaybackHolder.ensureRoomSession(context, roomId, roomTitle, isHost)
     }
 
-    // Playback and Synchronization States
-    var isPlaying by remember { mutableStateOf(true) }
-    var videoVolume by remember { mutableFloatStateOf(1.0f) }
+    val currentVideo = YouTubeRoomPlaybackHolder.currentVideo
+    val isPlaying = YouTubeRoomPlaybackHolder.isPlaying
+    val videoVolume = YouTubeRoomPlaybackHolder.userVolume
+    val currentPositionSec = YouTubeRoomPlaybackHolder.currentPositionSec
+    val totalDurationSec = YouTubeRoomPlaybackHolder.totalDurationSec
+    val resolvedDirectStream = YouTubeRoomPlaybackHolder.resolvedDirectStream
+    val isResolvingStream = YouTubeRoomPlaybackHolder.isResolvingStream
+    val useWebViewFallback = YouTubeRoomPlaybackHolder.useWebViewFallback
+    val isMediaPrepared = YouTubeRoomPlaybackHolder.isMediaPrepared
+    val webViewCrashFallback = YouTubeRoomPlaybackHolder.webViewCrashFallback
+    val shareVideoAudioEnabled = YouTubeRoomPlaybackHolder.shareVideoAudioEnabled
+    val isRemoteVideoAudioShared = YouTubeRoomPlaybackHolder.isRemoteVideoAudioShared
+
+    var isScrubbingVideoSlider by remember { mutableStateOf(false) }
+    var sliderScrubSec by remember { mutableFloatStateOf(0f) }
+    val displayPositionSec = if (isScrubbingVideoSlider) sliderScrubSec else currentPositionSec
+
     var lastVolumeBeforeMute by remember { mutableFloatStateOf(1.0f) }
-    var currentPositionSec by remember { mutableFloatStateOf(0f) }
-    var totalDurationSec by remember { mutableFloatStateOf(100f) }
     val webViewRefHolder = remember { java.util.concurrent.atomic.AtomicReference<WebView?>(null) }
-    val mediaPlayerRefHolder = remember { java.util.concurrent.atomic.AtomicReference<MediaPlayer?>(null) }
     val textureViewRefHolder = remember { java.util.concurrent.atomic.AtomicReference<TextureView?>(null) }
-    var resolvedDirectStream by remember { mutableStateOf<YouTubeSearchEngine.ResolvedYouTubeStream?>(null) }
-    var isResolvingStream by remember { mutableStateOf(false) }
-    var useWebViewFallback by remember { mutableStateOf(false) }
-    var isMediaPrepared by remember { mutableStateOf(false) }
-    var pendingNativeSeekMs by remember { mutableIntStateOf(0) }
-    var pendingInitialSeekSec by remember { mutableFloatStateOf(0f) }
-    var activeTextureSurface by remember { mutableStateOf<Surface?>(null) }
     var isWebViewInteractive by remember { mutableStateOf(false) }
     var isRoomDisposed by remember { mutableStateOf(false) }
     var isWebViewMounted by remember { mutableStateOf(false) }
-    var webViewCrashFallback by remember { mutableStateOf(false) }
     var hasJoinedZegoAudio by remember { mutableStateOf(false) }
     var lastRemoteSyncAppliedAt by remember { mutableLongStateOf(0L) }
-
-    fun releaseNativeMediaPlayer() {
-        isMediaPrepared = false
-        val old = mediaPlayerRefHolder.getAndSet(null)
-        if (old != null) {
-            try { old.stop() } catch (_: Throwable) {}
-            try { old.reset() } catch (_: Throwable) {}
-            try { old.release() } catch (_: Throwable) {}
-        }
-    }
 
     fun updateTextureAspectRatio(tv: TextureView, videoWidth: Int, videoHeight: Int) {
         if (videoWidth <= 0 || videoHeight <= 0) return
@@ -344,169 +324,26 @@ fun YouTubeRoomScreen(
 
     fun safeEvaluateJs(js: String) {
         if (isRoomDisposed) return
-        try {
-            val wv = webViewRefHolder.get() ?: return
-            if (wv.tag != "wv_destroyed" && wv.isAttachedToWindow) {
-                wv.evaluateJavascript(js, null)
-            }
-        } catch (_: Throwable) {}
+        YouTubeRoomPlaybackHolder.evaluateJsInRetainedWebView(js)
     }
 
-    // Resolve direct stream whenever currentVideo.id changes
-    LaunchedEffect(currentVideo.id) {
-        val vid = currentVideo.id.trim()
-        if (vid.isEmpty()) return@LaunchedEffect
-        releaseNativeMediaPlayer()
-        resolvedDirectStream = null
-        useWebViewFallback = false
-        isWebViewInteractive = false
-        isResolvingStream = true
-        val ytCookies = try {
-            CookieManager.getInstance().getCookie("https://www.youtube.com")
-        } catch (_: Throwable) {
-            null
-        }
-        val stream = try {
-            YouTubeSearchEngine.resolveDirectStreamUrl(context, vid, ytCookies)
-        } catch (_: Throwable) {
-            null
-        }
-        if (isRoomDisposed || currentVideo.id.trim() != vid) return@LaunchedEffect
-        isResolvingStream = false
-        if (stream != null) {
-            resolvedDirectStream = stream
-            useWebViewFallback = false
-        } else {
-            useWebViewFallback = true
-        }
-    }
-
-    // Prepare native MediaPlayer once direct stream and TextureView Surface are ready
-    LaunchedEffect(resolvedDirectStream, activeTextureSurface, useWebViewFallback) {
-        val stream = resolvedDirectStream ?: return@LaunchedEffect
-        val surface = activeTextureSurface ?: return@LaunchedEffect
-        if (useWebViewFallback || isRoomDisposed || !surface.isValid) return@LaunchedEffect
-
-        releaseNativeMediaPlayer()
-        try {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build()
+    // Load initialVideoId once only if PlaybackHolder doesn't already hold an active video for this room
+    LaunchedEffect(roomId, initialVideoId) {
+        val cleanInitId = initialVideoId.trim()
+        if (cleanInitId.isNotEmpty() && !YouTubeRoomPlaybackHolder.currentVideo.id.equals(cleanInitId, ignoreCase = false)) {
+            if (YouTubeRoomPlaybackHolder.currentVideo.id.isBlank()) {
+                val initItem = videoCatalog.find { it.id == cleanInitId } ?: YouTubeVideoItem(
+                    id = cleanInitId,
+                    title = roomTitle.ifBlank { "فيديو يوتيوب متزامن" },
+                    channelTitle = "سحابة Cloudflare",
+                    duration = "مباشر",
+                    viewCount = "متزامن",
+                    publishedTime = "الآن",
+                    thumbnailUrl = "https://img.youtube.com/vi/$cleanInitId/hqdefault.jpg"
                 )
-                try {
-                    setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                } catch (_: Throwable) {}
-                setSurface(surface)
-                setDataSource(
-                    context.applicationContext,
-                    Uri.parse(stream.url),
-                    mapOf("User-Agent" to stream.userAgent)
-                )
-                setOnVideoSizeChangedListener { _, vw, vh ->
-                    textureViewRefHolder.get()?.let { tv ->
-                        tv.post { updateTextureAspectRatio(tv, vw, vh) }
-                    }
-                }
-                setOnPreparedListener { preparedMp ->
-                    if (isRoomDisposed) {
-                        try { preparedMp.release() } catch (_: Throwable) {}
-                        return@setOnPreparedListener
-                    }
-                    isMediaPrepared = true
-                    val durSec = preparedMp.duration / 1000f
-                    if (durSec > 0f) totalDurationSec = durSec
-                    val vol = videoVolume.coerceIn(0f, 1f)
-                    try { preparedMp.setVolume(vol, vol) } catch (_: Throwable) {}
-                    val initialSeekMs = maxOf(pendingNativeSeekMs, (pendingInitialSeekSec * 1000f).toInt())
-                    if (initialSeekMs > 1200) {
-                        try { preparedMp.seekTo(initialSeekMs) } catch (_: Throwable) {}
-                        currentPositionSec = initialSeekMs / 1000f
-                    }
-                    pendingNativeSeekMs = 0
-                    preparedMp.setOnSeekCompleteListener {
-                        pendingInitialSeekSec = 0f
-                    }
-                    if (isPlaying) {
-                        try { preparedMp.start() } catch (_: Throwable) {}
-                    }
-                }
-                setOnCompletionListener {
-                    isPlaying = false
-                }
-                setOnErrorListener { _, _, _ ->
-                    releaseNativeMediaPlayer()
-                    val fallback = stream.fallbackProxyUrl
-                    if (fallback.isNotBlank() && fallback != stream.url) {
-                        resolvedDirectStream = stream.copy(url = fallback, fallbackProxyUrl = "")
-                    } else {
-                        useWebViewFallback = true
-                    }
-                    true
-                }
-                prepareAsync()
-            }
-            mediaPlayerRefHolder.set(mp)
-        } catch (_: Throwable) {
-            releaseNativeMediaPlayer()
-            val fallback = stream.fallbackProxyUrl
-            if (fallback.isNotBlank() && fallback != stream.url) {
-                resolvedDirectStream = stream.copy(url = fallback, fallbackProxyUrl = "")
-            } else {
-                useWebViewFallback = true
+                YouTubeRoomPlaybackHolder.selectAndLoadVideo(context, roomId, initItem, autoPlay = true, seekSec = 0f)
             }
         }
-    }
-
-    // Keep native MediaPlayer play/pause state synced with isPlaying
-    LaunchedEffect(isPlaying, isMediaPrepared, useWebViewFallback) {
-        if (!useWebViewFallback && isMediaPrepared) {
-            val mp = mediaPlayerRefHolder.get() ?: return@LaunchedEffect
-            try {
-                if (isPlaying && !mp.isPlaying) mp.start()
-                else if (!isPlaying && mp.isPlaying) mp.pause()
-            } catch (_: Throwable) {}
-        }
-    }
-
-    // Poll native MediaPlayer progress for scrubber & room host heartbeat
-    LaunchedEffect(isMediaPrepared, useWebViewFallback, resolvedDirectStream) {
-        if (!useWebViewFallback && isMediaPrepared) {
-            while (!isRoomDisposed && !useWebViewFallback && isMediaPrepared) {
-                try {
-                    val mp = mediaPlayerRefHolder.get()
-                    if (mp != null) {
-                        val durMs = mp.duration
-                        val posMs = mp.currentPosition
-                        if (durMs > 0) {
-                            totalDurationSec = durMs / 1000f
-                            val posSec = posMs / 1000f
-                            if (pendingInitialSeekSec > 1.5f && posSec < pendingInitialSeekSec - 3f) {
-                                try { mp.seekTo((pendingInitialSeekSec * 1000f).toInt()) } catch (_: Throwable) {}
-                            } else {
-                                if (pendingInitialSeekSec > 0f && kotlin.math.abs(posSec - pendingInitialSeekSec) <= 3f) {
-                                    pendingInitialSeekSec = 0f
-                                }
-                                currentPositionSec = posSec.coerceIn(0f, totalDurationSec)
-                            }
-                        }
-                    }
-                } catch (_: Throwable) {}
-                delay(350)
-            }
-        }
-    }
-
-    // Instant volume sync to player
-    LaunchedEffect(videoVolume, isMediaPrepared, useWebViewFallback) {
-        val volFloat = videoVolume.coerceIn(0f, 1f)
-        if (!useWebViewFallback && isMediaPrepared) {
-            try { mediaPlayerRefHolder.get()?.setVolume(volFloat, volFloat) } catch (_: Throwable) {}
-        }
-        val volInt = (volFloat * 100).toInt().coerceIn(0, 100)
-        safeEvaluateJs("if (typeof setPlayerVolume === 'function') { setPlayerVolume($volInt); }")
     }
 
     // Search Bar & Exit Dialog States
@@ -704,10 +541,10 @@ fun YouTubeRoomScreen(
                 val cleanVid = vId.trim()
                 if (cleanVid.isBlank()) return@YouTubeSyncWebSocket
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                val alreadyLoaded = currentVideo.id == cleanVid
-                currentVideo = YouTubeVideoItem(
+                val alreadyLoaded = YouTubeRoomPlaybackHolder.currentVideo.id == cleanVid
+                val item = YouTubeVideoItem(
                     id = cleanVid,
-                    title = vTitle.ifBlank { currentVideo.title.ifBlank { "فيديو يوتيوب متزامن" } },
+                    title = vTitle.ifBlank { YouTubeRoomPlaybackHolder.currentVideo.title.ifBlank { "فيديو يوتيوب متزامن" } },
                     channelTitle = "مشاهدة متزامنة",
                     duration = "مباشر",
                     viewCount = "متزامن",
@@ -715,40 +552,16 @@ fun YouTubeRoomScreen(
                     thumbnailUrl = "https://img.youtube.com/vi/$cleanVid/hqdefault.jpg"
                 )
                 if (!alreadyLoaded) {
-                    isPlaying = true
-                    currentPositionSec = 0f
-                    pendingNativeSeekMs = 0
-                    pendingInitialSeekSec = 0f
-                    applyVideoInWebView(cleanVid, autoPlay = true, seekSec = 0f)
+                    YouTubeRoomPlaybackHolder.selectAndLoadVideo(context, roomId, item, autoPlay = true, seekSec = 0f)
                 }
             },
             onPlaybackStateReceived = { playState, pos ->
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                if (pos >= 0f && kotlin.math.abs(currentPositionSec - pos) > 1.8f) {
-                    currentPositionSec = pos
-                    pendingInitialSeekSec = pos
-                    pendingNativeSeekMs = (pos * 1000f).toInt().coerceAtLeast(0)
-                    if (!useWebViewFallback && resolvedDirectStream != null) {
-                        if (isMediaPrepared) {
-                            try {
-                                mediaPlayerRefHolder.get()?.seekTo(pendingNativeSeekMs)
-                                pendingNativeSeekMs = 0
-                            } catch (_: Throwable) {}
-                        }
-                    } else {
-                        safeEvaluateJs("if (typeof seekTo === 'function') { seekTo($pos); }")
-                    }
+                if (pos >= 0f && kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - pos) > 1.8f) {
+                    YouTubeRoomPlaybackHolder.seekTo(pos)
                 }
-                if (playState && !isPlaying) {
-                    isPlaying = true
-                    if (useWebViewFallback) {
-                        safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-                    }
-                } else if (!playState && isPlaying) {
-                    isPlaying = false
-                    if (useWebViewFallback) {
-                        safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
-                    }
+                if (playState != YouTubeRoomPlaybackHolder.isPlaying) {
+                    YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, playState)
                 }
             },
             onChatMessageReceived = { newMsg ->
@@ -786,9 +599,11 @@ fun YouTubeRoomScreen(
                     client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
                     if (isHost) {
                         client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
-                        if (currentVideo.id.isNotBlank()) {
-                            client.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
-                            client.broadcastPlaybackState(isPlaying, currentPositionSec)
+                        client.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
+                        val activeV = YouTubeRoomPlaybackHolder.currentVideo
+                        if (activeV.id.isNotBlank()) {
+                            client.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying)
+                            client.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec)
                         }
                     }
                 }
@@ -798,6 +613,8 @@ fun YouTubeRoomScreen(
                     when (action) {
                         "KICK" -> {
                             Toast.makeText(context, "تم إخراجك من الغرفة بواسطة المشرف", Toast.LENGTH_LONG).show()
+                            isRoomDisposed = true
+                            YouTubeRoomPlaybackHolder.releaseRoom(context.applicationContext, roomId)
                             onBack()
                         }
                         "MUTE_VOICE" -> {
@@ -900,11 +717,12 @@ fun YouTubeRoomScreen(
                 if (!isRoomDisposed) {
                     isRoomDisposed = true
                     Toast.makeText(context, "تم حذف وإغلاق الغرفة من قبل الإدارة أو المضيف", Toast.LENGTH_LONG).show()
+                    YouTubeRoomPlaybackHolder.releaseRoom(context.applicationContext, roomId)
                     try {
                         ZegoCallManager.stopWatchPartyCamera()
                         ZegoCallManager.stopPublishingAudio()
                         ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
-                        RealVoipEngine.stopVoipSession(context.applicationContext)
+                        RealVoipEngine.stopVoipSession(context.applicationContext, zegoAudioRoomId)
                     } catch (_: Throwable) {}
                     onBack()
                 }
@@ -917,6 +735,11 @@ fun YouTubeRoomScreen(
                         remoteProtectedRoomUsers.remove(uId)
                     }
                     AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.values.any { it })
+                }
+            },
+            onVideoAudioShareStateReceived = { isShared, _ ->
+                if (!isHost) {
+                    YouTubeRoomPlaybackHolder.setRemoteVideoAudioShared(isShared)
                 }
             }
         )
@@ -1334,19 +1157,25 @@ fun YouTubeRoomScreen(
                     serverRoomPrivacyMode = latestRoom.privacyMode
                     YouTubeRoomManager.recordVisitedRoom(context.applicationContext, latestRoom)
                     if (latestRoom.videoId.isNotBlank()) {
-                        val changed = latestRoom.videoId != currentVideo.id
-                        currentVideo = YouTubeVideoItem(
-                            id = latestRoom.videoId,
-                            title = latestRoom.currentVideoTitle.ifBlank { "فيديو يوتيوب متزامن" },
-                            channelTitle = "مشاهدة متزامنة",
-                            duration = "مباشر",
-                            viewCount = "متزامن",
-                            publishedTime = "الآن",
-                            thumbnailUrl = latestRoom.thumbnailUrl.ifBlank { "https://img.youtube.com/vi/${latestRoom.videoId}/hqdefault.jpg" }
-                        )
+                        val changed = latestRoom.videoId != YouTubeRoomPlaybackHolder.currentVideo.id
                         if (changed) {
                             lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                            applyVideoInWebView(latestRoom.videoId, autoPlay = isPlaying, seekSec = pendingInitialSeekSec)
+                            val latestItem = YouTubeVideoItem(
+                                id = latestRoom.videoId,
+                                title = latestRoom.currentVideoTitle.ifBlank { "فيديو يوتيوب متزامن" },
+                                channelTitle = "مشاهدة متزامنة",
+                                duration = "مباشر",
+                                viewCount = "متزامن",
+                                publishedTime = "الآن",
+                                thumbnailUrl = latestRoom.thumbnailUrl.ifBlank { "https://img.youtube.com/vi/${latestRoom.videoId}/hqdefault.jpg" }
+                            )
+                            YouTubeRoomPlaybackHolder.selectAndLoadVideo(
+                                context = context,
+                                roomId = roomId,
+                                video = latestItem,
+                                autoPlay = YouTubeRoomPlaybackHolder.isPlaying,
+                                seekSec = YouTubeRoomPlaybackHolder.pendingSeekSec
+                            )
                         }
                     }
                 }
@@ -1358,9 +1187,11 @@ fun YouTubeRoomScreen(
                 syncSocket.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
                 if (isHost) {
                     syncSocket.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
-                    if (isMediaPrepared || currentPositionSec > 0f) {
-                        syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
-                        syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
+                    syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
+                    val activeV = YouTubeRoomPlaybackHolder.currentVideo
+                    if (activeV.id.isNotBlank() && (YouTubeRoomPlaybackHolder.isMediaPrepared || YouTubeRoomPlaybackHolder.currentPositionSec > 0f)) {
+                        syncSocket.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying)
+                        syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec)
                     }
                 }
             }
@@ -1372,35 +1203,56 @@ fun YouTubeRoomScreen(
         if (isHost && !isStealthMode && isPlaying) {
             while (true) {
                 delay(5000)
-                if (isPlaying && !isRoomDisposed && (isMediaPrepared || useWebViewFallback)) {
-                    syncSocket.broadcastPlaybackState(true, currentPositionSec)
+                if (YouTubeRoomPlaybackHolder.isPlaying && !isRoomDisposed &&
+                    (YouTubeRoomPlaybackHolder.isMediaPrepared || YouTubeRoomPlaybackHolder.useWebViewFallback)
+                ) {
+                    syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec)
                 }
             }
         }
     }
 
+    fun exitRoomCleanly() {
+        if (isRoomDisposed) return
+        isRoomDisposed = true
+        remoteProtectedRoomUsers.clear()
+        AppSettingsManager.setRemoteRoomProtection(context, false)
+        try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
+        try { roomMediaRecorder?.release() } catch (_: Throwable) {}
+        roomMediaRecorder = null
+        YouTubeRoomPlaybackHolder.releaseRoom(context.applicationContext, roomId)
+        try { syncSocket.disconnect() } catch (_: Throwable) {}
+        try {
+            ZegoCallManager.stopWatchPartyCamera()
+            ZegoCallManager.stopPublishingAudio()
+            ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+            RealVoipEngine.stopVoipSession(context.applicationContext, zegoAudioRoomId)
+        } catch (_: Throwable) {}
+        onBack()
+    }
+
     DisposableEffect(roomId, zegoAudioRoomId) {
         onDispose {
-            isRoomDisposed = true
-            remoteProtectedRoomUsers.clear()
-            AppSettingsManager.setRemoteRoomProtection(context, false)
-            releaseNativeMediaPlayer()
-            try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
-            try { roomMediaRecorder?.release() } catch (_: Throwable) {}
-            roomMediaRecorder = null
-            try { activeTextureSurface?.release() } catch (_: Throwable) {}
-            activeTextureSurface = null
+            // Only detach view wrappers here; do NOT tear down playback/audio on backgrounding or rotation!
             textureViewRefHolder.set(null)
             webViewRefHolder.set(null)
-            try {
-                syncSocket.disconnect()
-            } catch (_: Throwable) {}
-            try {
-                ZegoCallManager.stopWatchPartyCamera()
-                ZegoCallManager.stopPublishingAudio()
-                ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
-                RealVoipEngine.stopVoipSession(context.applicationContext)
-            } catch (_: Throwable) {}
+            val act = context as? android.app.Activity
+            val trulyExitingActivity = act != null && act.isFinishing && !act.isChangingConfigurations
+            if (isRoomDisposed || trulyExitingActivity) {
+                remoteProtectedRoomUsers.clear()
+                AppSettingsManager.setRemoteRoomProtection(context, false)
+                try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
+                try { roomMediaRecorder?.release() } catch (_: Throwable) {}
+                roomMediaRecorder = null
+                YouTubeRoomPlaybackHolder.releaseRoom(context.applicationContext, roomId)
+                try { syncSocket.disconnect() } catch (_: Throwable) {}
+                try {
+                    ZegoCallManager.stopWatchPartyCamera()
+                    ZegoCallManager.stopPublishingAudio()
+                    ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                    RealVoipEngine.stopVoipSession(context.applicationContext, zegoAudioRoomId)
+                } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -1410,24 +1262,10 @@ fun YouTubeRoomScreen(
             Toast.makeText(context, "تقديم وتأخير الفيديو متاح لصاحب الغرفة أو من لديه الإذن 🔒", Toast.LENGTH_SHORT).show()
             return
         }
-        val safeTarget = targetSeconds.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
+        val safeTarget = targetSeconds.coerceIn(0f, YouTubeRoomPlaybackHolder.totalDurationSec.coerceAtLeast(1f))
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
-        currentPositionSec = safeTarget
-        pendingInitialSeekSec = safeTarget
-        if (!useWebViewFallback && resolvedDirectStream != null) {
-            val ms = (safeTarget * 1000f).toInt().coerceAtLeast(0)
-            if (isMediaPrepared) {
-                try {
-                    mediaPlayerRefHolder.get()?.seekTo(ms)
-                    pendingInitialSeekSec = 0f
-                } catch (_: Throwable) {}
-            } else {
-                pendingNativeSeekMs = ms
-            }
-        } else {
-            safeEvaluateJs("if (typeof seekTo === 'function') { seekTo($safeTarget); }")
-        }
-        syncSocket.broadcastPlaybackState(isPlaying, safeTarget)
+        YouTubeRoomPlaybackHolder.seekTo(safeTarget)
+        syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, safeTarget)
     }
 
     fun togglePlayback() {
@@ -1435,28 +1273,23 @@ fun YouTubeRoomScreen(
             Toast.makeText(context, "التحكم بتشغيل وإيقاف الفيديو متاح لصاحب الغرفة أو من لديه الإذن 🔒", Toast.LENGTH_SHORT).show()
             return
         }
-        val nextPlay = !isPlaying
+        val nextPlay = !YouTubeRoomPlaybackHolder.isPlaying
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
-        isPlaying = nextPlay
-        if (useWebViewFallback) {
-            if (nextPlay) {
-                safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-            } else {
-                safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
-            }
-        }
-        syncSocket.broadcastPlaybackState(nextPlay, currentPositionSec)
+        YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, nextPlay)
+        syncSocket.broadcastPlaybackState(nextPlay, YouTubeRoomPlaybackHolder.currentPositionSec)
     }
 
     fun resyncRoomNow() {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        val activeV = YouTubeRoomPlaybackHolder.currentVideo
         if (hasPlaybackPermission && !isStealthMode) {
-            if (currentVideo.id.isBlank()) {
+            if (activeV.id.isBlank()) {
                 Toast.makeText(context, "ابحث عن فيديو أولاً لبدء المشاهدة", Toast.LENGTH_SHORT).show()
                 return
             }
-            syncSocket.broadcastVideoChange(currentVideo.id, currentVideo.title, currentPositionSec, isPlaying)
-            syncSocket.broadcastPlaybackState(isPlaying, currentPositionSec)
+            syncSocket.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying)
+            syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec)
+            syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
         } else {
             syncSocket.requestCurrentState()
@@ -1485,15 +1318,22 @@ fun YouTubeRoomScreen(
         if (cleanId.isEmpty()) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
-        currentVideo = video.copy(id = cleanId)
-        isPlaying = true
-        currentPositionSec = 0f
-        pendingNativeSeekMs = 0
-        pendingInitialSeekSec = 0f
         isSearchModalOpen = false
         isDropdownOpen = false
 
-        applyVideoInWebView(cleanId, autoPlay = true, seekSec = 0f)
+        YouTubeRoomPlaybackHolder.selectAndLoadVideo(
+            context = context,
+            roomId = roomId,
+            video = video.copy(id = cleanId),
+            autoPlay = true,
+            seekSec = 0f
+        ) { resolvedDirect ->
+            if (!resolvedDirect) {
+                syncSocket.broadcastVideoAudioShareState(false)
+            } else {
+                syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
+            }
+        }
 
         // Broadcast to room owner and all participants
         YouTubeRoomManager.updateRoomVideo(context, roomId, cleanId, video.title)
@@ -1577,7 +1417,7 @@ fun YouTubeRoomScreen(
             isSearchModalOpen -> isSearchModalOpen = false
             isDropdownOpen -> isDropdownOpen = false
             activeSubTab != YouTubeRoomSubTab.PLAYER -> activeSubTab = YouTubeRoomSubTab.PLAYER
-            else -> onBack()
+            else -> exitRoomCleanly()
         }
     }
 
@@ -1738,7 +1578,7 @@ fun YouTubeRoomScreen(
                                 color = Color.White
                             )
                             Button(
-                                onClick = { webViewCrashFallback = false },
+                                onClick = { YouTubeRoomPlaybackHolder.webViewCrashFallback = false },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                 shape = RoundedCornerShape(12.dp)
                             ) {
@@ -1746,7 +1586,7 @@ fun YouTubeRoomScreen(
                             }
                         }
                     } else if (!useWebViewFallback && (isResolvingStream || resolvedDirectStream != null)) {
-                        // Layer 1: Native Direct-Stream TextureView + MediaPlayer (zero BotGuard / zero sign-in walls)
+                        // Layer 1: Retained Media3 ExoPlayer + TextureView (zero teardown on background/rotation, supports PCM room broadcast)
                         Box(modifier = Modifier.fillMaxSize()) {
                             if (resolvedDirectStream != null) {
                                 AndroidView(
@@ -1757,24 +1597,25 @@ fun YouTubeRoomScreen(
                                                 ViewGroup.LayoutParams.MATCH_PARENT
                                             )
                                             textureViewRefHolder.set(this)
+                                            YouTubeRoomPlaybackHolder.attachTextureView(this)
                                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                                    try { activeTextureSurface?.release() } catch (_: Throwable) {}
-                                                    activeTextureSurface = Surface(st)
-                                                    val mp = mediaPlayerRefHolder.get()
-                                                    if (mp != null && isMediaPrepared) {
-                                                        try { updateTextureAspectRatio(this@apply, mp.videoWidth, mp.videoHeight) } catch (_: Throwable) {}
+                                                    YouTubeRoomPlaybackHolder.attachTextureView(this@apply)
+                                                    val vw = YouTubeRoomPlaybackHolder.lastVideoSizeWidth
+                                                    val vh = YouTubeRoomPlaybackHolder.lastVideoSizeHeight
+                                                    if (vw > 0 && vh > 0) {
+                                                        updateTextureAspectRatio(this@apply, vw, vh)
                                                     }
                                                 }
                                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                                    val mp = mediaPlayerRefHolder.get()
-                                                    if (mp != null && isMediaPrepared) {
-                                                        try { updateTextureAspectRatio(this@apply, mp.videoWidth, mp.videoHeight) } catch (_: Throwable) {}
+                                                    val vw = YouTubeRoomPlaybackHolder.lastVideoSizeWidth
+                                                    val vh = YouTubeRoomPlaybackHolder.lastVideoSizeHeight
+                                                    if (vw > 0 && vh > 0) {
+                                                        updateTextureAspectRatio(this@apply, vw, vh)
                                                     }
                                                 }
                                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                                    try { activeTextureSurface?.release() } catch (_: Throwable) {}
-                                                    activeTextureSurface = null
+                                                    YouTubeRoomPlaybackHolder.detachTextureView(this@apply)
                                                     return true
                                                 }
                                                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
@@ -1783,13 +1624,16 @@ fun YouTubeRoomScreen(
                                     },
                                     update = { tv ->
                                         textureViewRefHolder.set(tv)
-                                        val mp = mediaPlayerRefHolder.get()
-                                        if (mp != null && isMediaPrepared) {
-                                            try { updateTextureAspectRatio(tv, mp.videoWidth, mp.videoHeight) } catch (_: Throwable) {}
+                                        YouTubeRoomPlaybackHolder.attachTextureView(tv)
+                                        val vw = YouTubeRoomPlaybackHolder.lastVideoSizeWidth
+                                        val vh = YouTubeRoomPlaybackHolder.lastVideoSizeHeight
+                                        if (vw > 0 && vh > 0) {
+                                            updateTextureAspectRatio(tv, vw, vh)
                                         }
                                     },
                                     onRelease = { tv ->
                                         textureViewRefHolder.compareAndSet(tv, null)
+                                        YouTubeRoomPlaybackHolder.detachTextureView(tv)
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -1869,215 +1713,204 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                         Box(modifier = Modifier.fillMaxSize()) {
                             AndroidView(
                                 factory = { ctx ->
+                                    val container = FrameLayout(ctx).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                    }
                                     try {
-                                        WebView(ctx).apply {
-                                            try {
-                                                val cookieMgr = CookieManager.getInstance()
-                                                cookieMgr.setAcceptCookie(true)
-                                                cookieMgr.setAcceptThirdPartyCookies(this, true)
-                                                cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
-                                                cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
-                                                cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
-                                                cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
-                                                cookieMgr.flush()
-                                            } catch (_: Throwable) {}
-                                            layoutParams = ViewGroup.LayoutParams(
-                                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                                ViewGroup.LayoutParams.MATCH_PARENT
-                                            )
-                                            settings.apply {
-                                                userAgentString = genuineBrowserUa
-                                                javaScriptEnabled = true
-                                                domStorageEnabled = true
-                                                databaseEnabled = true
-                                                mediaPlaybackRequiresUserGesture = false
-                                                javaScriptCanOpenWindowsAutomatically = false
-                                                setSupportMultipleWindows(false)
-                                                loadWithOverviewMode = true
-                                                useWideViewPort = true
-                                                allowContentAccess = true
-                                                allowFileAccess = true
-                                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                                cacheMode = WebSettings.LOAD_DEFAULT
-                                            }
-                                            webChromeClient = object : WebChromeClient() {
-                                                override fun onPermissionRequest(request: PermissionRequest?) {
-                                                    if (request == null) return
-                                                    val res = request.resources ?: emptyArray()
-                                                    val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                                                    val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
-                                                    val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                                    val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                                                    Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
-                                                    if (hasAudio && hasVideo) {
-                                                        request.grant(res)
-                                                    } else {
-                                                        request.deny()
+                                        val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
+                                            newWv.apply {
+                                                try {
+                                                    val cookieMgr = CookieManager.getInstance()
+                                                    cookieMgr.setAcceptCookie(true)
+                                                    cookieMgr.setAcceptThirdPartyCookies(this, true)
+                                                    cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                                                    cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                                                    cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                                                    cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                                                    cookieMgr.flush()
+                                                } catch (_: Throwable) {}
+                                                layoutParams = FrameLayout.LayoutParams(
+                                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                                )
+                                                settings.apply {
+                                                    userAgentString = genuineBrowserUa
+                                                    javaScriptEnabled = true
+                                                    domStorageEnabled = true
+                                                    databaseEnabled = true
+                                                    mediaPlaybackRequiresUserGesture = false
+                                                    javaScriptCanOpenWindowsAutomatically = false
+                                                    setSupportMultipleWindows(false)
+                                                    loadWithOverviewMode = true
+                                                    useWideViewPort = true
+                                                    allowContentAccess = true
+                                                    allowFileAccess = true
+                                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                                    cacheMode = WebSettings.LOAD_DEFAULT
+                                                }
+                                                webChromeClient = object : WebChromeClient() {
+                                                    override fun onPermissionRequest(request: PermissionRequest?) {
+                                                        if (request == null) return
+                                                        val res = request.resources ?: emptyArray()
+                                                        val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                                        val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                                                        val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                                        val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                                        Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
+                                                        if (hasAudio && hasVideo) {
+                                                            request.grant(res)
+                                                        } else {
+                                                            request.deny()
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            var fallbackWatchVideoId = ""
-                                            webViewClient = object : WebViewClient() {
-                                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                                    val rawUrl = request?.url?.toString() ?: return true
-                                                    val urlStr = rawUrl.lowercase()
-                                                    // Never navigate to or prompt Google / YouTube login screens
-                                                    if (urlStr.startsWith("https://accounts.google.com") ||
-                                                        urlStr.startsWith("https://accounts.youtube.com") ||
-                                                        urlStr.startsWith("https://myaccount.google.com") ||
-                                                        urlStr.contains("/servicelogin") ||
-                                                        urlStr.startsWith("https://www.youtube.com/signin") ||
-                                                        urlStr.startsWith("https://m.youtube.com/signin")
-                                                    ) {
+                                                var fallbackWatchVideoId = ""
+                                                webViewClient = object : WebViewClient() {
+                                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                                        val rawUrl = request?.url?.toString() ?: return true
+                                                        val urlStr = rawUrl.lowercase()
+                                                        if (urlStr.startsWith("https://accounts.google.com") ||
+                                                            urlStr.startsWith("https://accounts.youtube.com") ||
+                                                            urlStr.startsWith("https://myaccount.google.com") ||
+                                                            urlStr.contains("/servicelogin") ||
+                                                            urlStr.startsWith("https://www.youtube.com/signin") ||
+                                                            urlStr.startsWith("https://m.youtube.com/signin")
+                                                        ) {
+                                                            return true
+                                                        }
+                                                        val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
+                                                            urlStr.startsWith("https://www.youtube.com/embed/") ||
+                                                            urlStr.startsWith("https://youtube.com/embed/") ||
+                                                            urlStr.startsWith("https://m.youtube.com/watch") ||
+                                                            urlStr.startsWith("https://www.youtube.com/watch") ||
+                                                            urlStr == "about:blank"
+                                                        return !isAllowedUrl
+                                                    }
+                                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                                        try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                                                        val lower = url?.lowercase() ?: ""
+                                                        if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
+                                                            val syncSeekOnWatch = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                                            val watchShimJs = """
+                                                                (function(){
+                                                                  try {
+                                                                    var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
+                                                                    s.id = 'almahala-yt-shim';
+                                                                    s.textContent = 'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar{display:none!important}body{background:#000!important}';
+                                                                    if (!s.parentNode) document.head.appendChild(s);
+                                                                    function getV(){ return document.querySelector('video'); }
+                                                                    window.playVideo = function(){ var v=getV(); if(v){ v.muted=false; v.play().catch(function(){}); } };
+                                                                    window.pauseVideo = function(){ var v=getV(); if(v) v.pause(); };
+                                                                    window.seekTo = function(sec){ var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
+                                                                    window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
+                                                                    window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
+                                                                    var targetInitSec = $syncSeekOnWatch;
+                                                                    if(!window.__almahalaTimer){
+                                                                      window.__almahalaTimer = setInterval(function(){
+                                                                        var v = getV();
+                                                                        if(v){
+                                                                          if(targetInitSec > 2 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) > 3){ v.currentTime = targetInitSec; targetInitSec = 0; }
+                                                                          if(window.AndroidBridge){
+                                                                            if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
+                                                                            if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
+                                                                          }
+                                                                        }
+                                                                      }, 350);
+                                                                    }
+                                                                    var v = getV();
+                                                                    if(v && ${if (YouTubeRoomPlaybackHolder.isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
+                                                                  } catch(e){}
+                                                                })();
+                                                            """.trimIndent()
+                                                            view?.evaluateJavascript(watchShimJs, null)
+                                                        }
+                                                    }
+                                                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                                                        if (view != null) {
+                                                            webViewRefHolder.compareAndSet(view, null)
+                                                        }
+                                                        YouTubeRoomPlaybackHolder.webViewCrashFallback = true
                                                         return true
                                                     }
-                                                    val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
-                                                        urlStr.startsWith("https://www.youtube.com/embed/") ||
-                                                        urlStr.startsWith("https://youtube.com/embed/") ||
-                                                        urlStr.startsWith("https://m.youtube.com/watch") ||
-                                                        urlStr.startsWith("https://www.youtube.com/watch") ||
-                                                        urlStr == "about:blank"
-                                                    return !isAllowedUrl
                                                 }
-                                                override fun onPageFinished(view: WebView?, url: String?) {
-                                                    try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
-                                                    val lower = url?.lowercase() ?: ""
-                                                    if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
-                                                        val syncSeekOnWatch = maxOf(pendingInitialSeekSec, currentPositionSec).toInt().coerceAtLeast(0)
-                                                        val watchShimJs = """
-                                                            (function(){
-                                                              try {
-                                                                var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
-                                                                s.id = 'almahala-yt-shim';
-                                                                s.textContent = 'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar{display:none!important}body{background:#000!important}';
-                                                                if (!s.parentNode) document.head.appendChild(s);
-                                                                function getV(){ return document.querySelector('video'); }
-                                                                window.playVideo = function(){ var v=getV(); if(v){ v.muted=false; v.play().catch(function(){}); } };
-                                                                window.pauseVideo = function(){ var v=getV(); if(v) v.pause(); };
-                                                                window.seekTo = function(sec){ var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
-                                                                window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
-                                                                window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
-                                                                var targetInitSec = $syncSeekOnWatch;
-                                                                if(!window.__almahalaTimer){
-                                                                  window.__almahalaTimer = setInterval(function(){
-                                                                    var v = getV();
-                                                                    if(v){
-                                                                      if(targetInitSec > 2 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) > 3){ v.currentTime = targetInitSec; targetInitSec = 0; }
-                                                                      if(window.AndroidBridge){
-                                                                        if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
-                                                                        if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
-                                                                      }
+                                                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                                                addJavascriptInterface(
+                                                    object {
+                                                        @JavascriptInterface
+                                                        fun reportTime(curr: Float, dur: Float) {
+                                                            mainHandler.post {
+                                                                YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur)
+                                                            }
+                                                        }
+
+                                                        @JavascriptInterface
+                                                        fun reportState(state: Int) {
+                                                            mainHandler.post {
+                                                                if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 900L) return@post
+                                                                if (!hasPlaybackPermission) {
+                                                                    if (YouTubeRoomPlaybackHolder.isPlaying && state == 2) {
+                                                                        safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
+                                                                    } else if (!YouTubeRoomPlaybackHolder.isPlaying && state == 1) {
+                                                                        safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
                                                                     }
-                                                                  }, 350);
+                                                                    return@post
                                                                 }
-                                                                var v = getV();
-                                                                if(v && ${if (isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
-                                                              } catch(e){}
-                                                            })();
-                                                        """.trimIndent()
-                                                        view?.evaluateJavascript(watchShimJs, null)
-                                                    }
-                                                }
-                                                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                                                    if (view != null) {
-                                                        webViewRefHolder.compareAndSet(view, null)
-                                                    }
-                                                    webViewCrashFallback = true
-                                                    return true
-                                                }
-                                            }
-                                            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                                            addJavascriptInterface(
-                                                object {
-                                                    @JavascriptInterface
-                                                    fun reportTime(curr: Float, dur: Float) {
-                                                        mainHandler.post {
-                                                            if (pendingInitialSeekSec > 2f && curr < pendingInitialSeekSec - 3f) {
-                                                                safeEvaluateJs("if (typeof seekTo === 'function') { seekTo($pendingInitialSeekSec); }")
-                                                            } else {
-                                                                if (pendingInitialSeekSec > 0f && kotlin.math.abs(curr - pendingInitialSeekSec) <= 3f) {
-                                                                    pendingInitialSeekSec = 0f
+                                                                if (state == 1 && !YouTubeRoomPlaybackHolder.isPlaying) {
+                                                                    YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, true)
+                                                                    syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                                                } else if (state == 2 && YouTubeRoomPlaybackHolder.isPlaying) {
+                                                                    YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, false)
+                                                                    syncSocket.broadcastPlaybackState(false, YouTubeRoomPlaybackHolder.currentPositionSec)
                                                                 }
-                                                                currentPositionSec = curr
-                                                            }
-                                                            if (dur > 0f) totalDurationSec = dur
-                                                        }
-                                                    }
-
-                                                    @JavascriptInterface
-                                                    fun reportState(state: Int) {
-                                                        mainHandler.post {
-                                                            if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 900L) return@post
-                                                            if (!hasPlaybackPermission) {
-                                                                if (isPlaying && state == 2) {
-                                                                    safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-                                                                } else if (!isPlaying && state == 1) {
-                                                                    safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
-                                                                }
-                                                                return@post
-                                                            }
-                                                            if (state == 1 && !isPlaying) {
-                                                                isPlaying = true
-                                                                syncSocket.broadcastPlaybackState(true, currentPositionSec)
-                                                            } else if (state == 2 && isPlaying) {
-                                                                isPlaying = false
-                                                                syncSocket.broadcastPlaybackState(false, currentPositionSec)
                                                             }
                                                         }
-                                                    }
 
-                                                    @JavascriptInterface
-                                                    fun reportEmbedError(code: Int) {
-                                                        mainHandler.post {
-                                                            val activeId = currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
-                                                            if (fallbackWatchVideoId != activeId) {
-                                                                fallbackWatchVideoId = activeId
-                                                                loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
+                                                        @JavascriptInterface
+                                                        fun reportEmbedError(code: Int) {
+                                                            mainHandler.post {
+                                                                val activeId = YouTubeRoomPlaybackHolder.currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
+                                                                if (fallbackWatchVideoId != activeId) {
+                                                                    fallbackWatchVideoId = activeId
+                                                                    loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                },
-                                                "AndroidBridge"
-                                            )
+                                                    },
+                                                    "AndroidBridge"
+                                                )
 
-                                            val initialId = currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
-                                            val initialVolPercent = (videoVolume * 100).toInt()
-                                            val initialStartSec = maxOf(pendingInitialSeekSec, currentPositionSec).toInt().coerceAtLeast(0)
-                                            webViewRefHolder.set(this)
-                                            loadDataWithBaseURL(
-                                                "https://www.youtube-nocookie.com",
-                                                buildNoCookiePlayerHtml(initialId, isPlaying, initialVolPercent, initialStartSec),
-                                                "text/html",
-                                                "utf-8",
-                                                "https://www.youtube-nocookie.com"
-                                            )
-                                        }
-                                    } catch (_: Throwable) {
-                                        android.view.View(ctx).apply {
-                                            setBackgroundColor(android.graphics.Color.BLACK)
-                                        }
-                                    }
-                                },
-                                update = { webView ->
-                                    if (!isRoomDisposed && webView is WebView && webView.tag != "wv_destroyed") {
-                                        webViewRefHolder.set(webView)
-                                    }
-                                },
-                                onRelease = { view ->
-                                    try {
-                                        if (view is WebView) {
-                                            webViewRefHolder.compareAndSet(view, null)
-                                            if (view.tag != "wv_destroyed") {
-                                                view.tag = "wv_destroyed"
-                                                view.stopLoading()
-                                                view.onPause()
-                                                view.loadUrl("about:blank")
-                                                (view.parent as? ViewGroup)?.removeView(view)
-                                                view.removeAllViews()
-                                                view.destroy()
+                                                val initialId = YouTubeRoomPlaybackHolder.currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
+                                                val initialVolPercent = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
+                                                val initialStartSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                                loadDataWithBaseURL(
+                                                    "https://www.youtube-nocookie.com",
+                                                    buildNoCookiePlayerHtml(initialId, YouTubeRoomPlaybackHolder.isPlaying, initialVolPercent, initialStartSec),
+                                                    "text/html",
+                                                    "utf-8",
+                                                    "https://www.youtube-nocookie.com"
+                                                )
                                             }
                                         }
+                                        webViewRefHolder.set(wv)
+                                        container.addView(wv)
                                     } catch (_: Throwable) {}
+                                    container
+                                },
+                                update = { container ->
+                                    val wv = (container as? FrameLayout)?.getChildAt(0) as? WebView
+                                    if (!isRoomDisposed && wv != null && wv.tag != "wv_destroyed") {
+                                        webViewRefHolder.set(wv)
+                                    }
+                                },
+                                onRelease = { container ->
+                                    val wv = (container as? FrameLayout)?.getChildAt(0) as? WebView
+                                    if (wv != null) {
+                                        webViewRefHolder.compareAndSet(wv, null)
+                                        YouTubeRoomPlaybackHolder.detachRetainedWebView(wv)
+                                    }
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -3889,6 +3722,49 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                             }
                                         )
+
+                                        SettingsSwitchRow(
+                                            title = "بث صوت فيديو الغرفة للأعضاء 🔊",
+                                            subtitle = when {
+                                                !isHost && !isAppOwner -> "متاح لمضيف الغرفة فقط لتجنب تداخل الأصوات"
+                                                useWebViewFallback || resolvedDirectStream == null -> "غير متاح أثناء مشغل الويب IFrame (قيد أمان Chromium يمنع سحب صوت الويب؛ يتفعل مع البث المباشر)"
+                                                else -> "بث صوت الفيديو من ExoPlayer عبر غرفة الصوت مع كتم الصوت المحلي لدى المستمعين لمنع التكرار"
+                                            },
+                                            checked = shareVideoAudioEnabled,
+                                            isDark = isDark,
+                                            onCheckedChange = { wantShare ->
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                if (!isHost && !isAppOwner) {
+                                                    Toast.makeText(context, "بث صوت الفيديو متاح لمضيف الغرفة فقط", Toast.LENGTH_SHORT).show()
+                                                } else if (wantShare) {
+                                                    if (!hasJoinedZegoAudio && roomPermissionsReady && !isRoomDisposed) {
+                                                        hasJoinedZegoAudio = true
+                                                        try {
+                                                            ZegoCallManager.joinWatchParty(
+                                                                context = context.applicationContext,
+                                                                roomId = zegoAudioRoomId,
+                                                                userId = currentUserId,
+                                                                userName = currentUserName,
+                                                                isStealthMode = isStealthMode,
+                                                                roomType = "youtube"
+                                                            )
+                                                        } catch (_: Throwable) {}
+                                                    }
+                                                    val ok = YouTubeRoomPlaybackHolder.setShareVideoAudio(true)
+                                                    if (ok) {
+                                                        syncSocket.broadcastVideoAudioShareState(true)
+                                                        Toast.makeText(context, "تم تفعيل بث صوت الفيديو لأعضاء الغرفة 🔊", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        syncSocket.broadcastVideoAudioShareState(false)
+                                                        Toast.makeText(context, "مشغل IFrame الاحتياطي لا يدعم التقاط الصوت في أندرويد؛ يتفعل عند تشغيل بث مباشر", Toast.LENGTH_LONG).show()
+                                                    }
+                                                } else {
+                                                    YouTubeRoomPlaybackHolder.setShareVideoAudio(false)
+                                                    syncSocket.broadcastVideoAudioShareState(false)
+                                                    Toast.makeText(context, "تم إيقاف بث صوت الفيديو", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        )
                                     }
                                 }
                             }
@@ -4218,7 +4094,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 )
                                             }
                                             Text(
-                                                text = "${formatTime(currentPositionSec)} / ${formatTime(totalDurationSec)}",
+                                                text = "${formatTime(displayPositionSec)} / ${formatTime(totalDurationSec)}",
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = Color(0xFFDC2626)
@@ -4228,9 +4104,16 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                          if (hasPlaybackPermission) {
                                              // Seek Slider
                                              Slider(
-                                                 value = currentPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
-                                                 onValueChange = { currentPositionSec = it },
-                                                 onValueChangeFinished = { performSeek(currentPositionSec) },
+                                                 value = displayPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
+                                                 onValueChange = {
+                                                     isScrubbingVideoSlider = true
+                                                     sliderScrubSec = it
+                                                 },
+                                                 onValueChangeFinished = {
+                                                     val target = sliderScrubSec
+                                                     isScrubbingVideoSlider = false
+                                                     performSeek(target)
+                                                 },
                                                  valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
                                                  colors = SliderDefaults.colors(
                                                      thumbColor = Color(0xFFDC2626),
@@ -4250,7 +4133,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                      icon = Icons.Default.Replay10,
                                                      label = "-10 ثوانٍ",
                                                      color = if (isDark) DarkTextPrimary else Color(0xFF475569),
-                                                     onClick = { performSeek(currentPositionSec - 10f) }
+                                                     onClick = { performSeek(displayPositionSec - 10f) }
                                                  )
 
                                                  // Play / Pause Toggle
@@ -4267,7 +4150,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                      icon = Icons.Default.Forward10,
                                                      label = "+10 ثوانٍ",
                                                      color = if (isDark) DarkTextPrimary else Color(0xFF475569),
-                                                     onClick = { performSeek(currentPositionSec + 10f) }
+                                                     onClick = { performSeek(displayPositionSec + 10f) }
                                                  )
 
                                                  // Restart from beginning
@@ -4374,9 +4257,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             Slider(
                                                 value = videoVolume,
                                                 onValueChange = { newVol ->
-                                                    videoVolume = newVol
-                                                    val volInt = (newVol * 100).toInt().coerceIn(0, 100)
-                                                    safeEvaluateJs("if (typeof setPlayerVolume === 'function') { setPlayerVolume($volInt); }")
+                                                    YouTubeRoomPlaybackHolder.setUserVolume(newVol)
                                                 },
                                                 valueRange = 0f..1f,
                                                 colors = SliderDefaults.colors(
@@ -4577,14 +4458,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                     YouTubeRoomManager.deleteRoomAsHostOrOwner(context, roomId) { _, msg ->
                                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                                        syncSocket.disconnect()
-                                                        if (hasJoinedZegoAudio || isIntercomTalking) {
-                                                            try {
-                                                                ZegoCallManager.stopPublishingAudio()
-                                                                ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
-                                                            } catch (_: Throwable) {}
-                                                        }
-                                                        onBack()
+                                                        exitRoomCleanly()
                                                     }
                                                 },
                                                 shape = RoundedCornerShape(13.dp),
@@ -4869,14 +4743,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         if (isHost && !isStealthMode) {
                                             YouTubeRoomManager.deleteRoomAsHostOrOwner(context, roomId) { _, _ -> }
                                         }
-                                        syncSocket.disconnect()
-                                        if (hasJoinedZegoAudio || isIntercomTalking) {
-                                            try {
-                                                ZegoCallManager.stopPublishingAudio()
-                                                ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
-                                            } catch (_: Throwable) {}
-                                        }
-                                        onBack()
+                                        exitRoomCleanly()
                                     },
                                     modifier = Modifier
                                         .weight(1f)
@@ -4903,14 +4770,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         YouTubeRoomManager.deleteRoomAsHostOrOwner(context, roomId) { _, msg ->
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                            syncSocket.disconnect()
-                                            if (hasJoinedZegoAudio || isIntercomTalking) {
-                                                try {
-                                                    ZegoCallManager.stopPublishingAudio()
-                                                    ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
-                                                } catch (_: Throwable) {}
-                                            }
-                                            onBack()
+                                            exitRoomCleanly()
                                         }
                                     },
                                     modifier = Modifier

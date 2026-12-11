@@ -187,11 +187,20 @@ fun CallsScreen(
                             return@Button
                         }
                         val resolvedId = CloudflareClient.resolveCallTargetId(context, nameToCall, nameToCall)
+                        if (CloudflareClient.isSelfUserIdentifier(context, resolvedId, nameToCall)) {
+                            Toast.makeText(context, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        if (com.almahala.netplay.CallActivity.isCallActive || com.almahala.netplay.network.CallSignalingManager.currentSession != null) {
+                            Toast.makeText(context, "توجد مكالمة نشطة حالياً", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
                         if (!CloudflareClient.canCommunicateWithUser(context, resolvedId, nameToCall)) {
                             Toast.makeText(context, "يجب قبول طلب الصداقة أولاً لإجراء مكالمة", Toast.LENGTH_SHORT).show()
                             return@Button
                         }
                         val intent = Intent(context, CallActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                             putExtra("callID", "call_${System.currentTimeMillis()}")
                             putExtra("isVideo", false)
                             putExtra("targetUserId", resolvedId)
@@ -495,11 +504,20 @@ fun CallsScreen(
                             IconButton(
                                 onClick = {
                                     val resolvedId = CloudflareClient.resolveCallTargetId(context, call.name, call.name)
+                                    if (CloudflareClient.isSelfUserIdentifier(context, resolvedId, call.name)) {
+                                        Toast.makeText(context, "لا يمكنك الاتصال بنفسك", Toast.LENGTH_SHORT).show()
+                                        return@IconButton
+                                    }
+                                    if (com.almahala.netplay.CallActivity.isCallActive || com.almahala.netplay.network.CallSignalingManager.currentSession != null) {
+                                        Toast.makeText(context, "توجد مكالمة نشطة حالياً", Toast.LENGTH_SHORT).show()
+                                        return@IconButton
+                                    }
                                     if (!CloudflareClient.canCommunicateWithUser(context, resolvedId, call.name)) {
                                         Toast.makeText(context, "يجب قبول طلب الصداقة أولاً لإجراء مكالمة", Toast.LENGTH_SHORT).show()
                                         return@IconButton
                                     }
                                     val intent = Intent(context, CallActivity::class.java).apply {
+                                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                                         putExtra("callID", "call_${resolvedId.hashCode()}_${System.currentTimeMillis()}")
                                         putExtra("isVideo", call.isVideo)
                                         putExtra("isIncoming", false)
