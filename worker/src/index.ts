@@ -10178,6 +10178,9 @@ export default {
 
       // 5. Get all rooms (including private & public for App Owner / Admin)
       if ((url.pathname === "/api/youtube/rooms/all" || url.pathname === "/youtube/rooms/all") && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ success: false, error: "غير مصرح" }, auth ? 403 : 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
@@ -11888,14 +11891,12 @@ export default {
 
       if ((url.pathname === "/api/zego/diagnostics" || url.pathname === "/api/zego/telemetry") && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>().catch(() => ({}));
-        const rawUserId = String(body.userId || body.user_id || auth?.id || "").trim().slice(0, 128);
+        const rawUserId = String(auth.id).trim().slice(0, 128);
         const rawRoomId = String(body.roomId || body.room_id || "").trim().slice(0, 128);
-        if (!rawUserId || !rawRoomId) {
-          return json({ error: "userId and roomId are required" }, 400);
-        }
-        if (auth?.id && rawUserId !== auth.id && !rawUserId.startsWith("stealth_") && auth.id !== "u_ahmed_1986") {
-          // Trust authenticated identity when mismatch isn't admin stealth
+        if (!rawRoomId) {
+          return json({ error: "roomId is required" }, 400);
         }
         const now = Date.now();
         const tsRaw = Number(body.timestamp || now);
