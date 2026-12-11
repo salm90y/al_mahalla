@@ -9601,53 +9601,108 @@ export default {
 
       // 4c. Invite a friend to a YouTube room (works for Public, Friends, and Private rooms)
       if ((url.pathname === "/api/youtube/rooms/invite" || url.pathname === "/youtube/rooms/invite") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
-        if (!auth) {
-          return json({ success: false, error: "Unauthorized" }, 401);
-        }
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const roomId = String(body.roomId || "").trim();
-        const inviteeId = String(body.inviteeId || "").trim();
-        if (!roomId || !inviteeId) {
+        const rawInviteeId = String(body.inviteeId || "").trim();
+        if (!roomId || roomId.length > 128 || !rawInviteeId || rawInviteeId.length > 180) {
           return json({ success: false, error: "roomId and inviteeId are required" }, 400);
         }
-        if (inviteeId.toLowerCase() === auth.id.toLowerCase()) {
-          return json({ success: false, error: "Cannot invite yourself" }, 400);
+
+        const invitee = await resolveUserFast(rawInviteeId).catch(() => null);
+        if (!invitee?.id) return json({ success: false, error: "المستخدم المراد دعوته غير موجود" }, 404);
+        if (String(invitee.id).toLowerCase() === String(auth.id).toLowerCase()) {
+          return json({ success: false, error: "لا يمكنك دعوة نفسك" }, 400);
         }
 
-        let roomTitle = String(body.roomTitle || "غرفة يوتيوب").trim();
-        let roomCode = String(body.roomCode || "").trim();
-        let privacyMode = String(body.privacyMode || "PUBLIC").trim().toUpperCase();
-        const inviterName = String(body.inviterName || auth.username || "صديق").trim();
-
-        // Hydrate authoritative room details if present in D1/KV
+        let roomTitle = "غرفة يوتيوب";
+        let roomCode = "";
+        let privacyMode = "PUBLIC";
+        let roomHostId = "";
+        let roomExists = false;
         if (env.DB) {
           try {
             const row = await env.DB.prepare(
-              `SELECT title, room_code, privacy_mode FROM media_rooms WHERE room_id = ? LIMIT 1`
+              "SELECT host_id, title, room_code, privacy_mode FROM media_rooms WHERE room_id = ? AND room_type = 'youtube' LIMIT 1"
             ).bind(roomId).first<any>();
             if (row) {
-              if (row.title) roomTitle = String(row.title);
-              if (row.room_code) roomCode = String(row.room_code);
-              if (row.privacy_mode) privacyMode = String(row.privacy_mode).toUpperCase();
+              roomExists = true;
+              roomHostId = String(row.host_id || "");
+              roomTitle = String(row.title || roomTitle);
+              roomCode = String(row.room_code || "");
+              privacyMode = String(row.privacy_mode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
         }
-        if (!roomCode && env.SESSIONS) {
+        if (!roomExists && env.SESSIONS) {
           try {
-            const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
-            if (rRaw) {
-              const rObj = JSON.parse(rRaw);
-              if (rObj?.title) roomTitle = String(rObj.title);
-              if (rObj?.roomCode) roomCode = String(rObj.roomCode);
-              if (rObj?.privacyMode) privacyMode = String(rObj.privacyMode).toUpperCase();
+            const raw = await env.SESSIONS.get("yt_room:" + roomId);
+            if (raw) {
+              const room = JSON.parse(raw);
+              roomExists = true;
+              roomHostId = String(room?.hostId || "");
+              roomTitle = String(room?.title || roomTitle);
+              roomCode = String(room?.roomCode || "");
+              privacyMode = String(room?.privacyMode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
+        }
+        if (!roomExists || !roomHostId) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacyMode)) {
+          return json({ success: false, error: "إعداد خصوصية الغرفة غير صالح" }, 409);
+        }
+
+        const inviterAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const isHost = inviterAliases.has(roomHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "الدعوة متاحة لمضيف الغرفة أو المدير فقط" }, 403);
+        }
+
+        const inviteeAliases = await getExpandedPresenceAliases(
+          env,
+          invitee.id,
+          invitee.username || "",
+          invitee.email || ""
+        );
+        let areFriends = false;
+        if (env.DB && inviterAliases.size > 0 && inviteeAliases.length > 0) {
+          const inviterValues = Array.from(inviterAliases);
+          const inviterParams = inviterValues.map(() => "?").join(",");
+          const inviteeParams = inviteeAliases.map(() => "?").join(",");
+          const friendship = await env.DB.prepare(
+            "SELECT 1 AS allowed FROM friendships WHERE status = 'accepted' AND COALESCE(is_blocked, 0) = 0 AND ((LOWER(user1_id) IN (" + inviterParams + ") AND LOWER(user2_id) IN (" + inviteeParams + ")) OR (LOWER(user2_id) IN (" + inviterParams + ") AND LOWER(user1_id) IN (" + inviteeParams + "))) LIMIT 1"
+          ).bind(...inviterValues, ...inviteeAliases, ...inviterValues, ...inviteeAliases).first<any>().catch(() => null);
+          areFriends = !!friendship;
+        }
+        if (!areFriends && env.SESSIONS) {
+          for (const alias of inviterAliases) {
+            const raw = await env.SESSIONS.get("friends_store:" + alias).catch(() => null);
+            if (!raw) continue;
+            try {
+              const list = JSON.parse(raw);
+              if (Array.isArray(list) && list.some((item: any) =>
+                inviteeAliases.includes(String(item?.id || "").toLowerCase()) && Number(item?.is_blocked || 0) !== 1
+              )) {
+                areFriends = true;
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+        if (!areFriends && !adminCheck.allowed) {
+          return json({ success: false, error: "يمكن دعوة الأصدقاء المقبولين فقط" }, 403);
         }
 
         const now = Date.now();
-        const inviteId = `inv_${roomId}_${inviteeId.toLowerCase().replace(/[^a-z0-9_@-]/g, "")}`;
+        const inviteeId = String(invitee.id);
+        const inviteId = "inv_" + crypto.randomUUID();
+        const inviterName = String(auth.username || "صديق").trim().slice(0, 80);
         const invitePayload = {
           id: inviteId,
           roomId,
@@ -9664,37 +9719,21 @@ export default {
         };
 
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT OR REPLACE INTO room_invites
-               (id, room_id, room_type, room_code, room_title, inviter_id, inviter_name, invitee_id, privacy_mode, status, created_at, updated_at)
-               VALUES (?, ?, 'youtube', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
-            ).bind(
-              inviteId,
-              roomId,
-              roomCode,
-              roomTitle,
-              auth.id,
-              inviterName,
-              inviteeId,
-              privacyMode,
-              now,
-              now
-            ).run();
-          } catch (_) {}
+          await env.DB.prepare(
+            "INSERT INTO room_invites (id, room_id, room_type, room_code, room_title, inviter_id, inviter_name, invitee_id, privacy_mode, status, created_at, updated_at) VALUES (?, ?, 'youtube', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)"
+          ).bind(
+            inviteId, roomId, roomCode, roomTitle, auth.id, inviterName,
+            inviteeId, privacyMode, now, now
+          ).run();
         }
-
         if (env.SESSIONS) {
-          try {
-            const kvKey = `yt_user_invites:${inviteeId.toLowerCase()}`;
-            const existingRaw = await env.SESSIONS.get(kvKey);
-            const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
-            const filtered = existing.filter((i: any) => i?.id !== inviteId);
-            filtered.unshift(invitePayload);
-            await env.SESSIONS.put(kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 86400 });
-          } catch (_) {}
+          const kvKey = "yt_user_invites:" + inviteeId.toLowerCase();
+          const existingRaw = await env.SESSIONS.get(kvKey).catch(() => null);
+          const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
+          const filtered = existing.filter((item: any) => item?.id !== inviteId);
+          filtered.unshift(invitePayload);
+          await env.SESSIONS.put(kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 86400 });
         }
-
         return json({ success: true, invite: invitePayload });
       }
 
