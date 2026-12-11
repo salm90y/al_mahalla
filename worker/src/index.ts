@@ -6722,8 +6722,9 @@ export default {
       // POST /users/heartbeat or /api/users/heartbeat - Keep user online (D1-first to preserve KV write quota + auto-heal ghost JWT users)
       if ((url.pathname === "/users/heartbeat" || url.pathname === "/api/users/heartbeat") && method === "POST") {
         const auth = await getAuthUser();
-        const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const rawUserId = String(auth.id).trim();
+        const rawUsername = String(auth.username || "").trim();
         const now = Date.now();
 
         if ((rawUserId && rawUserId !== "user_me") || (rawUsername && rawUsername !== "أنا")) {
@@ -6794,8 +6795,9 @@ export default {
       // POST /users/offline or /api/users/offline - Mark user offline across all identity aliases
       if ((url.pathname === "/users/offline" || url.pathname === "/api/users/offline") && method === "POST") {
         const auth = await getAuthUser();
-        const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const rawUserId = String(auth.id).trim();
+        const rawUsername = String(auth.username || "").trim();
         const now = Date.now();
 
         if (rawUserId || rawUsername) {
@@ -6843,8 +6845,8 @@ export default {
       // POST /media/upload
       if (url.pathname === "/media/upload" && method === "POST") {
         const auth = await getAuthUser();
-        const rawUserId = request.headers.get("X-User-Id") || request.headers.get("x-user-id");
-        const uploaderId = auth?.id || (rawUserId ? decodeURIComponent(rawUserId).trim() : "user_me");
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const uploaderId = auth.id;
 
         const contentType = request.headers.get("Content-Type") || "application/octet-stream";
         const rawFilename = request.headers.get("X-File-Name") || request.headers.get("x-file-name") || `file_${Date.now()}`;
@@ -6946,9 +6948,9 @@ export default {
       // POST /messages/send
       if (url.pathname === "/messages/send" && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>();
-        const rawSender = auth?.id || body.sender_id || request.headers.get("x-user-id");
-        if (!rawSender) return json({ error: "Unauthorized" }, 401);
+        const rawSender = auth.id;
         if (auth?.id) {
           await ensureAuthenticatedUserPersisted(env, auth);
         }
@@ -7548,8 +7550,8 @@ export default {
 
       if (url.pathname.startsWith("/messages/") && method === "GET") {
         const auth = await getAuthUser();
-        const currentUserId = auth?.id || request.headers.get("x-user-id");
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = auth.id;
         if (env.DB) {
           await ensureAllTables(env.DB, env);
         }
@@ -7563,20 +7565,10 @@ export default {
         const myIdentifiers = (await getExpandedPresenceAliases(
           env,
           String(currentUserId),
-          auth?.username || request.headers.get("x-user-name") || "",
-          auth?.email || ""
+          auth.username || "",
+          auth.email || ""
         )).slice(0, 6);
         if (myIdentifiers.length === 0) myIdentifiers.push(String(currentUserId).trim().toLowerCase());
-        if (!auth?.username) {
-          const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
-          if (resolvedMe) {
-            const extra = await getExpandedPresenceAliases(env, resolvedMe.id, resolvedMe.username, resolvedMe.email || "");
-            for (const e of extra) {
-              if (!myIdentifiers.includes(e) && myIdentifiers.length < 6) myIdentifiers.push(e);
-            }
-          }
-        }
-
         const lowerParam = reqConvParam.toLowerCase();
         let otherUser: { id: string; username: string; email?: string } | null = null;
         let candidateOther = explicitOther;
@@ -7604,20 +7596,15 @@ export default {
             }
           }
         }
-        const otherAliases = (otherUser
-          ? await getExpandedPresenceAliases(env, otherUser.id, otherUser.username, otherUser.email || "")
-          : (candidateOther ? [candidateOther.toLowerCase()] : [])
-        ).slice(0, 6);
-        if (explicitOther && !otherAliases.includes(explicitOther.toLowerCase()) && otherAliases.length < 6) {
-          otherAliases.push(explicitOther.toLowerCase());
-        }
+        if (!otherUser) return json({ error: "تعذر تحديد طرف المحادثة" }, 404);
+        const otherAliases = (await getExpandedPresenceAliases(env, otherUser.id, otherUser.username, otherUser.email || "")).slice(0, 6);
+        if (otherAliases.length === 0) return json({ error: "طرف المحادثة غير صالح" }, 404);
 
         const convKeySet = new Set<string>();
         if (myIdentifiers[0] && otherAliases[0]) {
           const canonicalPair = [myIdentifiers[0], otherAliases[0]].sort();
           convKeySet.add(`${canonicalPair[0]}_${canonicalPair[1]}`);
         }
-        if (lowerParam) convKeySet.add(lowerParam);
         for (const ma of myIdentifiers) {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
@@ -8270,8 +8257,8 @@ export default {
 
       if (url.pathname === "/conversations" && method === "GET") {
         const auth = await getAuthUser();
-        const currentUserId = auth?.id || request.headers.get("x-user-id");
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = auth.id;
         if (env.DB) {
           await ensureAllTables(env.DB, env);
         }
@@ -8280,8 +8267,8 @@ export default {
           (await getExpandedPresenceAliases(
             env,
             String(currentUserId),
-            auth?.username || request.headers.get("x-user-name") || "",
-            auth?.email || ""
+            auth.username || "",
+            auth.email || ""
           )).slice(0, 8)
         );
         if (idSet.size === 0) idSet.add(String(currentUserId).trim().toLowerCase());
