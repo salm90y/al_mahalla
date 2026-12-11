@@ -26,42 +26,82 @@ const dbMessages: any[] = [];
 const dbFriendships: any[] = [];
 const dbFriendRequests: any[] = [];
 
-// Seed default official user (ahmed) with precomputed salt hash
-const SALT = "ps1_combat_salt_2026";
+// Passwords use per-user random salts and scrypt; no built-in accounts are created.
 function hashPassword(pass: string): string {
-  return crypto.createHash("sha256").update(pass + SALT).digest("hex");
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(String(pass), salt, 64);
+  return `scrypt:${salt.toString("hex")}:${derived.toString("hex")}`;
 }
 
-const ahmedUser: DbUser = {
-  id: "u_ahmed_1986",
-  username: "ahmed",
-  email: "ahmed1986y5@gmail.com",
-  password_hash: hashPassword("123456"),
-  avatar_url: "https://api.ahmed1986y.com/media/avatars/ahmed.jpg",
-  status: "online",
-  created_at: Date.now() - 30 * 86400 * 1000,
-  last_seen: Date.now(),
-};
-dbUsers.set("ahmed", ahmedUser);
+function verifyPassword(pass: string, stored: string): boolean {
+  try {
+    const [scheme, saltHex, hashHex] = String(stored || "").split(":");
+    if (scheme !== "scrypt" || !saltHex || !hashHex) return false;
+    const salt = Buffer.from(saltHex, "hex");
+    const expected = Buffer.from(hashHex, "hex");
+    const actual = crypto.scryptSync(String(pass), salt, expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function jwtSecret(): string {
+  const secret = String(process.env.JWT_SECRET || "").trim();
+  if (secret.length < 32) throw new Error("JWT_SECRET must be configured with at least 32 random characters");
+  return secret;
+}
 
 function createJwt(payload: any): string {
+  const secret = jwtSecret();
+  const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
-  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const sig = crypto.createHmac("sha256", "ps1-ahmed1986y-secret-2026").update(`${header}.${body}`).digest("base64url");
+  const body = Buffer.from(JSON.stringify({ ...payload, iat: now, exp: now + 30 * 24 * 60 * 60 })).toString("base64url");
+  const sig = crypto.createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
   return `${header}.${body}.${sig}`;
 }
 
 function verifyJwt(token: string): any | null {
   try {
+    const secret = jwtSecret();
     const parts = token.split(".");
     if (parts.length !== 3) return null;
     const [header, body, sig] = parts;
-    const expectedSig = crypto.createHmac("sha256", "ps1-ahmed1986y-secret-2026").update(`${header}.${body}`).digest("base64url");
-    if (sig !== expectedSig) return null;
-    return JSON.parse(Buffer.from(body, "base64url").toString("utf-8"));
+    const parsedHeader = JSON.parse(Buffer.from(header, "base64url").toString("utf-8"));
+    if (parsedHeader?.alg !== "HS256" || parsedHeader?.typ !== "JWT") return null;
+    const expectedSig = crypto.createHmac("sha256", secret).update(`${header}.${body}`).digest();
+    const suppliedSig = Buffer.from(sig, "base64url");
+    if (expectedSig.length !== suppliedSig.length || !crypto.timingSafeEqual(expectedSig, suppliedSig)) return null;
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf-8"));
+    if (!Number.isFinite(Number(payload.exp)) || Number(payload.exp) <= Math.floor(Date.now() / 1000)) return null;
+    return payload;
   } catch {
     return null;
   }
+}
+
+function assertPublicHttpUrl(raw: string): URL {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("Only HTTP(S) URLs are allowed");
+  if (parsed.username || parsed.password) throw new Error("URL credentials are not allowed");
+  const host = parsed.hostname.toLowerCase().replace(/^\\[|\\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+      host.endsWith(".internal") || host === "metadata.google.internal" ||
+      /^[0-9.]+$/.test(host) || host.includes(":")) throw new Error("Private, local, and IP-literal hosts are not allowed");
+  return parsed;
+}
+
+async function safeExternalFetch(raw: string, init: RequestInit = {}, maxRedirects = 4): Promise<Response> {
+  let current = assertPublicHttpUrl(raw);
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const response = await fetch(current.toString(), { ...init, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get("location");
+    if (!location) return response;
+    if (hop === maxRedirects) throw new Error("Too many redirects");
+    current = assertPublicHttpUrl(new URL(location, current).toString());
+  }
+  throw new Error("Redirect validation failed");
 }
 
 async function startServer() {
@@ -101,6 +141,11 @@ async function startServer() {
     if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
     const token = authHeader.substring(7);
     return verifyJwt(token);
+  }
+
+  function isLocalAdmin(auth: any): boolean {
+    const allowedIds = String(process.env.LOCAL_ADMIN_USER_IDS || "").split(",").map(v => v.trim()).filter(Boolean);
+    return !!auth?.id && allowedIds.includes(String(auth.id));
   }
 
   // ----------------- Auth: POST /auth/register -----------------
@@ -171,7 +216,7 @@ async function startServer() {
 
     // Compare hash
     const passHash = hashPassword(password);
-    if (user.password_hash !== passHash) {
+    if (!verifyPassword(password, user.password_hash)) {
       return res.status(401).json({ error: "بيانات الدخول غير صحيحة" });
     }
 
@@ -806,7 +851,7 @@ async function startServer() {
       id: newId,
       username: clean,
       email: "",
-      password_hash: hashPassword("123456"),
+      password_hash: "",
       avatar_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(clean)}&background=random`,
       status: "offline",
       created_at: now,
@@ -1166,6 +1211,7 @@ async function startServer() {
   app.get(['/api/admin/users', '/admin/users'], (req, res) => {
     const auth = getAuth(req);
     if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    if (!isLocalAdmin(auth)) return res.status(403).json({ error: "Forbidden" });
     const users = Array.from(dbUsers.values()).map(u => ({
       id: u.id,
       username: u.username,
@@ -1181,6 +1227,7 @@ async function startServer() {
   app.delete(['/api/admin/users/:username', '/admin/users/:username'], (req, res) => {
     const auth = getAuth(req);
     if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    if (!isLocalAdmin(auth)) return res.status(403).json({ error: "Forbidden" });
     const target = req.params.username.toLowerCase();
     dbUsers.delete(target);
     res.json({ success: true });
@@ -1189,6 +1236,7 @@ async function startServer() {
   app.put(['/api/admin/users/:username', '/admin/users/:username'], (req, res) => {
     const auth = getAuth(req);
     if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    if (!isLocalAdmin(auth)) return res.status(403).json({ error: "Forbidden" });
     const target = req.params.username.toLowerCase();
     const user = dbUsers.get(target);
     if (!user) return res.status(404).json({ error: "User not found" });
@@ -1202,6 +1250,7 @@ async function startServer() {
   app.post(['/api/admin/users', '/admin/users'], (req, res) => {
     const auth = getAuth(req);
     if (!auth) return res.status(401).json({ error: "Unauthorized" });
+    if (!isLocalAdmin(auth)) return res.status(403).json({ error: "Forbidden" });
     const { username, password, email, avatar_url } = req.body || {};
     if (!username || !password) return res.status(400).json({ error: "Missing fields" });
     const clean = username.trim().toLowerCase();
@@ -1304,7 +1353,7 @@ async function startServer() {
     if (!targetUrl) return res.status(400).send('Missing url parameter');
 
     try {
-      const response = await fetch(targetUrl, {
+      const response = await safeExternalFetch(targetUrl, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
           'Referer': 'http://maxshowplayer.site:2052/',
@@ -1364,7 +1413,7 @@ async function startServer() {
     if (!chunkUrl) return res.status(400).send('Missing chunk url');
 
     try {
-      const response = await fetch(chunkUrl, {
+      const response = await safeExternalFetch(chunkUrl, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
           'Referer': 'http://maxshowplayer.site:2052/',
@@ -1428,6 +1477,12 @@ async function startServer() {
 
   wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const token = String(parsedUrl.searchParams.get("token") || "");
+    const auth = verifyJwt(token);
+    if (!auth?.id || !auth?.username) {
+      ws.close(1008, "Authentication required");
+      return;
+    }
     let currentRoom = '';
 
     if (parsedUrl.pathname.startsWith('/ws/')) {
