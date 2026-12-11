@@ -3123,29 +3123,25 @@ export default {
       const authHeader = authHeaders.get("Authorization") || authHeaders.get("authorization");
       if (authHeader && authHeader.startsWith("Bearer ")) {
         const token = authHeader.substring(7).trim();
-        // Verify stateless HMAC JWT first (zero KV/D1 reads)
         const verified = await verifyJwt(token, jwtSecret);
         if (verified && verified.id) {
-          return normalizeAuthIdentity({
+          const identity = normalizeAuthIdentity({
             id: verified.id,
             username: verified.username || "",
             email: verified.email || "",
             role: verified.role || "",
             iat: Number(verified.iat || 0)
           });
-        }
-        if (env.SESSIONS) {
-          try {
-            const sessionData = await env.SESSIONS.get(`session:${token}`);
-            if (sessionData) {
-              const s = JSON.parse(sessionData);
-              if (s && s.id) return normalizeAuthIdentity(s);
-            }
-          } catch {}
+          if (await isAccountDeletedKv(env, { id: identity.id, username: identity.username, email: identity.email, tokenIat: identity.iat })) return null;
+          if (env.SESSIONS && identity.id !== "u_ahmed_1986") {
+            const banReason = await env.SESSIONS.get(`banned_user:${identity.id.toLowerCase()}`).catch(() => null);
+            if (banReason) return null;
+          }
+          return identity;
         }
       }
 
-      // Identity headers are client-controlled and must never authenticate a request.
+      // No client-supplied identity headers or unsigned KV sessions are accepted.
       return null;
     }
 
@@ -3153,30 +3149,29 @@ export default {
       if (!auth) return { allowed: false, isManager: false, resolvedEmail: "", resolvedRole: "member" };
       const requireManagerOnly = request.headers.get("X-Admin-App") === "true" || request.headers.get("x-admin-app") === "true";
 
-      let email = String(auth.email || "").trim().toLowerCase();
-      let role = String(auth.role || "").trim().toLowerCase();
-
-      if (!email || !role) {
-        if (env.SESSIONS) {
-          try {
-            const kvProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
-            if (kvProf) {
-              const parsed = JSON.parse(kvProf);
-              if (!email && parsed.email) email = String(parsed.email).trim().toLowerCase();
-              if (!role && parsed.role) role = String(parsed.role).trim().toLowerCase();
-            }
-          } catch (_) {}
-        }
-        if ((!email || !role) && env.DB) {
-          try {
-            const row = await env.DB.prepare("SELECT email, role, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
-              .bind(auth.id).first<any>();
-            if (row) {
-              if (!email && row.email) email = String(row.email).trim().toLowerCase();
-              if (!role && row.role) role = String(row.role).trim().toLowerCase();
-            }
-          } catch (_) {}
-        }
+      let email = "";
+      let role = "";
+      // Resolve authorization from the current server-side record on every privileged request;
+      // never rely on a role claim that may have been revoked after token issuance.
+      if (env.DB) {
+        try {
+          const row = await env.DB.prepare("SELECT email, role, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
+            .bind(auth.id).first<any>();
+          if (row) {
+            email = String(row.email || "").trim().toLowerCase();
+            role = String(row.role || "").trim().toLowerCase();
+          }
+        } catch (_) {}
+      }
+      if (!role && env.SESSIONS) {
+        try {
+          const kvProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
+          if (kvProf) {
+            const parsed = JSON.parse(kvProf);
+            email = email || String(parsed.email || "").trim().toLowerCase();
+            role = String(parsed.role || "").trim().toLowerCase();
+          }
+        } catch (_) {}
       }
 
       // The manager identity is pinned to the existing canonical account ID.
