@@ -7458,8 +7458,8 @@ export default {
         (url.pathname.startsWith("/conversations/") && method === "DELETE")
       ) {
         const auth = await getAuthUser();
-        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = String(auth.id).trim();
 
         const body = method === "POST" ? await request.json<any>().catch(() => ({})) : {};
         const pathOther = url.pathname.startsWith("/conversations/") ? url.pathname.replace("/conversations/", "").trim() : "";
@@ -7468,14 +7468,14 @@ export default {
         const deleteConversation = body.delete_conversation !== false && url.pathname.indexOf("clear") === -1;
         const now = Date.now();
 
-        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const myAliases = await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || "");
         const resolvedOther = rawOther ? await resolveUserFast(rawOther).catch(() => null) : null;
-        const otherId = resolvedOther?.id || rawOther;
-        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || rawOther, resolvedOther?.email || "");
+        if (!resolvedOther?.id) return json({ error: "طرف المحادثة غير معروف" }, 404);
+        const otherId = resolvedOther.id;
+        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther.username || "", resolvedOther.email || "");
+        if (otherAliases.length === 0) return json({ error: "طرف المحادثة غير صالح" }, 404);
 
         const convCandidates = new Set<string>();
-        const reqConvId = String(body.conversation_id || "").trim().toLowerCase();
-        if (reqConvId) convCandidates.add(reqConvId);
         for (const ma of myAliases) {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
