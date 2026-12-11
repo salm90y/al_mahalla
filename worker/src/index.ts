@@ -9368,18 +9368,28 @@ export default {
       if ((url.pathname === "/api/youtube/rooms/get" || url.pathname === "/youtube/rooms/get") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rawCode = (url.searchParams.get("code") || "").replace(/[^0-9]/g, "");
-        const rawRoomId = url.searchParams.get("id") || "";
+        const rawRoomId = String(url.searchParams.get("id") || "").trim();
+        if (!rawRoomId && !rawCode) return json({ success: false, error: "معرف الغرفة غير صالح" }, 400);
 
+        let room: any = null;
+        let storedHostId = "";
+        let storedPrivacy = "";
         if (env.DB) {
           try {
             let row: any = null;
             if (rawRoomId) {
-              row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1`).bind(rawRoomId).first();
+              row = await env.DB.prepare(
+                "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1"
+              ).bind(rawRoomId).first<any>();
             } else if (rawCode) {
-              row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND (room_code = ? OR room_code = ?) LIMIT 1`).bind(`#YT-${rawCode}`, rawCode).first();
+              row = await env.DB.prepare(
+                "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'youtube' AND (room_code = ? OR room_code = ?) LIMIT 1"
+              ).bind("#YT-" + rawCode, rawCode).first<any>();
             }
             if (row?.payload_json) {
-              return json({ success: true, room: JSON.parse(row.payload_json) });
+              room = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || room?.hostId || "");
+              storedPrivacy = String(row.privacy_mode || room?.privacyMode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
         }
@@ -9387,21 +9397,67 @@ export default {
         let targetRoomId = rawRoomId;
         if (!targetRoomId && rawCode && env.SESSIONS) {
           try {
-            targetRoomId = (await env.SESSIONS.get(`yt_code:${rawCode}`)) || "";
-          } catch (e) {}
+            targetRoomId = (await env.SESSIONS.get("yt_code:" + rawCode)) || "";
+          } catch (_) {}
         }
-
-        if (targetRoomId && env.SESSIONS) {
+        if (!room && targetRoomId && env.SESSIONS) {
           try {
-            const rRaw = await env.SESSIONS.get(`yt_room:${targetRoomId}`);
-            if (rRaw) {
-              const room = JSON.parse(rRaw);
-              return json({ success: true, room });
+            const raw = await env.SESSIONS.get("yt_room:" + targetRoomId);
+            if (raw) {
+              room = JSON.parse(raw);
+              storedHostId = String(room?.hostId || "");
+              storedPrivacy = String(room?.privacyMode || "PUBLIC").toUpperCase();
             }
-          } catch (e) {}
+          } catch (_) {}
         }
+        if (!room) return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
 
-        return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
+        const privacyMode = String(storedPrivacy || room?.privacyMode || "PUBLIC").toUpperCase();
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacyMode)) {
+          return json({ success: false, error: "إعداد خصوصية الغرفة غير صالح" }, 403);
+        }
+        if (privacyMode !== "PUBLIC") {
+          const auth = await getAuthUser();
+          if (!auth?.id) return json({ success: false, error: "يلزم تسجيل الدخول لهذه الغرفة" }, 401);
+          const myAliases = new Set(getIdentityAliases(auth).map((value) => String(value).trim().toLowerCase()));
+          if (storedHostId && myAliases.has(storedHostId.toLowerCase())) {
+            return json({ success: true, room });
+          }
+
+          let hasInvite = false;
+          if (env.DB) {
+            const aliases = Array.from(myAliases).filter(Boolean);
+            if (aliases.length > 0) {
+              const placeholders = aliases.map(() => "?").join(",");
+              const invite = await env.DB.prepare(
+                "SELECT id FROM room_invites WHERE room_id = ? AND LOWER(invitee_id) IN (" + placeholders + ") AND status IN ('pending', 'accepted') LIMIT 1"
+              ).bind(room.roomId || targetRoomId, ...aliases).first<any>().catch(() => null);
+              hasInvite = !!invite;
+            }
+          }
+          if (hasInvite) return json({ success: true, room });
+
+          if (privacyMode === "FRIENDS" && storedHostId && env.DB) {
+            const host = await resolveUserFast(storedHostId).catch(() => null);
+            const hostAliases = await getExpandedPresenceAliases(
+              env,
+              host?.id || storedHostId,
+              host?.username || "",
+              host?.email || ""
+            );
+            const myValues = Array.from(myAliases);
+            if (hostAliases.length > 0 && myValues.length > 0) {
+              const myParams = myValues.map(() => "?").join(",");
+              const hostParams = hostAliases.map(() => "?").join(",");
+              const friendship = await env.DB.prepare(
+                "SELECT 1 AS allowed FROM friendships WHERE status = 'accepted' AND COALESCE(is_blocked, 0) = 0 AND ((LOWER(user1_id) IN (" + myParams + ") AND LOWER(user2_id) IN (" + hostParams + ")) OR (LOWER(user2_id) IN (" + myParams + ") AND LOWER(user1_id) IN (" + hostParams + "))) LIMIT 1"
+              ).bind(...myValues, ...hostAliases, ...myValues, ...hostAliases).first<any>().catch(() => null);
+              if (friendship) return json({ success: true, room });
+            }
+          }
+          return json({ success: false, error: "ليس لديك دعوة أو صلاحية دخول لهذه الغرفة" }, 403);
+        }
+        return json({ success: true, room });
       }
 
       // 4. Update room video and state in real-time
