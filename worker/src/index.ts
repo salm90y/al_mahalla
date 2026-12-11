@@ -5518,7 +5518,6 @@ export default {
           headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
           headers.set("Cache-Control", "no-store, no-transform");
           headers.set("etag", headObj.httpEtag);
-          headers.set("Access-Control-Allow-Origin", "*");
           return new Response(null, { status: 200, headers });
         }
 
@@ -5533,7 +5532,7 @@ export default {
             if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
               return new Response("Range Not Satisfiable", {
                 status: 416,
-                headers: { "Content-Range": `bytes */${totalSize}`, "Access-Control-Allow-Origin": "*" }
+                headers: { "Content-Range": `bytes */${totalSize}` }
               });
             }
             const length = end - start + 1;
@@ -5548,8 +5547,7 @@ export default {
             headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
             headers.set("Cache-Control", "no-store, no-transform");
             headers.set("etag", rangedObj.httpEtag);
-            headers.set("Access-Control-Allow-Origin", "*");
-            return new Response(rangedObj.body, { status: 206, headers });
+              return new Response(rangedObj.body, { status: 206, headers });
           }
         }
 
@@ -5564,7 +5562,6 @@ export default {
         headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
         headers.set("Cache-Control", "no-store, no-transform");
         headers.set("etag", object.httpEtag);
-        headers.set("Access-Control-Allow-Origin", "*");
         return new Response(object.body, { status: 200, headers });
       }
 
@@ -6889,7 +6886,6 @@ export default {
         const headers = new Headers();
         object.writeHttpMetadata(headers);
         headers.set("etag", object.httpEtag);
-        headers.set("Access-Control-Allow-Origin", "*");
 
         return new Response(object.body, { headers });
       }
@@ -10053,7 +10049,6 @@ export default {
           });
 
           const respHeaders = new Headers();
-          respHeaders.set("Access-Control-Allow-Origin", "*");
           respHeaders.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
           respHeaders.set("Access-Control-Allow-Headers", "*");
           respHeaders.set("Accept-Ranges", "bytes");
