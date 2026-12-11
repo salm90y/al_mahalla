@@ -11251,43 +11251,67 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/update" || url.pathname === "/tv/rooms/update") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId || roomId.length > 128) return json({ success: false, error: "معرف الغرفة غير صالح" }, 400);
+        let streamUrl = "";
+        let logoUrl = "";
+        try {
+          if (body.streamUrl) {
+            streamUrl = String(body.streamUrl).trim();
+            assertPublicHttpUrl(streamUrl);
+          }
+          if (body.logoUrl) {
+            logoUrl = String(body.logoUrl).trim();
+            assertPublicHttpUrl(logoUrl);
+          }
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الشعار غير صالح" }, 400);
+        }
+        const channelTitle = String(body.channelTitle || "").trim().slice(0, 160);
+        let updatedRoom: any = null;
+        let storedHostId = "";
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              "SELECT host_id, payload_json FROM media_rooms WHERE room_type = 'tv' AND room_id = ? LIMIT 1"
+            ).bind(roomId).first<any>();
+            if (row?.payload_json) {
+              updatedRoom = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("tv_room:" + roomId);
+            if (raw) {
+              updatedRoom = JSON.parse(raw);
+              storedHostId = String(updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        const aliases = new Set(getIdentityAliases(auth).map((value) => String(value).toLowerCase()));
+        const isHost = !!storedHostId && aliases.has(storedHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "التحديث متاح لمضيف الغرفة أو المدير فقط" }, 403);
+        }
         const now = Date.now();
-        if (roomId) {
-          let updatedRoom: any = null;
-          if (env.DB) {
-            try {
-              const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
-              if (row?.payload_json) {
-                updatedRoom = JSON.parse(row.payload_json);
-                if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
-                if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
-                if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
-                updatedRoom.lastActive = now;
-                await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
-                  .bind(JSON.stringify(updatedRoom), now, roomId).run();
-              }
-            } catch (_) {}
-          }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`tv_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
-                  if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
-                  if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await env.SESSIONS.put(`tv_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
-          }
+        if (streamUrl) updatedRoom.streamUrl = streamUrl;
+        if (channelTitle) updatedRoom.currentChannelTitle = channelTitle;
+        if (logoUrl) updatedRoom.logoUrl = logoUrl;
+        updatedRoom.lastActive = now;
+        if (env.DB) {
+          await env.DB.prepare("UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ? AND room_type = 'tv'")
+            .bind(JSON.stringify(updatedRoom), now, roomId).run();
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put("tv_room:" + roomId, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
         }
         return json({ success: true });
       }
@@ -11330,11 +11354,11 @@ export default {
           } catch (_) {}
         }
 
+        if (!roomHostId && !roomHostName) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
         const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
         const isHostCaller =
           (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
-          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
-          (roomHostId === "" && roomHostName === "");
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase()));
 
         if (!isAdminCaller && !isHostCaller) {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
