@@ -46,6 +46,7 @@ export interface Env {
   AGORA_APP_CERTIFICATE?: string;
   DOMAIN?: string;
   API_DOMAIN?: string;
+  ALLOWED_ORIGINS?: string;
   WHATSAPP_PHONE_NUMBER_ID?: string;
   WHATSAPP_ACCESS_TOKEN?: string;
   WHATSAPP_OTP_TEMPLATE?: string;
@@ -2935,10 +2936,14 @@ export default {
     const method = request.method;
     const jwtSecret = String(env.JWT_SECRET || "").trim();
 
+    const requestOrigin = request.headers.get("Origin") || "";
+    const allowedOrigins = String(env.ALLOWED_ORIGINS || "https://al-mahalla.ahmed1986y.com")
+      .split(",").map((value) => value.trim()).filter(Boolean);
     const corsHeaders = {
-      "Access-Control-Allow-Origin": "*",
+      ...(requestOrigin && allowedOrigins.includes(requestOrigin) ? { "Access-Control-Allow-Origin": requestOrigin } : {}),
+      "Vary": "Origin",
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Admin-App, X-User-Id, X-User-Name",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Admin-App",
     };
 
     if (method === "OPTIONS") {
