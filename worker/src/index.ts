@@ -7316,41 +7316,57 @@ export default {
         (url.pathname.startsWith("/messages/item/") && method === "DELETE")
       ) {
         const auth = await getAuthUser();
-        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = String(auth.id).trim();
 
         const body = method === "POST" ? await request.json<any>().catch(() => ({})) : {};
         const pathItemId = url.pathname.startsWith("/messages/item/") ? url.pathname.replace("/messages/item/", "").trim() : "";
         const rawIds: string[] = Array.isArray(body.message_ids)
-          ? body.message_ids.map((x: any) => String(x || "").trim()).filter(Boolean)
+          ? Array.from(new Set(body.message_ids.map((x: any) => String(x || "").trim()).filter(Boolean)))
           : [];
         const singleId = String(body.message_id || pathItemId || "").trim();
         if (singleId && !rawIds.includes(singleId)) rawIds.push(singleId);
         if (rawIds.length === 0) return json({ error: "message_id is required" }, 400);
+        if (!env.DB) return json({ error: "خدمة الرسائل غير متاحة" }, 503);
 
-        const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
-        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
-        const otherRaw = String(body.other_user_id || url.searchParams.get("other_user_id") || "").trim();
-        const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
-        const otherId = resolvedOther?.id || otherRaw;
-        const otherAliases = otherId ? await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "") : [];
+        const myAliases = await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || "");
+        const myAliasSet = new Set(myAliases.map((value) => String(value).trim().toLowerCase()));
+        const placeholders = rawIds.map(() => "?").join(",");
+        const targetResult = await env.DB.prepare(
+          "SELECT id, conversation_id, sender_id, receiver_id FROM private_messages WHERE id IN (" + placeholders + ")"
+        ).bind(...rawIds).all<any>();
+        const targetRows = (targetResult.results || []) as any[];
+        if (targetRows.length !== rawIds.length) return json({ error: "بعض الرسائل غير موجودة" }, 404);
 
         const convCandidates = new Set<string>();
-        const clientConvId = String(body.conversation_id || url.searchParams.get("conversation_id") || "").trim().toLowerCase();
-        if (clientConvId) convCandidates.add(clientConvId);
-        if (myAliases[0] && otherId) {
-          const sorted = [myAliases[0], otherId.toLowerCase()].sort();
-          convCandidates.add(`${sorted[0]}_${sorted[1]}`);
-          if (otherAliases.length > 0) {
-            for (const ma of myAliases) {
-              for (const oa of otherAliases) {
-                const pair = [ma, oa].sort();
-                convCandidates.add(`${pair[0]}_${pair[1]}`);
-              }
-            }
+        const otherIdSet = new Set<string>();
+        for (const row of targetRows) {
+          const sender = String(row.sender_id || "").trim().toLowerCase();
+          const receiver = String(row.receiver_id || "").trim().toLowerCase();
+          if (myAliasSet.has(sender)) {
+            if (receiver) otherIdSet.add(receiver);
+          } else if (myAliasSet.has(receiver)) {
+            if (sender) otherIdSet.add(sender);
+          } else {
+            return json({ error: "لا تملك صلاحية حذف رسالة خارج محادثاتك" }, 403);
           }
+          const conversationId = String(row.conversation_id || "").trim().toLowerCase();
+          if (!conversationId) return json({ error: "معرف المحادثة غير صالح" }, 409);
+          convCandidates.add(conversationId);
         }
-
+        const otherAliasSet = new Set<string>();
+        for (const otherRaw of otherIdSet) {
+          const resolved = await resolveUserFast(otherRaw).catch(() => null);
+          const aliases = await getExpandedPresenceAliases(
+            env,
+            resolved?.id || otherRaw,
+            resolved?.username || "",
+            resolved?.email || ""
+          );
+          for (const alias of aliases) otherAliasSet.add(String(alias).trim().toLowerCase());
+        }
+        const otherAliases = Array.from(otherAliasSet);
+        const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
         const convList = Array.from(convCandidates).filter(Boolean);
 
         // 1. Write KV Tombstones (quota-proof, instant, permanent)
