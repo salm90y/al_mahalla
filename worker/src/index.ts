@@ -6,6 +6,33 @@
 
 console.log("CHECK: D1 EXISTS? R2 EXISTS? KV EXISTS? GITHUB CONNECTED? DOMAIN CONNECTED? -> D1: true, R2: true, KV: true, GITHUB: true, DOMAIN: true");
 
+
+function assertPublicHttpUrl(raw: string): URL {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("Only HTTP(S) URLs are allowed");
+  if (parsed.username || parsed.password) throw new Error("URL credentials are not allowed");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+      host.endsWith(".internal") || host === "metadata.google.internal" ||
+      /^[0-9.]+$/.test(host) || host.includes(":")) {
+    throw new Error("Private, local, and IP-literal hosts are not allowed");
+  }
+  return parsed;
+}
+
+async function safeExternalFetch(raw: string, init: RequestInit = {}, maxRedirects = 4): Promise<Response> {
+  let current = assertPublicHttpUrl(raw);
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const response = await fetch(current.toString(), { ...init, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get("location");
+    if (!location) return response;
+    if (hop === maxRedirects) throw new Error("Too many redirects");
+    current = assertPublicHttpUrl(new URL(location, current).toString());
+  }
+  throw new Error("Redirect validation failed");
+}
+
 export interface Env {
   DB: D1Database;
   SESSIONS: KVNamespace;
@@ -9929,7 +9956,7 @@ export default {
           const rangeHeader = request.headers.get("range");
           if (rangeHeader) reqHeaders["Range"] = rangeHeader;
 
-          const upstream = await fetch(targetUrl, { headers: reqHeaders, redirect: "follow" });
+          const upstream = await safeExternalFetch(targetUrl, { headers: reqHeaders });
           const cType = upstream.headers.get("content-type") || "";
           const isHls = targetUrl.includes(".m3u8") || cType.includes("mpegurl");
           if (isHls) {
@@ -9967,7 +9994,7 @@ export default {
         if (!targetUrl) return new Response("Missing url", { status: 400, headers: corsHeaders });
         const ua = url.searchParams.get("ua") || "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
         try {
-          const upstream = await fetch(targetUrl, { headers: { "User-Agent": ua, "Accept": "*/*" }, redirect: "follow" });
+          const upstream = await safeExternalFetch(targetUrl, { headers: { "User-Agent": ua, "Accept": "*/*" } });
           const outHeaders = new Headers(corsHeaders);
           ["content-type", "content-length", "content-range", "accept-ranges"].forEach((h) => {
             const v = upstream.headers.get(h);
@@ -10037,7 +10064,7 @@ export default {
             forwardHeaders.set("Range", request.headers.get("Range")!);
           }
 
-          const streamResp = await fetch(resolvedUrl, {
+          const streamResp = await safeExternalFetch(resolvedUrl, {
             method: request.method,
             headers: forwardHeaders
           });
@@ -10584,7 +10611,7 @@ export default {
         
         let syncedCount = 0;
         try {
-          const m3uRes = await fetch(m3uSource, { headers: { "User-Agent": "Mozilla/5.0" } });
+          const m3uRes = await safeExternalFetch(m3uSource, { headers: { "User-Agent": "Mozilla/5.0" } });
           const m3uText = await m3uRes.text();
           const lines = m3uText.split("\n");
           let currentTitle = "";
@@ -10641,14 +10668,12 @@ export default {
             return h;
           };
 
-          let upstreamRes = await fetch(targetUrl, {
-            headers: buildProxyHeaders("VLC/3.0.18 LibVLC/3.0.18"),
-            redirect: "follow"
+          let upstreamRes = await safeExternalFetch(targetUrl, {
+            headers: buildProxyHeaders("VLC/3.0.18 LibVLC/3.0.18")
           });
           if (!upstreamRes.ok && (upstreamRes.status === 403 || upstreamRes.status === 401 || upstreamRes.status === 406)) {
-            upstreamRes = await fetch(targetUrl, {
-              headers: buildProxyHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
-              redirect: "follow"
+            upstreamRes = await safeExternalFetch(targetUrl, {
+              headers: buildProxyHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
             });
           }
 
@@ -10732,9 +10757,8 @@ export default {
             "Accept": "*/*"
           };
           if (chunkOrigin) chunkReqHeaders["Referer"] = chunkOrigin;
-          const chunkRes = await fetch(chunkUrl, {
-            headers: chunkReqHeaders,
-            redirect: "follow"
+          const chunkRes = await safeExternalFetch(chunkUrl, {
+            headers: chunkReqHeaders
           });
 
           const chunkHeaders = new Headers(corsHeaders);
@@ -11152,17 +11176,15 @@ export default {
           return json({ error: "رابط M3U غير صالح" }, 400);
         }
         try {
-          let resp = await fetch(targetUrl, {
-            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18", "Accept": "*/*" },
-            redirect: "follow"
+          let resp = await safeExternalFetch(targetUrl, {
+            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18", "Accept": "*/*" }
           });
           if (!resp.ok && (resp.status === 403 || resp.status === 401 || resp.status === 406)) {
-            resp = await fetch(targetUrl, {
+            resp = await safeExternalFetch(targetUrl, {
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "*/*"
-              },
-              redirect: "follow"
+              }
             });
           }
           if (!resp.ok) {
