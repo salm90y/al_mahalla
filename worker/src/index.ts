@@ -277,10 +277,7 @@ function isD1QuotaOrLockError(err: any): boolean {
 
 const ADMIN_MANAGER_EMAIL = "ahmed1986y5@gmail.com";
 
-function normalizeUserRole(rawRole: any, email?: string | null, username?: string | null): "admin" | "moderator" | "member" {
-  const e = String(email || "").trim().toLowerCase();
-  const u = String(username || "").trim().toLowerCase();
-  if (e === ADMIN_MANAGER_EMAIL || u === "ahmed") return "admin";
+function normalizeUserRole(rawRole: any, _email?: string | null, _username?: string | null): "admin" | "moderator" | "member" {
   const r = String(rawRole || "").trim().toLowerCase();
   if (r === "admin" || r === "أدمن" || r === "مدير" || r === "manager" || r === "superadmin") return "admin";
   if (r === "moderator" || r === "مشرف" || r === "mod") return "moderator";
@@ -1402,6 +1399,7 @@ async function tryDecryptChatText(cipherText: any, convId: any): Promise<string>
 }
 
 async function signJwt(payload: any, secret: string): Promise<string> {
+  if (!secret || secret.length < 32) throw new Error("JWT_SECRET must be configured with at least 32 characters");
   const header = { alg: "HS256", typ: "JWT" };
   const encodeBase64Url = (obj: any) =>
     btoa(JSON.stringify(obj)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -1428,9 +1426,12 @@ async function signJwt(payload: any, secret: string): Promise<string> {
 
 async function verifyJwt(token: string, secret: string): Promise<any | null> {
   try {
+    if (!secret || secret.length < 32) return null;
     const parts = token.split(".");
     if (parts.length !== 3) return null;
     const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(atob(headerB64.replace(/-/g, "+").replace(/_/g, "/")));
+    if (!header || header.alg !== "HS256" || header.typ !== "JWT") return null;
 
     const data = `${headerB64}.${payloadB64}`;
     const key = await crypto.subtle.importKey(
@@ -1471,7 +1472,6 @@ async function signHmacText(text: string, secret: string): Promise<string> {
 }
 
 const DEFAULT_ZEGO_APP_ID = 1477087305;
-const DEFAULT_ZEGO_APP_SIGN = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d";
 
 async function getZegoRuntimeConfig(env: Env): Promise<{
   appId: number;
@@ -1500,7 +1500,7 @@ async function getZegoRuntimeConfig(env: Env): Promise<{
   const appId = kvAppId > 0 ? kvAppId : (envAppId > 0 ? envAppId : DEFAULT_ZEGO_APP_ID);
   const appSign = hasKvAppSign
     ? String(kvCfg.appSign).trim()
-    : (envAppSign || DEFAULT_ZEGO_APP_SIGN);
+    : envAppSign;
   const serverSecret = hasKvSecret
     ? String(kvCfg.serverSecret).trim()
     : envSecret;
@@ -2923,7 +2923,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method;
-    const jwtSecret = env.JWT_SECRET || "ps1-ahmed1986y-secret-2026";
+    const jwtSecret = String(env.JWT_SECRET || "").trim();
 
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
@@ -2940,6 +2940,11 @@ export default {
         status,
         headers: { "Content-Type": "application/json; charset=utf-8", ...corsHeaders },
       });
+
+    // Never run authentication-dependent APIs with a public, built-in signing key.
+    if (!jwtSecret && !["/", "/health", "/privacy", "/terms"].includes(url.pathname)) {
+      return json({ error: "إعداد JWT_SECRET مفقود في Cloudflare Worker Secrets" }, 503);
+    }
 
     async function resolveUserFast(rawKey: string): Promise<{ id: string; username: string; email?: string; display_name?: string; avatar_url?: string } | null> {
       const cleanKey = String(rawKey || "").trim().replace(/^@+/, "");
@@ -3057,10 +3062,15 @@ export default {
     }
 
     async function getAuthUser(): Promise<{ id: string; username: string; email?: string; role?: string; iat?: number } | null> {
+      return getAuthUserForRequest(request);
+    }
+
+    async function getAuthUserForRequest(authRequest: Request): Promise<{ id: string; username: string; email?: string; role?: string; iat?: number } | null> {
+      if (!jwtSecret) return null;
       const normalizeAuthIdentity = (raw: { id: string; username?: string; email?: string; role?: string; iat?: number }) => {
         const em = String(raw.email || "").trim().toLowerCase();
         const un = String(raw.username || "").trim().toLowerCase();
-        if (em === ADMIN_MANAGER_EMAIL || un === "ahmed" || raw.id === "u_ahmed_1986") {
+        if (raw.id === "u_ahmed_1986") {
           return {
             id: "u_ahmed_1986",
             username: "ahmed",
@@ -3078,7 +3088,7 @@ export default {
         };
       };
 
-      const authHeader = request.headers.get("Authorization") || request.headers.get("authorization");
+      const authHeader = authRequest.headers.get("Authorization") || authRequest.headers.get("authorization");
       if (authHeader && authHeader.startsWith("Bearer ")) {
         const token = authHeader.substring(7).trim();
         // Verify stateless HMAC JWT first (zero KV/D1 reads)
@@ -3103,16 +3113,7 @@ export default {
         }
       }
 
-      // Check header fallback with isolate/KV cache
-      const headerUserId = request.headers.get("x-user-id") || request.headers.get("X-User-Id");
-      if (headerUserId && headerUserId !== "null" && headerUserId !== "undefined" && headerUserId.trim() !== "") {
-        const cleanHeaderId = headerUserId.trim();
-        const resolved = await resolveUserFast(cleanHeaderId);
-        if (resolved) return normalizeAuthIdentity(resolved);
-        const headerUserName = request.headers.get("x-user-name") || request.headers.get("X-User-Name") || cleanHeaderId;
-        return normalizeAuthIdentity({ id: cleanHeaderId, username: headerUserName });
-      }
-
+      // Identity headers are client-controlled and must never authenticate a request.
       return null;
     }
 
@@ -3146,10 +3147,9 @@ export default {
         }
       }
 
-      const isManager =
-        email === ADMIN_MANAGER_EMAIL ||
-        auth.id === "u_ahmed_1986" ||
-        String(auth.username || "").trim().toLowerCase() === "ahmed";
+      // The manager identity is pinned to the existing canonical account ID.
+      // Public email addresses and usernames are not proof of administrative authority.
+      const isManager = auth.id === "u_ahmed_1986";
 
       const resolvedRole = normalizeUserRole(role, email, auth.username);
       if (requireManagerOnly) {
@@ -3165,12 +3165,24 @@ export default {
         await ensureAllTables(env.DB, env);
       }
       if (url.pathname.startsWith("/ws/")) {
-        const roomId = url.pathname.replace("/ws/", "");
+        const roomId = url.pathname.replace("/ws/", "").trim();
+        if (!roomId || roomId.length > 128 || /[\\/]/.test(roomId)) {
+          return json({ error: "معرف الغرفة غير صالح" }, 400);
+        }
+        const wsUrl = new URL(request.url);
+        const queryToken = String(wsUrl.searchParams.get("token") || "").trim();
+        const authHeaders = new Headers(request.headers);
+        if (!authHeaders.has("Authorization") && queryToken) authHeaders.set("Authorization", `Bearer ${queryToken}`);
+        const authRequest = new Request(request, { headers: authHeaders });
+        const auth = await getAuthUserForRequest(authRequest);
+        if (!auth) return json({ error: "يلزم تسجيل الدخول للانضمام إلى الغرفة" }, 401);
+        wsUrl.pathname = "/websocket";
+        wsUrl.searchParams.set("userId", auth.id);
+        wsUrl.searchParams.set("username", auth.username);
+        wsUrl.searchParams.delete("token");
         const id = env.CHAT_ROOM.idFromName(roomId);
         const obj = env.CHAT_ROOM.get(id);
-        const wsUrl = new URL(request.url);
-        wsUrl.pathname = "/websocket";
-        return obj.fetch(new Request(wsUrl.toString(), request));
+        return obj.fetch(new Request(wsUrl.toString(), authRequest));
       }
 
       // POST /auth/register or /api/auth/register
@@ -3224,7 +3236,7 @@ export default {
           }
         }
 
-        const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : crypto.randomUUID();
+        const userId = crypto.randomUUID();
         const passHash = await hashPassword(String(password));
         const now = Date.now();
 
@@ -3300,60 +3312,6 @@ export default {
 
         const cleanUsername = String(username).trim().toLowerCase();
         const lookupKey = (cleanUsername === "ahemd" || cleanUsername === "ahmed") ? "ahmed" : cleanUsername;
-
-        const adminUserObj = {
-          id: "u_ahmed_1986",
-          username: "ahmed",
-          display_name: "أحمد الحلفي",
-          email: "ahmed1986y5@gmail.com",
-          avatar_url: `${url.origin}/media/avatars/ahmed.jpg`,
-          status: "online",
-          role: "admin",
-          role_label: "أدمن",
-          is_admin: true,
-          is_banned: 0,
-          auth_provider: "local",
-          email_verified: 1,
-          prevent_chat_screenshot: 0,
-          prevent_room_screenshot: 0,
-          block_friend_search: 0,
-          exact_username_search_only: 0,
-          created_at: 1786312402310,
-          last_seen: Date.now()
-        };
-
-        // Auto-seed admin if user is ahmed
-        if (lookupKey === "ahmed" && password === "123456") {
-          const adminId = adminUserObj.id;
-          const passHash = await hashPassword("123456");
-          const now = Date.now();
-          if (env.DB) {
-            await upsertUserRowInD1(env.DB, env, { ...adminUserObj, last_seen: now }, passHash, false);
-          }
-
-          const token = await signJwt({ id: adminId, username: "ahmed", email: ADMIN_MANAGER_EMAIL, role: "admin" }, jwtSecret);
-          const expiry = now + (30 * 24 * 3600 * 1000);
-
-          try {
-            if (env.DB) {
-              await env.DB.prepare(
-                "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-              ).bind(token, adminId, expiry, now).run();
-            }
-          } catch (_) {}
-          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now }, "local", undefined, passHash);
-          if (env.SESSIONS) {
-            try {
-              await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: adminId, username: "ahmed", display_name: adminUserObj.display_name, email: ADMIN_MANAGER_EMAIL, role: "admin" }), { expirationTtl: 30 * 86400 });
-            } catch (_) {}
-          }
-
-          return json({
-            success: true,
-            token,
-            user: { ...adminUserObj, last_seen: now }
-          });
-        }
 
         let user: any = null;
         if (env.DB) {
@@ -4465,7 +4423,7 @@ export default {
           }
         }
 
-        const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : ("u_" + cleanUsername + "_" + Date.now());
+        const userId = "u_" + crypto.randomUUID();
         const passHash = await hashPassword(String(password));
         const now = Date.now();
 
