@@ -6378,6 +6378,8 @@ export default {
 
       // GET /users/status or /api/users/status - Real-time online/offline presence check (KV + D1 merged by freshest timestamp + directory name enrichment)
       if ((url.pathname === "/users/status" || url.pathname === "/api/users/status") && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const targetUserId = String(url.searchParams.get("userId") || url.searchParams.get("username") || "").trim().replace(/^@+/, "");
         if (!targetUserId) return json({ error: "Missing userId" }, 400);
         const lowerTarget = targetUserId.toLowerCase();
@@ -9261,7 +9263,7 @@ export default {
                    INNER JOIN room_invites ri ON mr.room_id = ri.room_id
                    WHERE mr.room_type = 'youtube'
                      AND LOWER(ri.invitee_id) = LOWER(?)
-                     AND ri.status IN ('pending', 'accepted', 'ignored')
+                     AND ri.status IN ('pending', 'accepted')
                      AND mr.last_active > ?
                    ORDER BY ri.updated_at DESC LIMIT 40`
                 ).bind(alias, cutoff).all();
@@ -9348,7 +9350,7 @@ export default {
               const invList: any[] = invListRaw ? JSON.parse(invListRaw) : [];
               for (const inv of invList) {
                 if (!inv?.roomId || seenIds.has(inv.roomId)) continue;
-                if (inv.status !== "pending" && inv.status !== "accepted" && inv.status !== "ignored") continue;
+                if (inv.status !== "pending" && inv.status !== "accepted") continue;
                 const rRaw = await env.SESSIONS.get(`yt_room:${inv.roomId}`);
                 if (rRaw) {
                   const parsed = JSON.parse(rRaw);
