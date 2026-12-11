@@ -10605,6 +10605,10 @@ export default {
 
       // 2. Sync TV Channels from M3U Source to D1
       if ((url.pathname === "/api/tv/channels/sync" || url.pathname === "/tv/channels/sync") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ success: false, error: "يلزم تسجيل الدخول" }, 401);
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ success: false, error: "هذه العملية مخصصة للمدير" }, 403);
         if (env.DB) await ensureAllTables(env.DB, env);
         const body: any = await request.json().catch(() => ({}));
         const m3uSource = body.m3uUrl || "http://maxshowplayer.site:2052/get.php?username=13968296781874&password=20098269331298&type=m3u&output=mpegts";
@@ -11481,6 +11485,9 @@ export default {
       }
 
       if (url.pathname === "/init-db" || url.pathname === "/api/init-db") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "هذه العملية مخصصة للمدير" }, 403);
         if (env.DB) await ensureAllTables(env.DB, env, true);
         return json({ success: true, message: "Database tables initialized" });
       }
