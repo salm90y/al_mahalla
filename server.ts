@@ -111,13 +111,21 @@ async function startServer() {
   app.use(express.json({ limit: "50mb" }));
   app.use(express.raw({ type: ["image/*", "application/octet-stream"], limit: "50mb" }));
 
-  // CORS middleware
+  // CORS is restricted to explicitly configured frontend origins.
+  const allowedOrigins = new Set(
+    String(process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://localhost:5173,https://al-mahalla.ahmed1986y.com")
+      .split(",").map((value) => value.trim()).filter(Boolean)
+  );
   app.use((req, res, next) => {
-    res.header("Access-Control-Allow-Origin", "*");
+    const origin = String(req.headers.origin || "");
+    res.vary("Origin");
+    if (origin && allowedOrigins.has(origin)) {
+      res.header("Access-Control-Allow-Origin", origin);
+    }
     res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-File-Name");
     if (req.method === "OPTIONS") {
-      return res.sendStatus(200);
+      return origin && !allowedOrigins.has(origin) ? res.sendStatus(403) : res.sendStatus(204);
     }
     next();
   });
