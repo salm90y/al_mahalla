@@ -6850,7 +6850,20 @@ export default {
         if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const uploaderId = auth.id;
 
-        const contentType = request.headers.get("Content-Type") || "application/octet-stream";
+        const requestedContentType = String(request.headers.get("Content-Type") || "application/octet-stream").split(";")[0].trim().toLowerCase();
+        const allowedUploadTypes = new Set([
+          "image/jpeg", "image/png", "image/webp", "image/gif",
+          "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/aac", "audio/webm",
+          "video/mp4", "video/webm", "video/quicktime",
+          "application/pdf", "application/octet-stream"
+        ]);
+        if (!allowedUploadTypes.has(requestedContentType)) {
+          return json({ error: "نوع الملف غير مسموح برفعه" }, 415);
+        }
+        const declaredLength = Number(request.headers.get("Content-Length") || 0);
+        const maxUploadBytes = 50 * 1024 * 1024;
+        if (declaredLength > maxUploadBytes) return json({ error: "حجم الملف يتجاوز الحد المسموح (50 MB)" }, 413);
+        const contentType = requestedContentType;
         const rawFilename = request.headers.get("X-File-Name") || request.headers.get("x-file-name") || `file_${Date.now()}`;
         let filename = `file_${Date.now()}`;
         try {
@@ -6863,6 +6876,10 @@ export default {
         const key = `uploads/${uploaderId}/${Date.now()}_${safeFilename}`;
 
         const buffer = await request.arrayBuffer();
+        if (buffer.byteLength > maxUploadBytes) {
+          return json({ error: "حجم الملف يتجاوز الحد المسموح (50 MB)" }, 413);
+        }
+        if (!env.MEDIA_BUCKET) return json({ error: "خدمة تخزين الملفات غير متاحة" }, 503);
         if (env.MEDIA_BUCKET) {
           await env.MEDIA_BUCKET.put(key, buffer, {
             httpMetadata: { contentType },
@@ -6881,16 +6898,61 @@ export default {
         });
       }
 
-      // GET /media/:key
+      // GET /media/:key - public avatars; private uploads only for conversation participants
       if (url.pathname.startsWith("/media/") && method === "GET") {
-        const key = url.pathname.replace("/media/", "");
+        const key = url.pathname.slice("/media/".length);
+        if (!key || key.length > 1024 || key.includes("..") || key.startsWith("/") || key.includes("\\")) {
+          return new Response("Not found", { status: 404 });
+        }
+        const isAvatar = key.startsWith("avatars/") && /^avatars\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(key);
+        const uploadMatch = /^uploads\/([a-zA-Z0-9_-]{1,128})\/([a-zA-Z0-9._-]{1,200})$/.exec(key);
+        if (!isAvatar && !uploadMatch) {
+          // Internal R2 backups (including messages/) must never be exposed through this route.
+          return new Response("Not found", { status: 404 });
+        }
+
         const object = await env.MEDIA_BUCKET.get(key);
         if (!object) return new Response("File not found in R2 bucket", { status: 404 });
+
+        if (isAvatar) {
+          const headers = new Headers();
+          object.writeHttpMetadata(headers);
+          headers.set("etag", object.httpEtag);
+          headers.set("X-Content-Type-Options", "nosniff");
+          headers.set("Cache-Control", "public, max-age=3600");
+          return new Response(object.body, { headers });
+        }
+
+        const auth = await getAuthUser();
+        if (!auth?.id) return new Response("Unauthorized", { status: 401 });
+        const uploaderId = String(uploadMatch![1]).toLowerCase();
+        const myAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        let allowed = myAliases.has(uploaderId);
+        if (!allowed) {
+          if (!env.DB) return new Response("Authorization service unavailable", { status: 503 });
+          const aliases = Array.from(myAliases).filter(Boolean);
+          if (aliases.length === 0) return new Response("Forbidden", { status: 403 });
+          const placeholders = aliases.map(() => "?").join(",");
+          const mediaPath = "/media/" + key;
+          const mediaUrl = url.origin + mediaPath;
+          const referenced = await env.DB.prepare(
+            "SELECT 1 AS allowed FROM private_messages WHERE (media_url = ? OR content = ? OR media_url LIKE ? OR content LIKE ?) AND (LOWER(sender_id) IN (" + placeholders + ") OR LOWER(receiver_id) IN (" + placeholders + ")) LIMIT 1"
+          ).bind(mediaUrl, mediaUrl, "%" + mediaPath, "%" + mediaPath, ...aliases, ...aliases).first<any>().catch(() => null);
+          allowed = !!referenced;
+        }
+        if (!allowed) return new Response("Forbidden", { status: 403 });
+        if (object.customMetadata?.uploader && String(object.customMetadata.uploader).toLowerCase() !== uploaderId) {
+          return new Response("Forbidden", { status: 403 });
+        }
 
         const headers = new Headers();
         object.writeHttpMetadata(headers);
         headers.set("etag", object.httpEtag);
-
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Cache-Control", "private, no-store");
         return new Response(object.body, { headers });
       }
 
