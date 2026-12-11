@@ -11026,19 +11026,30 @@ export default {
 
       // 5. TV Rooms API (Create, Public, Verify, Update, Delete - D1 + KV)
       if ((url.pathname === "/api/tv/rooms/create" || url.pathname === "/tv/rooms/create") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const title = (body.title || "غرفة قنوات تلفزيونية").trim();
-        const hostName = (body.hostName || "المضيف").trim();
-        const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
-        const streamUrl = body.streamUrl || "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/501.m3u8";
-        const currentChannelTitle = body.currentChannelTitle || "beIN SPORTS News HD";
-        const logoUrl = body.logoUrl || "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80";
+        const title = String(body.title || "غرفة قنوات تلفزيونية").trim().slice(0, 100) || "غرفة قنوات تلفزيونية";
+        const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
+        const hostId = String(auth.id);
+        const streamUrl = String(body.streamUrl || "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/501.m3u8").trim();
+        const logoUrl = String(body.logoUrl || "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80").trim();
+        try {
+          assertPublicHttpUrl(streamUrl);
+          assertPublicHttpUrl(logoUrl);
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الشعار غير صالح" }, 400);
+        }
+        const currentChannelTitle = String(body.currentChannelTitle || "beIN SPORTS News HD").trim().slice(0, 160);
         const privacy = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
+          return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
+        }
 
         const codeNum = Math.floor(1000 + Math.random() * 9000);
-        const roomCode = body.roomCode || `#TV-${codeNum}`;
-        const roomId = body.roomId || `tv_room_${Date.now()}_${codeNum}`;
+        const roomCode = `#TV-${codeNum}`;
+        const roomId = `tv_room_${crypto.randomUUID().replace(/-/g, "")}`;
         const now = Date.now();
 
         const roomData = {
