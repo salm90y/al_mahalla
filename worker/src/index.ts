@@ -9557,11 +9557,13 @@ export default {
           } catch (_) {}
         }
 
+        if (!roomHostId && !roomHostName) {
+          return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        }
         const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
         const isHostCaller =
           (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
-          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
-          (roomHostId === "" && roomHostName === "");
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase()));
 
         if (!isAdminCaller && !isHostCaller) {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
