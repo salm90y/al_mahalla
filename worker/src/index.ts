@@ -7858,8 +7858,9 @@ export default {
       // ----------------- Real-Time Call Signaling Engine -----------------
       if (url.pathname === "/calls/signal" && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>();
-        const senderId = auth?.id || body.caller_id || request.headers.get("x-user-id") || "user_me";
+        const senderId = auth.id;
         if (env.SESSIONS && String(senderId).toLowerCase() !== "u_ahmed_1986") {
           const banReason = await env.SESSIONS.get(`banned_user:${String(senderId).toLowerCase()}`).catch(() => null);
           if (banReason) return json({ error: banReason }, 403);
@@ -7881,6 +7882,25 @@ export default {
         const isVideo = !!body.is_video;
         const signalType = String(body.type || "call_init").trim();
         const extra = String(body.extra || "").trim();
+        if (!["call_init", "call_ringing", "call_accepted", "call_declined", "call_ended"].includes(signalType)) {
+          return json({ error: "نوع إشارة المكالمة غير صالح" }, 400);
+        }
+        if (signalType !== "call_init") {
+          if (!env.DB) return json({ error: "خدمة المكالمات غير متاحة" }, 503);
+          const existingCall = await env.DB.prepare(
+            "SELECT caller_id, receiver_id FROM active_calls WHERE room_id = ? LIMIT 1"
+          ).bind(roomId).first<any>();
+          if (!existingCall) return json({ error: "المكالمة غير موجودة" }, 404);
+          const authenticatedAliases = new Set(
+            (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+              .map((value) => String(value).trim().toLowerCase())
+          );
+          const callCaller = String(existingCall.caller_id || "").trim().toLowerCase();
+          const callReceiver = String(existingCall.receiver_id || "").trim().toLowerCase();
+          if (!authenticatedAliases.has(callCaller) && !authenticatedAliases.has(callReceiver)) {
+            return json({ error: "لا تملك صلاحية إرسال إشارة لهذه المكالمة" }, 403);
+          }
+        }
         const now = Date.now();
 
         let resolvedReceiverName = receiverId;
