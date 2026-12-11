@@ -1256,29 +1256,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
     } catch (_) {}
   }
 
-  // Ensure the primary manager account exists in unified registry
-  if (!byKey.has("u_ahmed_1986")) {
-    const defaultPassHash = await hashPassword("123456");
-    const seededManager = buildCompactUserSnapshot({
-      id: "u_ahmed_1986",
-      username: "ahmed",
-      display_name: "أحمد الحلفي",
-      email: ADMIN_MANAGER_EMAIL,
-      avatar_url: "https://ooki-game.ahmed1986y5.workers.dev/media/avatars/ahmed.jpg",
-      status: "offline",
-      role: "admin",
-      is_banned: 0,
-      auth_provider: "local",
-      email_verified: 1,
-      created_at: 1786312402310,
-      last_seen: Date.now(),
-    });
-    byKey.set("u_ahmed_1986", seededManager);
-    if (d1Healthy && env.DB) {
-      const seededRes = await upsertUserRowInD1(env.DB, env, seededManager, defaultPassHash, false);
-      if (seededRes.ok) d1Ids.add("u_ahmed_1986");
-    }
-  }
+  // Do not bootstrap or recreate privileged accounts with a built-in password.
 
   const finalList = Array.from(byKey.values());
 
