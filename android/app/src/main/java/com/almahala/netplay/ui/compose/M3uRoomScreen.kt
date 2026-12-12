@@ -553,7 +553,7 @@ fun M3uLobbyScreen(
             topBar = {
                 Surface(
                     color = surfaceBg,
-                    shadowElevation = 2.dp,
+                    shadowElevation = 1.dp,
                     border = BorderStroke(0.6.dp, borderColor),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -561,61 +561,47 @@ fun M3uLobbyScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Surface(
-                            onClick = onBack,
-                            shape = CircleShape,
-                            color = subtleBg,
-                            border = BorderStroke(1.dp, borderColor),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowForward,
-                                    contentDescription = "رجوع",
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                        Text(
+                            text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                onClick = { refreshRooms() },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE),
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryBlue, modifier = Modifier.size(15.dp))
+                                }
                             }
-                        }
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "غرفة المشاهدة الخاصة",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (isAdmin) "أنشئ غرفة مشاهدة خاصة وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
-                                fontSize = 11.sp,
-                                fontFamily = TajawalFontFamily,
-                                color = textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        Surface(
-                            onClick = { refreshRooms() },
-                            shape = CircleShape,
-                            color = subtleBg,
-                            border = BorderStroke(1.dp, borderColor),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "تحديث",
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            Surface(
+                                onClick = onBack,
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.Default.Logout, contentDescription = "خروج", tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(13.5.dp))
+                                    Text("خروج", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A))
+                                }
                             }
                         }
                     }
