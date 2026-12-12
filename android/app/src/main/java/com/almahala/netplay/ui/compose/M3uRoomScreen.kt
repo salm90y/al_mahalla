@@ -1812,7 +1812,6 @@ fun M3uRoomScreen(
                                 }
                             }
                         }
-                    }
                 }
             }
         ) { innerPadding ->
