@@ -436,7 +436,7 @@ object YouTubeRoomManager {
 
                     // Clean up local cache if authoritative server succeeded with empty or updated list:
                     // Keep only local rooms visible to user that aren't stale deleted rooms if network returned cleanly
-                    val local = loadRoomsLocally(context).filter { isVisibleLocalRoom(it) }
+                    val local = loadRoomsLocally(context).filter { isSafeLocalFallback(it) }
                     for (loc in local) {
                         val existingIdx = resultList.indexOfFirst { it.roomId == loc.roomId || it.roomCode == loc.roomCode }
                         if (existingIdx < 0 && !resp.isSuccessful) {
