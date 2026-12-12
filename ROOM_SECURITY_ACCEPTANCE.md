@@ -29,6 +29,7 @@ Run these checks in a staging environment with two ordinary test accounts and on
    - Create a new room and confirm it does not inherit the previous room's video.
 
 5. **Private M3U room**
+   - Attempt a direct authenticated WebSocket connection using an uninvited account and the room ID; the Worker must return HTTP 403 before creating a room session.
    - Create a private room, invite account A, and keep account B uninvited.
    - Join as the owner and account A; confirm both appear in the live participant strip.
    - Change the selected M3U/M3U8 stream as the owner; confirm account A receives and plays the same stream without waiting for the polling interval.

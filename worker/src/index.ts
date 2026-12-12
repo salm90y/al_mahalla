@@ -3268,6 +3268,42 @@ export default {
         if (!authHeaders.has("Authorization") && queryToken) authHeaders.set("Authorization", `Bearer ${queryToken}`);
         const auth = await getAuthUserForRequest(authHeaders);
         if (!auth) return json({ error: "يلزم تسجيل الدخول للانضمام إلى الغرفة" }, 401);
+
+        // Private M3U rooms must be authorized on the server, not only by the Android UI.
+        // Otherwise a signed-in but uninvited account could connect directly if it guessed a room ID.
+        if (roomId.startsWith("m3u_room_")) {
+          let privateRoom: any = null;
+          if (env.DB) {
+            try {
+              const row = await env.DB.prepare(
+                "SELECT payload_json FROM media_rooms WHERE room_id = ? AND room_type = 'm3u' LIMIT 1"
+              ).bind(roomId).first<{ payload_json: string }>();
+              if (row?.payload_json) privateRoom = JSON.parse(row.payload_json);
+            } catch (error) {
+              console.warn("Unable to load private M3U room authorization from D1", error);
+            }
+          }
+          if (!privateRoom && env.SESSIONS) {
+            try {
+              const rawRoom = await env.SESSIONS.get(`m3u_room:${roomId}`);
+              if (rawRoom) privateRoom = JSON.parse(rawRoom);
+            } catch (error) {
+              console.warn("Unable to load private M3U room authorization from KV", error);
+            }
+          }
+          if (!privateRoom || privateRoom.isLive === false) {
+            return json({ error: "غرفة المشاهدة الخاصة غير موجودة أو مغلقة" }, 404);
+          }
+          const aliases = new Set(getIdentityAliases(auth).map((value: string) => value.trim().toLowerCase()));
+          const isOwner = aliases.has(String(privateRoom.hostId || "").trim().toLowerCase());
+          const adminCheck = await checkAdminAuthorized(auth);
+          const invited = Array.isArray(privateRoom.invitedUserIds) &&
+            privateRoom.invitedUserIds.some((value: unknown) => aliases.has(String(value || "").trim().toLowerCase()));
+          if (!adminCheck.allowed && !isOwner && !invited) {
+            return json({ error: "هذه الغرفة خاصة، وحسابك غير مدعو إليها" }, 403);
+          }
+        }
+
         wsUrl.pathname = "/websocket";
         wsUrl.searchParams.set("userId", auth.id);
         wsUrl.searchParams.set("username", auth.username);
