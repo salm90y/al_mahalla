@@ -56,21 +56,27 @@ object MoviesRoomManager {
 
     fun isAppOwner(context: Context): Boolean {
         return try {
-            val u = UserManager.getCurrentUser(context)
-            val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
-            val email = (u?.email ?: "").trim()
-            val role = (u?.role ?: "").trim()
-            val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
-            email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
-                uid == "u_ahmed_1986" ||
-                role == "مدير" ||
-                role == "أدمن" ||
-                name.equals("ahmed", ignoreCase = true) ||
-                name.equals("ahmed1986y5", ignoreCase = true) ||
-                name.equals("ahmed1986", ignoreCase = true)
+            val u = UserManager.getCurrentUser(context) ?: return false
+            val role = u.role.trim().lowercase()
+            u.id.trim().equals("u_ahmed_1986", ignoreCase = true) ||
+                role in setOf("admin", "أدمن", "مدير", "manager", "superadmin")
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun parsePrivacyMode(raw: String): RoomPrivacyMode = when (raw.trim().uppercase()) {
+        "PUBLIC" -> RoomPrivacyMode.PUBLIC
+        "FRIENDS" -> RoomPrivacyMode.FRIENDS
+        "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
+        "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
+        else -> RoomPrivacyMode.FRIENDS
+    }
+
+    private fun toApiPrivacyMode(mode: RoomPrivacyMode): String = when (mode) {
+        RoomPrivacyMode.PUBLIC -> "PUBLIC"
+        RoomPrivacyMode.FRIENDS -> "FRIENDS"
+        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
     }
 
     fun updateRoomMovie(context: Context, roomId: String, streamUrl: String, movieTitle: String, posterUrl: String) {
@@ -98,6 +104,7 @@ object MoviesRoomManager {
         }
         val request = Request.Builder()
             .url("$baseUrl/api/movies/rooms/update")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -140,9 +147,6 @@ object MoviesRoomManager {
             createdAt = System.currentTimeMillis()
         )
 
-        activeRealRooms.add(0, room)
-        saveRoomLocally(context, room)
-
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonBody = JSONObject().apply {
             put("roomId", roomId)
@@ -153,18 +157,19 @@ object MoviesRoomManager {
             put("streamUrl", initialStreamUrl)
             put("movieTitle", initialMovieTitle)
             put("posterUrl", initialPosterUrl)
-            put("privacy", privacyMode.name)
-            put("privacyMode", privacyMode.name)
+            put("privacy", toApiPrivacyMode(privacyMode))
+            put("privacyMode", toApiPrivacyMode(privacyMode))
         }
 
         val request = Request.Builder()
             .url("$baseUrl/api/movies/rooms/create")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onComplete(Result.success(room)) }
+                mainHandler.post { onComplete(Result.failure(IOException("تعذر إنشاء غرفة الأفلام على الخادم: " + e.message, e))) }
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
@@ -181,8 +186,11 @@ object MoviesRoomManager {
                             return
                         }
                     }
-                } catch (_: Exception) {}
-                mainHandler.post { onComplete(Result.success(room)) }
+                } catch (e: Exception) {
+                    mainHandler.post { onComplete(Result.failure(IOException("استجابة إنشاء غرفة الأفلام غير صالحة: " + e.message, e))) }
+                    return
+                }
+                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام على الخادم (HTTP " + response.code + ")"))) }
             }
         })
     }
