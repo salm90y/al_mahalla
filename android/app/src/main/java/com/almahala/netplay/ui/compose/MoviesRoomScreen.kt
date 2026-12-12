@@ -1072,7 +1072,7 @@ fun MoviesRoomScreen(
                         onClick = { isExitConfirmDialogOpen = true },
                         shape = RoundedCornerShape(12.dp),
                         color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
-                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE),
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                         modifier = Modifier.height(30.dp)
                     ) {
                         Row(
