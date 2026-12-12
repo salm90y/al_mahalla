@@ -379,11 +379,16 @@ object YouTubeRoomManager {
                 (currentUname.isNotBlank() && room.hostName.equals(currentUname, ignoreCase = true))
             return isMine
         }
+        fun isSafeLocalFallback(room: PublicYouTubeRoom): Boolean {
+            if (isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC) return true
+            return (currentUid.isNotBlank() && room.hostId.equals(currentUid, ignoreCase = true)) ||
+                (currentUname.isNotBlank() && room.hostName.equals(currentUname, ignoreCase = true))
+        }
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context).filter { isVisibleLocalRoom(it) }
+                    val local = loadRoomsLocally(context).filter { isSafeLocalFallback(it) }
                     onComplete(local)
                 }
             }
@@ -651,7 +656,7 @@ object YouTubeRoomManager {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val pMode = try {
-                        RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC"))
+                        parsePrivacyMode(o.optString("privacyMode", "PUBLIC"))
                     } catch (_: Exception) {
                         RoomPrivacyMode.PUBLIC
                     }
@@ -771,7 +776,7 @@ object YouTubeRoomManager {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val pMode = try {
-                        RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC"))
+                        parsePrivacyMode(o.optString("privacyMode", "PUBLIC"))
                     } catch (_: Exception) {
                         RoomPrivacyMode.PUBLIC
                     }
@@ -884,7 +889,7 @@ object YouTubeRoomManager {
                             for (i in 0 until arr.length()) {
                                 val item = arr.getJSONObject(i)
                                 val pMode = try {
-                                    RoomPrivacyMode.valueOf(item.optString("privacyMode", "PUBLIC"))
+                                    parsePrivacyMode(item.optString("privacyMode", "PUBLIC"))
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
