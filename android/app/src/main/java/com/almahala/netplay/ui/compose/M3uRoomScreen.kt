@@ -566,7 +566,7 @@ fun M3uLobbyScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
+                            text = "غرفة المشاهدة الخاصة",
                             fontSize = 14.5.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
