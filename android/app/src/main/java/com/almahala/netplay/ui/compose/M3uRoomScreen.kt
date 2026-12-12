@@ -592,15 +592,10 @@ fun M3uLobbyScreen(
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
                                 border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                                modifier = Modifier.height(30.dp)
+                                modifier = Modifier.size(30.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(Icons.Default.Logout, contentDescription = "خروج", tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(13.5.dp))
-                                    Text("خروج", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A))
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.ArrowForward, contentDescription = "رجوع", tint = primaryBlue, modifier = Modifier.size(15.dp))
                                 }
                             }
                         }
