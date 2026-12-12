@@ -2493,7 +2493,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v14");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v15");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -2926,10 +2926,27 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
     console.warn("Legacy TV catalog cleanup migration could not complete", cleanupError);
   }
 
+  // One-time destructive cleanup explicitly approved for all previously saved admin M3U playlists.
+  // Remove both D1 and the KV fallback so old playlists cannot reappear when the admin screen loads.
+  try {
+    const playlistMigrationId = "2026-12-12-clear-admin-m3u-playlists";
+    const applied = await db.prepare("SELECT id FROM app_migrations WHERE id = ?").bind(playlistMigrationId).first();
+    if (!applied) {
+      await db.prepare("DELETE FROM admin_m3u_playlists").run();
+      if (env?.SESSIONS) {
+        await env.SESSIONS.delete("admin_m3u_playlists_v1");
+      }
+      await db.prepare("INSERT INTO app_migrations (id, applied_at) VALUES (?, ?)")
+        .bind(playlistMigrationId, Date.now()).run();
+    }
+  } catch (playlistCleanupError) {
+    console.warn("Admin M3U playlist cleanup migration could not complete", playlistCleanupError);
+  }
+
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v14", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v15", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
