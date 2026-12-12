@@ -609,6 +609,7 @@ fun M3uLobbyScreen(
                     }
                 }
             }
+            }
         ) { innerPadding ->
             LazyColumn(
                 modifier = Modifier
