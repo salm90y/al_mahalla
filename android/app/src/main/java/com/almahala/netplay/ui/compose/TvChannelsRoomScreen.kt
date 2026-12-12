@@ -2843,7 +2843,6 @@ fun TvChannelsRoomScreen(
 // DEDICATED HELPER COMPOSABLES FOR TV ROOM
 // ----------------------------------------------------
 @Composable
-@Composable
 private fun TvDockIconButton(
     icon: ImageVector,
     label: String = "",
