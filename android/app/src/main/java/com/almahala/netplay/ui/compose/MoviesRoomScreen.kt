@@ -1042,10 +1042,62 @@ fun MoviesRoomScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 val isDark = isAppInDarkTheme()
+
+
+                // Unified compact room header matching the YouTube watch-room design.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = roomTitle,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    Surface(
+                        onClick = { isExitConfirmDialogOpen = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Logout,
+                                contentDescription = "خروج من الغرفة",
+                                tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB),
+                                modifier = Modifier.size(13.5.dp)
+                            )
+                            Text(
+                                text = "خروج",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
 
                 // ====================================================
                 // 1. DEDICATED TOP VIDEO PLAYER BOX (Pure Video Stream, Framed & Clean)
@@ -1053,11 +1105,11 @@ fun MoviesRoomScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 16.dp, start = 4.dp, end = 4.dp, bottom = 6.dp)
-                        .height(265.dp)
-                        .clip(RoundedCornerShape(16.dp))
+                        .padding(horizontal = 4.dp)
+                        .height(212.dp)
+                        .clip(RoundedCornerShape(24.dp))
                         .background(Color.Black)
-                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFCBD5E1), RoundedCornerShape(16.dp)),
+                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     AndroidView(
