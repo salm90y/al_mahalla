@@ -1248,6 +1248,10 @@ private fun M3uMultiEngineVideoPlayer(
                                     if (hls) { hls.destroy(); hls = null; }
                                     if (mpegtsPlayer) { mpegtsPlayer.destroy(); mpegtsPlayer = null; }
                                     var cleanUrl = url.toLowerCase().split('?')[0].split('#')[0];
+                                    try {
+                                      var proxiedTarget = new URL(url).searchParams.get('url');
+                                      if (proxiedTarget) cleanUrl = proxiedTarget.toLowerCase().split('?')[0].split('#')[0];
+                                    } catch(e) {}
                                     if ((cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.m2ts')) && typeof mpegts !== 'undefined' && mpegts.isSupported()) {
                                       mpegtsPlayer = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: url });
                                       mpegtsPlayer.attachMediaElement(v);
