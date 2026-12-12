@@ -901,7 +901,7 @@ fun clearAuthToken(context: Context) {
                 .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .build()
             val requestBuilder = Request.Builder().url(url).get()
-            // The Worker protects /api/agora/config with the user's session JWT.
+            // The Worker protects /api/zego/config with the user's session JWT.
             // Without this header the endpoint returns 401 and the RTC engine falls
             // back to App-ID-only mode, so remote audio/video cannot join a secured app.
             getAuthToken(context)?.let { token ->
@@ -1063,7 +1063,12 @@ fun clearAuthToken(context: Context) {
                 .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .build()
-            val req = Request.Builder().url(url).get().build()
+            val requestBuilder = Request.Builder().url(url).get()
+            // The Worker requires the authenticated session JWT before issuing Token007.
+            getAuthToken(context)?.let { token ->
+                requestBuilder.header("Authorization", "Bearer $token")
+            }
+            val req = requestBuilder.build()
             quickClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val obj = JSONObject(resp.body?.string() ?: "{}")
