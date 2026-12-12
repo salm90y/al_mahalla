@@ -224,11 +224,7 @@ object TvChannelsRoomManager {
         val roomId = "tv_room_${System.currentTimeMillis()}_$randomNum"
 
         val finalUrl = initialStreamUrl.trim()
-        if (finalUrl.isBlank()) {
-            onError("اختر قناة من قوائم الأدمن قبل إنشاء الغرفة")
-            return
-        }
-        val finalChannel = initialChannelTitle.trim().ifBlank { "قناة" }
+        val finalChannel = initialChannelTitle.trim().ifBlank { "اختر قناة من مكتبة الأدمن" }
         val finalLogo = initialLogoUrl.trim()
 
         val colors = listOf(Color(0xFF0284C7), Color(0xFF2563EB), Color(0xFF0D9488), Color(0xFF7C3AED), Color(0xFFDB2777))
