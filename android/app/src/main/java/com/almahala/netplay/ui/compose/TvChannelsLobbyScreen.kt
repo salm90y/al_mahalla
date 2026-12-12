@@ -768,7 +768,7 @@ fun TvChannelsLobbyScreen(
                                 value = newRoomTitle,
                                 onValueChange = { newRoomTitle = it },
                                 label = { Text("عنوان الغرفة", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
-                                placeholder = { Text("مثال: سهرة الدوري الإسباني beIN Sports", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                                placeholder = { Text("مثال: سهرة رياضية مع الأصدقاء", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),
                                 singleLine = true
