@@ -1000,7 +1000,7 @@ fun TvChannelsRoomScreen(
                     Surface(
                         onClick = { isExitConfirmDialogOpen = true },
                         shape = RoundedCornerShape(12.dp),
-                        color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                        color = if (isDark) DarkSurface else Color(0xFFEFF6FF),
                         border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                         modifier = Modifier.height(30.dp)
                     ) {
@@ -1366,7 +1366,7 @@ fun TvChannelsRoomScreen(
                                 Icon(
                                     imageVector = Icons.Default.People,
                                     contentDescription = null,
-                                    tint = Color(0xFF38BDF8),
+                                    tint = Color(0xFF93C5FD),
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Text(
@@ -1618,7 +1618,7 @@ fun TvChannelsRoomScreen(
                                                 onClick = { playSelectedChannel(channel) },
                                                 shape = RoundedCornerShape(15.dp),
                                                 color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
-                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))),
+                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1773,7 +1773,7 @@ fun TvChannelsRoomScreen(
                                                             Text(
                                                                 text = msg.time,
                                                                 fontSize = 8.sp,
-                                                                color = if (msg.isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
+                                                                color = if (msg.isMe) Color(0xFFDBEAFE) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
                                                                 modifier = Modifier.align(Alignment.End).padding(top = 2.dp)
                                                             )
                                                         } else if (!msg.audioUrl.isNullOrBlank()) {
@@ -1793,7 +1793,7 @@ fun TvChannelsRoomScreen(
                                                             Text(
                                                                 text = msg.time,
                                                                 fontSize = 8.sp,
-                                                                color = if (msg.isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
+                                                                color = if (msg.isMe) Color(0xFFDBEAFE) else (if (isDark) DarkTextSecondary else Color(0xFF94A3B8)),
                                                                 modifier = Modifier.align(Alignment.End).padding(top = 2.dp)
                                                             )
                                                         }
@@ -2166,7 +2166,7 @@ fun TvChannelsRoomScreen(
                                                 .size(cameraBoxSize.sizeDp)
                                                 .clip(activeBoxShape)
                                                 .background(if (isCamOpen) Color(0xFF0F172A) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC)))
-                                                .border(2.dp, if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF38BDF8) else (if (isDark) DarkBorder else Color(0xFFE2E8F0)), activeBoxShape),
+                                                .border(2.dp, if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF93C5FD) else (if (isDark) DarkBorder else Color(0xFFE2E8F0)), activeBoxShape),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (isCamOpen) {
@@ -2337,7 +2337,7 @@ fun TvChannelsRoomScreen(
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = if (isDark) DarkSurface else Color.White,
-                                        border = BorderStroke(0.5.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                        border = BorderStroke(0.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
@@ -2511,7 +2511,7 @@ fun TvChannelsRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2559,7 +2559,7 @@ fun TvChannelsRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -3006,7 +3006,7 @@ private fun TvSettingsSwitchRow(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = Color(0xFF2563EB),
                 uncheckedThumbColor = Color(0xFFCBD5E1),
-                uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
             )
         )
     }
@@ -3101,7 +3101,7 @@ private fun TvRoomVoiceBubble(
     }
 
     val fgColor = if (isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
-    val subColor = if (isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF64748B))
+    val subColor = if (isMe) Color(0xFFDBEAFE) else (if (isDark) DarkTextSecondary else Color(0xFF64748B))
     val accentBg = if (isMe) Color.White.copy(alpha = 0.22f) else Color(0xFF2563EB).copy(alpha = 0.14f)
     val accentTint = if (isMe) Color.White else Color(0xFF2563EB)
 
