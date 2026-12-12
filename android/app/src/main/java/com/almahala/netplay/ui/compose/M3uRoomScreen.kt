@@ -1252,7 +1252,7 @@ private fun M3uMultiEngineVideoPlayer(
                                       mpegtsPlayer = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: url });
                                       mpegtsPlayer.attachMediaElement(v);
                                       mpegtsPlayer.load();
-                                      mpegtsPlayer.play().catch(function(){});
+                                      mpegtsPlayer.play();
                                     } else if (typeof Hls !== 'undefined' && Hls.isSupported()) {
                                       hls = new Hls({ enableWorker: true, lowLatencyMode: true });
                                       hls.loadSource(url);
