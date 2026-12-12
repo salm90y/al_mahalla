@@ -127,6 +127,8 @@ fun CategorizedMonitorTab(
     var m3uUrl by remember { mutableStateOf("") }
     var m3uContent by remember { mutableStateOf("") }
     var isSavingM3u by remember { mutableStateOf(false) }
+    var showClearAllM3uConfirm by remember { mutableStateOf(false) }
+    var isClearingAllM3u by remember { mutableStateOf(false) }
     val m3uFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             runCatching {
@@ -741,6 +743,62 @@ fun CategorizedMonitorTab(
                         ) {
                             Text("مكتبة قوائم المشاهدة للإدارة", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                             Text("أضف أكثر من ملف M3U وصنّفه حسب الغرفة. تظهر القوائم في الغرفة المطابقة فقط.", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                            OutlinedButton(
+                                onClick = { showClearAllM3uConfirm = true },
+                                enabled = !isClearingAllM3u && adminM3uPlaylists.isNotEmpty(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = CommandRose, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isClearingAllM3u) "جارٍ تنظيف القوائم..." else "مسح جميع قوائم M3U (${adminM3uPlaylists.size})", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = CommandRose)
+                            }
+                            if (showClearAllM3uConfirm) {
+                                AlertDialog(
+                                    onDismissRequest = { if (!isClearingAllM3u) showClearAllM3uConfirm = false },
+                                    title = { Text("مسح مكتبة قوائم M3U", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold) },
+                                    text = { Text("سيتم حذف كل قوائم M3U المحفوظة للفئات الثلاث: القنوات، الأفلام، والمشاهدة الخاصة. لن يتم حذف حسابات المستخدمين.", fontFamily = TajawalFontFamily, fontSize = 13.sp) },
+                                    confirmButton = {
+                                        Button(
+                                            enabled = !isClearingAllM3u,
+                                            onClick = {
+                                                val ids = adminM3uPlaylists.map { it.id }.distinct()
+                                                if (ids.isEmpty()) {
+                                                    showClearAllM3uConfirm = false
+                                                } else {
+                                                    isClearingAllM3u = true
+                                                    var completed = 0
+                                                    var failed = 0
+                                                    ids.forEach { id ->
+                                                        AdminApiClient.deleteAdminM3uPlaylist(context, id) { ok, _ ->
+                                                            if (!ok) failed++
+                                                            completed++
+                                                            if (completed == ids.size) {
+                                                                isClearingAllM3u = false
+                                                                showClearAllM3uConfirm = false
+                                                                if (failed == 0) {
+                                                                    adminM3uPlaylists = emptyList()
+                                                                    Toast.makeText(context, "تم مسح جميع قوائم M3U", Toast.LENGTH_SHORT).show()
+                                                                } else {
+                                                                    AdminApiClient.fetchAdminM3uPlaylists(context) { loaded, list, _ ->
+                                                                        if (loaded) adminM3uPlaylists = list
+                                                                    }
+                                                                    Toast.makeText(context, "تم حذف ${ids.size - failed} من أصل ${ids.size}", Toast.LENGTH_LONG).show()
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = CommandRose)
+                                        ) { Text("مسح الكل", fontFamily = TajawalFontFamily, color = Color.White) }
+                                    },
+                                    dismissButton = {
+                                        TextButton(enabled = !isClearingAllM3u, onClick = { showClearAllM3uConfirm = false }) {
+                                            Text("إلغاء", fontFamily = TajawalFontFamily)
+                                        }
+                                    }
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                                 listOf("tv" to "غرفة القنوات", "movies" to "غرفة الأفلام", "private" to "المشاهدة الخاصة").forEach { (key, label) ->
                                     FilterChip(
