@@ -1590,14 +1590,16 @@ fun MoviesRoomScreen(
                                 // Admin-managed movies and series in responsive square cards.
                                 val visibleMovies = remember(moviesCatalog.toList(), searchQuery, selectedMediaType) {
                                     moviesCatalog.filter { movie ->
-                                        searchQuery.isBlank() ||
+                                        val matchesQuery = searchQuery.isBlank() ||
                                             movie.title.contains(searchQuery, ignoreCase = true) ||
                                             movie.name.contains(searchQuery, ignoreCase = true) ||
                                             movie.category.contains(searchQuery, ignoreCase = true)
-                                    } && when (selectedMediaType) {
-                                        "الأفلام" -> !movie.isSeries
-                                        "المسلسلات" -> movie.isSeries
-                                        else -> true
+                                        val matchesType = when (selectedMediaType) {
+                                            "الأفلام" -> !movie.isSeries
+                                            "المسلسلات" -> movie.isSeries
+                                            else -> true
+                                        }
+                                        matchesQuery && matchesType
                                     }
                                 }
                                 if (visibleMovies.isEmpty()) {
