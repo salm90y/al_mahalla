@@ -3595,7 +3595,6 @@ private fun InlinePermissionChip(
 }
 
 @Composable
-@Composable
 private fun MoviesDockIconButton(
     icon: ImageVector,
     label: String = "",
