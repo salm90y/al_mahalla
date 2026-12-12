@@ -10588,7 +10588,8 @@ export default {
       if ((url.pathname === "/api/movies/rooms/create" || url.pathname === "/movies/rooms/create") && method === "POST") {
         const auth = await getAuthUser();
         if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (!env.DB) return json({ success: false, error: "قاعدة بيانات الغرف غير متاحة حالياً" }, 503);
+        await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const title = String(body.title || "سينما الأفلام والمسلسلات").trim().slice(0, 100) || "سينما الأفلام والمسلسلات";
         const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
@@ -11137,7 +11138,8 @@ export default {
       if ((url.pathname === "/api/tv/rooms/create" || url.pathname === "/tv/rooms/create") && method === "POST") {
         const auth = await getAuthUser();
         if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (!env.DB) return json({ success: false, error: "قاعدة بيانات الغرف غير متاحة حالياً" }, 503);
+        await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const title = String(body.title || "غرفة قنوات تلفزيونية").trim().slice(0, 100) || "غرفة قنوات تلفزيونية";
         const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
