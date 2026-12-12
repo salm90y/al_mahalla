@@ -81,7 +81,7 @@ fun TvChannelsLobbyScreen(
 
     // Dialog Inputs
     var newRoomTitle by remember { mutableStateOf("") }
-    var selectedChannel by remember { mutableStateOf<TvChannelItem?>(TvChannelsRoomManager.DEFAULT_TV_CHANNELS.firstOrNull()) }
+    var selectedChannel by remember { mutableStateOf<TvChannelItem?>(null)}
     var customStreamUrl by remember { mutableStateOf("") }
     var newRoomPrivacy by remember { mutableStateOf<RoomPrivacyMode>(RoomPrivacyMode.PUBLIC) }
     var joinRoomCodeInput by remember { mutableStateOf("") }
@@ -337,7 +337,7 @@ fun TvChannelsLobbyScreen(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             newRoomTitle = ""
-                            selectedChannel = TvChannelsRoomManager.DEFAULT_TV_CHANNELS.firstOrNull()
+                            selectedChannel = null
                             customStreamUrl = ""
                             newRoomPrivacy = RoomPrivacyMode.PUBLIC
                             isCreateRoomDialogOpen = true
@@ -775,71 +775,10 @@ fun TvChannelsLobbyScreen(
                             )
 
                             Text(
-                                text = "اختر القناة الفضائية للبث:",
+                                text = "محتوى القنوات يُدار حصرياً من تطبيق الأدمن. بعد إنشاء الغرفة اختر القناة من مكتبة القنوات داخل الغرفة.",
                                 fontFamily = TajawalFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = Color(0xFF475569)
-                            )
-
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                items(TvChannelsRoomManager.DEFAULT_TV_CHANNELS) { ch ->
-                                    val isSelected = selectedChannel?.id == ch.id
-                                    Box(
-                                        modifier = Modifier
-                                            .width(130.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .border(
-                                                width = if (isSelected) 2.dp else 1.dp,
-                                                color = if (isSelected) Color(0xFF0284C7) else Color(0xFFE2E8F0),
-                                                shape = RoundedCornerShape(12.dp)
-                                            )
-                                            .background(if (isSelected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC))
-                                            .clickable { selectedChannel = ch }
-                                            .padding(8.dp)
-                                    ) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            AsyncImage(
-                                                model = ch.logo,
-                                                contentDescription = ch.name,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier
-                                                    .size(40.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                            )
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Text(
-                                                text = ch.name,
-                                                fontFamily = TajawalFontFamily,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 11.sp,
-                                                color = if (isSelected) Color(0xFF0284C7) else Color(0xFF0F172A),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                textAlign = TextAlign.Center
-                                            )
-                                            Text(
-                                                text = ch.category,
-                                                fontFamily = TajawalFontFamily,
-                                                fontSize = 9.sp,
-                                                color = Color(0xFF64748B)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            OutlinedTextField(
-                                value = customStreamUrl,
-                                onValueChange = { customStreamUrl = it },
-                                label = { Text("أو أدخل رابط بث خاص (m3u8 / IPTV / HLS)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                placeholder = { Text("https://example.com/live.m3u8", fontSize = 11.sp) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                singleLine = true
+                                fontSize = 11.sp,
+                                color = Color(0xFF64748B)
                             )
 
                             Row(
@@ -850,10 +789,10 @@ fun TvChannelsLobbyScreen(
                                     onClick = {
                                         isCreatingRoom = true
                                         val finalUrl = customStreamUrl.trim().ifBlank {
-                                            selectedChannel?.streamUrl ?: TvChannelsRoomManager.DEFAULT_TV_CHANNELS[0].streamUrl
+                                            selectedChannel?.streamUrl.orEmpty()
                                         }
                                         val finalTitle = selectedChannel?.title ?: "بث تلفزيوني حي"
-                                        val finalLogo = selectedChannel?.logo ?: TvChannelsRoomManager.DEFAULT_TV_CHANNELS[0].logo
+                                        val finalLogo = selectedChannel?.logo.orEmpty()
 
                                         TvChannelsRoomManager.createRealRoom(
                                             context = context,
