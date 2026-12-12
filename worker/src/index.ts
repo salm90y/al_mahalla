@@ -1793,9 +1793,8 @@ async function generateAgoraToken007(
   const putStr = (s: string) => putBytes(encoder.encode(s));
 
   const issueTs = Math.floor(Date.now() / 1000);
-  // AccessToken2 uses Unix expiration timestamps (not a duration) for the token
-  // and each RTC privilege. Cap the validity at Agora's 24-hour maximum.
-  const expire = issueTs + Math.min(24 * 60 * 60, Math.max(60, Math.trunc(expireSeconds)));
+  // AccessToken2 accepts token and privilege validity periods in seconds.
+  const expire = Math.min(24 * 60 * 60, Math.max(60, Math.trunc(expireSeconds)));
   const randBytes = new Uint8Array(4);
   crypto.getRandomValues(randBytes);
   const randUint = new DataView(randBytes.buffer).getUint32(0, true);
