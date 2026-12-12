@@ -119,7 +119,7 @@ data class TvRoomUserItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TvChannelsRoomScreen(
-    roomId: String = "tv_room_default",
+    roomId: String = "",
     initialStreamUrl: String = "",
     roomTitle: String = "غرفة القنوات",
     roomCode: String = "",
