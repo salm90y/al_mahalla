@@ -27,11 +27,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -133,10 +137,10 @@ private fun formatTime(seconds: Float): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoviesRoomScreen(
-    roomId: String = "mov_room_default",
-    initialStreamUrl: String = "http://maxshowplayer.site:2052/get.php?username=13968296781874&password=20098269331298&type=m3u&output=mpegts",
+    roomId: String = "",
+    initialStreamUrl: String = "",
     roomTitle: String = "سينما الأفلام والمسلسلات",
-    roomCode: String = "#MOV-982142",
+    roomCode: String = "",
     isStealthMode: Boolean = false,
     onBack: () -> Unit
 ) {
@@ -188,11 +192,7 @@ fun MoviesRoomScreen(
     var roomAudioFile by remember { mutableStateOf<File?>(null) }
 
     // Movies Catalog state populated from authentic M3U playlist
-    val moviesCatalog = remember {
-        mutableStateListOf<MovieItem>().apply {
-            addAll(MoviesSearchEngine.REAL_M3U_CATALOG)
-        }
-    }
+    val moviesCatalog = remember { mutableStateListOf<MovieItem>() }
 
     // Active currently playing movie
     var currentMovie by remember(initialStreamUrl) {
@@ -202,9 +202,9 @@ fun MoviesRoomScreen(
                 id = "m3u_active",
                 title = roomTitle.ifBlank { "فلم سينمائي متزامن" },
                 name = roomTitle.ifBlank { "فلم سينمائي متزامن" },
-                poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                poster = "",
                 streamUrl = initialStreamUrl,
-                category = "أفلام ومسلسلات M3U",
+                category = "محتوى الأدمن",
                 duration = "مباشر",
                 year = "2024"
             )
@@ -229,6 +229,7 @@ fun MoviesRoomScreen(
 
     // Search Bar & Modal States
     var searchQuery by remember { mutableStateOf("") }
+    var selectedMediaType by remember { mutableStateOf("الكل") }
     var isSearchModalOpen by remember { mutableStateOf(false) }
     var isSearchingMovies by remember { mutableStateOf(false) }
     val searchResults = remember { mutableStateListOf<MovieItem>() }
@@ -330,15 +331,18 @@ fun MoviesRoomScreen(
                                 id = "admin_${playlist.id}_${item.id}",
                                 title = item.name,
                                 name = item.name,
-                                poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                                poster = item.logoUrl,
                                 streamUrl = item.streamUrl,
                                 category = item.groupTitle.ifBlank { "أفلام الإدارة" },
                                 duration = "مباشر",
-                                year = ""
+                                year = "",
+                                isSeries = item.groupTitle.contains("مسلسل", ignoreCase = true) ||
+                                    item.groupTitle.contains("series", ignoreCase = true) ||
+                                    item.name.contains("حلقة", ignoreCase = true)
                             )
                         }
                         if (mapped.isNotEmpty()) {
-                            moviesCatalog.removeAll { it.id.startsWith("admin_movies_") }
+                            moviesCatalog.removeAll { it.id == "admin_movies_${playlist.id}" || it.id.startsWith("admin_${playlist.id}_") }
                             moviesCatalog.addAll(0, mapped)
                         }
                     }
@@ -1004,23 +1008,17 @@ fun MoviesRoomScreen(
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val cleanQuery = query.trim()
         searchQuery = cleanQuery
-        isSearchModalOpen = true
-        isSearchingMovies = true
-
-        coroutineScope.launch {
-            try {
-                val results = MoviesSearchEngine.searchMovies(context, cleanQuery)
-                searchResults.clear()
-                if (results.isNotEmpty()) {
-                    searchResults.addAll(results)
-                    results.reversed().forEach { rv ->
-                        moviesCatalog.removeAll { it.streamUrl == rv.streamUrl }
-                        moviesCatalog.add(0, rv)
-                    }
-                }
-            } catch (_: Exception) {}
-            isSearchingMovies = false
+        searchResults.clear()
+        val matches = moviesCatalog.filter { item ->
+            cleanQuery.isBlank() ||
+                item.title.contains(cleanQuery, ignoreCase = true) ||
+                item.name.contains(cleanQuery, ignoreCase = true) ||
+                item.category.contains(cleanQuery, ignoreCase = true) ||
+                item.year.contains(cleanQuery)
         }
+        searchResults.addAll(matches)
+        isSearchingMovies = false
+        isSearchModalOpen = true
     }
 
     // Camera box shape converter
@@ -1042,10 +1040,62 @@ fun MoviesRoomScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 val isDark = isAppInDarkTheme()
+
+
+                // Unified compact room header matching the YouTube watch-room design.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = roomTitle,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    Surface(
+                        onClick = { isExitConfirmDialogOpen = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isDark) DarkSurface else Color(0xFFEFF6FF),
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Logout,
+                                contentDescription = "خروج من الغرفة",
+                                tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB),
+                                modifier = Modifier.size(13.5.dp)
+                            )
+                            Text(
+                                text = "خروج",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
 
                 // ====================================================
                 // 1. DEDICATED TOP VIDEO PLAYER BOX (Pure Video Stream, Framed & Clean)
@@ -1053,11 +1103,11 @@ fun MoviesRoomScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 16.dp, start = 4.dp, end = 4.dp, bottom = 6.dp)
-                        .height(265.dp)
-                        .clip(RoundedCornerShape(16.dp))
+                        .padding(horizontal = 4.dp)
+                        .height(212.dp)
+                        .clip(RoundedCornerShape(24.dp))
                         .background(Color.Black)
-                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFCBD5E1), RoundedCornerShape(16.dp)),
+                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     AndroidView(
@@ -1180,9 +1230,11 @@ fun MoviesRoomScreen(
                                             } catch(e) {}
                                         </script>
                                         <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+                                        <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
                                         <script>
                                             var video = document.getElementById('video-player');
                                             var hls = null;
+                                            var mpegtsPlayer = null;
                                             var currentUrl = '$initialUrl';
                                             var pendingVolume = $initialVolPercent;
 
@@ -1191,7 +1243,14 @@ fun MoviesRoomScreen(
                                                 currentUrl = url;
                                                 try {
                                                     if (hls) { hls.destroy(); hls = null; }
-                                                    if (url.indexOf('.m3u8') !== -1 && Hls.isSupported()) {
+                                                    if (mpegtsPlayer) { mpegtsPlayer.destroy(); mpegtsPlayer = null; }
+                                                    var cleanUrl = url.toLowerCase().split('?')[0].split('#')[0];
+                                                    if ((cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.m2ts')) && typeof mpegts !== 'undefined' && mpegts.isSupported()) {
+                                                        mpegtsPlayer = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: url });
+                                                        mpegtsPlayer.attachMediaElement(video);
+                                                        mpegtsPlayer.load();
+                                                        mpegtsPlayer.play();
+                                                    } else if (cleanUrl.indexOf('.m3u8') !== -1 && typeof Hls !== 'undefined' && Hls.isSupported()) {
                                                         hls = new Hls();
                                                         hls.loadSource(url);
                                                         hls.attachMedia(video);
@@ -1261,7 +1320,7 @@ fun MoviesRoomScreen(
                                     </body>
                                     </html>
                                 """.trimIndent()
-                                loadDataWithBaseURL("http://maxshowplayer.site:2052", playerHtml, "text/html", "UTF-8", null)
+                                loadDataWithBaseURL(null, playerHtml, "text/html", "UTF-8", null)
                             }
                         } catch (_: Throwable) {
                             android.view.View(ctx).apply {
@@ -1281,6 +1340,18 @@ fun MoviesRoomScreen(
                     },
                     modifier = Modifier.fillMaxSize()
                     )
+                    if (currentMovie.streamUrl.isBlank()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(Color(0xB3000000)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Icon(Icons.Default.Movie, contentDescription = null, tint = Color(0xFF93C5FD), modifier = Modifier.size(38.dp))
+                                Text("بانتظار اختيار فيلم أو مسلسل", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                Text("اختر محتوى من مربعات المكتبة أدناه", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = Color(0xFFCBD5E1))
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
@@ -1289,25 +1360,26 @@ fun MoviesRoomScreen(
                 // 3. SUB-TABS DOCK BAR (Slim, identical to YouTube Room)
                 // ====================================================
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(22.dp),
                     color = if (isDark) DarkSurface else Color.White,
-                    border = BorderStroke(0.5.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                    shadowElevation = 0.5.dp,
+                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                    shadowElevation = 2.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp)
+                        .height(60.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // 1. Catalog / Player
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.PlayCircle,
+                                label = "الأفلام",
                                 isActive = activeSubTab == MoviesRoomSubTab.PLAYER,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.PLAYER }
@@ -1317,6 +1389,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.ChatBubbleOutline,
+                                label = "الدردشة",
                                 isActive = activeSubTab == MoviesRoomSubTab.CHAT,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.CHAT }
@@ -1326,6 +1399,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.Videocam,
+                                label = "الكاميرات",
                                 isActive = activeSubTab == MoviesRoomSubTab.CAMERAS,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.CAMERAS }
@@ -1335,6 +1409,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.RecordVoiceOver,
+                                label = "النداء",
                                 isActive = activeSubTab == MoviesRoomSubTab.INTERCOM,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.INTERCOM }
@@ -1344,6 +1419,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.PeopleOutline,
+                                label = "الأعضاء",
                                 isActive = activeSubTab == MoviesRoomSubTab.USERS,
                                 badgeCount = roomUsers.size,
                                 isDark = isDark,
@@ -1354,6 +1430,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.Settings,
+                                label = "الإعدادات",
                                 isActive = activeSubTab == MoviesRoomSubTab.SETTINGS,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.SETTINGS }
@@ -1385,7 +1462,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     shadowElevation = 0.5.dp,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -1481,67 +1558,139 @@ fun MoviesRoomScreen(
                                             .height(3.dp)
                                             .clip(RoundedCornerShape(2.dp)),
                                         color = Color(0xFF2563EB),
-                                        trackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                        trackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
                                     )
                                 }
 
-                                // List of Movies Catalog / Suggestions from M3U
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                // Movie/series filters use the type parsed from admin M3U group metadata.
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    items(moviesCatalog) { movie ->
-                                        val isCurrent = movie.streamUrl == currentMovie.streamUrl
+                                    items(listOf("الكل", "الأفلام", "المسلسلات")) { kind ->
+                                        val selected = selectedMediaType == kind
                                         Surface(
-                                            onClick = { playSelectedMovie(movie) },
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
-                                            border = BorderStroke(1.dp, if (isCurrent) (if (isDark) Color(0xFF3B82F6) else Color(0xFF2563EB)) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))),
-                                            modifier = Modifier.fillMaxWidth()
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = if (selected) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color(0xFFF1F5F9)),
+                                            border = BorderStroke(1.dp, if (selected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))),
+                                            modifier = Modifier.clickable { selectedMediaType = kind }
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            Text(
+                                                text = kind,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (selected) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF475569)),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Admin-managed movies and series in responsive square cards.
+                                val visibleMovies = remember(moviesCatalog.toList(), searchQuery, selectedMediaType) {
+                                    moviesCatalog.filter { movie ->
+                                        val matchesQuery = searchQuery.isBlank() ||
+                                            movie.title.contains(searchQuery, ignoreCase = true) ||
+                                            movie.name.contains(searchQuery, ignoreCase = true) ||
+                                            movie.category.contains(searchQuery, ignoreCase = true)
+                                        val matchesType = when (selectedMediaType) {
+                                            "الأفلام" -> !movie.isSeries
+                                            "المسلسلات" -> movie.isSeries
+                                            else -> true
+                                        }
+                                        matchesQuery && matchesType
+                                    }
+                                }
+                                if (visibleMovies.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = if (isDark) DarkTextSecondary else Color(0xFF94A3B8), modifier = Modifier.size(34.dp))
+                                            Text(
+                                                text = if (searchQuery.isBlank()) "لا توجد أفلام أو مسلسلات حالياً" else "لا توجد نتائج مطابقة",
+                                                fontSize = 12.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                            )
+                                            Text(
+                                                text = "تُضاف مكتبة الأفلام والمسلسلات من تطبيق الأدمن عبر ملفات M3U.",
+                                                fontSize = 10.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(minSize = 116.dp),
+                                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                                        contentPadding = PaddingValues(bottom = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        gridItems(visibleMovies, key = { it.id }) { movie ->
+                                            val isCurrent = movie.streamUrl == currentMovie.streamUrl
+                                            Surface(
+                                                onClick = { playSelectedMovie(movie) },
+                                                shape = RoundedCornerShape(15.dp),
+                                                color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
+                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))),
+                                                modifier = Modifier.fillMaxWidth()
                                             ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(width = 75.dp, height = 50.dp)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(Color.Black)
-                                                ) {
-                                                    AsyncImage(
-                                                        model = movie.poster,
-                                                        contentDescription = movie.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                }
-                                                Column(modifier = Modifier.weight(1f)) {
+                                                Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    Box(
+                                                        modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                                                            .clip(RoundedCornerShape(10.dp)).background(if (isDark) Color(0xFF0F172A) else Color(0xFFE2E8F0)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        if (movie.poster.isNotBlank()) {
+                                                            AsyncImage(
+                                                                model = movie.poster,
+                                                                contentDescription = movie.title,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize()
+                                                            )
+                                                        } else {
+                                                            Icon(Icons.Default.Movie, contentDescription = null, tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(30.dp))
+                                                        }
+                                                        Surface(
+                                                            modifier = Modifier.align(Alignment.BottomStart).padding(5.dp),
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = Color(0xCC0F172A)
+                                                        ) {
+                                                            Text(
+                                                                if (movie.isSeries) "مسلسل" else "فيلم",
+                                                                fontSize = 9.sp,
+                                                                fontFamily = TajawalFontFamily,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = Color.White,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                            )
+                                                        }
+                                                        if (isCurrent) {
+                                                            Icon(Icons.Default.Equalizer, contentDescription = "مشغل الآن", tint = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
+                                                        }
+                                                    }
                                                     Text(
                                                         text = movie.title,
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         fontFamily = TajawalFontFamily,
-                                                        maxLines = 1,
+                                                        maxLines = 2,
                                                         overflow = TextOverflow.Ellipsis,
                                                         color = if (isCurrent) (if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB)) else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
                                                     )
                                                     Text(
-                                                        text = "${movie.category} • ${movie.year}",
-                                                        fontSize = 10.sp,
+                                                        text = movie.category,
+                                                        fontSize = 9.sp,
                                                         fontFamily = TajawalFontFamily,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                         color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
-                                                    )
-                                                }
-                                                if (isCurrent) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Equalizer,
-                                                        contentDescription = "مشغل الآن",
-                                                        tint = if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB),
-                                                        modifier = Modifier.size(16.dp)
                                                     )
                                                 }
                                             }
@@ -1551,7 +1700,6 @@ fun MoviesRoomScreen(
                             }
                         }
 
-                        // ----------------------------------------------------
                         // 4B. CHAT SUB-VIEW (Identical layout to YouTube room)
                         // ----------------------------------------------------
                         MoviesRoomSubTab.CHAT -> {
@@ -2104,7 +2252,7 @@ fun MoviesRoomScreen(
                                                 .background(if (isCamOpen) Color(0xFF0F172A) else Color(0xFFF8FAFC))
                                                 .border(
                                                     2.dp,
-                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF38BDF8) else Color(0xFFE2E8F0),
+                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF93C5FD) else Color(0xFFE2E8F0),
                                                     activeBoxShape
                                                 ),
                                             contentAlignment = Alignment.Center
@@ -2261,7 +2409,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2552,7 +2700,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2603,7 +2751,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2733,7 +2881,7 @@ fun MoviesRoomScreen(
                                                 colors = SliderDefaults.colors(
                                                     thumbColor = Color(0xFF2563EB),
                                                     activeTrackColor = Color(0xFF2563EB),
-                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
                                                 )
                                             )
                                         }
@@ -2771,7 +2919,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2891,7 +3039,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -3155,7 +3303,7 @@ fun MoviesRoomScreen(
                     Surface(
                         shape = RoundedCornerShape(24.dp),
                         color = if (isDark) DarkSurface else Color.White,
-                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                         shadowElevation = 10.dp,
                         modifier = Modifier
                             .fillMaxSize()
@@ -3243,7 +3391,7 @@ fun MoviesRoomScreen(
                                             onClick = { playSelectedMovie(item) },
                                             shape = RoundedCornerShape(14.dp),
                                             color = if (isDark) Color(0xFF1E293B) else Color.White,
-                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
                                             Row(
@@ -3491,37 +3639,98 @@ private fun InlinePermissionChip(
 @Composable
 private fun MoviesDockIconButton(
     icon: ImageVector,
+    label: String = "",
     isActive: Boolean,
     badgeCount: Int? = null,
+    showLiveDot: Boolean = false,
     isDark: Boolean = false,
     onClick: () -> Unit
 ) {
+    val activeBg by animateColorAsState(
+        targetValue = if (isActive) {
+            if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.55f) else Color(0xFFEFF6FF)
+        } else Color.Transparent,
+        animationSpec = tween(180),
+        label = "dock_bg"
+    )
+    val tintColor by animateColorAsState(
+        targetValue = if (isActive) {
+            if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB)
+        } else {
+            if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
+        },
+        animationSpec = tween(180),
+        label = "dock_tint"
+    )
+    val dockSurfaceBg = if (isDark) DarkSurface else Color.White
+
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.size(36.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(14.dp))
+            .background(activeBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 3.dp)
     ) {
-        IconButton(
-            onClick = onClick,
-            modifier = Modifier.size(32.dp)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (isActive) Color(0xFF2563EB) else (if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)),
-                modifier = Modifier.size(if (isActive) 21.dp else 19.dp)
-            )
-        }
-        if (badgeCount != null && badgeCount > 0) {
-            Text(
-                text = "$badgeCount",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.ExtraBold,
-                fontFamily = TajawalFontFamily,
-                color = Color(0xFFDC2626),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 2.dp, y = (-2).dp)
-            )
+            Box(
+                modifier = Modifier.size(width = 34.dp, height = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = tintColor,
+                    modifier = Modifier.size(if (isActive) 20.dp else 18.dp)
+                )
+                if (badgeCount != null && badgeCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .defaultMinSize(minWidth = 15.dp)
+                            .height(15.dp)
+                            .background(Color(0xFF2563EB), CircleShape)
+                            .border(1.5.dp, dockSurfaceBg, CircleShape)
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (badgeCount > 99) "99+" else "$badgeCount",
+                            fontSize = 8.5.sp,
+                            lineHeight = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White,
+                            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
+                        )
+                    }
+                } else if (showLiveDot) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .align(Alignment.TopEnd)
+                            .offset(x = (-1).dp, y = 1.dp)
+                            .background(Color(0xFF10B981), CircleShape)
+                            .border(1.5.dp, dockSurfaceBg, CircleShape)
+                    )
+                }
+            }
+            if (label.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(1.dp))
+                Text(
+                    text = label,
+                    fontSize = 9.sp,
+                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                    fontFamily = TajawalFontFamily,
+                    color = tintColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -3596,7 +3805,7 @@ private fun SettingsSwitchRow(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = Color(0xFF2563EB),
                 uncheckedThumbColor = Color(0xFFCBD5E1),
-                uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
             )
         )
     }

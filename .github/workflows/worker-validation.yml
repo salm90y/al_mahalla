@@ -1,0 +1,41 @@
+name: Validate Cloudflare Worker
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'worker/**'
+      - 'wrangler.toml'
+      - '.github/workflows/worker-validation.yml'
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'worker/**'
+      - 'wrangler.toml'
+      - '.github/workflows/worker-validation.yml'
+
+jobs:
+  validate-worker:
+    name: Cloudflare Worker bundle validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Worker build tools
+        working-directory: ./worker
+        run: npm install --no-save --no-package-lock
+
+      - name: Validate Wrangler production bundle without deploying
+        working-directory: ./worker
+        run: npx wrangler deploy --dry-run --outdir=dist --config ../wrangler.toml

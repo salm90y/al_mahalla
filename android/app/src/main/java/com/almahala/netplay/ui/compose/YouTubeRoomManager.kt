@@ -1040,6 +1040,7 @@ class YouTubeSyncWebSocket(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientToken: String = UUID.randomUUID().toString()
     private val outgoingQueue = ConcurrentLinkedQueue<String>()
+    @Volatile private var lastMemberHello: String? = null
     private var isManuallyClosed: Boolean = false
     private var isSocketOpen: Boolean = false
     private var reconnectAttempt: Int = 0
@@ -1083,6 +1084,9 @@ class YouTubeSyncWebSocket(
                 }
 
                 if (!isStealthMode) {
+                    // Re-register this participant after every reconnect so the server's
+                    // room-presence snapshot always includes a fresh member profile.
+                    lastMemberHello?.let { webSocket.send(it) }
                     requestCurrentState()
                 }
             }
@@ -1327,6 +1331,8 @@ class YouTubeSyncWebSocket(
             put("avatarUrl", avatarUrl)
             put("preventRoomScreenshot", preventRoomScreenshot)
         }
+        val encoded = payload.toString()
+        lastMemberHello = encoded
         safeSend(payload)
     }
 

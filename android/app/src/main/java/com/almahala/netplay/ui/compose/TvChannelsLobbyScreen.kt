@@ -81,7 +81,7 @@ fun TvChannelsLobbyScreen(
 
     // Dialog Inputs
     var newRoomTitle by remember { mutableStateOf("") }
-    var selectedChannel by remember { mutableStateOf<TvChannelItem?>(TvChannelsRoomManager.DEFAULT_TV_CHANNELS.firstOrNull()) }
+    var selectedChannel by remember { mutableStateOf<TvChannelItem?>(null)}
     var customStreamUrl by remember { mutableStateOf("") }
     var newRoomPrivacy by remember { mutableStateOf<RoomPrivacyMode>(RoomPrivacyMode.PUBLIC) }
     var joinRoomCodeInput by remember { mutableStateOf("") }
@@ -240,7 +240,7 @@ fun TvChannelsLobbyScreen(
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "تحديث",
-                                tint = Color(0xFF0284C7),
+                                tint = Color(0xFF2563EB),
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -262,8 +262,8 @@ fun TvChannelsLobbyScreen(
                             .background(
                                 Brush.horizontalGradient(
                                     colors = listOf(
-                                        Color(0xFF0284C7).copy(alpha = 0.08f),
-                                        Color(0xFF0284C7).copy(alpha = 0.02f)
+                                        Color(0xFF2563EB).copy(alpha = 0.08f),
+                                        Color(0xFF2563EB).copy(alpha = 0.02f)
                                     )
                                 )
                             )
@@ -289,7 +289,7 @@ fun TvChannelsLobbyScreen(
                                         fontFamily = TajawalFontFamily,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 11.sp,
-                                        color = Color(0xFF0284C7)
+                                        color = Color(0xFF2563EB)
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -312,13 +312,13 @@ fun TvChannelsLobbyScreen(
                             Box(
                                 modifier = Modifier
                                     .size(52.dp)
-                                    .background(Color(0xFFE0F2FE), CircleShape),
+                                    .background(Color(0xFFEFF6FF), CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Tv,
                                     contentDescription = null,
-                                    tint = Color(0xFF0284C7),
+                                    tint = Color(0xFF2563EB),
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
@@ -337,7 +337,7 @@ fun TvChannelsLobbyScreen(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             newRoomTitle = ""
-                            selectedChannel = TvChannelsRoomManager.DEFAULT_TV_CHANNELS.firstOrNull()
+                            selectedChannel = null
                             customStreamUrl = ""
                             newRoomPrivacy = RoomPrivacyMode.PUBLIC
                             isCreateRoomDialogOpen = true
@@ -421,7 +421,7 @@ fun TvChannelsLobbyScreen(
                         )
                         Box(
                             modifier = Modifier
-                                .background(Color(0xFFE0F2FE), RoundedCornerShape(10.dp))
+                                .background(Color(0xFFEFF6FF), RoundedCornerShape(10.dp))
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
@@ -429,7 +429,7 @@ fun TvChannelsLobbyScreen(
                                 fontFamily = TajawalFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp,
-                                color = Color(0xFF0284C7)
+                                color = Color(0xFF2563EB)
                             )
                         }
                     }
@@ -467,7 +467,7 @@ fun TvChannelsLobbyScreen(
                             Icon(
                                 imageVector = Icons.Default.Search,
                                 contentDescription = null,
-                                tint = Color(0xFF0284C7),
+                                tint = Color(0xFF2563EB),
                                 modifier = Modifier.size(18.dp)
                             )
                         },
@@ -487,7 +487,7 @@ fun TvChannelsLobbyScreen(
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = Color.White,
                             unfocusedContainerColor = Color.White,
-                            focusedBorderColor = Color(0xFF0284C7),
+                            focusedBorderColor = Color(0xFF2563EB),
                             unfocusedBorderColor = Color(0xFFE2E8F0)
                         ),
                         singleLine = true
@@ -503,7 +503,7 @@ fun TvChannelsLobbyScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         CircularProgressIndicator(
-                            color = Color(0xFF0284C7),
+                            color = Color(0xFF2563EB),
                             modifier = Modifier.size(32.dp),
                             strokeWidth = 3.dp
                         )
@@ -540,7 +540,7 @@ fun TvChannelsLobbyScreen(
                             )
                             Button(
                                 onClick = { isCreateRoomDialogOpen = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Text("إنشاء غرفة الآن", fontFamily = TajawalFontFamily, fontSize = 12.sp)
@@ -647,7 +647,7 @@ fun TvChannelsLobbyScreen(
                                             text = "القناة: ${room.currentChannelTitle}",
                                             fontFamily = TajawalFontFamily,
                                             fontSize = 11.sp,
-                                            color = Color(0xFF0284C7),
+                                            color = Color(0xFF2563EB),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -714,7 +714,7 @@ fun TvChannelsLobbyScreen(
                                                 isAppOwner && isStealthModeActive
                                             )
                                         },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                         shape = RoundedCornerShape(10.dp),
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                     ) {
@@ -768,78 +768,17 @@ fun TvChannelsLobbyScreen(
                                 value = newRoomTitle,
                                 onValueChange = { newRoomTitle = it },
                                 label = { Text("عنوان الغرفة", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
-                                placeholder = { Text("مثال: سهرة الدوري الإسباني beIN Sports", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                                placeholder = { Text("مثال: سهرة رياضية مع الأصدقاء", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),
                                 singleLine = true
                             )
 
                             Text(
-                                text = "اختر القناة الفضائية للبث:",
+                                text = "محتوى القنوات يُدار حصرياً من تطبيق الأدمن. بعد إنشاء الغرفة اختر القناة من مكتبة القنوات داخل الغرفة.",
                                 fontFamily = TajawalFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = Color(0xFF475569)
-                            )
-
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                items(TvChannelsRoomManager.DEFAULT_TV_CHANNELS) { ch ->
-                                    val isSelected = selectedChannel?.id == ch.id
-                                    Box(
-                                        modifier = Modifier
-                                            .width(130.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .border(
-                                                width = if (isSelected) 2.dp else 1.dp,
-                                                color = if (isSelected) Color(0xFF0284C7) else Color(0xFFE2E8F0),
-                                                shape = RoundedCornerShape(12.dp)
-                                            )
-                                            .background(if (isSelected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC))
-                                            .clickable { selectedChannel = ch }
-                                            .padding(8.dp)
-                                    ) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            AsyncImage(
-                                                model = ch.logo,
-                                                contentDescription = ch.name,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier
-                                                    .size(40.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                            )
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Text(
-                                                text = ch.name,
-                                                fontFamily = TajawalFontFamily,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 11.sp,
-                                                color = if (isSelected) Color(0xFF0284C7) else Color(0xFF0F172A),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                textAlign = TextAlign.Center
-                                            )
-                                            Text(
-                                                text = ch.category,
-                                                fontFamily = TajawalFontFamily,
-                                                fontSize = 9.sp,
-                                                color = Color(0xFF64748B)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            OutlinedTextField(
-                                value = customStreamUrl,
-                                onValueChange = { customStreamUrl = it },
-                                label = { Text("أو أدخل رابط بث خاص (m3u8 / IPTV / HLS)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                placeholder = { Text("https://example.com/live.m3u8", fontSize = 11.sp) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                singleLine = true
+                                fontSize = 11.sp,
+                                color = Color(0xFF64748B)
                             )
 
                             Row(
@@ -850,10 +789,10 @@ fun TvChannelsLobbyScreen(
                                     onClick = {
                                         isCreatingRoom = true
                                         val finalUrl = customStreamUrl.trim().ifBlank {
-                                            selectedChannel?.streamUrl ?: TvChannelsRoomManager.DEFAULT_TV_CHANNELS[0].streamUrl
+                                            selectedChannel?.streamUrl.orEmpty()
                                         }
                                         val finalTitle = selectedChannel?.title ?: "بث تلفزيوني حي"
-                                        val finalLogo = selectedChannel?.logo ?: TvChannelsRoomManager.DEFAULT_TV_CHANNELS[0].logo
+                                        val finalLogo = selectedChannel?.logo.orEmpty()
 
                                         TvChannelsRoomManager.createRealRoom(
                                             context = context,
@@ -995,7 +934,7 @@ fun TvChannelsLobbyScreen(
                                         )
                                     },
                                     modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
                                     if (isVerifyingJoin) {

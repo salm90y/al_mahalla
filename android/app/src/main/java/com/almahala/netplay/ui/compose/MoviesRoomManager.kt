@@ -118,12 +118,12 @@ object MoviesRoomManager {
         context: Context,
         title: String,
         privacyMode: RoomPrivacyMode,
-        initialStreamUrl: String = "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4",
-        initialMovieTitle: String = "ولاد رزق 3: القاضية",
-        initialPosterUrl: String = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+        initialStreamUrl: String = "",
+        initialMovieTitle: String = "اختر فيلماً من مكتبة الأدمن",
+        initialPosterUrl: String = "",
         onComplete: (Result<PublicMoviesRoom>) -> Unit
     ) {
-        val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" }
+        val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "مضيف الغرفة" }
         val hostId = CloudflareClient.getCurrentUserId(context)
         val cleanTitle = if (title.isBlank()) "سينما $hostName" else title.trim()
 
@@ -363,14 +363,33 @@ object MoviesRoomManager {
     }
 
     fun loadRoomsLocally(context: Context): List<PublicMoviesRoom> {
-        val raw = getPrefs(context).getString(KEY_LOCAL_ROOMS, null) ?: return emptyList()
+        val prefs = getPrefs(context)
+        val clearLegacyMediaOnce = !prefs.getBoolean("legacy_media_reset_v1", false)
+        val raw = prefs.getString(KEY_LOCAL_ROOMS, null)
+        if (raw == null) {
+            if (clearLegacyMediaOnce) prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
+            return emptyList()
+        }
         val list = mutableListOf<PublicMoviesRoom>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
-                list.add(parseRoomJson(arr.getJSONObject(i)))
+                val parsed = parseRoomJson(arr.getJSONObject(i))
+                // Clear stale pre-migration streams once only. Do not erase a new
+                // administrator-selected movie every time the local room cache is read.
+                list.add(
+                    if (clearLegacyMediaOnce) parsed.copy(
+                        currentMovieTitle = "اختر فيلماً من مكتبة الأدمن",
+                        streamUrl = "",
+                        posterUrl = ""
+                    ) else parsed
+                )
             }
         } catch (_: Exception) {}
+        if (clearLegacyMediaOnce) {
+            saveAllRoomsLocally(context, list)
+            prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
+        }
         return list
     }
 
@@ -409,9 +428,9 @@ object MoviesRoomManager {
             hostName = obj.optString("hostName", "المضيف"),
             hostId = obj.optString("hostId", ""),
             hostAvatarBg = Color(0xFF2563EB),
-            currentMovieTitle = obj.optString("currentMovieTitle", obj.optString("movieTitle", "ولاد رزق 3")),
-            streamUrl = obj.optString("streamUrl", "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4"),
-            posterUrl = obj.optString("posterUrl", "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80"),
+            currentMovieTitle = obj.optString("currentMovieTitle", obj.optString("movieTitle", "اختر فيلماً من مكتبة الأدمن")),
+            streamUrl = obj.optString("streamUrl", ""),
+            posterUrl = obj.optString("posterUrl", ""),
             viewersCount = obj.optInt("viewersCount", 1).coerceAtLeast(1),
             isLive = obj.optBoolean("isLive", true),
             durationText = obj.optString("durationText", "مباشر"),
@@ -438,6 +457,7 @@ class MoviesSyncWebSocket(
     private val onRoomClosed: (() -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
+    @Volatile private var lastMemberHello: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
@@ -464,6 +484,9 @@ class MoviesSyncWebSocket(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.i("MoviesSync", "Connected to movies room: $cleanRoomId (stealth=$isStealthMode)")
                 if (!isStealthMode) {
+                    // Re-register the member after reconnect; the Durable Object may have
+                    // rebuilt its in-memory room roster during a connection recovery.
+                    lastMemberHello?.let { webSocket.send(it) }
                     requestCurrentState()
                 }
             }
@@ -476,7 +499,7 @@ class MoviesSyncWebSocket(
                     if (senderId == myId || senderId.startsWith("stealth_")) return
 
                     when (obj.optString("type")) {
-                        "presence" -> {
+                        "presence", "presence_room" -> {
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
                             val status = obj.optString("status", "online")
@@ -484,7 +507,7 @@ class MoviesSyncWebSocket(
                                 mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
                             }
                         }
-                        "movie_member_hello" -> {
+                        "movie_member_hello", "yt_member_hello" -> {
                             val uId = obj.optString("userId", senderId)
                             val uName = obj.optString("userName", obj.optString("username", "مشاهد"))
                             val role = obj.optString("role", "مشاهد")
@@ -609,7 +632,9 @@ class MoviesSyncWebSocket(
             put("preventRoomScreenshot", preventRoomScreenshot)
             put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        val encoded = payload.toString()
+        lastMemberHello = encoded
+        webSocket?.send(encoded)
     }
 
     fun broadcastRoomPrivacyState(preventRoomScreenshot: Boolean) {

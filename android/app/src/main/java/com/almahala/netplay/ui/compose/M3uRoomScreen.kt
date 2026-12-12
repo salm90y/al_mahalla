@@ -76,6 +76,14 @@ data class ParsedM3uChannel(
     val groupTitle: String = "عام"
 )
 
+private data class M3uRoomMember(
+    val id: String,
+    val name: String,
+    val role: String = "مشاهد",
+    val hasCamera: Boolean = false,
+    val isSpeaking: Boolean = false
+)
+
 fun parseM3uContent(raw: String): List<ParsedM3uChannel> {
     val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val result = mutableListOf<ParsedM3uChannel>()
@@ -553,7 +561,7 @@ fun M3uLobbyScreen(
             topBar = {
                 Surface(
                     color = surfaceBg,
-                    shadowElevation = 2.dp,
+                    shadowElevation = 1.dp,
                     border = BorderStroke(0.6.dp, borderColor),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -561,65 +569,46 @@ fun M3uLobbyScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Surface(
-                            onClick = onBack,
-                            shape = CircleShape,
-                            color = subtleBg,
-                            border = BorderStroke(1.dp, borderColor),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.ArrowForward,
-                                    contentDescription = "رجوع",
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                        Text(
+                            text = "غرفة المشاهدة الخاصة",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                onClick = { refreshRooms() },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryBlue, modifier = Modifier.size(15.dp))
+                                }
                             }
-                        }
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "غرفة المشاهدة الخاصة",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (isAdmin) "أنشئ غرفة مشاهدة خاصة وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
-                                fontSize = 11.sp,
-                                fontFamily = TajawalFontFamily,
-                                color = textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        Surface(
-                            onClick = { refreshRooms() },
-                            shape = CircleShape,
-                            color = subtleBg,
-                            border = BorderStroke(1.dp, borderColor),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "تحديث",
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            Surface(
+                                onClick = onBack,
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.ArrowForward, contentDescription = "رجوع", tint = primaryBlue, modifier = Modifier.size(15.dp))
+                                }
                             }
-                        }
                     }
                 }
+            }
             }
         ) { innerPadding ->
             LazyColumn(
@@ -1248,14 +1237,27 @@ private fun M3uMultiEngineVideoPlayer(
                             <body>
                               <video id="m3u-video" playsinline autoplay controls webkit-playsinline></video>
                               <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+                              <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
                               <script>
                                 var v = document.getElementById('m3u-video');
                                 var hls = null;
+                                var mpegtsPlayer = null;
                                 window.loadM3uStream = function(url) {
                                   if (!url) return;
                                   try {
                                     if (hls) { hls.destroy(); hls = null; }
-                                    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+                                    if (mpegtsPlayer) { mpegtsPlayer.destroy(); mpegtsPlayer = null; }
+                                    var cleanUrl = url.toLowerCase().split('?')[0].split('#')[0];
+                                    try {
+                                      var proxiedTarget = new URL(url).searchParams.get('url');
+                                      if (proxiedTarget) cleanUrl = proxiedTarget.toLowerCase().split('?')[0].split('#')[0];
+                                    } catch(e) {}
+                                    if ((cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.m2ts')) && typeof mpegts !== 'undefined' && mpegts.isSupported()) {
+                                      mpegtsPlayer = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: url });
+                                      mpegtsPlayer.attachMediaElement(v);
+                                      mpegtsPlayer.load();
+                                      mpegtsPlayer.play();
+                                    } else if (cleanUrl.endsWith('.m3u8') && typeof Hls !== 'undefined' && Hls.isSupported()) {
                                       hls = new Hls({ enableWorker: true, lowLatencyMode: true });
                                       hls.loadSource(url);
                                       hls.attachMedia(v);
@@ -1392,6 +1394,9 @@ fun M3uRoomScreen(
     DisposableEffect(zegoRoomId) {
         onDispose {
             try {
+                ZegoCallManager.stopWatchPartyCamera()
+                ZegoCallManager.stopPublishingAudio()
+                RealVoipEngine.setMute(true)
                 ZegoCallManager.endCall(context.applicationContext, zegoRoomId)
                 RealVoipEngine.stopVoipSession(context.applicationContext)
             } catch (_: Throwable) {}
@@ -1441,6 +1446,14 @@ fun M3uRoomScreen(
     val savedPlaylists = remember { mutableStateListOf<CloudflareClient.AdminM3uPlaylistItem>() }
     val parsedChannels = remember { mutableStateListOf<ParsedM3uChannel>() }
     var activeChannel by remember { mutableStateOf<ParsedM3uChannel?>(null) }
+    val liveRoomMembers = remember(roomId) { mutableStateMapOf<String, M3uRoomMember>() }
+    val roomChatMessages = remember(roomId) { mutableStateListOf<MoviesChatMessage>() }
+    var roomChatDraft by remember { mutableStateOf("") }
+    var showRoomChatDialog by remember { mutableStateOf(false) }
+    var isRoomCameraActive by remember(roomId) { mutableStateOf(false) }
+    var isRoomMicActive by remember(roomId) { mutableStateOf(false) }
+    var isRoomFrontCamera by remember(roomId) { mutableStateOf(true) }
+    var lastRemoteRoomStream by remember { mutableStateOf("") }
     var isPlayerFullscreen by remember { mutableStateOf(false) }
     var isPlayerMuted by remember { mutableStateOf(false) }
     var isPlayerPaused by remember { mutableStateOf(false) }
@@ -1534,6 +1547,116 @@ fun M3uRoomScreen(
                 val fallback = ParsedM3uChannel("direct_1", playlistTitleInput.trim().ifBlank { "بث مباشر" }, url, groupTitle = "بث مباشر")
                 applyChannelListAndPlay(listOf(fallback), syncToServer = syncToServer)
             }
+        }
+    }
+
+    val roomSyncSocket = remember(roomId) {
+        MoviesSyncWebSocket(
+            context = context,
+            roomId = roomId,
+            isStealthMode = isStealthMode,
+            onMovieChangeReceived = { stream, title, poster ->
+                if (stream.isNotBlank()) {
+                    lastRemoteRoomStream = stream
+                    val existing = parsedChannels.find { it.streamUrl == stream }
+                    activeChannel = existing ?: ParsedM3uChannel(
+                        id = "room_sync_${stream.hashCode()}",
+                        name = title.ifBlank { "بث الغرفة" },
+                        streamUrl = stream,
+                        logoUrl = poster,
+                        groupTitle = "بث متزامن"
+                    )
+                    isPlayerPaused = false
+                    playerErrorText = null
+                }
+            },
+            onPlaybackStateReceived = { playing, _ ->
+                isPlayerPaused = !playing
+            },
+            onChatMessageReceived = { message ->
+                if (roomChatMessages.none { it.id == message.id }) roomChatMessages.add(message)
+            },
+            onStateRequested = { socket ->
+                socket.broadcastMemberHello(
+                    role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
+                    hasCameraActive = isRoomCameraActive,
+                    isFrontCamera = isRoomFrontCamera,
+                    isTalking = isRoomMicActive
+                )
+                if (isAdmin) {
+                    activeChannel?.let { channel ->
+                        socket.broadcastMovieChange(channel.streamUrl, channel.name, channel.logoUrl)
+                    }
+                }
+            },
+            onPresenceReceived = { userId, userName, status ->
+                if (userId.isNotBlank() && userId != currentUserId && !userId.startsWith("stealth_")) {
+                    if (status == "offline" || status == "left") {
+                        liveRoomMembers.remove(userId)
+                    } else {
+                        val old = liveRoomMembers[userId]
+                        liveRoomMembers[userId] = (old ?: M3uRoomMember(userId, userName.ifBlank { "مشاهد" })).copy(
+                            name = userName.ifBlank { old?.name ?: "مشاهد" }
+                        )
+                    }
+                }
+            },
+            onVoiceStateReceived = { userId, userName, isTalking ->
+                if (userId.isNotBlank() && userId != currentUserId && !userId.startsWith("stealth_")) {
+                    val old = liveRoomMembers[userId]
+                    liveRoomMembers[userId] = (old ?: M3uRoomMember(userId, userName.ifBlank { "مشاهد" })).copy(
+                        name = userName.ifBlank { old?.name ?: "مشاهد" },
+                        isSpeaking = isTalking
+                    )
+                }
+            },
+            onMemberHelloReceived = { userId, userName, role, hasCam, _, isTalking ->
+                if (userId.isNotBlank() && userId != currentUserId && !userId.startsWith("stealth_")) {
+                    val old = liveRoomMembers[userId]
+                    liveRoomMembers[userId] = M3uRoomMember(
+                        id = userId,
+                        name = userName.ifBlank { old?.name ?: "مشاهد" },
+                        role = role.ifBlank { "مشاهد" },
+                        hasCamera = hasCam,
+                        isSpeaking = isTalking
+                    )
+                }
+            },
+            onRoomClosed = {
+                Toast.makeText(context, "تم إغلاق غرفة المشاهدة", Toast.LENGTH_LONG).show()
+                onBack()
+            }
+        )
+    }
+
+    LaunchedEffect(accessVerified, roomId) {
+        if (!accessVerified || roomId.isBlank()) return@LaunchedEffect
+        roomSyncSocket.connect()
+        delay(350)
+        roomSyncSocket.broadcastMemberHello(
+            role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
+            hasCameraActive = isRoomCameraActive,
+            isFrontCamera = isRoomFrontCamera,
+            isTalking = isRoomMicActive
+        )
+        if (isAdmin) {
+            activeChannel?.let { roomSyncSocket.broadcastMovieChange(it.streamUrl, it.name, it.logoUrl) }
+        }
+    }
+
+    DisposableEffect(roomSyncSocket) {
+        onDispose { roomSyncSocket.disconnect() }
+    }
+
+    LaunchedEffect(activeChannel?.streamUrl) {
+        val stream = activeChannel?.streamUrl.orEmpty()
+        if (stream.isBlank()) return@LaunchedEffect
+        if (stream == lastRemoteRoomStream) {
+            lastRemoteRoomStream = ""
+            return@LaunchedEffect
+        }
+        if (isAdmin && accessVerified) {
+            roomSyncSocket.broadcastMovieChange(stream, activeChannel?.name.orEmpty(), activeChannel?.logoUrl.orEmpty())
         }
     }
 
@@ -1657,104 +1780,72 @@ fun M3uRoomScreen(
             containerColor = screenBg,
             topBar = {
                 if (!isPlayerFullscreen) {
-                    Surface(
-                        color = surfaceBg,
-                        shadowElevation = 2.dp,
-                        border = BorderStroke(0.6.dp, borderColor),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .statusBarsPadding()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(
-                                onClick = onBack,
-                                shape = CircleShape,
-                                color = subtleBg,
-                                border = BorderStroke(1.dp, borderColor),
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowForward,
-                                        contentDescription = "رجوع",
-                                        tint = primaryBlue,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                            Text(
+                                text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (isAdmin && roomId.isNotBlank()) {
+                                    Surface(
+                                        onClick = { showRoomMembersDialog = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = primarySoft,
+                                        border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f)),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Default.PersonAdd, contentDescription = "إضافة حسابات", tint = primaryBlue, modifier = Modifier.size(14.dp))
+                                            Text("حسابات (${roomInvitedIds.size})", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = primaryBlue)
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = { showDeleteRoomConfirmDialog = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (isDark) DarkSurface else Color(0xFFFEF2F2),
+                                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFFECACA)),
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.DeleteOutline, contentDescription = "حذف الغرفة", tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
+                                        }
+                                    }
                                 }
-                            }
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
-                                    fontSize = 15.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (roomCode.isNotBlank()) "$roomCode • ${roomInvitedIds.size} حساب مضاف" else "بث M3U مباشر",
-                                    fontSize = 11.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            if (isAdmin && roomId.isNotBlank()) {
                                 Surface(
-                                    onClick = { showRoomMembersDialog = true },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = primarySoft,
-                                    border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f))
+                                    onClick = onBack,
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                    modifier = Modifier.height(30.dp)
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.PersonAdd,
-                                            contentDescription = "إضافة حسابات",
-                                            tint = primaryBlue,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Text(
-                                            text = "حسابات (${roomInvitedIds.size})",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = primaryBlue
-                                        )
-                                    }
-                                }
-
-                                Surface(
-                                    onClick = { showDeleteRoomConfirmDialog = true },
-                                    shape = CircleShape,
-                                    color = Color(0xFFFEF2F2),
-                                    border = BorderStroke(1.dp, Color(0xFFFECACA)),
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.DeleteOutline,
-                                            contentDescription = "حذف الغرفة",
-                                            tint = Color(0xFFDC2626),
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        Icon(Icons.Default.Logout, contentDescription = "خروج", tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(13.5.dp))
+                                        Text("خروج", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A))
                                     }
                                 }
                             }
                         }
-                    }
                 }
             }
         ) { innerPadding ->
@@ -1770,11 +1861,12 @@ fun M3uRoomScreen(
                         .then(
                             if (isPlayerFullscreen) Modifier.fillMaxSize()
                             else Modifier
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                                .height(220.dp)
-                                .clip(RoundedCornerShape(16.dp))
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .height(212.dp)
+                                .clip(RoundedCornerShape(24.dp))
                         )
                         .background(Color.Black)
+                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp))
                 ) {
                     M3uMultiEngineVideoPlayer(
                         streamUrl = activeChannel?.streamUrl.orEmpty(),
@@ -1946,6 +2038,166 @@ fun M3uRoomScreen(
                                     tint = Color.White,
                                     modifier = Modifier.size(17.dp)
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (!isPlayerFullscreen) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = surfaceBg,
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("أعضاء الغرفة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                                Text("${liveRoomMembers.size + 1} متصل الآن", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textSecondary)
+                            }
+                            if (!isStealthMode) {
+                                Surface(
+                                    onClick = { showRoomChatDialog = true },
+                                    shape = CircleShape,
+                                    color = Color(0xFFEFF6FF),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Default.ChatBubbleOutline, contentDescription = "دردشة الغرفة", tint = Color(0xFF2563EB), modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Surface(
+                                    onClick = {
+                                        val nextMicState = !isRoomMicActive
+                                        isRoomMicActive = nextMicState
+                                        ZegoCallManager.ensureAudioPublishingAfterPermission(
+                                            context = context.applicationContext,
+                                            roomId = zegoRoomId,
+                                            userId = currentUserId,
+                                            muted = !nextMicState
+                                        )
+                                        ZegoCallManager.setMicrophoneMute(!nextMicState)
+                                        RealVoipEngine.setMute(!nextMicState)
+                                        roomSyncSocket.broadcastVoiceState(nextMicState)
+                                    },
+                                    shape = CircleShape,
+                                    color = if (isRoomMicActive) Color(0xFFDCFCE7) else Color(0xFFEFF6FF),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (isRoomMicActive) Icons.Default.Mic else Icons.Default.MicOff,
+                                            contentDescription = "تشغيل أو كتم المايكروفون",
+                                            tint = if (isRoomMicActive) Color(0xFF15803D) else Color(0xFF2563EB),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    onClick = {
+                                        val nextCameraState = !isRoomCameraActive
+                                        isRoomCameraActive = nextCameraState
+                                        if (nextCameraState) {
+                                            ZegoCallManager.startWatchPartyCamera(
+                                                context = context.applicationContext,
+                                                roomId = zegoRoomId,
+                                                userId = currentUserId,
+                                                isFront = isRoomFrontCamera
+                                            )
+                                        } else {
+                                            ZegoCallManager.stopWatchPartyCamera()
+                                        }
+                                        roomSyncSocket.broadcastMemberHello(
+                                            role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
+                                            hasCameraActive = nextCameraState,
+                                            isFrontCamera = isRoomFrontCamera,
+                                            isTalking = false
+                                        )
+                                    },
+                                    shape = CircleShape,
+                                    color = if (isRoomCameraActive) Color(0xFFDCFCE7) else Color(0xFFEFF6FF),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (isRoomCameraActive) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                            contentDescription = "تشغيل أو إيقاف الكاميرا",
+                                            tint = if (isRoomCameraActive) Color(0xFF15803D) else Color(0xFF2563EB),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Surface(shape = CircleShape, color = Color(0xFF2563EB).copy(alpha = 0.12f), modifier = Modifier.size(30.dp)) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(currentUserName.take(1).ifBlank { "أ" }, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                }
+                            }
+                            liveRoomMembers.values.take(5).forEach { member ->
+                                Surface(shape = CircleShape, color = if (member.isSpeaking) Color(0xFFDCFCE7) else Color(0xFFEFF6FF), modifier = Modifier.size(30.dp)) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(member.name.take(1).ifBlank { "م" }, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1D4ED8))
+                                    }
+                                }
+                            }
+                            if (liveRoomMembers.size > 5) {
+                                Text("+${liveRoomMembers.size - 5}", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = primaryBlue)
+                            }
+                        }
+                    }
+                }
+
+                if (!isPlayerFullscreen && (isRoomCameraActive || liveRoomMembers.values.any { it.hasCamera })) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isRoomCameraActive) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(116.dp)
+                                        .height(142.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black)
+                                        .border(1.dp, primaryBlue.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                                ) {
+                                    AndroidView(
+                                        factory = { ctx -> TextureView(ctx).also { ZegoCallManager.attachWatchPartyLocalView(it) } },
+                                        update = { ZegoCallManager.attachWatchPartyLocalView(it) },
+                                        onRelease = { ZegoCallManager.attachWatchPartyLocalView(null) },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Text(currentUserName, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1)
+                            }
+                        }
+                        liveRoomMembers.values.filter { it.hasCamera }.take(5).forEach { member ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(116.dp)
+                                        .height(142.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black)
+                                        .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+                                ) {
+                                    AndroidView(
+                                        factory = { ctx -> TextureView(ctx).also { ZegoCallManager.attachWatchPartyRemoteView(member.id, it) } },
+                                        update = { ZegoCallManager.attachWatchPartyRemoteView(member.id, it) },
+                                        onRelease = { ZegoCallManager.attachWatchPartyRemoteView(member.id, null) },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Text(member.name, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1)
                             }
                         }
                     }
@@ -2363,6 +2615,79 @@ fun M3uRoomScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showRoomChatDialog) {
+        Dialog(onDismissRequest = { showRoomChatDialog = false }) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = surfaceBg,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier.fillMaxWidth().height(480.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("دردشة الغرفة", fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { showRoomChatDialog = false }) { Text("إغلاق", fontFamily = TajawalFontFamily) }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(roomChatMessages) { message ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (message.isMe) primarySoft else subtleBg)
+                                    .padding(10.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(message.sender, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = primaryBlue, modifier = Modifier.weight(1f))
+                                    Text(message.time, fontSize = 9.sp, fontFamily = TajawalFontFamily, color = textSecondary)
+                                }
+                                Text(message.text, fontSize = 12.sp, fontFamily = TajawalFontFamily, color = textPrimary)
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = roomChatDraft,
+                            onValueChange = { roomChatDraft = it },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            placeholder = { Text("اكتب رسالة...", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = TajawalFontFamily, fontSize = 12.sp)
+                        )
+                        Button(
+                            enabled = roomChatDraft.isNotBlank() && !isStealthMode,
+                            onClick = {
+                                val messageText = roomChatDraft.trim()
+                                if (messageText.isNotEmpty()) {
+                                    roomSyncSocket.broadcastChatMessage(messageText)
+                                    roomChatMessages.add(
+                                        MoviesChatMessage(
+                                            id = "m3u_${System.currentTimeMillis()}",
+                                            sender = currentUserName,
+                                            text = messageText,
+                                            time = "الآن",
+                                            isMe = true
+                                        )
+                                    )
+                                    roomChatDraft = ""
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("إرسال", fontFamily = TajawalFontFamily, fontSize = 11.sp)
                         }
                     }
                 }
