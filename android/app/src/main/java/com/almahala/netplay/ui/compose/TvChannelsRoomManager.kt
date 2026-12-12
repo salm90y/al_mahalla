@@ -486,7 +486,7 @@ object TvChannelsRoomManager {
                 list.add(
                     PublicTvRoom(
                         roomId = o.getString("roomId"),
-                        roomCode = o.optString("roomCode", "#TV-1000"),
+                        roomCode = o.optString("roomCode", ""),
                         title = o.getString("title"),
                         hostName = o.getString("hostName"),
                         hostId = o.optString("hostId", ""),
