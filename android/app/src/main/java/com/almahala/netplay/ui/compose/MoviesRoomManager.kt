@@ -172,8 +172,9 @@ object MoviesRoomManager {
                 mainHandler.post { onComplete(Result.failure(IOException("تعذر إنشاء غرفة الأفلام على الخادم: " + e.message, e))) }
             }
             override fun onResponse(call: Call, response: Response) {
+                var body: String? = null
                 try {
-                    val body = response.body?.string()
+                    body = response.body?.string()
                     if (response.isSuccessful && !body.isNullOrBlank()) {
                         val json = JSONObject(body)
                         val rObj = json.optJSONObject("room")
