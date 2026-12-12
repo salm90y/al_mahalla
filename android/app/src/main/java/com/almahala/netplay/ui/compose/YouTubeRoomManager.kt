@@ -151,22 +151,29 @@ object YouTubeRoomManager {
         return this
     }
 
+    private fun toApiPrivacyMode(mode: RoomPrivacyMode): String = when (mode) {
+        RoomPrivacyMode.PUBLIC -> "PUBLIC"
+        RoomPrivacyMode.FRIENDS -> "FRIENDS"
+        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
+    }
+
+    private fun parsePrivacyMode(raw: String): RoomPrivacyMode = when (raw.trim().uppercase()) {
+        "PUBLIC" -> RoomPrivacyMode.PUBLIC
+        "FRIENDS" -> RoomPrivacyMode.FRIENDS
+        "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
+        "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
+        else -> RoomPrivacyMode.FRIENDS
+    }
+
     /**
-     * Check if current user is the application owner
+     * Admin visibility is resolved from the authenticated profile role/ID.
+     * Email and username alone are never proof of administrator authority.
      */
     fun isAppOwner(context: Context): Boolean {
-        val u = UserManager.getCurrentUser(context)
-        val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
-        val email = (u?.email ?: "").trim()
-        val role = (u?.role ?: "").trim()
-        val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
-        return email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
-               uid == "u_ahmed_1986" ||
-               role == "مدير" ||
-               role == "أدمن" ||
-               name.equals("ahmed", ignoreCase = true) ||
-               name.equals("ahmed1986y5", ignoreCase = true) ||
-               name.equals("ahmed1986", ignoreCase = true)
+        val u = UserManager.getCurrentUser(context) ?: return false
+        val role = u.role.trim().lowercase()
+        return u.id.trim().equals("u_ahmed_1986", ignoreCase = true) ||
+            role in setOf("admin", "أدمن", "مدير", "manager", "superadmin")
     }
 
     /**
