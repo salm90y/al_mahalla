@@ -1228,9 +1228,11 @@ fun MoviesRoomScreen(
                                             } catch(e) {}
                                         </script>
                                         <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+                                        <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
                                         <script>
                                             var video = document.getElementById('video-player');
                                             var hls = null;
+                                            var mpegtsPlayer = null;
                                             var currentUrl = '$initialUrl';
                                             var pendingVolume = $initialVolPercent;
 
@@ -1239,7 +1241,14 @@ fun MoviesRoomScreen(
                                                 currentUrl = url;
                                                 try {
                                                     if (hls) { hls.destroy(); hls = null; }
-                                                    if (url.indexOf('.m3u8') !== -1 && Hls.isSupported()) {
+                                                    if (mpegtsPlayer) { mpegtsPlayer.destroy(); mpegtsPlayer = null; }
+                                                    var cleanUrl = url.toLowerCase().split('?')[0].split('#')[0];
+                                                    if ((cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.m2ts')) && typeof mpegts !== 'undefined' && mpegts.isSupported()) {
+                                                        mpegtsPlayer = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: url });
+                                                        mpegtsPlayer.attachMediaElement(video);
+                                                        mpegtsPlayer.load();
+                                                        mpegtsPlayer.play().catch(function(){});
+                                                    } else if (cleanUrl.indexOf('.m3u8') !== -1 && typeof Hls !== 'undefined' && Hls.isSupported()) {
                                                         hls = new Hls();
                                                         hls.loadSource(url);
                                                         hls.attachMedia(video);
