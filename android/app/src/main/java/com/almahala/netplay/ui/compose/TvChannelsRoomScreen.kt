@@ -1600,7 +1600,7 @@ fun TvChannelsRoomScreen(
                                                 onClick = { playSelectedChannel(channel) },
                                                 shape = RoundedCornerShape(15.dp),
                                                 color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
-                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
