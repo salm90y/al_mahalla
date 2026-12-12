@@ -116,10 +116,10 @@ data class TvRoomUserItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TvChannelsRoomScreen(
-    roomId: String = "tv_main_sports",
-    initialStreamUrl: String = "https://live.kwikmotion.com/smcquranlive/quranradiolive/playlist.m3u8",
-    roomTitle: String = "بث القنوات الفضائية والرياضية",
-    roomCode: String = "#TV-SPORTS",
+    roomId: String = "tv_room_default",
+    initialStreamUrl: String = "",
+    roomTitle: String = "غرفة القنوات",
+    roomCode: String = "",
     isStealthMode: Boolean = false,
     onBack: () -> Unit
 ) {
@@ -157,7 +157,6 @@ fun TvChannelsRoomScreen(
             isAppOwner ||
                 roomTitle.contains(currentUserName) ||
                 roomId.contains(currentUserId) ||
-                roomId.startsWith("tv_main_") ||
                 TvChannelsRoomManager.activeRealRooms.find { it.roomId == roomId }?.let {
                     it.hostId == currentUserId || it.hostName == currentUserName
                 } == true
@@ -175,21 +174,17 @@ fun TvChannelsRoomScreen(
     var roomAudioFile by remember { mutableStateOf<File?>(null) }
 
     // Channel Catalog populated from authentic M3U playlist
-    val channelsCatalog = remember {
-        mutableStateListOf<TvChannelItem>().apply {
-            addAll(TvChannelsRoomManager.DEFAULT_TV_CHANNELS)
-        }
-    }
+    val channelsCatalog = remember { mutableStateListOf<TvChannelItem>() }
 
     // Active currently playing TV channel (Crash-proof fallback)
     val defaultChannel = remember {
-        TvChannelsRoomManager.DEFAULT_TV_CHANNELS.firstOrNull() ?: TvChannelItem(
-            id = "tv_quran",
-            title = "قناة القرآن الكريم",
-            name = "القرآن الكريم مباشر",
-            logo = "https://images.unsplash.com/photo-1591604129939-f1efa4d9f7fa?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://live.kwikmotion.com/smcquranlive/quranradiolive/playlist.m3u8",
-            category = "قنوات إسلامية"
+        TvChannelItem(
+            id = "empty",
+            title = "لا توجد قناة محددة",
+            name = "",
+            logo = "",
+            streamUrl = "",
+            category = "قنوات الأدمن"
         )
     }
     var currentChannel by remember(initialStreamUrl) {
@@ -317,7 +312,7 @@ fun TvChannelsRoomScreen(
                             )
                         }
                         if (mapped.isNotEmpty()) {
-                            channelsCatalog.removeAll { it.id.startsWith("admin_tv_") }
+                            channelsCatalog.removeAll { it.id == "admin_tv_${playlist.id}" || it.id.startsWith("admin_${playlist.id}_") }
                             channelsCatalog.addAll(0, mapped)
                         }
                     }
