@@ -10402,7 +10402,8 @@ export default {
           return json({ error: "Missing stream url" }, 400);
         }
         try {
-          const resolvedUrl = targetUrl.startsWith("http") ? targetUrl : `http://maxshowplayer.site:2052${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
+          const resolvedUrl = (() => { try { return assertPublicHttpUrl(targetUrl).toString(); } catch (_) { return ""; } })();
+          if (!resolvedUrl) return json({ error: "يجب أن يكون رابط البث كاملاً بصيغة HTTP أو HTTPS" }, 400);
           const forwardHeaders = new Headers();
           forwardHeaders.set("User-Agent", "VLC/3.0.18 LibVLC/3.0.18");
           forwardHeaders.set("Accept", "*/*");
@@ -10437,173 +10438,10 @@ export default {
         }
       }
 
-      // 2. Movies & Series Search API (Fast indexed database + M3U items)
+      // 2. Movies & series catalog is admin-managed through /api/admin/m3u/playlists.
       if ((url.pathname === "/api/movies/search" || url.pathname === "/movies/search") && method === "GET") {
-        const query = (url.searchParams.get("q") || "").trim().toLowerCase();
-        
-        const MOVIES_DATABASE = [
-          {
-            id: "mov_welad_rizk_3",
-            title: "ولاد رزق 3: القاضية",
-            name: "ولاد رزق 3: القاضية",
-            category: "أفلام سينما 2024",
-            poster: "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4",
-            duration: "2:04:15",
-            year: "2024",
-            isSeries: false,
-            rating: "8.9"
-          },
-          {
-            id: "mov_al_hawa_sultan",
-            title: "الهوى سلطان",
-            name: "الهوى سلطان",
-            category: "أفلام سينما 2024",
-            poster: "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/102.mp4",
-            duration: "1:52:30",
-            year: "2024",
-            isSeries: false,
-            rating: "8.4"
-          },
-          {
-            id: "mov_al_hashashin",
-            title: "مسلسل الحشاشين (أبطال قلعة ألموت)",
-            name: "الحشاشين",
-            category: "مسلسلات تاريخية",
-            poster: "https://images.unsplash.com/photo-1578632767115-351597cf2477?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/series/13968296781874/20098269331298/201.mp4",
-            duration: "الحلقة 1 - 48:20",
-            year: "2024",
-            isSeries: true,
-            rating: "9.3"
-          },
-          {
-            id: "mov_al_atawla",
-            title: "مسلسل العتاولة (الجزء الأول)",
-            name: "العتاولة",
-            category: "مسلسلات أكشن ودراما",
-            poster: "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/series/13968296781874/20098269331298/202.mp4",
-            duration: "الحلقة 1 - 42:10",
-            year: "2024",
-            isSeries: true,
-            rating: "8.7"
-          },
-          {
-            id: "mov_oppenheimer",
-            title: "أوبنهايمر (Oppenheimer)",
-            name: "Oppenheimer",
-            category: "أفلام هوليوود مترجمة",
-            poster: "https://images.unsplash.com/photo-1440404653325-ab127d49abc1?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/103.mp4",
-            duration: "3:00:22",
-            year: "2023",
-            isSeries: false,
-            rating: "9.1"
-          },
-          {
-            id: "mov_interstellar",
-            title: "بين النجوم (Interstellar 4K)",
-            name: "Interstellar",
-            category: "أفلام خيال علمي",
-            poster: "https://images.unsplash.com/photo-1451187580459-43490279c0fa?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/104.mp4",
-            duration: "2:49:00",
-            year: "2014",
-            isSeries: false,
-            rating: "9.0"
-          },
-          {
-            id: "mov_gladiator_2",
-            title: "المحارب 2 (Gladiator II 2024)",
-            name: "Gladiator 2",
-            category: "أفلام سينما 2024",
-            poster: "https://images.unsplash.com/photo-1534447677768-be436bb09401?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/105.mp4",
-            duration: "2:28:10",
-            year: "2024",
-            isSeries: false,
-            rating: "8.6"
-          },
-          {
-            id: "mov_dune_2",
-            title: "كثيب: الجزء الثاني (Dune: Part Two)",
-            name: "Dune 2",
-            category: "أفلام خيال علمي",
-            poster: "https://images.unsplash.com/photo-1509198397868-475647b2a1e5?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/106.mp4",
-            duration: "2:46:34",
-            year: "2024",
-            isSeries: false,
-            rating: "8.8"
-          },
-          {
-            id: "mov_al_mousim_al_rabia",
-            title: "مسلسل جعفر العمدة",
-            name: "جعفر العمدة",
-            category: "مسلسلات دراما مصرية",
-            poster: "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/series/13968296781874/20098269331298/203.mp4",
-            duration: "الحلقة 1 - 44:00",
-            year: "2023",
-            isSeries: true,
-            rating: "8.5"
-          },
-          {
-            id: "mov_doc_universe",
-            title: "أسرار الكون والمجرات بجودة فائقة 4K",
-            name: "أسرار الكون",
-            category: "أفلام وثائقية",
-            poster: "https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/107.mp4",
-            duration: "1:35:10",
-            year: "2024",
-            isSeries: false,
-            rating: "9.2"
-          },
-          {
-            id: "mov_lion_king_mufasa",
-            title: "موفاسا: الأسد الملك (Mufasa: The Lion King)",
-            name: "Mufasa",
-            category: "أفلام أنمي وعائلة",
-            poster: "https://images.unsplash.com/photo-1534188753412-3e26d0d618d6?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/108.mp4",
-            duration: "1:58:00",
-            year: "2024",
-            isSeries: false,
-            rating: "8.3"
-          },
-          {
-            id: "mov_breaking_bad",
-            title: "مسلسل بريكنج باد (Breaking Bad)",
-            name: "Breaking Bad",
-            category: "مسلسلات عالمية",
-            poster: "https://images.unsplash.com/photo-1509281373149-e957c6296406?w=600&auto=format&fit=crop&q=80",
-            streamUrl: "http://maxshowplayer.site:2052/series/13968296781874/20098269331298/204.mp4",
-            duration: "الحلقة 1 - 58:00",
-            year: "2020",
-            isSeries: true,
-            rating: "9.5"
-          }
-        ];
-
-        let results = MOVIES_DATABASE;
-        if (query) {
-          results = MOVIES_DATABASE.filter(m => 
-            m.title.toLowerCase().includes(query) ||
-            m.name.toLowerCase().includes(query) ||
-            m.category.toLowerCase().includes(query) ||
-            m.year.includes(query)
-          );
-        }
-
-        return json({
-          success: true,
-          query,
-          total: results.length,
-          movies: results
-        });
+        const query = (url.searchParams.get("q") || "").trim();
+        return json({ success: true, query, total: 0, movies: [] });
       }
 
       // 3. Create Real Movies & Series Room (D1 + KV)
@@ -10615,15 +10453,15 @@ export default {
         const title = String(body.title || "سينما الأفلام والمسلسلات").trim().slice(0, 100) || "سينما الأفلام والمسلسلات";
         const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
         const hostId = String(auth.id);
-        const streamUrl = String(body.streamUrl || "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4").trim();
-        const posterUrl = String(body.posterUrl || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80").trim();
+        const streamUrl = String(body.streamUrl || "").trim();
+        const posterUrl = String(body.posterUrl || "").trim();
         try {
-          assertPublicHttpUrl(streamUrl);
-          assertPublicHttpUrl(posterUrl);
+          if (streamUrl) assertPublicHttpUrl(streamUrl);
+          if (posterUrl) assertPublicHttpUrl(posterUrl);
         } catch (_) {
           return json({ success: false, error: "رابط البث أو الصورة غير صالح" }, 400);
         }
-        const movieTitle = String(body.movieTitle || "ولاد رزق 3: القاضية").trim().slice(0, 160);
+        const movieTitle = String(body.movieTitle || "اختر فيلماً من مكتبة الأدمن").trim().slice(0, 160);
         const privacy = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
         if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
           return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
@@ -11020,51 +10858,10 @@ export default {
         return json({ success: true, count: enhanced.length, channels: enhanced });
       }
 
-      // 2. Sync TV Channels from M3U Source to D1
+      // Legacy TV catalog synchronization is disabled. The only supported source is
+      // administrator-managed M3U playlists (/api/admin/m3u/playlists).
       if ((url.pathname === "/api/tv/channels/sync" || url.pathname === "/tv/channels/sync") && method === "POST") {
-        const auth = await getAuthUser();
-        if (!auth) return json({ success: false, error: "يلزم تسجيل الدخول" }, 401);
-        const adminCheck = await checkAdminAuthorized(auth);
-        if (!adminCheck.allowed) return json({ success: false, error: "هذه العملية مخصصة للمدير" }, 403);
-        if (env.DB) await ensureAllTables(env.DB, env);
-        const body: any = await request.json().catch(() => ({}));
-        const m3uSource = body.m3uUrl || "http://maxshowplayer.site:2052/get.php?username=13968296781874&password=20098269331298&type=m3u&output=mpegts";
-        
-        let syncedCount = 0;
-        try {
-          const m3uRes = await safeExternalFetch(m3uSource, { headers: { "User-Agent": "Mozilla/5.0" } });
-          const m3uText = await m3uRes.text();
-          const lines = m3uText.split("\n");
-          let currentTitle = "";
-          let currentLogo = "";
-          let currentCategory = "قنوات فضائية";
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith("#EXTINF:")) {
-              const logoMatch = /tvg-logo="([^"]*)"/.exec(trimmed);
-              currentLogo = logoMatch ? logoMatch[1] : "";
-              const groupMatch = /group-title="([^"]*)"/.exec(trimmed);
-              currentCategory = groupMatch ? groupMatch[1] : "قنوات فضائية";
-              const commaIdx = trimmed.lastIndexOf(",");
-              currentTitle = commaIdx >= 0 ? trimmed.substring(commaIdx + 1).trim() : "قناة فضائية";
-            } else if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-              if (currentTitle && env.DB) {
-                const id = "ch_" + Math.abs(currentTitle.split("").reduce((a, b) => { a = ((a << 5) - a) + b.charCodeAt(0); return a & a; }, 0));
-                await env.DB.prepare(
-                  "INSERT OR REPLACE INTO tv_channels (id, name, title, category, logo_url, stream_url, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-                ).bind(id, currentTitle, currentTitle, currentCategory, currentLogo, trimmed, syncedCount + 1, Date.now()).run();
-                syncedCount++;
-              }
-              currentTitle = "";
-              currentLogo = "";
-            }
-          }
-        } catch (e: any) {
-          return json({ success: false, error: e.message }, 500);
-        }
-
-        return json({ success: true, message: `Synced ${syncedCount} channels to D1 successfully` });
+        return json({ success: false, error: "تم إيقاف المزامنة القديمة. أضف قوائم القنوات من تطبيق الأدمن." }, 410);
       }
 
       // 3. Smart Rebroadcaster Stream Proxy (Anti-Buffering Multi-Account Relay)
@@ -11205,15 +11002,15 @@ export default {
         const title = String(body.title || "غرفة قنوات تلفزيونية").trim().slice(0, 100) || "غرفة قنوات تلفزيونية";
         const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
         const hostId = String(auth.id);
-        const streamUrl = String(body.streamUrl || "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/501.m3u8").trim();
-        const logoUrl = String(body.logoUrl || "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80").trim();
+        const streamUrl = String(body.streamUrl || "").trim();
+        const logoUrl = String(body.logoUrl || "").trim();
         try {
-          assertPublicHttpUrl(streamUrl);
-          assertPublicHttpUrl(logoUrl);
+          if (streamUrl) assertPublicHttpUrl(streamUrl);
+          if (logoUrl) assertPublicHttpUrl(logoUrl);
         } catch (_) {
           return json({ success: false, error: "رابط البث أو الشعار غير صالح" }, 400);
         }
-        const currentChannelTitle = String(body.currentChannelTitle || "beIN SPORTS News HD").trim().slice(0, 160);
+        const currentChannelTitle = String(body.currentChannelTitle || "اختر قناة من مكتبة الأدمن").trim().slice(0, 160);
         const privacy = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
         if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
           return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
