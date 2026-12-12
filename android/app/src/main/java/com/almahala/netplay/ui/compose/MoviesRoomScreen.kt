@@ -333,7 +333,10 @@ fun MoviesRoomScreen(
                                 streamUrl = item.streamUrl,
                                 category = item.groupTitle.ifBlank { "أفلام الإدارة" },
                                 duration = "مباشر",
-                                year = ""
+                                year = "",
+                                isSeries = item.groupTitle.contains("مسلسل", ignoreCase = true) ||
+                                    item.groupTitle.contains("series", ignoreCase = true) ||
+                                    item.name.contains("حلقة", ignoreCase = true)
                             )
                         }
                         if (mapped.isNotEmpty()) {
