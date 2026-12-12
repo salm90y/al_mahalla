@@ -9510,12 +9510,10 @@ export default {
         };
 
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-               VALUES (?, 'youtube', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-            ).bind(roomId, roomCode, title, String(hostId), hostName, privacyMode, JSON.stringify(roomData), now, now).run();
-          } catch (_) {}
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+             VALUES (?, 'youtube', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          ).bind(roomId, roomCode, title, String(hostId), hostName, privacyMode, JSON.stringify(roomData), now, now).run();
         }
 
         if (env.SESSIONS) {
@@ -9536,7 +9534,7 @@ export default {
                 await env.SESSIONS.put("yt_public_rooms", JSON.stringify(currentList.slice(0, 50)), { expirationTtl: 86400 });
               }
             }
-          } catch (e) {}
+          } catch (e) { console.error("[youtube-room] KV mirror write failed", e); }
         }
 
         return json({ success: true, room: roomData });
@@ -10631,12 +10629,10 @@ export default {
         };
 
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-               VALUES (?, 'movies', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-            ).bind(roomId, roomCode, title, String(hostId), hostName, privacy, JSON.stringify(roomData), now, now).run();
-          } catch (_) {}
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+             VALUES (?, 'movies', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          ).bind(roomId, roomCode, title, String(hostId), hostName, privacy, JSON.stringify(roomData), now, now).run();
         }
 
         if (env.SESSIONS) {
@@ -10659,7 +10655,7 @@ export default {
                 await env.SESSIONS.put("mov_public_rooms", JSON.stringify(currentList.slice(0, 50)), { expirationTtl: 86400 });
               }
             }
-          } catch (e) {}
+          } catch (e) { console.error("[movies-room] KV mirror write failed", e); }
         }
 
         return json({ success: true, room: roomData });
@@ -11180,12 +11176,10 @@ export default {
         };
 
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-               VALUES (?, 'tv', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-            ).bind(roomId, roomCode, title, String(hostId), hostName, privacy, JSON.stringify(roomData), now, now).run();
-          } catch (_) {}
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+             VALUES (?, 'tv', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          ).bind(roomId, roomCode, title, String(hostId), hostName, privacy, JSON.stringify(roomData), now, now).run();
         }
 
         if (env.SESSIONS) {
@@ -11208,7 +11202,7 @@ export default {
                 await env.SESSIONS.put("tv_public_rooms", JSON.stringify(currentList.slice(0, 50)), { expirationTtl: 86400 });
               }
             }
-          } catch (e) {}
+          } catch (e) { console.error("[tv-room] KV mirror write failed", e); }
         }
 
         return json({ success: true, room: roomData });
@@ -11715,12 +11709,10 @@ export default {
         };
 
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-               VALUES (?, 'm3u', ?, ?, ?, ?, 'PRIVATE', ?, 1, ?, ?)`
-            ).bind(roomId, roomCode, title, auth.id, roomData.hostName, JSON.stringify(roomData), now, now).run();
-          } catch (_) {}
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+             VALUES (?, 'm3u', ?, ?, ?, ?, 'PRIVATE', ?, 1, ?, ?)`
+          ).bind(roomId, roomCode, title, auth.id, roomData.hostName, JSON.stringify(roomData), now, now).run();
         }
 
         if (env.SESSIONS) {
@@ -11730,7 +11722,7 @@ export default {
             const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
             const nextIdx = [roomId, ...idxList.filter((id: string) => id !== roomId)].slice(0, 80);
             await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
-          } catch (_) {}
+          } catch (e) { console.error("[m3u-room] KV mirror write failed", e); }
         }
 
         return json({ success: true, room: roomData });
@@ -12477,7 +12469,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
         errorMessage: e?.message || String(e),
         stack: e?.stack || ""
       });
-      return json({ success: false, error: e?.message || "Internal Server Error", requestId }, 500);
+      return json({ success: false, error: "حدث خطأ داخلي أثناء تنفيذ الطلب. يرجى تزويد الدعم برقم التتبع.", requestId }, 500);
     }
   },
 };
