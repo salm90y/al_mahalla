@@ -302,8 +302,7 @@ fun TvChannelsRoomScreen(
 
     // Search channels from Cloudflare backend or authentic local M3U
     LaunchedEffect(Unit) {
-        if (com.almahala.netplay.AppSettingsManager.isCurrentUserAdminOrManager(context)) {
-            CloudflareClient.fetchAdminM3uPlaylists(context) { playlists ->
+        CloudflareClient.fetchAdminM3uPlaylists(context) { playlists ->
                 playlists.filter { it.id.startsWith("tv_", ignoreCase = true) }.forEach { playlist ->
                     fun addImported(raw: String) {
                         val parsed = parseM3uContent(raw)
@@ -337,7 +336,6 @@ fun TvChannelsRoomScreen(
                     }
                 }
             }
-        }
     }
 
     LaunchedEffect(searchQuery, selectedCategory) {
