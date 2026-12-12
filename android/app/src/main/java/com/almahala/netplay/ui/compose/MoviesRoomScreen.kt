@@ -321,8 +321,7 @@ fun MoviesRoomScreen(
                 }
             } catch (_: Exception) {}
         }
-        if (com.almahala.netplay.AppSettingsManager.isCurrentUserAdminOrManager(context)) {
-            CloudflareClient.fetchAdminM3uPlaylists(context) { playlists ->
+        CloudflareClient.fetchAdminM3uPlaylists(context) { playlists ->
                 playlists.filter { it.id.startsWith("movies_", ignoreCase = true) }.forEach { playlist ->
                     fun addImported(raw: String) {
                         val parsed = parseM3uContent(raw)
@@ -365,7 +364,6 @@ fun MoviesRoomScreen(
                     }
                 }
             }
-        }
     }
 
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION (unified .trim() identifier)
