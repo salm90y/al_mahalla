@@ -102,6 +102,16 @@ export class ChatRoomDO {
       this.sessions.clear();
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }
+    if (url.pathname === "/clear-legacy-media" && request.method === "POST") {
+      this.currentVideo = null;
+      this.currentMovie = null;
+      await this.state.storage.delete("youtube_current_video");
+      await this.state.storage.delete("room_current_movie");
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
     if (url.pathname === "/websocket") {
       // Restore authoritative YouTube playback after a Durable Object restart.
       if (!this.currentVideo) {
@@ -169,7 +179,9 @@ export class ChatRoomDO {
             console.warn("Unable to send room presence snapshot", error);
           }
         }
-        this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "online" }), server);
+        // Notify every existing client using both current and legacy presence event names.
+        this.broadcast(JSON.stringify({ type: "presence_room", userId, username, status: "online", senderId: "server" }), server);
+        this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "online", senderId: "server" }), server);
       }
 
       // Immediately send current playing video + elapsed live position to newly connected client
@@ -313,7 +325,8 @@ export class ChatRoomDO {
         const session = this.sessions.get(server);
         this.sessions.delete(server);
         if (session && !session.isStealth) {
-          this.broadcast(JSON.stringify({ type: "presence_room", userId, username, status: "left" }), null);
+          this.broadcast(JSON.stringify({ type: "presence_room", userId, username, status: "left", senderId: "server" }), null);
+          this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "offline", senderId: "server" }), null);
         }
       });
 
@@ -2837,6 +2850,15 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
           }
           await db.prepare("UPDATE media_rooms SET payload_json = ? WHERE room_id = ?")
             .bind(JSON.stringify(payload), String(row.room_id)).run();
+          if (env?.CHAT_ROOM) {
+            try {
+              const roomDoId = env.CHAT_ROOM.idFromName(String(row.room_id));
+              const roomDo = env.CHAT_ROOM.get(roomDoId);
+              await roomDo.fetch("https://chat-room/clear-legacy-media", { method: "POST" });
+            } catch (doCleanupError) {
+              console.warn("Unable to clear legacy playback state for room", row?.room_id, doCleanupError);
+            }
+          }
           if (env?.SESSIONS) {
             const prefix = roomType === "tv" ? "tv_room:" : "mov_room:";
             const cached = await env.SESSIONS.get(prefix + String(row.room_id));
