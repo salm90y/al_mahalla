@@ -1162,7 +1162,7 @@ fun TvChannelsRoomScreen(
                                                             mpegtsPlayer = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: url });
                                                             mpegtsPlayer.attachMediaElement(video);
                                                             mpegtsPlayer.load();
-                                                            mpegtsPlayer.play().catch(function(){});
+                                                            mpegtsPlayer.play();
                                                         } else if (cleanUrl.indexOf('.m3u8') !== -1 && typeof Hls !== 'undefined' && Hls.isSupported()) {
                                                             hls = new Hls({
                                                                 enableWorker: true,
