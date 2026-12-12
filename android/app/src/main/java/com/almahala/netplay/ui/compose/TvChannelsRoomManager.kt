@@ -57,228 +57,8 @@ object TvChannelsRoomManager {
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    const val M3U_SOURCE_URL = "http://maxshowplayer.site:2052/get.php?username=13968296781874&password=20098269331298&type=m3u&output=mpegts"
-    const val M3U_BASE_URL = "http://maxshowplayer.site:2052"
-
-    // Pre-seeded comprehensive TV Channels catalog directly from the user's authentic M3U playlist & verified live feeds
-    val DEFAULT_TV_CHANNELS = listOf(
-        TvChannelItem(
-            id = "tv_quran",
-            title = "قناة القرآن الكريم (الشارقة / مكة المكرمة مباشر)",
-            name = "القرآن الكريم مباشر",
-            logo = "https://images.unsplash.com/photo-1591604129939-f1efa4d9f7fa?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://live.kwikmotion.com/smcquranlive/quranradiolive/playlist.m3u8",
-            category = "قنوات إسلامية"
-        ),
-        TvChannelItem(
-            id = "tv_jazeera",
-            title = "قناة الجزيرة الإخبارية HD مباشر",
-            name = "Al Jazeera Arabic",
-            logo = "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://live-hls-web-aja.getaj.net/AJA/index.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_skynews",
-            title = "سكاي نيوز عربية HD مباشر",
-            name = "Sky News Arabia",
-            logo = "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://live-stream.skynewsarabia.com/c-horizontal-channel/horizontal-stream/index.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_mbc1",
-            title = "MBC 1 HD - البث الفضائي الرسمي",
-            name = "MBC 1 HD",
-            logo = "https://images.unsplash.com/photo-1522869635100-9f4c5e86aa37?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-1-na/eec141533c90dd34722c503a296dd0d8/index.m3u8",
-            category = "قنوات منوعة"
-        ),
-        TvChannelItem(
-            id = "tv_trt_arabi",
-            title = "قناة TRT عربي الإخبارية HD",
-            name = "TRT Arabi HD",
-            logo = "https://images.unsplash.com/photo-1504711434969-e33886168f5c?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://tv-trtarabi.medya.trt.com.tr/master.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_mbc_bollywood",
-            title = "MBC Bollywood HD",
-            name = "MBC Bollywood",
-            logo = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-mbc-bollywood/546eb40d7dcf9a209255dd2496903764/index.m3u8",
-            category = "قنوات سينمائية"
-        ),
-        TvChannelItem(
-            id = "tv_jazeera_eng",
-            title = "Al Jazeera English HD Live",
-            name = "Al Jazeera English",
-            logo = "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "https://live-hls-web-aje.getaj.net/AJE/index.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_bein_news",
-            title = "beIN SPORTS الإخبارية المفتوحة HD",
-            name = "beIN SPORTS News",
-            logo = "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/501.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_bein_1",
-            title = "beIN SPORTS 1 HD Premium",
-            name = "beIN SPORTS 1",
-            logo = "https://images.unsplash.com/photo-1574629810360-7efbbe195018?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/502.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_bein_2",
-            title = "beIN SPORTS 2 HD Premium",
-            name = "beIN SPORTS 2",
-            logo = "https://images.unsplash.com/photo-1518091043644-c1d4457512c6?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/503.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_bein_3",
-            title = "beIN SPORTS 3 HD Premium",
-            name = "beIN SPORTS 3",
-            logo = "https://images.unsplash.com/photo-1489944440615-453fc2b6a9a9?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/504.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_ssc_1",
-            title = "SSC Sports 1 HD (الدوري السعودي)",
-            name = "SSC 1 HD",
-            logo = "https://images.unsplash.com/photo-1431324155629-1a6deb1dec8d?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/505.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_alkass_1",
-            title = "قناة الكأس 1 HD مباشر",
-            name = "Alkass One HD",
-            logo = "https://images.unsplash.com/photo-1511886929837-354d827aae26?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/506.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_ontime_1",
-            title = "ON Time Sports 1 HD",
-            name = "ON Time Sports",
-            logo = "https://images.unsplash.com/photo-1522778119026-d647f0596c20?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/507.m3u8",
-            category = "قنوات رياضية"
-        ),
-        TvChannelItem(
-            id = "tv_mbc_masr",
-            title = "MBC مصر HD",
-            name = "MBC مصر",
-            logo = "https://images.unsplash.com/photo-1518791841217-8f162f1e1131?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/602.m3u8",
-            category = "قنوات منوعة"
-        ),
-        TvChannelItem(
-            id = "tv_mbc_action",
-            title = "MBC Action HD - أفلام وأكشن",
-            name = "MBC Action",
-            logo = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/603.m3u8",
-            category = "قنوات سينمائية"
-        ),
-        TvChannelItem(
-            id = "tv_mbc_max",
-            title = "MBC Max HD - هوليوود سينما",
-            name = "MBC Max",
-            logo = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/604.m3u8",
-            category = "قنوات سينمائية"
-        ),
-        TvChannelItem(
-            id = "tv_mbc_drama",
-            title = "MBC Drama HD - المسلسلات الحصرية",
-            name = "MBC Drama",
-            logo = "https://images.unsplash.com/photo-1578632767115-351597cf2477?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/605.m3u8",
-            category = "قنوات منوعة"
-        ),
-        TvChannelItem(
-            id = "tv_arabiya",
-            title = "قناة العربية الإخبارية HD مباشر",
-            name = "Al Arabiya News",
-            logo = "https://images.unsplash.com/photo-1504711434969-e33886168f5c?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/701.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_hadath",
-            title = "قناة الحدث الإخبارية HD",
-            name = "Al Hadath",
-            logo = "https://images.unsplash.com/photo-1586339949916-3e9457bef6d3?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/702.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_natgeo",
-            title = "ناشيونال جيوغرافيك أبوظبي الوثائقية",
-            name = "National Geographic Abu Dhabi",
-            logo = "https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/801.m3u8",
-            category = "قنوات وثائقية"
-        ),
-        TvChannelItem(
-            id = "tv_discovery",
-            title = "ديسكفري بالعربية (Discovery Channel)",
-            name = "Discovery Arabic",
-            logo = "https://images.unsplash.com/photo-1451187580459-43490279c0fa?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/802.m3u8",
-            category = "قنوات وثائقية"
-        ),
-        TvChannelItem(
-            id = "tv_rotana_cinema",
-            title = "روتانا سينما HD - مش حتقدر تغمض عينيك",
-            name = "Rotana Cinema",
-            logo = "https://images.unsplash.com/photo-1440404653325-ab127d49abc1?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/901.m3u8",
-            category = "قنوات سينمائية"
-        ),
-        TvChannelItem(
-            id = "tv_rotana_classic",
-            title = "روتانا كلاسيك - روائع زمن الفن الجميل",
-            name = "Rotana Classic",
-            logo = "https://images.unsplash.com/photo-1485846234645-a62644f84728?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/903.m3u8",
-            category = "قنوات سينمائية"
-        ),
-        TvChannelItem(
-            id = "tv_iraqiya",
-            title = "قناة العراقية الإخبارية HD",
-            name = "العراقية الإخبارية",
-            logo = "https://images.unsplash.com/photo-1526470608268-f674ce90ebd4?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/902.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_sharqiya",
-            title = "قناة الشرقية نيوز HD",
-            name = "Al Sharqiya News",
-            logo = "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/904.m3u8",
-            category = "قنوات إخبارية"
-        ),
-        TvChannelItem(
-            id = "tv_spacetoon",
-            title = "سبيستون (Spacetoon - كوكب المغامرات)",
-            name = "Spacetoon Kids",
-            logo = "https://images.unsplash.com/photo-1534447677768-be436bb09401?w=600&auto=format&fit=crop&q=80",
-            streamUrl = "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/905.m3u8",
-            category = "قنوات منوعة"
-        )
-    )
+    // No bundled/demo channels. The catalog is populated only from administrator-managed playlists.
+    val DEFAULT_TV_CHANNELS = emptyList<TvChannelItem>()
 
     val activeRealRooms = mutableListOf<PublicTvRoom>()
 
@@ -311,7 +91,7 @@ object TvChannelsRoomManager {
     }
 
     private fun parseRoomJson(obj: JSONObject): PublicTvRoom {
-        val stream = obj.optString("streamUrl", DEFAULT_TV_CHANNELS.first().streamUrl)
+        val stream = obj.optString("streamUrl", "")
         return PublicTvRoom(
             roomId = obj.optString("roomId"),
             roomCode = obj.optString("roomCode"),
@@ -320,7 +100,7 @@ object TvChannelsRoomManager {
             hostId = obj.optString("hostId", ""),
             currentChannelTitle = obj.optString("currentChannelTitle", "بث مباشر"),
             streamUrl = stream,
-            logoUrl = obj.optString("logoUrl", DEFAULT_TV_CHANNELS.first().logo),
+            logoUrl = obj.optString("logoUrl", ""),
             viewersCount = obj.optInt("viewersCount", 1).coerceAtLeast(1),
             isLive = obj.optBoolean("isLive", true),
             privacyMode = parsePrivacyMode(obj.optString("privacyMode", obj.optString("privacy", "FRIENDS"))),
@@ -443,10 +223,13 @@ object TvChannelsRoomManager {
         val roomCode = "#TV-$randomNum"
         val roomId = "tv_room_${System.currentTimeMillis()}_$randomNum"
 
-        val defaultChannel = DEFAULT_TV_CHANNELS.first()
-        val finalUrl = initialStreamUrl.trim().ifBlank { defaultChannel.streamUrl }
-        val finalChannel = initialChannelTitle.trim().ifBlank { defaultChannel.title }
-        val finalLogo = initialLogoUrl.trim().ifBlank { defaultChannel.logo }
+        val finalUrl = initialStreamUrl.trim()
+        if (finalUrl.isBlank()) {
+            onError("اختر قناة من قوائم الأدمن قبل إنشاء الغرفة")
+            return
+        }
+        val finalChannel = initialChannelTitle.trim().ifBlank { "قناة" }
+        val finalLogo = initialLogoUrl.trim()
 
         val colors = listOf(Color(0xFF0284C7), Color(0xFF2563EB), Color(0xFF0D9488), Color(0xFF7C3AED), Color(0xFFDB2777))
         val avatarBg = colors[Random.nextInt(colors.size)]
@@ -647,46 +430,7 @@ object TvChannelsRoomManager {
         })
     }
 
-    private fun getPreseededDefaultRooms(): List<PublicTvRoom> {
-        return listOf(
-            PublicTvRoom(
-                roomId = "tv_main_sports",
-                roomCode = "#TV-SPORTS",
-                title = "بث القنوات الرياضية الكبرى (beIN Sports)",
-                hostName = "إدارة المحلة",
-                hostAvatarBg = Color(0xFF0284C7),
-                currentChannelTitle = "beIN SPORTS News HD",
-                streamUrl = DEFAULT_TV_CHANNELS[2].streamUrl,
-                logoUrl = DEFAULT_TV_CHANNELS[2].logo,
-                viewersCount = 18,
-                isLive = true
-            ),
-            PublicTvRoom(
-                roomId = "tv_main_quran",
-                roomCode = "#TV-QURAN",
-                title = "بث الحرمين الشريفين المباشر 24/7",
-                hostName = "خادم الحرمين",
-                hostAvatarBg = Color(0xFF059669),
-                currentChannelTitle = "قناة القرآن الكريم (مكة المكرمة مباشر)",
-                streamUrl = DEFAULT_TV_CHANNELS[0].streamUrl,
-                logoUrl = DEFAULT_TV_CHANNELS[0].logo,
-                viewersCount = 35,
-                isLive = true
-            ),
-            PublicTvRoom(
-                roomId = "tv_main_entertainment",
-                roomCode = "#TV-MBC",
-                title = "قنوات الترفيه والمسلسلات العربية (MBC)",
-                hostName = "أبو فهد",
-                hostAvatarBg = Color(0xFF7C3AED),
-                currentChannelTitle = "MBC 1 HD",
-                streamUrl = DEFAULT_TV_CHANNELS[4].streamUrl,
-                logoUrl = DEFAULT_TV_CHANNELS[4].logo,
-                viewersCount = 12,
-                isLive = true
-            )
-        )
-    }
+    private fun getPreseededDefaultRooms(): List<PublicTvRoom> = emptyList()
 
     private fun saveRoomLocally(context: Context, room: PublicTvRoom) {
         try {
@@ -731,58 +475,9 @@ object TvChannelsRoomManager {
         category: String = "الكل",
         onResult: (List<TvChannelItem>) -> Unit
     ) {
-        val baseUrl = CloudflareClient.getBaseUrl(context)
-        val qEnc = try { java.net.URLEncoder.encode(query.trim(), "UTF-8") } catch (_: Exception) { "" }
-        val catEnc = try { java.net.URLEncoder.encode(category.trim(), "UTF-8") } catch (_: Exception) { "" }
-        val url = "$baseUrl/api/tv/channels?q=$qEnc&category=$catEnc"
-
-        val request = Request.Builder().url(url).get().build()
-        httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post {
-                    val filtered = DEFAULT_TV_CHANNELS.filter {
-                        (query.isBlank() || it.name.contains(query, ignoreCase = true) || it.title.contains(query, ignoreCase = true)) &&
-                        (category == "الكل" || it.category == category)
-                    }
-                    onResult(filtered)
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string().orEmpty()
-                mainHandler.post {
-                    try {
-                        val json = JSONObject(body)
-                        val arr = json.optJSONArray("channels")
-                        if (arr != null && arr.length() > 0) {
-                            val list = mutableListOf<TvChannelItem>()
-                            for (i in 0 until arr.length()) {
-                                val o = arr.getJSONObject(i)
-                                list.add(
-                                    TvChannelItem(
-                                        id = o.optString("id", "ch_$i"),
-                                        name = o.optString("name", "قناة فضائية"),
-                                        title = o.optString("title", "قناة فضائية"),
-                                        category = o.optString("category", "قنوات فضائية"),
-                                        logo = o.optString("logo_url", DEFAULT_TV_CHANNELS[0].logo),
-                                        streamUrl = o.optString("stream_url", DEFAULT_TV_CHANNELS[0].streamUrl)
-                                    )
-                                )
-                            }
-                            onResult(list)
-                        } else {
-                            val filtered = DEFAULT_TV_CHANNELS.filter {
-                                (query.isBlank() || it.name.contains(query, ignoreCase = true) || it.title.contains(query, ignoreCase = true)) &&
-                                (category == "الكل" || it.category == category)
-                            }
-                            onResult(filtered)
-                        }
-                    } catch (_: Exception) {
-                        onResult(DEFAULT_TV_CHANNELS)
-                    }
-                }
-            }
-        })
+        // Legacy tv_channels rows are intentionally not exposed. The screen reads
+        // administrator-managed playlists directly from /api/admin/m3u/playlists.
+        onResult(emptyList())
     }
 
     fun loadRoomsLocally(context: Context): List<PublicTvRoom> {
@@ -801,7 +496,7 @@ object TvChannelsRoomManager {
                         hostId = o.optString("hostId", ""),
                         currentChannelTitle = o.optString("currentChannelTitle", "بث مباشر"),
                         streamUrl = o.getString("streamUrl"),
-                        logoUrl = o.optString("logoUrl", DEFAULT_TV_CHANNELS[0].logo),
+                        logoUrl = o.optString("logoUrl", ""),
                         viewersCount = o.optInt("viewersCount", 1),
                         privacyMode = try { RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC")) } catch (_: Exception) { RoomPrivacyMode.PUBLIC },
                         createdAt = o.optLong("createdAt", System.currentTimeMillis())
