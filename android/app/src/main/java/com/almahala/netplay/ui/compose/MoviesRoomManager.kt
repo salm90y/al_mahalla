@@ -368,7 +368,13 @@ object MoviesRoomManager {
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
-                list.add(parseRoomJson(arr.getJSONObject(i)))
+                list.add(
+                    parseRoomJson(arr.getJSONObject(i)).copy(
+                        currentMovieTitle = "اختر فيلماً من مكتبة الأدمن",
+                        streamUrl = "",
+                        posterUrl = ""
+                    )
+                )
             }
         } catch (_: Exception) {}
         return list
