@@ -27,9 +27,9 @@ export const AndroidDeviceSimulator: React.FC<AndroidDeviceSimulatorProps> = ({
   onOpenAdmin,
   onOpenNetplayLobby,
 }) => {
-  const [isLoggedIn, setIsLoggedIn] = useState(true);
-  const [loginUsername, setLoginUsername] = useState('أحمد المحلاوي');
-  const [loginPassword, setLoginPassword] = useState('123456');
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -660,10 +660,27 @@ export const AndroidDeviceSimulator: React.FC<AndroidDeviceSimulatorProps> = ({
                       }
                       setIsLoggingIn(true);
                       setLoginError(null);
-                      setTimeout(() => {
-                        setIsLoggingIn(false);
-                        setIsLoggedIn(true);
-                      }, 400);
+                      (async () => {
+                        try {
+                          const apiBase = String((window as any).__MAHALLA_API_BASE__ || window.location.origin).replace(/\/+$/, '');
+                          const response = await fetch(`${apiBase}/api/auth/login`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ username: loginUsername.trim(), password: loginPassword })
+                          });
+                          const result = await response.json().catch(() => ({}));
+                          if (!response.ok || !result?.success || !result?.token) {
+                            throw new Error(result?.error || 'بيانات الدخول غير صحيحة');
+                          }
+                          localStorage.setItem('mahalla_auth_token', result.token);
+                          localStorage.setItem('mahalla_auth_user', JSON.stringify(result.user || {}));
+                          setIsLoggedIn(true);
+                        } catch (error: any) {
+                          setLoginError(error?.message || 'تعذر الاتصال بخادم تسجيل الدخول');
+                        } finally {
+                          setIsLoggingIn(false);
+                        }
+                      })();
                     }}
                     className="w-full py-3.5 bg-[#2563EB] hover:bg-blue-600 active:scale-[0.98] text-white font-bold rounded-full text-sm transition shadow-md flex items-center justify-center font-['Tajawal'] mt-2"
                   >

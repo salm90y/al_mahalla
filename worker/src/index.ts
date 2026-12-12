@@ -6,6 +6,33 @@
 
 console.log("CHECK: D1 EXISTS? R2 EXISTS? KV EXISTS? GITHUB CONNECTED? DOMAIN CONNECTED? -> D1: true, R2: true, KV: true, GITHUB: true, DOMAIN: true");
 
+
+function assertPublicHttpUrl(raw: string): URL {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("Only HTTP(S) URLs are allowed");
+  if (parsed.username || parsed.password) throw new Error("URL credentials are not allowed");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+      host.endsWith(".internal") || host === "metadata.google.internal" ||
+      /^[0-9.]+$/.test(host) || host.includes(":")) {
+    throw new Error("Private, local, and IP-literal hosts are not allowed");
+  }
+  return parsed;
+}
+
+async function safeExternalFetch(raw: string, init: RequestInit = {}, maxRedirects = 4): Promise<Response> {
+  let current = assertPublicHttpUrl(raw);
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const response = await fetch(current.toString(), { ...init, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get("location");
+    if (!location) return response;
+    if (hop === maxRedirects) throw new Error("Too many redirects");
+    current = assertPublicHttpUrl(new URL(location, current).toString());
+  }
+  throw new Error("Redirect validation failed");
+}
+
 export interface Env {
   DB: D1Database;
   SESSIONS: KVNamespace;
@@ -19,6 +46,7 @@ export interface Env {
   AGORA_APP_CERTIFICATE?: string;
   DOMAIN?: string;
   API_DOMAIN?: string;
+  ALLOWED_ORIGINS?: string;
   WHATSAPP_PHONE_NUMBER_ID?: string;
   WHATSAPP_ACCESS_TOKEN?: string;
   WHATSAPP_OTP_TEMPLATE?: string;
@@ -43,7 +71,15 @@ export interface Env {
 // Durable Object for Real-Time Chat & Signaling
 export class ChatRoomDO {
   state: DurableObjectState;
-  sessions: Map<WebSocket, { userId: string; username: string; isStealth: boolean }>;
+  sessions: Map<WebSocket, {
+    userId: string;
+    username: string;
+    isStealth: boolean;
+    member?: {
+      type: string;
+      payload: Record<string, unknown>;
+    };
+  }>;
   currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
   currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
 
@@ -57,6 +93,8 @@ export class ChatRoomDO {
     if (url.pathname === "/room-closed") {
       this.currentVideo = null;
       this.currentMovie = null;
+      await this.state.storage.delete("youtube_current_video");
+      await this.state.storage.delete("room_current_movie");
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
         try { ws.close(1000, "Room closed"); } catch {}
@@ -65,6 +103,23 @@ export class ChatRoomDO {
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }
     if (url.pathname === "/websocket") {
+      // Restore authoritative YouTube playback after a Durable Object restart.
+      if (!this.currentVideo) {
+        try {
+          const savedVideo = await this.state.storage.get<typeof this.currentVideo>("youtube_current_video");
+          if (savedVideo?.videoId) this.currentVideo = savedVideo;
+        } catch (error) {
+          console.warn("Unable to restore YouTube room state", error);
+        }
+      }
+      if (!this.currentMovie) {
+        try {
+          const savedMovie = await this.state.storage.get<typeof this.currentMovie>("room_current_movie");
+          if (savedMovie?.streamUrl) this.currentMovie = savedMovie;
+        } catch (error) {
+          console.warn("Unable to restore room stream state", error);
+        }
+      }
       const upgradeHeader = request.headers.get("Upgrade");
       if (!upgradeHeader || upgradeHeader !== "websocket") {
         return new Response("Expected Upgrade: websocket", { status: 426 });
@@ -80,8 +135,40 @@ export class ChatRoomDO {
       server.accept();
       this.sessions.set(server, { userId, username, isStealth });
 
-      // Only broadcast presence if NOT in stealth mode
+      // Send the existing room members to the newly joined client immediately.
       if (!isStealth) {
+        for (const [existingSocket, existingSession] of this.sessions) {
+          if (existingSocket === server || existingSession.isStealth) continue;
+          try {
+            server.send(JSON.stringify({
+              type: "presence_room",
+              userId: existingSession.userId,
+              username: existingSession.username,
+              status: "online",
+              senderId: "server"
+            }));
+            // Backward compatibility for older room clients that only listen for "presence".
+            server.send(JSON.stringify({
+              type: "presence",
+              userId: existingSession.userId,
+              username: existingSession.username,
+              status: "online",
+              senderId: "server"
+            }));
+            if (existingSession.member) {
+              server.send(JSON.stringify({
+                ...existingSession.member.payload,
+                type: existingSession.member.type,
+                userId: existingSession.userId,
+                username: existingSession.username,
+                userName: existingSession.username,
+                senderId: "server"
+              }));
+            }
+          } catch (error) {
+            console.warn("Unable to send room presence snapshot", error);
+          }
+        }
         this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "online" }), server);
       }
 
@@ -143,6 +230,22 @@ export class ChatRoomDO {
           if (typeof event.data === "string") {
             try {
               const data = JSON.parse(event.data);
+              if (data.type === "yt_member_hello" || data.type === "movie_member_hello") {
+                const currentSession = this.sessions.get(server);
+                if (currentSession) {
+                  // The server owns identity fields; never cache a client-supplied identity.
+                  currentSession.member = {
+                    type: data.type,
+                    payload: {
+                      ...data,
+                      userId: currentSession.userId,
+                      username: currentSession.username,
+                      userName: currentSession.username,
+                      senderId: "server"
+                    }
+                  };
+                }
+              }
               if (data.type === "yt_video_change" && data.videoId) {
                 const isSameVideo = this.currentVideo && this.currentVideo.videoId === data.videoId;
                 const incomingPos = typeof data.positionSec === "number" && Number.isFinite(data.positionSec) ? Math.max(0, data.positionSec) : null;
@@ -170,20 +273,28 @@ export class ChatRoomDO {
                   this.currentVideo.positionSec = Number(data.positionSec || 0);
                   this.currentVideo.updatedAt = Date.now();
                 }
+                if (this.currentVideo) {
+                  await this.state.storage.put("youtube_current_video", this.currentVideo);
+                }
               } else if (data.type === "movie_change" && data.streamUrl) {
                 const isSameMovie = this.currentMovie && this.currentMovie.streamUrl === data.streamUrl;
                 this.currentMovie = {
                   streamUrl: data.streamUrl,
-                  title: data.title || "فلم / مسلسل متزامن",
+                  title: data.title || "بث متزامن",
                   posterUrl: data.posterUrl || "",
                   isPlaying: isSameMovie ? this.currentMovie!.isPlaying : true,
                   positionSec: isSameMovie ? this.currentMovie!.positionSec : 0,
                   updatedAt: Date.now()
                 };
+                await this.state.storage.put("room_current_movie", this.currentMovie);
               } else if (data.type === "movie_playback_state" && this.currentMovie) {
                 this.currentMovie.isPlaying = !!data.isPlaying;
                 this.currentMovie.positionSec = Number(data.positionSec || 0);
                 this.currentMovie.updatedAt = Date.now();
+                await this.state.storage.put("room_current_movie", this.currentMovie);
+              }
+              if (data.type === "yt_video_change" && this.currentVideo) {
+                await this.state.storage.put("youtube_current_video", this.currentVideo);
               }
               this.broadcast(JSON.stringify({ ...data, senderId: userId, senderName: username }), server);
             } catch {
@@ -277,10 +388,7 @@ function isD1QuotaOrLockError(err: any): boolean {
 
 const ADMIN_MANAGER_EMAIL = "ahmed1986y5@gmail.com";
 
-function normalizeUserRole(rawRole: any, email?: string | null, username?: string | null): "admin" | "moderator" | "member" {
-  const e = String(email || "").trim().toLowerCase();
-  const u = String(username || "").trim().toLowerCase();
-  if (e === ADMIN_MANAGER_EMAIL || u === "ahmed") return "admin";
+function normalizeUserRole(rawRole: any, _email?: string | null, _username?: string | null): "admin" | "moderator" | "member" {
   const r = String(rawRole || "").trim().toLowerCase();
   if (r === "admin" || r === "أدمن" || r === "مدير" || r === "manager" || r === "superadmin") return "admin";
   if (r === "moderator" || r === "مشرف" || r === "mod") return "moderator";
@@ -1232,29 +1340,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
     } catch (_) {}
   }
 
-  // Ensure the primary manager account exists in unified registry
-  if (!byKey.has("u_ahmed_1986")) {
-    const defaultPassHash = await hashPassword("123456");
-    const seededManager = buildCompactUserSnapshot({
-      id: "u_ahmed_1986",
-      username: "ahmed",
-      display_name: "أحمد الحلفي",
-      email: ADMIN_MANAGER_EMAIL,
-      avatar_url: "https://ooki-game.ahmed1986y5.workers.dev/media/avatars/ahmed.jpg",
-      status: "offline",
-      role: "admin",
-      is_banned: 0,
-      auth_provider: "local",
-      email_verified: 1,
-      created_at: 1786312402310,
-      last_seen: Date.now(),
-    });
-    byKey.set("u_ahmed_1986", seededManager);
-    if (d1Healthy && env.DB) {
-      const seededRes = await upsertUserRowInD1(env.DB, env, seededManager, defaultPassHash, false);
-      if (seededRes.ok) d1Ids.add("u_ahmed_1986");
-    }
-  }
+  // Do not bootstrap or recreate privileged accounts with a built-in password.
 
   const finalList = Array.from(byKey.values());
 
@@ -1402,12 +1488,15 @@ async function tryDecryptChatText(cipherText: any, convId: any): Promise<string>
 }
 
 async function signJwt(payload: any, secret: string): Promise<string> {
+  if (!secret || secret.length < 32) throw new Error("JWT_SECRET must be configured with at least 32 characters");
   const header = { alg: "HS256", typ: "JWT" };
   const encodeBase64Url = (obj: any) =>
     btoa(JSON.stringify(obj)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 
   const headerB64 = encodeBase64Url(header);
-  const payloadB64 = encodeBase64Url(payload);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const claims = { ...payload, iat: Number(payload?.iat || nowSeconds), exp: Number(payload?.exp || nowSeconds + 30 * 24 * 60 * 60) };
+  const payloadB64 = encodeBase64Url(claims);
   const data = `${headerB64}.${payloadB64}`;
 
   const key = await crypto.subtle.importKey(
@@ -1428,9 +1517,12 @@ async function signJwt(payload: any, secret: string): Promise<string> {
 
 async function verifyJwt(token: string, secret: string): Promise<any | null> {
   try {
+    if (!secret || secret.length < 32) return null;
     const parts = token.split(".");
     if (parts.length !== 3) return null;
     const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(atob(headerB64.replace(/-/g, "+").replace(/_/g, "/")));
+    if (!header || header.alg !== "HS256" || header.typ !== "JWT") return null;
 
     const data = `${headerB64}.${payloadB64}`;
     const key = await crypto.subtle.importKey(
@@ -1449,7 +1541,10 @@ async function verifyJwt(token: string, secret: string): Promise<any | null> {
     if (!valid) return null;
 
     const payloadStr = atob(payloadB64.replace(/-/g, "+").replace(/_/g, "/"));
-    return JSON.parse(payloadStr);
+    const payload = JSON.parse(payloadStr);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (!payload || !Number.isFinite(Number(payload.exp)) || Number(payload.exp) <= nowSeconds) return null;
+    return payload;
   } catch {
     return null;
   }
@@ -1471,7 +1566,6 @@ async function signHmacText(text: string, secret: string): Promise<string> {
 }
 
 const DEFAULT_ZEGO_APP_ID = 1477087305;
-const DEFAULT_ZEGO_APP_SIGN = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d";
 
 async function getZegoRuntimeConfig(env: Env): Promise<{
   appId: number;
@@ -1500,7 +1594,7 @@ async function getZegoRuntimeConfig(env: Env): Promise<{
   const appId = kvAppId > 0 ? kvAppId : (envAppId > 0 ? envAppId : DEFAULT_ZEGO_APP_ID);
   const appSign = hasKvAppSign
     ? String(kvCfg.appSign).trim()
-    : (envAppSign || DEFAULT_ZEGO_APP_SIGN);
+    : envAppSign;
   const serverSecret = hasKvSecret
     ? String(kvCfg.serverSecret).trim()
     : envSecret;
@@ -2923,12 +3017,16 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method;
-    const jwtSecret = env.JWT_SECRET || "ps1-ahmed1986y-secret-2026";
+    const jwtSecret = String(env.JWT_SECRET || "").trim();
 
+    const requestOrigin = request.headers.get("Origin") || "";
+    const allowedOrigins = String(env.ALLOWED_ORIGINS || "https://al-mahalla.ahmed1986y.com")
+      .split(",").map((value) => value.trim()).filter(Boolean);
     const corsHeaders = {
-      "Access-Control-Allow-Origin": "*",
+      ...(requestOrigin && allowedOrigins.includes(requestOrigin) ? { "Access-Control-Allow-Origin": requestOrigin } : {}),
+      "Vary": "Origin",
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Admin-App, X-User-Id, X-User-Name",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-File-Name, X-Admin-App",
     };
 
     if (method === "OPTIONS") {
@@ -2940,6 +3038,11 @@ export default {
         status,
         headers: { "Content-Type": "application/json; charset=utf-8", ...corsHeaders },
       });
+
+    // Never run authentication-dependent APIs with a public, built-in signing key.
+    if (!jwtSecret && !["/", "/health", "/privacy", "/terms"].includes(url.pathname)) {
+      return json({ error: "إعداد JWT_SECRET مفقود في Cloudflare Worker Secrets" }, 503);
+    }
 
     async function resolveUserFast(rawKey: string): Promise<{ id: string; username: string; email?: string; display_name?: string; avatar_url?: string } | null> {
       const cleanKey = String(rawKey || "").trim().replace(/^@+/, "");
@@ -3057,10 +3160,15 @@ export default {
     }
 
     async function getAuthUser(): Promise<{ id: string; username: string; email?: string; role?: string; iat?: number } | null> {
+      return getAuthUserForRequest(request);
+    }
+
+    async function getAuthUserForRequest(authHeaders: Headers): Promise<{ id: string; username: string; email?: string; role?: string; iat?: number } | null> {
+      if (!jwtSecret) return null;
       const normalizeAuthIdentity = (raw: { id: string; username?: string; email?: string; role?: string; iat?: number }) => {
         const em = String(raw.email || "").trim().toLowerCase();
         const un = String(raw.username || "").trim().toLowerCase();
-        if (em === ADMIN_MANAGER_EMAIL || un === "ahmed" || raw.id === "u_ahmed_1986") {
+        if (raw.id === "u_ahmed_1986") {
           return {
             id: "u_ahmed_1986",
             username: "ahmed",
@@ -3078,41 +3186,28 @@ export default {
         };
       };
 
-      const authHeader = request.headers.get("Authorization") || request.headers.get("authorization");
+      const authHeader = authHeaders.get("Authorization") || authHeaders.get("authorization");
       if (authHeader && authHeader.startsWith("Bearer ")) {
         const token = authHeader.substring(7).trim();
-        // Verify stateless HMAC JWT first (zero KV/D1 reads)
         const verified = await verifyJwt(token, jwtSecret);
         if (verified && verified.id) {
-          return normalizeAuthIdentity({
+          const identity = normalizeAuthIdentity({
             id: verified.id,
             username: verified.username || "",
             email: verified.email || "",
             role: verified.role || "",
             iat: Number(verified.iat || 0)
           });
-        }
-        if (env.SESSIONS) {
-          try {
-            const sessionData = await env.SESSIONS.get(`session:${token}`);
-            if (sessionData) {
-              const s = JSON.parse(sessionData);
-              if (s && s.id) return normalizeAuthIdentity(s);
-            }
-          } catch {}
+          if (await isAccountDeletedKv(env, { id: identity.id, username: identity.username, email: identity.email, tokenIat: identity.iat })) return null;
+          if (env.SESSIONS && identity.id !== "u_ahmed_1986") {
+            const banReason = await env.SESSIONS.get(`banned_user:${identity.id.toLowerCase()}`).catch(() => null);
+            if (banReason) return null;
+          }
+          return identity;
         }
       }
 
-      // Check header fallback with isolate/KV cache
-      const headerUserId = request.headers.get("x-user-id") || request.headers.get("X-User-Id");
-      if (headerUserId && headerUserId !== "null" && headerUserId !== "undefined" && headerUserId.trim() !== "") {
-        const cleanHeaderId = headerUserId.trim();
-        const resolved = await resolveUserFast(cleanHeaderId);
-        if (resolved) return normalizeAuthIdentity(resolved);
-        const headerUserName = request.headers.get("x-user-name") || request.headers.get("X-User-Name") || cleanHeaderId;
-        return normalizeAuthIdentity({ id: cleanHeaderId, username: headerUserName });
-      }
-
+      // No client-supplied identity headers or unsigned KV sessions are accepted.
       return null;
     }
 
@@ -3120,36 +3215,34 @@ export default {
       if (!auth) return { allowed: false, isManager: false, resolvedEmail: "", resolvedRole: "member" };
       const requireManagerOnly = request.headers.get("X-Admin-App") === "true" || request.headers.get("x-admin-app") === "true";
 
-      let email = String(auth.email || "").trim().toLowerCase();
-      let role = String(auth.role || "").trim().toLowerCase();
-
-      if (!email || !role) {
-        if (env.SESSIONS) {
-          try {
-            const kvProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
-            if (kvProf) {
-              const parsed = JSON.parse(kvProf);
-              if (!email && parsed.email) email = String(parsed.email).trim().toLowerCase();
-              if (!role && parsed.role) role = String(parsed.role).trim().toLowerCase();
-            }
-          } catch (_) {}
-        }
-        if ((!email || !role) && env.DB) {
-          try {
-            const row = await env.DB.prepare("SELECT email, role, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
-              .bind(auth.id).first<any>();
-            if (row) {
-              if (!email && row.email) email = String(row.email).trim().toLowerCase();
-              if (!role && row.role) role = String(row.role).trim().toLowerCase();
-            }
-          } catch (_) {}
-        }
+      let email = "";
+      let role = "";
+      // Resolve authorization from the current server-side record on every privileged request;
+      // never rely on a role claim that may have been revoked after token issuance.
+      if (env.DB) {
+        try {
+          const row = await env.DB.prepare("SELECT email, role, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
+            .bind(auth.id).first<any>();
+          if (row) {
+            email = String(row.email || "").trim().toLowerCase();
+            role = String(row.role || "").trim().toLowerCase();
+          }
+        } catch (_) {}
+      }
+      if (!role && env.SESSIONS) {
+        try {
+          const kvProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
+          if (kvProf) {
+            const parsed = JSON.parse(kvProf);
+            email = email || String(parsed.email || "").trim().toLowerCase();
+            role = String(parsed.role || "").trim().toLowerCase();
+          }
+        } catch (_) {}
       }
 
-      const isManager =
-        email === ADMIN_MANAGER_EMAIL ||
-        auth.id === "u_ahmed_1986" ||
-        String(auth.username || "").trim().toLowerCase() === "ahmed";
+      // The manager identity is pinned to the existing canonical account ID.
+      // Public email addresses and usernames are not proof of administrative authority.
+      const isManager = auth.id === "u_ahmed_1986";
 
       const resolvedRole = normalizeUserRole(role, email, auth.username);
       if (requireManagerOnly) {
@@ -3165,12 +3258,59 @@ export default {
         await ensureAllTables(env.DB, env);
       }
       if (url.pathname.startsWith("/ws/")) {
-        const roomId = url.pathname.replace("/ws/", "");
+        const roomId = url.pathname.replace("/ws/", "").trim();
+        if (!roomId || roomId.length > 128 || /[\\/]/.test(roomId)) {
+          return json({ error: "معرف الغرفة غير صالح" }, 400);
+        }
+        const wsUrl = new URL(request.url);
+        const queryToken = String(wsUrl.searchParams.get("token") || "").trim();
+        const authHeaders = new Headers(request.headers);
+        if (!authHeaders.has("Authorization") && queryToken) authHeaders.set("Authorization", `Bearer ${queryToken}`);
+        const auth = await getAuthUserForRequest(authHeaders);
+        if (!auth) return json({ error: "يلزم تسجيل الدخول للانضمام إلى الغرفة" }, 401);
+
+        // Private M3U rooms must be authorized on the server, not only by the Android UI.
+        // Otherwise a signed-in but uninvited account could connect directly if it guessed a room ID.
+        if (roomId.startsWith("m3u_room_")) {
+          let privateRoom: any = null;
+          if (env.DB) {
+            try {
+              const row = await env.DB.prepare(
+                "SELECT payload_json FROM media_rooms WHERE room_id = ? AND room_type = 'm3u' LIMIT 1"
+              ).bind(roomId).first<{ payload_json: string }>();
+              if (row?.payload_json) privateRoom = JSON.parse(row.payload_json);
+            } catch (error) {
+              console.warn("Unable to load private M3U room authorization from D1", error);
+            }
+          }
+          if (!privateRoom && env.SESSIONS) {
+            try {
+              const rawRoom = await env.SESSIONS.get(`m3u_room:${roomId}`);
+              if (rawRoom) privateRoom = JSON.parse(rawRoom);
+            } catch (error) {
+              console.warn("Unable to load private M3U room authorization from KV", error);
+            }
+          }
+          if (!privateRoom || privateRoom.isLive === false) {
+            return json({ error: "غرفة المشاهدة الخاصة غير موجودة أو مغلقة" }, 404);
+          }
+          const aliases = new Set(getIdentityAliases(auth).map((value: string) => value.trim().toLowerCase()));
+          const isOwner = aliases.has(String(privateRoom.hostId || "").trim().toLowerCase());
+          const adminCheck = await checkAdminAuthorized(auth);
+          const invited = Array.isArray(privateRoom.invitedUserIds) &&
+            privateRoom.invitedUserIds.some((value: unknown) => aliases.has(String(value || "").trim().toLowerCase()));
+          if (!adminCheck.allowed && !isOwner && !invited) {
+            return json({ error: "هذه الغرفة خاصة، وحسابك غير مدعو إليها" }, 403);
+          }
+        }
+
+        wsUrl.pathname = "/websocket";
+        wsUrl.searchParams.set("userId", auth.id);
+        wsUrl.searchParams.set("username", auth.username);
+        wsUrl.searchParams.delete("token");
         const id = env.CHAT_ROOM.idFromName(roomId);
         const obj = env.CHAT_ROOM.get(id);
-        const wsUrl = new URL(request.url);
-        wsUrl.pathname = "/websocket";
-        return obj.fetch(new Request(wsUrl.toString(), request));
+        return obj.fetch(new Request(wsUrl.toString(), authRequest));
       }
 
       // POST /auth/register or /api/auth/register
@@ -3224,7 +3364,7 @@ export default {
           }
         }
 
-        const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : crypto.randomUUID();
+        const userId = crypto.randomUUID();
         const passHash = await hashPassword(String(password));
         const now = Date.now();
 
@@ -3299,60 +3439,11 @@ export default {
         }
 
         const cleanUsername = String(username).trim().toLowerCase();
-        const lookupKey = (cleanUsername === "ahemd" || cleanUsername === "ahmed") ? "ahmed" : cleanUsername;
+        const lookupKey = cleanUsername;
 
-        const adminUserObj = {
-          id: "u_ahmed_1986",
-          username: "ahmed",
-          display_name: "أحمد الحلفي",
-          email: "ahmed1986y5@gmail.com",
-          avatar_url: `${url.origin}/media/avatars/ahmed.jpg`,
-          status: "online",
-          role: "admin",
-          role_label: "أدمن",
-          is_admin: true,
-          is_banned: 0,
-          auth_provider: "local",
-          email_verified: 1,
-          prevent_chat_screenshot: 0,
-          prevent_room_screenshot: 0,
-          block_friend_search: 0,
-          exact_username_search_only: 0,
-          created_at: 1786312402310,
-          last_seen: Date.now()
-        };
-
-        // Auto-seed admin if user is ahmed
-        if (lookupKey === "ahmed" && password === "123456") {
-          const adminId = adminUserObj.id;
-          const passHash = await hashPassword("123456");
-          const now = Date.now();
-          if (env.DB) {
-            await upsertUserRowInD1(env.DB, env, { ...adminUserObj, last_seen: now }, passHash, false);
-          }
-
-          const token = await signJwt({ id: adminId, username: "ahmed", email: ADMIN_MANAGER_EMAIL, role: "admin" }, jwtSecret);
-          const expiry = now + (30 * 24 * 3600 * 1000);
-
-          try {
-            if (env.DB) {
-              await env.DB.prepare(
-                "INSERT OR REPLACE INTO sessions (token, user_id, expiry, created_at) VALUES (?, ?, ?, ?)"
-              ).bind(token, adminId, expiry, now).run();
-            }
-          } catch (_) {}
-          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now }, "local", undefined, passHash);
-          if (env.SESSIONS) {
-            try {
-              await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: adminId, username: "ahmed", display_name: adminUserObj.display_name, email: ADMIN_MANAGER_EMAIL, role: "admin" }), { expirationTtl: 30 * 86400 });
-            } catch (_) {}
-          }
-
-          return json({
-            success: true,
-            token,
-            user: { ...adminUserObj, last_seen: now }
-          });
+        // Explicitly invalidate the historical built-in manager credential.
+        if (lookupKey === "ahmed" && String(password) === "123456") {
+          return json({ error: "بيانات الدخول غير صحيحة. كلمة المرور الافتراضية القديمة معطلة؛ استخدم كلمة مرور جديدة." }, 401);
         }
 
         let user: any = null;
@@ -4465,7 +4556,7 @@ export default {
           }
         }
 
-        const userId = cleanEmail === ADMIN_MANAGER_EMAIL ? "u_ahmed_1986" : ("u_" + cleanUsername + "_" + Date.now());
+        const userId = "u_" + crypto.randomUUID();
         const passHash = await hashPassword(String(password));
         const now = Date.now();
 
@@ -5546,7 +5637,6 @@ export default {
           headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
           headers.set("Cache-Control", "no-store, no-transform");
           headers.set("etag", headObj.httpEtag);
-          headers.set("Access-Control-Allow-Origin", "*");
           return new Response(null, { status: 200, headers });
         }
 
@@ -5561,7 +5651,7 @@ export default {
             if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
               return new Response("Range Not Satisfiable", {
                 status: 416,
-                headers: { "Content-Range": `bytes */${totalSize}`, "Access-Control-Allow-Origin": "*" }
+                headers: { "Content-Range": `bytes */${totalSize}` }
               });
             }
             const length = end - start + 1;
@@ -5576,8 +5666,7 @@ export default {
             headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
             headers.set("Cache-Control", "no-store, no-transform");
             headers.set("etag", rangedObj.httpEtag);
-            headers.set("Access-Control-Allow-Origin", "*");
-            return new Response(rangedObj.body, { status: 206, headers });
+              return new Response(rangedObj.body, { status: 206, headers });
           }
         }
 
@@ -5592,7 +5681,6 @@ export default {
         headers.set("Content-Disposition", `attachment; filename="${key.split("/").pop() || "almahala-update.apk"}"`);
         headers.set("Cache-Control", "no-store, no-transform");
         headers.set("etag", object.httpEtag);
-        headers.set("Access-Control-Allow-Origin", "*");
         return new Response(object.body, { status: 200, headers });
       }
 
@@ -6385,11 +6473,19 @@ export default {
         const auth = await getAuthUser();
         if (!auth) return json({ error: "Unauthorized" }, 401);
 
-        const contentType = request.headers.get("Content-Type") || "image/jpeg";
-        const filename = request.headers.get("X-File-Name") || `avatar_${Date.now()}.jpg`;
+        const contentType = String(request.headers.get("Content-Type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+        if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(contentType)) {
+          return json({ error: "صيغة صورة الحساب غير مسموحة" }, 415);
+        }
+        const declaredLength = Number(request.headers.get("Content-Length") || 0);
+        const maxAvatarBytes = 8 * 1024 * 1024;
+        if (declaredLength > maxAvatarBytes) return json({ error: "حجم الصورة يتجاوز 8 MB" }, 413);
+        const rawFilename = request.headers.get("X-File-Name") || `avatar_${Date.now()}.jpg`;
+        const filename = String(rawFilename).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
         const key = `avatars/${auth.id}/${Date.now()}_${filename}`;
 
         const buffer = await request.arrayBuffer();
+        if (buffer.byteLength > maxAvatarBytes) return json({ error: "حجم الصورة يتجاوز 8 MB" }, 413);
         await env.MEDIA_BUCKET.put(key, buffer, {
           httpMetadata: { contentType },
           customMetadata: { uploader: auth.id, type: "avatar" }
@@ -6409,6 +6505,8 @@ export default {
 
       // GET /users/status or /api/users/status - Real-time online/offline presence check (KV + D1 merged by freshest timestamp + directory name enrichment)
       if ((url.pathname === "/users/status" || url.pathname === "/api/users/status") && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const targetUserId = String(url.searchParams.get("userId") || url.searchParams.get("username") || "").trim().replace(/^@+/, "");
         if (!targetUserId) return json({ error: "Missing userId" }, 400);
         const lowerTarget = targetUserId.toLowerCase();
@@ -6753,8 +6851,9 @@ export default {
       // POST /users/heartbeat or /api/users/heartbeat - Keep user online (D1-first to preserve KV write quota + auto-heal ghost JWT users)
       if ((url.pathname === "/users/heartbeat" || url.pathname === "/api/users/heartbeat") && method === "POST") {
         const auth = await getAuthUser();
-        const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const rawUserId = String(auth.id).trim();
+        const rawUsername = String(auth.username || "").trim();
         const now = Date.now();
 
         if ((rawUserId && rawUserId !== "user_me") || (rawUsername && rawUsername !== "أنا")) {
@@ -6825,8 +6924,9 @@ export default {
       // POST /users/offline or /api/users/offline - Mark user offline across all identity aliases
       if ((url.pathname === "/users/offline" || url.pathname === "/api/users/offline") && method === "POST") {
         const auth = await getAuthUser();
-        const rawUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const rawUserId = String(auth.id).trim();
+        const rawUsername = String(auth.username || "").trim();
         const now = Date.now();
 
         if (rawUserId || rawUsername) {
@@ -6874,10 +6974,23 @@ export default {
       // POST /media/upload
       if (url.pathname === "/media/upload" && method === "POST") {
         const auth = await getAuthUser();
-        const rawUserId = request.headers.get("X-User-Id") || request.headers.get("x-user-id");
-        const uploaderId = auth?.id || (rawUserId ? decodeURIComponent(rawUserId).trim() : "user_me");
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const uploaderId = auth.id;
 
-        const contentType = request.headers.get("Content-Type") || "application/octet-stream";
+        const requestedContentType = String(request.headers.get("Content-Type") || "application/octet-stream").split(";")[0].trim().toLowerCase();
+        const allowedUploadTypes = new Set([
+          "image/jpeg", "image/png", "image/webp", "image/gif",
+          "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/aac", "audio/webm",
+          "video/mp4", "video/webm", "video/quicktime",
+          "application/pdf", "application/octet-stream"
+        ]);
+        if (!allowedUploadTypes.has(requestedContentType)) {
+          return json({ error: "نوع الملف غير مسموح برفعه" }, 415);
+        }
+        const declaredLength = Number(request.headers.get("Content-Length") || 0);
+        const maxUploadBytes = 50 * 1024 * 1024;
+        if (declaredLength > maxUploadBytes) return json({ error: "حجم الملف يتجاوز الحد المسموح (50 MB)" }, 413);
+        const contentType = requestedContentType;
         const rawFilename = request.headers.get("X-File-Name") || request.headers.get("x-file-name") || `file_${Date.now()}`;
         let filename = `file_${Date.now()}`;
         try {
@@ -6890,6 +7003,10 @@ export default {
         const key = `uploads/${uploaderId}/${Date.now()}_${safeFilename}`;
 
         const buffer = await request.arrayBuffer();
+        if (buffer.byteLength > maxUploadBytes) {
+          return json({ error: "حجم الملف يتجاوز الحد المسموح (50 MB)" }, 413);
+        }
+        if (!env.MEDIA_BUCKET) return json({ error: "خدمة تخزين الملفات غير متاحة" }, 503);
         if (env.MEDIA_BUCKET) {
           await env.MEDIA_BUCKET.put(key, buffer, {
             httpMetadata: { contentType },
@@ -6908,17 +7025,66 @@ export default {
         });
       }
 
-      // GET /media/:key
+      // GET /media/:key - public avatars; private uploads only for conversation participants
       if (url.pathname.startsWith("/media/") && method === "GET") {
-        const key = url.pathname.replace("/media/", "");
+        const key = url.pathname.slice("/media/".length);
+        if (!key || key.length > 1024 || key.includes("..") || key.startsWith("/") || key.includes("\\")) {
+          return new Response("Not found", { status: 404 });
+        }
+        const isAvatar = key.startsWith("avatars/") && /^avatars\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(key);
+        const uploadMatch = /^uploads\/([a-zA-Z0-9_-]{1,128})\/([a-zA-Z0-9._-]{1,200})$/.exec(key);
+        if (!isAvatar && !uploadMatch) {
+          // Internal R2 backups (including messages/) must never be exposed through this route.
+          return new Response("Not found", { status: 404 });
+        }
+
         const object = await env.MEDIA_BUCKET.get(key);
         if (!object) return new Response("File not found in R2 bucket", { status: 404 });
+
+        if (isAvatar) {
+          const safeAvatarTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+          const storedType = String(object.httpMetadata?.contentType || "").split(";")[0].trim().toLowerCase();
+          if (!safeAvatarTypes.has(storedType)) return new Response("Unsupported media type", { status: 415 });
+          const headers = new Headers();
+          object.writeHttpMetadata(headers);
+          headers.set("Content-Type", storedType);
+          headers.set("Content-Disposition", "inline");
+          headers.set("etag", object.httpEtag);
+          headers.set("X-Content-Type-Options", "nosniff");
+          headers.set("Cache-Control", "public, max-age=3600");
+          return new Response(object.body, { headers });
+        }
+
+        const auth = await getAuthUser();
+        if (!auth?.id) return new Response("Unauthorized", { status: 401 });
+        const uploaderId = String(uploadMatch![1]).toLowerCase();
+        const myAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        let allowed = myAliases.has(uploaderId);
+        if (!allowed) {
+          if (!env.DB) return new Response("Authorization service unavailable", { status: 503 });
+          const aliases = Array.from(myAliases).filter(Boolean);
+          if (aliases.length === 0) return new Response("Forbidden", { status: 403 });
+          const placeholders = aliases.map(() => "?").join(",");
+          const mediaPath = "/media/" + key;
+          const mediaUrl = url.origin + mediaPath;
+          const referenced = await env.DB.prepare(
+            "SELECT 1 AS allowed FROM private_messages WHERE (media_url = ? OR content = ? OR media_url LIKE ? OR content LIKE ?) AND (LOWER(sender_id) IN (" + placeholders + ") OR LOWER(receiver_id) IN (" + placeholders + ")) LIMIT 1"
+          ).bind(mediaUrl, mediaUrl, "%" + mediaPath, "%" + mediaPath, ...aliases, ...aliases).first<any>().catch(() => null);
+          allowed = !!referenced;
+        }
+        if (!allowed) return new Response("Forbidden", { status: 403 });
+        if (object.customMetadata?.uploader && String(object.customMetadata.uploader).toLowerCase() !== uploaderId) {
+          return new Response("Forbidden", { status: 403 });
+        }
 
         const headers = new Headers();
         object.writeHttpMetadata(headers);
         headers.set("etag", object.httpEtag);
-        headers.set("Access-Control-Allow-Origin", "*");
-
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Cache-Control", "private, no-store");
         return new Response(object.body, { headers });
       }
 
@@ -6978,9 +7144,9 @@ export default {
       // POST /messages/send
       if (url.pathname === "/messages/send" && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>();
-        const rawSender = auth?.id || body.sender_id || request.headers.get("x-user-id");
-        if (!rawSender) return json({ error: "Unauthorized" }, 401);
+        const rawSender = auth.id;
         if (auth?.id) {
           await ensureAuthenticatedUserPersisted(env, auth);
         }
@@ -7245,22 +7411,35 @@ export default {
       // POST /messages/edit or /api/messages/edit - Edit existing message content across D1, KV, and R2
       if ((url.pathname === "/messages/edit" || url.pathname === "/api/messages/edit") && method === "POST") {
         const auth = await getAuthUser();
-        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = String(auth.id).trim();
         const body = await request.json<any>().catch(() => ({}));
         const messageId = String(body.message_id || body.id || "").trim();
         const newContent = String(body.content || "").trim();
         if (!messageId || !newContent) return json({ error: "message_id and content are required" }, 400);
+        if (!env.DB) return json({ error: "خدمة الرسائل غير متاحة" }, 503);
+        const storedMessage = await env.DB.prepare(
+          "SELECT id, conversation_id, sender_id, receiver_id FROM private_messages WHERE id = ? LIMIT 1"
+        ).bind(messageId).first<any>();
+        if (!storedMessage) return json({ error: "الرسالة غير موجودة" }, 404);
+        const myAliases = await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || "");
+        const myAliasSet = new Set(myAliases.map((value) => String(value).trim().toLowerCase()));
+        const storedSender = String(storedMessage.sender_id || "").trim().toLowerCase();
+        const storedReceiver = String(storedMessage.receiver_id || "").trim().toLowerCase();
+        if (!storedSender || !myAliasSet.has(storedSender)) {
+          return json({ error: "يمكن تعديل رسائلك الصادرة فقط" }, 403);
+        }
+        const otherRaw = storedReceiver;
+        if (!otherRaw) return json({ error: "طرف المحادثة غير صالح" }, 409);
+        const resolvedOther = await resolveUserFast(otherRaw).catch(() => null);
+        const otherId = resolvedOther?.id || otherRaw;
+        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "");
+        const convSet = new Set<string>();
+        const storedConversationId = String(storedMessage.conversation_id || "").trim().toLowerCase();
+        if (storedConversationId) convSet.add(storedConversationId);
+        if (convSet.size === 0) return json({ error: "معرف المحادثة غير صالح" }, 409);
 
         const editedAt = Date.now();
-        const otherRaw = String(body.other_user_id || "").trim();
-        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || "", auth?.email || "");
-        const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
-        const otherId = resolvedOther?.id || otherRaw;
-        const otherAliases = otherId ? await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "") : [];
-        const convSet = new Set<string>();
-        const clientConv = String(body.conversation_id || "").trim().toLowerCase();
-        if (clientConv) convSet.add(clientConv);
         for (const ma of myAliases) {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
@@ -7333,41 +7512,57 @@ export default {
         (url.pathname.startsWith("/messages/item/") && method === "DELETE")
       ) {
         const auth = await getAuthUser();
-        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = String(auth.id).trim();
 
         const body = method === "POST" ? await request.json<any>().catch(() => ({})) : {};
         const pathItemId = url.pathname.startsWith("/messages/item/") ? url.pathname.replace("/messages/item/", "").trim() : "";
         const rawIds: string[] = Array.isArray(body.message_ids)
-          ? body.message_ids.map((x: any) => String(x || "").trim()).filter(Boolean)
+          ? Array.from(new Set(body.message_ids.map((x: any) => String(x || "").trim()).filter(Boolean)))
           : [];
         const singleId = String(body.message_id || pathItemId || "").trim();
         if (singleId && !rawIds.includes(singleId)) rawIds.push(singleId);
         if (rawIds.length === 0) return json({ error: "message_id is required" }, 400);
+        if (!env.DB) return json({ error: "خدمة الرسائل غير متاحة" }, 503);
 
-        const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
-        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
-        const otherRaw = String(body.other_user_id || url.searchParams.get("other_user_id") || "").trim();
-        const resolvedOther = otherRaw ? await resolveUserFast(otherRaw).catch(() => null) : null;
-        const otherId = resolvedOther?.id || otherRaw;
-        const otherAliases = otherId ? await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || "", resolvedOther?.email || "") : [];
+        const myAliases = await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || "");
+        const myAliasSet = new Set(myAliases.map((value) => String(value).trim().toLowerCase()));
+        const placeholders = rawIds.map(() => "?").join(",");
+        const targetResult = await env.DB.prepare(
+          "SELECT id, conversation_id, sender_id, receiver_id FROM private_messages WHERE id IN (" + placeholders + ")"
+        ).bind(...rawIds).all<any>();
+        const targetRows = (targetResult.results || []) as any[];
+        if (targetRows.length !== rawIds.length) return json({ error: "بعض الرسائل غير موجودة" }, 404);
 
         const convCandidates = new Set<string>();
-        const clientConvId = String(body.conversation_id || url.searchParams.get("conversation_id") || "").trim().toLowerCase();
-        if (clientConvId) convCandidates.add(clientConvId);
-        if (myAliases[0] && otherId) {
-          const sorted = [myAliases[0], otherId.toLowerCase()].sort();
-          convCandidates.add(`${sorted[0]}_${sorted[1]}`);
-          if (otherAliases.length > 0) {
-            for (const ma of myAliases) {
-              for (const oa of otherAliases) {
-                const pair = [ma, oa].sort();
-                convCandidates.add(`${pair[0]}_${pair[1]}`);
-              }
-            }
+        const otherIdSet = new Set<string>();
+        for (const row of targetRows) {
+          const sender = String(row.sender_id || "").trim().toLowerCase();
+          const receiver = String(row.receiver_id || "").trim().toLowerCase();
+          if (myAliasSet.has(sender)) {
+            if (receiver) otherIdSet.add(receiver);
+          } else if (myAliasSet.has(receiver)) {
+            if (sender) otherIdSet.add(sender);
+          } else {
+            return json({ error: "لا تملك صلاحية حذف رسالة خارج محادثاتك" }, 403);
           }
+          const conversationId = String(row.conversation_id || "").trim().toLowerCase();
+          if (!conversationId) return json({ error: "معرف المحادثة غير صالح" }, 409);
+          convCandidates.add(conversationId);
         }
-
+        const otherAliasSet = new Set<string>();
+        for (const otherRaw of otherIdSet) {
+          const resolved = await resolveUserFast(otherRaw).catch(() => null);
+          const aliases = await getExpandedPresenceAliases(
+            env,
+            resolved?.id || otherRaw,
+            resolved?.username || "",
+            resolved?.email || ""
+          );
+          for (const alias of aliases) otherAliasSet.add(String(alias).trim().toLowerCase());
+        }
+        const otherAliases = Array.from(otherAliasSet);
+        const scope = String(body.scope || url.searchParams.get("scope") || "everyone").trim().toLowerCase() === "me" ? "me" : "everyone";
         const convList = Array.from(convCandidates).filter(Boolean);
 
         // 1. Write KV Tombstones (quota-proof, instant, permanent)
@@ -7459,8 +7654,8 @@ export default {
         (url.pathname.startsWith("/conversations/") && method === "DELETE")
       ) {
         const auth = await getAuthUser();
-        const currentUserId = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = String(auth.id).trim();
 
         const body = method === "POST" ? await request.json<any>().catch(() => ({})) : {};
         const pathOther = url.pathname.startsWith("/conversations/") ? url.pathname.replace("/conversations/", "").trim() : "";
@@ -7469,14 +7664,14 @@ export default {
         const deleteConversation = body.delete_conversation !== false && url.pathname.indexOf("clear") === -1;
         const now = Date.now();
 
-        const myAliases = await getExpandedPresenceAliases(env, currentUserId, auth?.username || request.headers.get("x-user-name") || "", auth?.email || "");
+        const myAliases = await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || "");
         const resolvedOther = rawOther ? await resolveUserFast(rawOther).catch(() => null) : null;
-        const otherId = resolvedOther?.id || rawOther;
-        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther?.username || rawOther, resolvedOther?.email || "");
+        if (!resolvedOther?.id) return json({ error: "طرف المحادثة غير معروف" }, 404);
+        const otherId = resolvedOther.id;
+        const otherAliases = await getExpandedPresenceAliases(env, otherId, resolvedOther.username || "", resolvedOther.email || "");
+        if (otherAliases.length === 0) return json({ error: "طرف المحادثة غير صالح" }, 404);
 
         const convCandidates = new Set<string>();
-        const reqConvId = String(body.conversation_id || "").trim().toLowerCase();
-        if (reqConvId) convCandidates.add(reqConvId);
         for (const ma of myAliases) {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
@@ -7580,8 +7775,8 @@ export default {
 
       if (url.pathname.startsWith("/messages/") && method === "GET") {
         const auth = await getAuthUser();
-        const currentUserId = auth?.id || request.headers.get("x-user-id");
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = auth.id;
         if (env.DB) {
           await ensureAllTables(env.DB, env);
         }
@@ -7595,20 +7790,10 @@ export default {
         const myIdentifiers = (await getExpandedPresenceAliases(
           env,
           String(currentUserId),
-          auth?.username || request.headers.get("x-user-name") || "",
-          auth?.email || ""
+          auth.username || "",
+          auth.email || ""
         )).slice(0, 6);
         if (myIdentifiers.length === 0) myIdentifiers.push(String(currentUserId).trim().toLowerCase());
-        if (!auth?.username) {
-          const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
-          if (resolvedMe) {
-            const extra = await getExpandedPresenceAliases(env, resolvedMe.id, resolvedMe.username, resolvedMe.email || "");
-            for (const e of extra) {
-              if (!myIdentifiers.includes(e) && myIdentifiers.length < 6) myIdentifiers.push(e);
-            }
-          }
-        }
-
         const lowerParam = reqConvParam.toLowerCase();
         let otherUser: { id: string; username: string; email?: string } | null = null;
         let candidateOther = explicitOther;
@@ -7636,20 +7821,15 @@ export default {
             }
           }
         }
-        const otherAliases = (otherUser
-          ? await getExpandedPresenceAliases(env, otherUser.id, otherUser.username, otherUser.email || "")
-          : (candidateOther ? [candidateOther.toLowerCase()] : [])
-        ).slice(0, 6);
-        if (explicitOther && !otherAliases.includes(explicitOther.toLowerCase()) && otherAliases.length < 6) {
-          otherAliases.push(explicitOther.toLowerCase());
-        }
+        if (!otherUser) return json({ error: "تعذر تحديد طرف المحادثة" }, 404);
+        const otherAliases = (await getExpandedPresenceAliases(env, otherUser.id, otherUser.username, otherUser.email || "")).slice(0, 6);
+        if (otherAliases.length === 0) return json({ error: "طرف المحادثة غير صالح" }, 404);
 
         const convKeySet = new Set<string>();
         if (myIdentifiers[0] && otherAliases[0]) {
           const canonicalPair = [myIdentifiers[0], otherAliases[0]].sort();
           convKeySet.add(`${canonicalPair[0]}_${canonicalPair[1]}`);
         }
-        if (lowerParam) convKeySet.add(lowerParam);
         for (const ma of myIdentifiers) {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
@@ -7874,8 +8054,9 @@ export default {
       // ----------------- Real-Time Call Signaling Engine -----------------
       if (url.pathname === "/calls/signal" && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>();
-        const senderId = auth?.id || body.caller_id || request.headers.get("x-user-id") || "user_me";
+        const senderId = auth.id;
         if (env.SESSIONS && String(senderId).toLowerCase() !== "u_ahmed_1986") {
           const banReason = await env.SESSIONS.get(`banned_user:${String(senderId).toLowerCase()}`).catch(() => null);
           if (banReason) return json({ error: banReason }, 403);
@@ -7897,6 +8078,25 @@ export default {
         const isVideo = !!body.is_video;
         const signalType = String(body.type || "call_init").trim();
         const extra = String(body.extra || "").trim();
+        if (!["call_init", "call_ringing", "call_accepted", "call_declined", "call_ended"].includes(signalType)) {
+          return json({ error: "نوع إشارة المكالمة غير صالح" }, 400);
+        }
+        if (signalType !== "call_init") {
+          if (!env.DB) return json({ error: "خدمة المكالمات غير متاحة" }, 503);
+          const existingCall = await env.DB.prepare(
+            "SELECT caller_id, receiver_id FROM active_calls WHERE room_id = ? LIMIT 1"
+          ).bind(roomId).first<any>();
+          if (!existingCall) return json({ error: "المكالمة غير موجودة" }, 404);
+          const authenticatedAliases = new Set(
+            (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+              .map((value) => String(value).trim().toLowerCase())
+          );
+          const callCaller = String(existingCall.caller_id || "").trim().toLowerCase();
+          const callReceiver = String(existingCall.receiver_id || "").trim().toLowerCase();
+          if (!authenticatedAliases.has(callCaller) && !authenticatedAliases.has(callReceiver)) {
+            return json({ error: "لا تملك صلاحية إرسال إشارة لهذه المكالمة" }, 403);
+          }
+        }
         const now = Date.now();
 
         let resolvedReceiverName = receiverId;
@@ -8126,8 +8326,9 @@ export default {
 
       if (url.pathname === "/calls/incoming" && method === "GET") {
         const auth = await getAuthUser();
-        const myId = String(auth?.id || request.headers.get("x-user-id") || url.searchParams.get("userId") || "").trim().toLowerCase();
-        const myUsername = String(auth?.username || request.headers.get("x-user-name") || url.searchParams.get("username") || "").trim().toLowerCase();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const myId = String(auth.id).trim().toLowerCase();
+        const myUsername = String(auth.username || "").trim().toLowerCase();
         const myEmail = String(auth?.email || "").trim().toLowerCase();
         const now = Date.now();
 
@@ -8210,7 +8411,23 @@ export default {
       }
 
       if (url.pathname === "/calls/status" && method === "GET") {
-        const roomId = url.searchParams.get("room_id") || "";
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const roomId = String(url.searchParams.get("room_id") || "").trim();
+        if (!roomId || !env.DB) return json({ error: "معرف المكالمة غير صالح" }, 400);
+        const callRow = await env.DB.prepare(
+          "SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1"
+        ).bind(roomId).first<any>();
+        if (!callRow) return json({ error: "المكالمة غير موجودة" }, 404);
+        const myAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const callerId = String(callRow.caller_id || "").trim().toLowerCase();
+        const receiverId = String(callRow.receiver_id || "").trim().toLowerCase();
+        if (!myAliases.has(callerId) && !myAliases.has(receiverId)) {
+          return json({ error: "لا تملك صلاحية الاطلاع على هذه المكالمة" }, 403);
+        }
         if (env.SESSIONS && roomId) {
           const [endedFlag, liveSt] = await Promise.all([
             env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null),
@@ -8229,21 +8446,31 @@ export default {
             return json({ success: true, status: "ringing" });
           }
         }
-        if (env.DB && roomId) {
-          try {
-            const res: any = await env.DB.prepare("SELECT * FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
-            if (res) {
-              return json({ success: true, status: res.status, call: res });
-            }
-          } catch (_) {}
-        }
-        return json({ success: true, status: "calling" });
+        return json({ success: true, status: callRow.status || "calling" });
       }
 
       if (url.pathname === "/calls/respond" && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>().catch(() => ({}));
         const { room_id, action, duration = "" } = body;
+        if (!room_id || !["ringing", "accept", "decline", "end"].includes(String(action))) {
+          return json({ error: "بيانات الاستجابة للمكالمة غير صالحة" }, 400);
+        }
+        if (!env.DB) return json({ error: "خدمة المكالمات غير متاحة" }, 503);
+        const callRow = await env.DB.prepare(
+          "SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1"
+        ).bind(room_id).first<any>();
+        if (!callRow) return json({ error: "المكالمة غير موجودة" }, 404);
+        const myAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const callerId = String(callRow.caller_id || "").trim().toLowerCase();
+        const receiverId = String(callRow.receiver_id || "").trim().toLowerCase();
+        if (!myAliases.has(callerId) && !myAliases.has(receiverId)) {
+          return json({ error: "لا تملك صلاحية الرد على هذه المكالمة" }, 403);
+        }
         const now = Date.now();
         let newStatus = "ended";
         if (action === "ringing") newStatus = "ringing";
@@ -8251,14 +8478,8 @@ export default {
         if (action === "decline") newStatus = "declined";
         if (action === "end") newStatus = "ended";
 
-        const reqUid = String(auth?.id || request.headers.get("x-user-id") || "").trim();
-        const reqUname = String(auth?.username || request.headers.get("x-user-name") || "").trim();
-        let callRow: any = null;
-        if (env.DB && room_id) {
-          try {
-            callRow = await env.DB.prepare("SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1").bind(room_id).first();
-          } catch (_) {}
-        }
+        const reqUid = String(auth.id).trim();
+        const reqUname = String(auth.username || "").trim();
 
         if (env.SESSIONS && room_id) {
           if (action === "ringing") {
@@ -8302,8 +8523,8 @@ export default {
 
       if (url.pathname === "/conversations" && method === "GET") {
         const auth = await getAuthUser();
-        const currentUserId = auth?.id || request.headers.get("x-user-id");
-        if (!currentUserId) return json({ error: "Unauthorized" }, 401);
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
+        const currentUserId = auth.id;
         if (env.DB) {
           await ensureAllTables(env.DB, env);
         }
@@ -8312,8 +8533,8 @@ export default {
           (await getExpandedPresenceAliases(
             env,
             String(currentUserId),
-            auth?.username || request.headers.get("x-user-name") || "",
-            auth?.email || ""
+            auth.username || "",
+            auth.email || ""
           )).slice(0, 8)
         );
         if (idSet.size === 0) idSet.add(String(currentUserId).trim().toLowerCase());
@@ -8994,6 +9215,24 @@ export default {
           } catch (_) {}
         }
         if (!reqItem) return json({ error: "الطلب غير موجود" }, 404);
+        if (action !== "accept" && action !== "reject") {
+          return json({ error: "إجراء طلب الصداقة غير صالح" }, 400);
+        }
+        const recipient = await resolveUserFast(String(reqItem.to_user_id || "")).catch(() => null);
+        const callerAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const recipientAliases = await getExpandedPresenceAliases(
+          env,
+          recipient?.id || String(reqItem.to_user_id || ""),
+          recipient?.username || "",
+          recipient?.email || ""
+        );
+        const isIntendedRecipient = recipient?.id
+          ? String(recipient.id).toLowerCase() === String(auth.id).toLowerCase()
+          : recipientAliases.some((value) => callerAliases.has(String(value).trim().toLowerCase()));
+        if (!isIntendedRecipient) return json({ error: "لا تملك صلاحية الرد على طلب الصداقة هذا" }, 403);
 
         const now = Date.now();
         if (env.SESSIONS) {
@@ -9113,18 +9352,26 @@ export default {
       // --- YOUTUBE ROOMS API ---
       // 1. Create real room with unique code (Strongly consistent in D1 + KV mirror)
       if ((url.pathname === "/api/youtube/rooms/create" || url.pathname === "/youtube/rooms/create") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const title = (body.title || "غرفة سينما").trim();
-        const hostName = (body.hostName || "المضيف").trim();
-        const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
+        const title = String(body.title || "غرفة سينما").trim().slice(0, 100) || "غرفة سينما";
+        const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
+        const hostId = String(auth.id);
         const videoId = String(body.videoId || "").trim();
-        const videoTitle = String(body.videoTitle || "").trim() || (videoId ? "فيديو يوتيوب" : "بانتظار اختيار فيديو");
+        if (videoId && !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+          return json({ success: false, error: "معرف فيديو يوتيوب غير صالح" }, 400);
+        }
+        const videoTitle = String(body.videoTitle || "").trim().slice(0, 160) || (videoId ? "فيديو يوتيوب" : "بانتظار اختيار فيديو");
         const privacyMode = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacyMode)) {
+          return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
+        }
 
         const codeNum = Math.floor(100000 + Math.random() * 900000);
-        const roomCode = (body.roomCode && String(body.roomCode).trim()) ? String(body.roomCode).trim() : `#YT-${codeNum}`;
-        const roomId = (body.roomId && String(body.roomId).trim()) ? String(body.roomId).trim() : `yt_room_${codeNum}`;
+        const roomCode = `#YT-${codeNum}`;
+        const roomId = `yt_room_${crypto.randomUUID().replace(/-/g, "")}`;
         const codeDigits = roomCode.replace(/[^0-9]/g, "") || String(codeNum);
         const now = Date.now();
 
@@ -9181,8 +9428,7 @@ export default {
       if ((url.pathname === "/api/youtube/rooms/public" || url.pathname === "/youtube/rooms/public") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
-        const requesterId = (auth?.id || url.searchParams.get("userId") || "").trim();
-        const requesterAliases = auth ? getIdentityAliases(auth) : (requesterId ? [requesterId] : []);
+        const requesterAliases = auth?.id ? getIdentityAliases(auth) : [];
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
@@ -9211,7 +9457,7 @@ export default {
                    INNER JOIN room_invites ri ON mr.room_id = ri.room_id
                    WHERE mr.room_type = 'youtube'
                      AND LOWER(ri.invitee_id) = LOWER(?)
-                     AND ri.status IN ('pending', 'accepted', 'ignored')
+                     AND ri.status IN ('pending', 'accepted')
                      AND mr.last_active > ?
                    ORDER BY ri.updated_at DESC LIMIT 40`
                 ).bind(alias, cutoff).all();
@@ -9298,7 +9544,7 @@ export default {
               const invList: any[] = invListRaw ? JSON.parse(invListRaw) : [];
               for (const inv of invList) {
                 if (!inv?.roomId || seenIds.has(inv.roomId)) continue;
-                if (inv.status !== "pending" && inv.status !== "accepted" && inv.status !== "ignored") continue;
+                if (inv.status !== "pending" && inv.status !== "accepted") continue;
                 const rRaw = await env.SESSIONS.get(`yt_room:${inv.roomId}`);
                 if (rRaw) {
                   const parsed = JSON.parse(rRaw);
@@ -9318,18 +9564,28 @@ export default {
       if ((url.pathname === "/api/youtube/rooms/get" || url.pathname === "/youtube/rooms/get") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rawCode = (url.searchParams.get("code") || "").replace(/[^0-9]/g, "");
-        const rawRoomId = url.searchParams.get("id") || "";
+        const rawRoomId = String(url.searchParams.get("id") || "").trim();
+        if (!rawRoomId && !rawCode) return json({ success: false, error: "معرف الغرفة غير صالح" }, 400);
 
+        let room: any = null;
+        let storedHostId = "";
+        let storedPrivacy = "";
         if (env.DB) {
           try {
             let row: any = null;
             if (rawRoomId) {
-              row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1`).bind(rawRoomId).first();
+              row = await env.DB.prepare(
+                "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1"
+              ).bind(rawRoomId).first<any>();
             } else if (rawCode) {
-              row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND (room_code = ? OR room_code = ?) LIMIT 1`).bind(`#YT-${rawCode}`, rawCode).first();
+              row = await env.DB.prepare(
+                "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'youtube' AND (room_code = ? OR room_code = ?) LIMIT 1"
+              ).bind("#YT-" + rawCode, rawCode).first<any>();
             }
             if (row?.payload_json) {
-              return json({ success: true, room: JSON.parse(row.payload_json) });
+              room = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || room?.hostId || "");
+              storedPrivacy = String(row.privacy_mode || room?.privacyMode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
         }
@@ -9337,64 +9593,121 @@ export default {
         let targetRoomId = rawRoomId;
         if (!targetRoomId && rawCode && env.SESSIONS) {
           try {
-            targetRoomId = (await env.SESSIONS.get(`yt_code:${rawCode}`)) || "";
-          } catch (e) {}
+            targetRoomId = (await env.SESSIONS.get("yt_code:" + rawCode)) || "";
+          } catch (_) {}
         }
-
-        if (targetRoomId && env.SESSIONS) {
+        if (!room && targetRoomId && env.SESSIONS) {
           try {
-            const rRaw = await env.SESSIONS.get(`yt_room:${targetRoomId}`);
-            if (rRaw) {
-              const room = JSON.parse(rRaw);
-              return json({ success: true, room });
+            const raw = await env.SESSIONS.get("yt_room:" + targetRoomId);
+            if (raw) {
+              room = JSON.parse(raw);
+              storedHostId = String(room?.hostId || "");
+              storedPrivacy = String(room?.privacyMode || "PUBLIC").toUpperCase();
             }
-          } catch (e) {}
+          } catch (_) {}
         }
+        if (!room) return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
 
-        return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
+        const privacyMode = String(storedPrivacy || room?.privacyMode || "PUBLIC").toUpperCase();
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacyMode)) {
+          return json({ success: false, error: "إعداد خصوصية الغرفة غير صالح" }, 403);
+        }
+        if (privacyMode !== "PUBLIC") {
+          const auth = await getAuthUser();
+          if (!auth?.id) return json({ success: false, error: "يلزم تسجيل الدخول لهذه الغرفة" }, 401);
+          const myAliases = new Set(getIdentityAliases(auth).map((value) => String(value).trim().toLowerCase()));
+          if (storedHostId && myAliases.has(storedHostId.toLowerCase())) {
+            return json({ success: true, room });
+          }
+
+          let hasInvite = false;
+          if (env.DB) {
+            const aliases = Array.from(myAliases).filter(Boolean);
+            if (aliases.length > 0) {
+              const placeholders = aliases.map(() => "?").join(",");
+              const invite = await env.DB.prepare(
+                "SELECT id FROM room_invites WHERE room_id = ? AND LOWER(invitee_id) IN (" + placeholders + ") AND status IN ('pending', 'accepted') LIMIT 1"
+              ).bind(room.roomId || targetRoomId, ...aliases).first<any>().catch(() => null);
+              hasInvite = !!invite;
+            }
+          }
+          if (hasInvite) return json({ success: true, room });
+
+          if (privacyMode === "FRIENDS" && storedHostId && env.DB) {
+            const host = await resolveUserFast(storedHostId).catch(() => null);
+            const hostAliases = await getExpandedPresenceAliases(
+              env,
+              host?.id || storedHostId,
+              host?.username || "",
+              host?.email || ""
+            );
+            const myValues = Array.from(myAliases);
+            if (hostAliases.length > 0 && myValues.length > 0) {
+              const myParams = myValues.map(() => "?").join(",");
+              const hostParams = hostAliases.map(() => "?").join(",");
+              const friendship = await env.DB.prepare(
+                "SELECT 1 AS allowed FROM friendships WHERE status = 'accepted' AND COALESCE(is_blocked, 0) = 0 AND ((LOWER(user1_id) IN (" + myParams + ") AND LOWER(user2_id) IN (" + hostParams + ")) OR (LOWER(user2_id) IN (" + myParams + ") AND LOWER(user1_id) IN (" + hostParams + "))) LIMIT 1"
+              ).bind(...myValues, ...hostAliases, ...myValues, ...hostAliases).first<any>().catch(() => null);
+              if (friendship) return json({ success: true, room });
+            }
+          }
+          return json({ success: false, error: "ليس لديك دعوة أو صلاحية دخول لهذه الغرفة" }, 403);
+        }
+        return json({ success: true, room });
       }
 
       // 4. Update room video and state in real-time
       if ((url.pathname === "/api/youtube/rooms/update" || url.pathname === "/youtube/rooms/update") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
-        const videoId = body.videoId;
-        const videoTitle = body.videoTitle;
+        const roomId = String(body.roomId || "").trim();
+        const videoId = String(body.videoId || "").trim();
+        const videoTitle = String(body.videoTitle || "").trim().slice(0, 160);
+        if (!roomId || roomId.length > 128 || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+          return json({ success: false, error: "بيانات تحديث الغرفة غير صالحة" }, 400);
+        }
+        let updatedRoom: any = null;
+        let storedHostId = "";
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              "SELECT host_id, payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1"
+            ).bind(roomId).first<any>();
+            if (row?.payload_json) {
+              updatedRoom = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get(`yt_room:${roomId}`);
+            if (raw) {
+              updatedRoom = JSON.parse(raw);
+              storedHostId = String(updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        const myAliases = new Set(getIdentityAliases(auth).map((value) => String(value).toLowerCase()));
+        const isHost = myAliases.has(storedHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "التحديث متاح لمضيف الغرفة أو المدير فقط" }, 403);
+        }
         const now = Date.now();
-        if (roomId && videoId) {
-          let updatedRoom: any = null;
-          if (env.DB) {
-            try {
-              const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
-              if (row?.payload_json) {
-                updatedRoom = JSON.parse(row.payload_json);
-                updatedRoom.videoId = videoId;
-                if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
-                updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-                updatedRoom.lastActive = now;
-                await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
-                  .bind(JSON.stringify(updatedRoom), now, roomId).run();
-              }
-            } catch (_) {}
-          }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  updatedRoom.videoId = videoId;
-                  if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
-                  updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
-          }
+        updatedRoom.videoId = videoId;
+        updatedRoom.currentVideoTitle = videoTitle || "فيديو يوتيوب";
+        updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+        updatedRoom.lastActive = now;
+        if (env.DB) {
+          await env.DB.prepare("UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?")
+            .bind(JSON.stringify(updatedRoom), now, roomId).run();
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
         }
         return json({ success: true });
       }
@@ -9440,11 +9753,13 @@ export default {
           } catch (_) {}
         }
 
+        if (!roomHostId && !roomHostName) {
+          return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        }
         const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
         const isHostCaller =
           (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
-          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
-          (roomHostId === "" && roomHostName === "");
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase()));
 
         if (!isAdminCaller && !isHostCaller) {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
@@ -9482,53 +9797,108 @@ export default {
 
       // 4c. Invite a friend to a YouTube room (works for Public, Friends, and Private rooms)
       if ((url.pathname === "/api/youtube/rooms/invite" || url.pathname === "/youtube/rooms/invite") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
-        if (!auth) {
-          return json({ success: false, error: "Unauthorized" }, 401);
-        }
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
+        if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const roomId = String(body.roomId || "").trim();
-        const inviteeId = String(body.inviteeId || "").trim();
-        if (!roomId || !inviteeId) {
+        const rawInviteeId = String(body.inviteeId || "").trim();
+        if (!roomId || roomId.length > 128 || !rawInviteeId || rawInviteeId.length > 180) {
           return json({ success: false, error: "roomId and inviteeId are required" }, 400);
         }
-        if (inviteeId.toLowerCase() === auth.id.toLowerCase()) {
-          return json({ success: false, error: "Cannot invite yourself" }, 400);
+
+        const invitee = await resolveUserFast(rawInviteeId).catch(() => null);
+        if (!invitee?.id) return json({ success: false, error: "المستخدم المراد دعوته غير موجود" }, 404);
+        if (String(invitee.id).toLowerCase() === String(auth.id).toLowerCase()) {
+          return json({ success: false, error: "لا يمكنك دعوة نفسك" }, 400);
         }
 
-        let roomTitle = String(body.roomTitle || "غرفة يوتيوب").trim();
-        let roomCode = String(body.roomCode || "").trim();
-        let privacyMode = String(body.privacyMode || "PUBLIC").trim().toUpperCase();
-        const inviterName = String(body.inviterName || auth.username || "صديق").trim();
-
-        // Hydrate authoritative room details if present in D1/KV
+        let roomTitle = "غرفة يوتيوب";
+        let roomCode = "";
+        let privacyMode = "PUBLIC";
+        let roomHostId = "";
+        let roomExists = false;
         if (env.DB) {
           try {
             const row = await env.DB.prepare(
-              `SELECT title, room_code, privacy_mode FROM media_rooms WHERE room_id = ? LIMIT 1`
+              "SELECT host_id, title, room_code, privacy_mode FROM media_rooms WHERE room_id = ? AND room_type = 'youtube' LIMIT 1"
             ).bind(roomId).first<any>();
             if (row) {
-              if (row.title) roomTitle = String(row.title);
-              if (row.room_code) roomCode = String(row.room_code);
-              if (row.privacy_mode) privacyMode = String(row.privacy_mode).toUpperCase();
+              roomExists = true;
+              roomHostId = String(row.host_id || "");
+              roomTitle = String(row.title || roomTitle);
+              roomCode = String(row.room_code || "");
+              privacyMode = String(row.privacy_mode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
         }
-        if (!roomCode && env.SESSIONS) {
+        if (!roomExists && env.SESSIONS) {
           try {
-            const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
-            if (rRaw) {
-              const rObj = JSON.parse(rRaw);
-              if (rObj?.title) roomTitle = String(rObj.title);
-              if (rObj?.roomCode) roomCode = String(rObj.roomCode);
-              if (rObj?.privacyMode) privacyMode = String(rObj.privacyMode).toUpperCase();
+            const raw = await env.SESSIONS.get("yt_room:" + roomId);
+            if (raw) {
+              const room = JSON.parse(raw);
+              roomExists = true;
+              roomHostId = String(room?.hostId || "");
+              roomTitle = String(room?.title || roomTitle);
+              roomCode = String(room?.roomCode || "");
+              privacyMode = String(room?.privacyMode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
+        }
+        if (!roomExists || !roomHostId) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacyMode)) {
+          return json({ success: false, error: "إعداد خصوصية الغرفة غير صالح" }, 409);
+        }
+
+        const inviterAliases = new Set(
+          (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+            .map((value) => String(value).trim().toLowerCase())
+        );
+        const isHost = inviterAliases.has(roomHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "الدعوة متاحة لمضيف الغرفة أو المدير فقط" }, 403);
+        }
+
+        const inviteeAliases = await getExpandedPresenceAliases(
+          env,
+          invitee.id,
+          invitee.username || "",
+          invitee.email || ""
+        );
+        let areFriends = false;
+        if (env.DB && inviterAliases.size > 0 && inviteeAliases.length > 0) {
+          const inviterValues = Array.from(inviterAliases);
+          const inviterParams = inviterValues.map(() => "?").join(",");
+          const inviteeParams = inviteeAliases.map(() => "?").join(",");
+          const friendship = await env.DB.prepare(
+            "SELECT 1 AS allowed FROM friendships WHERE status = 'accepted' AND COALESCE(is_blocked, 0) = 0 AND ((LOWER(user1_id) IN (" + inviterParams + ") AND LOWER(user2_id) IN (" + inviteeParams + ")) OR (LOWER(user2_id) IN (" + inviterParams + ") AND LOWER(user1_id) IN (" + inviteeParams + "))) LIMIT 1"
+          ).bind(...inviterValues, ...inviteeAliases, ...inviterValues, ...inviteeAliases).first<any>().catch(() => null);
+          areFriends = !!friendship;
+        }
+        if (!areFriends && env.SESSIONS) {
+          for (const alias of inviterAliases) {
+            const raw = await env.SESSIONS.get("friends_store:" + alias).catch(() => null);
+            if (!raw) continue;
+            try {
+              const list = JSON.parse(raw);
+              if (Array.isArray(list) && list.some((item: any) =>
+                inviteeAliases.includes(String(item?.id || "").toLowerCase()) && Number(item?.is_blocked || 0) !== 1
+              )) {
+                areFriends = true;
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+        if (!areFriends && !adminCheck.allowed) {
+          return json({ success: false, error: "يمكن دعوة الأصدقاء المقبولين فقط" }, 403);
         }
 
         const now = Date.now();
-        const inviteId = `inv_${roomId}_${inviteeId.toLowerCase().replace(/[^a-z0-9_@-]/g, "")}`;
+        const inviteeId = String(invitee.id);
+        const inviteId = "inv_" + crypto.randomUUID();
+        const inviterName = String(auth.username || "صديق").trim().slice(0, 80);
         const invitePayload = {
           id: inviteId,
           roomId,
@@ -9545,37 +9915,21 @@ export default {
         };
 
         if (env.DB) {
-          try {
-            await env.DB.prepare(
-              `INSERT OR REPLACE INTO room_invites
-               (id, room_id, room_type, room_code, room_title, inviter_id, inviter_name, invitee_id, privacy_mode, status, created_at, updated_at)
-               VALUES (?, ?, 'youtube', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
-            ).bind(
-              inviteId,
-              roomId,
-              roomCode,
-              roomTitle,
-              auth.id,
-              inviterName,
-              inviteeId,
-              privacyMode,
-              now,
-              now
-            ).run();
-          } catch (_) {}
+          await env.DB.prepare(
+            "INSERT INTO room_invites (id, room_id, room_type, room_code, room_title, inviter_id, inviter_name, invitee_id, privacy_mode, status, created_at, updated_at) VALUES (?, ?, 'youtube', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)"
+          ).bind(
+            inviteId, roomId, roomCode, roomTitle, auth.id, inviterName,
+            inviteeId, privacyMode, now, now
+          ).run();
         }
-
         if (env.SESSIONS) {
-          try {
-            const kvKey = `yt_user_invites:${inviteeId.toLowerCase()}`;
-            const existingRaw = await env.SESSIONS.get(kvKey);
-            const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
-            const filtered = existing.filter((i: any) => i?.id !== inviteId);
-            filtered.unshift(invitePayload);
-            await env.SESSIONS.put(kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 86400 });
-          } catch (_) {}
+          const kvKey = "yt_user_invites:" + inviteeId.toLowerCase();
+          const existingRaw = await env.SESSIONS.get(kvKey).catch(() => null);
+          const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
+          const filtered = existing.filter((item: any) => item?.id !== inviteId);
+          filtered.unshift(invitePayload);
+          await env.SESSIONS.put(kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 86400 });
         }
-
         return json({ success: true, invite: invitePayload });
       }
 
@@ -9967,7 +10321,7 @@ export default {
           const rangeHeader = request.headers.get("range");
           if (rangeHeader) reqHeaders["Range"] = rangeHeader;
 
-          const upstream = await fetch(targetUrl, { headers: reqHeaders, redirect: "follow" });
+          const upstream = await safeExternalFetch(targetUrl, { headers: reqHeaders });
           const cType = upstream.headers.get("content-type") || "";
           const isHls = targetUrl.includes(".m3u8") || cType.includes("mpegurl");
           if (isHls) {
@@ -10005,7 +10359,7 @@ export default {
         if (!targetUrl) return new Response("Missing url", { status: 400, headers: corsHeaders });
         const ua = url.searchParams.get("ua") || "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
         try {
-          const upstream = await fetch(targetUrl, { headers: { "User-Agent": ua, "Accept": "*/*" }, redirect: "follow" });
+          const upstream = await safeExternalFetch(targetUrl, { headers: { "User-Agent": ua, "Accept": "*/*" } });
           const outHeaders = new Headers(corsHeaders);
           ["content-type", "content-length", "content-range", "accept-ranges"].forEach((h) => {
             const v = upstream.headers.get(h);
@@ -10020,6 +10374,9 @@ export default {
 
       // 5. Get all rooms (including private & public for App Owner / Admin)
       if ((url.pathname === "/api/youtube/rooms/all" || url.pathname === "/youtube/rooms/all") && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ success: false, error: "غير مصرح" }, auth ? 403 : 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
@@ -10075,13 +10432,12 @@ export default {
             forwardHeaders.set("Range", request.headers.get("Range")!);
           }
 
-          const streamResp = await fetch(resolvedUrl, {
+          const streamResp = await safeExternalFetch(resolvedUrl, {
             method: request.method,
             headers: forwardHeaders
           });
 
           const respHeaders = new Headers();
-          respHeaders.set("Access-Control-Allow-Origin", "*");
           respHeaders.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
           respHeaders.set("Access-Control-Allow-Headers", "*");
           respHeaders.set("Accept-Ranges", "bytes");
@@ -10274,19 +10630,30 @@ export default {
 
       // 3. Create Real Movies & Series Room (D1 + KV)
       if ((url.pathname === "/api/movies/rooms/create" || url.pathname === "/movies/rooms/create") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const title = (body.title || "سينما الأفلام والمسلسلات").trim();
-        const hostName = (body.hostName || "المضيف").trim();
-        const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
-        const streamUrl = body.streamUrl || "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4";
-        const movieTitle = body.movieTitle || "ولاد رزق 3: القاضية";
-        const posterUrl = body.posterUrl || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80";
+        const title = String(body.title || "سينما الأفلام والمسلسلات").trim().slice(0, 100) || "سينما الأفلام والمسلسلات";
+        const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
+        const hostId = String(auth.id);
+        const streamUrl = String(body.streamUrl || "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4").trim();
+        const posterUrl = String(body.posterUrl || "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80").trim();
+        try {
+          assertPublicHttpUrl(streamUrl);
+          assertPublicHttpUrl(posterUrl);
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الصورة غير صالح" }, 400);
+        }
+        const movieTitle = String(body.movieTitle || "ولاد رزق 3: القاضية").trim().slice(0, 160);
         const privacy = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
+          return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
+        }
 
         const codeNum = Math.floor(100000 + Math.random() * 900000);
-        const roomCode = (body.roomCode && String(body.roomCode).trim()) ? String(body.roomCode).trim() : `#MOV-${codeNum}`;
-        const roomId = (body.roomId && String(body.roomId).trim()) ? String(body.roomId).trim() : `mov_room_${codeNum}`;
+        const roomCode = `#MOV-${codeNum}`;
+        const roomId = `mov_room_${crypto.randomUUID().replace(/-/g, "")}`;
         const codeDigits = roomCode.replace(/[^0-9]/g, "") || String(codeNum);
         const now = Date.now();
 
@@ -10385,6 +10752,9 @@ export default {
 
       // 4b. Get ALL Active Movies Rooms (private + public for App Owner / Admin)
       if ((url.pathname === "/api/movies/rooms/all" || url.pathname === "/movies/rooms/all") && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ success: false, error: "غير مصرح" }, auth ? 403 : 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
@@ -10428,78 +10798,136 @@ export default {
       if ((url.pathname === "/api/movies/rooms/get" || url.pathname === "/movies/rooms/get") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rawCode = (url.searchParams.get("code") || "").replace(/[^0-9]/g, "");
-        const rawRoomId = url.searchParams.get("id") || "";
+        const rawRoomId = String(url.searchParams.get("id") || "").trim();
+        if (!rawRoomId && !rawCode) return json({ success: false, error: "معرف الغرفة غير صالح" }, 400);
 
+        let room: any = null;
+        let storedHostId = "";
+        let privacy = "PUBLIC";
         if (env.DB) {
           try {
             let row: any = null;
             if (rawRoomId) {
-              row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'movies' AND room_id = ? LIMIT 1`).bind(rawRoomId).first();
+              row = await env.DB.prepare(
+                "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'movies' AND room_id = ? LIMIT 1"
+              ).bind(rawRoomId).first<any>();
             } else if (rawCode) {
-              row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'movies' AND (room_code = ? OR room_code = ?) LIMIT 1`).bind(`#MOV-${rawCode}`, rawCode).first();
+              row = await env.DB.prepare(
+                "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'movies' AND (room_code = ? OR room_code = ?) LIMIT 1"
+              ).bind("#MOV-" + rawCode, rawCode).first<any>();
             }
             if (row?.payload_json) {
-              return json({ success: true, room: JSON.parse(row.payload_json) });
+              room = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || room?.hostId || "");
+              privacy = String(row.privacy_mode || room?.privacyMode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
         }
-
         let targetRoomId = rawRoomId;
         if (!targetRoomId && rawCode && env.SESSIONS) {
-          targetRoomId = (await env.SESSIONS.get(`mov_code:${rawCode}`)) || "";
+          targetRoomId = (await env.SESSIONS.get("mov_code:" + rawCode)) || "";
         }
-
-        if (targetRoomId && env.SESSIONS) {
-          const rRaw = await env.SESSIONS.get(`mov_room:${targetRoomId}`);
-          if (rRaw) {
-            return json({ success: true, room: JSON.parse(rRaw) });
+        if (!room && targetRoomId && env.SESSIONS) {
+          const raw = await env.SESSIONS.get("mov_room:" + targetRoomId).catch(() => null);
+          if (raw) {
+            room = JSON.parse(raw);
+            storedHostId = String(room?.hostId || "");
+            privacy = String(room?.privacyMode || "PUBLIC").toUpperCase();
           }
         }
-        return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
+        if (!room) return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
+          return json({ success: false, error: "إعداد خصوصية الغرفة غير صالح" }, 403);
+        }
+        if (privacy !== "PUBLIC") {
+          const auth = await getAuthUser();
+          if (!auth?.id) return json({ success: false, error: "يلزم تسجيل الدخول لهذه الغرفة" }, 401);
+          const aliases = new Set(
+            (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+              .map((value) => String(value).trim().toLowerCase())
+          );
+          if (storedHostId && aliases.has(storedHostId.toLowerCase())) return json({ success: true, room });
+          if (privacy === "FRIENDS" && storedHostId && env.DB) {
+            const host = await resolveUserFast(storedHostId).catch(() => null);
+            const hostAliases = await getExpandedPresenceAliases(env, host?.id || storedHostId, host?.username || "", host?.email || "");
+            const myValues = Array.from(aliases);
+            if (myValues.length && hostAliases.length) {
+              const a = myValues.map(() => "?").join(",");
+              const b = hostAliases.map(() => "?").join(",");
+              const friendship = await env.DB.prepare(
+                "SELECT 1 AS allowed FROM friendships WHERE status = 'accepted' AND COALESCE(is_blocked, 0) = 0 AND ((LOWER(user1_id) IN (" + a + ") AND LOWER(user2_id) IN (" + b + ")) OR (LOWER(user2_id) IN (" + a + ") AND LOWER(user1_id) IN (" + b + "))) LIMIT 1"
+              ).bind(...myValues, ...hostAliases, ...myValues, ...hostAliases).first<any>().catch(() => null);
+              if (friendship) return json({ success: true, room });
+            }
+          }
+          return json({ success: false, error: "ليس لديك صلاحية دخول لهذه الغرفة" }, 403);
+        }
+        return json({ success: true, room });
       }
 
       // 6. Update Movie Room stream & state
       if ((url.pathname === "/api/movies/rooms/update" || url.pathname === "/movies/rooms/update") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
-        const streamUrl = body.streamUrl;
-        const movieTitle = body.movieTitle;
-        const posterUrl = body.posterUrl;
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId || roomId.length > 128) return json({ success: false, error: "معرف الغرفة غير صالح" }, 400);
+        let streamUrl = "";
+        let posterUrl = "";
+        try {
+          if (body.streamUrl) {
+            streamUrl = String(body.streamUrl).trim();
+            assertPublicHttpUrl(streamUrl);
+          }
+          if (body.posterUrl) {
+            posterUrl = String(body.posterUrl).trim();
+            assertPublicHttpUrl(posterUrl);
+          }
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الصورة غير صالح" }, 400);
+        }
+        const movieTitle = String(body.movieTitle || "").trim().slice(0, 160);
+        let updatedRoom: any = null;
+        let storedHostId = "";
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              "SELECT host_id, payload_json FROM media_rooms WHERE room_type = 'movies' AND room_id = ? LIMIT 1"
+            ).bind(roomId).first<any>();
+            if (row?.payload_json) {
+              updatedRoom = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("mov_room:" + roomId);
+            if (raw) {
+              updatedRoom = JSON.parse(raw);
+              storedHostId = String(updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        const aliases = new Set(getIdentityAliases(auth).map((value) => String(value).toLowerCase()));
+        const isHost = !!storedHostId && aliases.has(storedHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "التحديث متاح لمضيف الغرفة أو المدير فقط" }, 403);
+        }
         const now = Date.now();
-        if (roomId) {
-          let updatedRoom: any = null;
-          if (env.DB) {
-            try {
-              const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'movies' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
-              if (row?.payload_json) {
-                updatedRoom = JSON.parse(row.payload_json);
-                if (streamUrl) updatedRoom.streamUrl = streamUrl;
-                if (movieTitle) updatedRoom.movieTitle = movieTitle;
-                if (posterUrl) updatedRoom.posterUrl = posterUrl;
-                updatedRoom.lastActive = now;
-                await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
-                  .bind(JSON.stringify(updatedRoom), now, roomId).run();
-              }
-            } catch (_) {}
-          }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`mov_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  if (streamUrl) updatedRoom.streamUrl = streamUrl;
-                  if (movieTitle) updatedRoom.movieTitle = movieTitle;
-                  if (posterUrl) updatedRoom.posterUrl = posterUrl;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await env.SESSIONS.put(`mov_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
-          }
+        if (streamUrl) updatedRoom.streamUrl = streamUrl;
+        if (movieTitle) updatedRoom.movieTitle = movieTitle;
+        if (posterUrl) updatedRoom.posterUrl = posterUrl;
+        updatedRoom.lastActive = now;
+        if (env.DB) {
+          await env.DB.prepare("UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ? AND room_type = 'movies'")
+            .bind(JSON.stringify(updatedRoom), now, roomId).run();
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put("mov_room:" + roomId, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
         }
         return json({ success: true });
       }
@@ -10538,11 +10966,11 @@ export default {
             }
           } catch (_) {}
         }
+        if (!roomHostId && !roomHostName) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
         const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
         const isHostCaller =
           (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
-          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
-          (roomHostId === "" && roomHostName === "");
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase()));
 
         if (!isAdminCaller && !isHostCaller) {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
@@ -10616,13 +11044,17 @@ export default {
 
       // 2. Sync TV Channels from M3U Source to D1
       if ((url.pathname === "/api/tv/channels/sync" || url.pathname === "/tv/channels/sync") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ success: false, error: "يلزم تسجيل الدخول" }, 401);
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ success: false, error: "هذه العملية مخصصة للمدير" }, 403);
         if (env.DB) await ensureAllTables(env.DB, env);
         const body: any = await request.json().catch(() => ({}));
         const m3uSource = body.m3uUrl || "http://maxshowplayer.site:2052/get.php?username=13968296781874&password=20098269331298&type=m3u&output=mpegts";
         
         let syncedCount = 0;
         try {
-          const m3uRes = await fetch(m3uSource, { headers: { "User-Agent": "Mozilla/5.0" } });
+          const m3uRes = await safeExternalFetch(m3uSource, { headers: { "User-Agent": "Mozilla/5.0" } });
           const m3uText = await m3uRes.text();
           const lines = m3uText.split("\n");
           let currentTitle = "";
@@ -10679,14 +11111,12 @@ export default {
             return h;
           };
 
-          let upstreamRes = await fetch(targetUrl, {
-            headers: buildProxyHeaders("VLC/3.0.18 LibVLC/3.0.18"),
-            redirect: "follow"
+          let upstreamRes = await safeExternalFetch(targetUrl, {
+            headers: buildProxyHeaders("VLC/3.0.18 LibVLC/3.0.18")
           });
           if (!upstreamRes.ok && (upstreamRes.status === 403 || upstreamRes.status === 401 || upstreamRes.status === 406)) {
-            upstreamRes = await fetch(targetUrl, {
-              headers: buildProxyHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
-              redirect: "follow"
+            upstreamRes = await safeExternalFetch(targetUrl, {
+              headers: buildProxyHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
             });
           }
 
@@ -10770,9 +11200,8 @@ export default {
             "Accept": "*/*"
           };
           if (chunkOrigin) chunkReqHeaders["Referer"] = chunkOrigin;
-          const chunkRes = await fetch(chunkUrl, {
-            headers: chunkReqHeaders,
-            redirect: "follow"
+          const chunkRes = await safeExternalFetch(chunkUrl, {
+            headers: chunkReqHeaders
           });
 
           const chunkHeaders = new Headers(corsHeaders);
@@ -10791,19 +11220,30 @@ export default {
 
       // 5. TV Rooms API (Create, Public, Verify, Update, Delete - D1 + KV)
       if ((url.pathname === "/api/tv/rooms/create" || url.pathname === "/tv/rooms/create") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const title = (body.title || "غرفة قنوات تلفزيونية").trim();
-        const hostName = (body.hostName || "المضيف").trim();
-        const hostId = body.hostId || "host_" + Math.random().toString(36).substring(2, 8);
-        const streamUrl = body.streamUrl || "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/501.m3u8";
-        const currentChannelTitle = body.currentChannelTitle || "beIN SPORTS News HD";
-        const logoUrl = body.logoUrl || "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80";
+        const title = String(body.title || "غرفة قنوات تلفزيونية").trim().slice(0, 100) || "غرفة قنوات تلفزيونية";
+        const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
+        const hostId = String(auth.id);
+        const streamUrl = String(body.streamUrl || "http://maxshowplayer.site:2052/live/13968296781874/20098269331298/501.m3u8").trim();
+        const logoUrl = String(body.logoUrl || "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80").trim();
+        try {
+          assertPublicHttpUrl(streamUrl);
+          assertPublicHttpUrl(logoUrl);
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الشعار غير صالح" }, 400);
+        }
+        const currentChannelTitle = String(body.currentChannelTitle || "beIN SPORTS News HD").trim().slice(0, 160);
         const privacy = String(body.privacyMode || body.privacy || "PUBLIC").trim().toUpperCase() || "PUBLIC";
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
+          return json({ success: false, error: "نوع خصوصية الغرفة غير صالح" }, 400);
+        }
 
         const codeNum = Math.floor(1000 + Math.random() * 9000);
-        const roomCode = body.roomCode || `#TV-${codeNum}`;
-        const roomId = body.roomId || `tv_room_${Date.now()}_${codeNum}`;
+        const roomCode = `#TV-${codeNum}`;
+        const roomId = `tv_room_${crypto.randomUUID().replace(/-/g, "")}`;
         const now = Date.now();
 
         const roomData = {
@@ -10899,6 +11339,9 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/all" || url.pathname === "/tv/rooms/all") && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ success: false, error: "غير مصرح" }, auth ? 403 : 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
@@ -10941,65 +11384,128 @@ export default {
       if ((url.pathname === "/api/tv/rooms/verify" || url.pathname === "/tv/rooms/verify") && method === "GET") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const rawCode = (url.searchParams.get("code") || "").replace(/[^0-9A-Za-z]/g, "");
-        if (env.DB && rawCode) {
+        if (!rawCode) return json({ success: false, error: "رمز الغرفة غير صالح" }, 400);
+        let room: any = null;
+        let storedHostId = "";
+        let privacy = "PUBLIC";
+        if (env.DB) {
           try {
             const row = await env.DB.prepare(
-              `SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND REPLACE(room_code, '#', '') = ? LIMIT 1`
+              "SELECT payload_json, host_id, privacy_mode FROM media_rooms WHERE room_type = 'tv' AND REPLACE(room_code, '#', '') = ? LIMIT 1"
             ).bind(rawCode).first<any>();
             if (row?.payload_json) {
-              return json({ success: true, ...JSON.parse(row.payload_json) });
+              room = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || room?.hostId || "");
+              privacy = String(row.privacy_mode || room?.privacyMode || "PUBLIC").toUpperCase();
             }
           } catch (_) {}
         }
         let targetRoomId = "";
-        if (rawCode && env.SESSIONS) {
-          targetRoomId = (await env.SESSIONS.get(`tv_code:${rawCode}`)) || "";
+        if (!room && env.SESSIONS) {
+          targetRoomId = (await env.SESSIONS.get("tv_code:" + rawCode)) || "";
+          if (targetRoomId) {
+            const raw = await env.SESSIONS.get("tv_room:" + targetRoomId).catch(() => null);
+            if (raw) {
+              room = JSON.parse(raw);
+              storedHostId = String(room?.hostId || "");
+              privacy = String(room?.privacyMode || "PUBLIC").toUpperCase();
+            }
+          }
         }
-        if (targetRoomId && env.SESSIONS) {
-          const rRaw = await env.SESSIONS.get(`tv_room:${targetRoomId}`);
-          if (rRaw) return json({ success: true, ...JSON.parse(rRaw) });
+        if (!room) return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
+        if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(privacy)) {
+          return json({ success: false, error: "إعداد خصوصية الغرفة غير صالح" }, 403);
         }
-        return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
+        if (privacy !== "PUBLIC") {
+          const auth = await getAuthUser();
+          if (!auth?.id) return json({ success: false, error: "يلزم تسجيل الدخول لهذه الغرفة" }, 401);
+          const myAliases = new Set(
+            (await getExpandedPresenceAliases(env, auth.id, auth.username || "", auth.email || ""))
+              .map((value) => String(value).trim().toLowerCase())
+          );
+          if (storedHostId && myAliases.has(storedHostId.toLowerCase())) {
+            return json({ success: true, ...room });
+          }
+          if (privacy === "FRIENDS" && storedHostId && env.DB) {
+            const host = await resolveUserFast(storedHostId).catch(() => null);
+            const hostAliases = await getExpandedPresenceAliases(env, host?.id || storedHostId, host?.username || "", host?.email || "");
+            const myValues = Array.from(myAliases);
+            if (myValues.length && hostAliases.length) {
+              const a = myValues.map(() => "?").join(",");
+              const b = hostAliases.map(() => "?").join(",");
+              const friendship = await env.DB.prepare(
+                "SELECT 1 AS allowed FROM friendships WHERE status = 'accepted' AND COALESCE(is_blocked, 0) = 0 AND ((LOWER(user1_id) IN (" + a + ") AND LOWER(user2_id) IN (" + b + ")) OR (LOWER(user2_id) IN (" + a + ") AND LOWER(user1_id) IN (" + b + "))) LIMIT 1"
+              ).bind(...myValues, ...hostAliases, ...myValues, ...hostAliases).first<any>().catch(() => null);
+              if (friendship) return json({ success: true, ...room });
+            }
+          }
+          return json({ success: false, error: "ليس لديك صلاحية دخول لهذه الغرفة" }, 403);
+        }
+        return json({ success: true, ...room });
       }
 
       if ((url.pathname === "/api/tv/rooms/update" || url.pathname === "/tv/rooms/update") && method === "POST") {
+        const auth = await getAuthUser();
+        if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId || roomId.length > 128) return json({ success: false, error: "معرف الغرفة غير صالح" }, 400);
+        let streamUrl = "";
+        let logoUrl = "";
+        try {
+          if (body.streamUrl) {
+            streamUrl = String(body.streamUrl).trim();
+            assertPublicHttpUrl(streamUrl);
+          }
+          if (body.logoUrl) {
+            logoUrl = String(body.logoUrl).trim();
+            assertPublicHttpUrl(logoUrl);
+          }
+        } catch (_) {
+          return json({ success: false, error: "رابط البث أو الشعار غير صالح" }, 400);
+        }
+        const channelTitle = String(body.channelTitle || "").trim().slice(0, 160);
+        let updatedRoom: any = null;
+        let storedHostId = "";
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare(
+              "SELECT host_id, payload_json FROM media_rooms WHERE room_type = 'tv' AND room_id = ? LIMIT 1"
+            ).bind(roomId).first<any>();
+            if (row?.payload_json) {
+              updatedRoom = JSON.parse(row.payload_json);
+              storedHostId = String(row.host_id || updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom && env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("tv_room:" + roomId);
+            if (raw) {
+              updatedRoom = JSON.parse(raw);
+              storedHostId = String(updatedRoom?.hostId || "");
+            }
+          } catch (_) {}
+        }
+        if (!updatedRoom) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        const aliases = new Set(getIdentityAliases(auth).map((value) => String(value).toLowerCase()));
+        const isHost = !!storedHostId && aliases.has(storedHostId.toLowerCase());
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!isHost && !adminCheck.allowed) {
+          return json({ success: false, error: "التحديث متاح لمضيف الغرفة أو المدير فقط" }, 403);
+        }
         const now = Date.now();
-        if (roomId) {
-          let updatedRoom: any = null;
-          if (env.DB) {
-            try {
-              const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
-              if (row?.payload_json) {
-                updatedRoom = JSON.parse(row.payload_json);
-                if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
-                if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
-                if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
-                updatedRoom.lastActive = now;
-                await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
-                  .bind(JSON.stringify(updatedRoom), now, roomId).run();
-              }
-            } catch (_) {}
-          }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`tv_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
-                  if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
-                  if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await env.SESSIONS.put(`tv_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
-          }
+        if (streamUrl) updatedRoom.streamUrl = streamUrl;
+        if (channelTitle) updatedRoom.currentChannelTitle = channelTitle;
+        if (logoUrl) updatedRoom.logoUrl = logoUrl;
+        updatedRoom.lastActive = now;
+        if (env.DB) {
+          await env.DB.prepare("UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ? AND room_type = 'tv'")
+            .bind(JSON.stringify(updatedRoom), now, roomId).run();
+        }
+        if (env.SESSIONS) {
+          await env.SESSIONS.put("tv_room:" + roomId, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
         }
         return json({ success: true });
       }
@@ -11042,11 +11548,11 @@ export default {
           } catch (_) {}
         }
 
+        if (!roomHostId && !roomHostName) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
         const myAliases = getIdentityAliases(auth).map((a) => a.toLowerCase());
         const isHostCaller =
           (roomHostId !== "" && myAliases.includes(roomHostId.toLowerCase())) ||
-          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase())) ||
-          (roomHostId === "" && roomHostName === "");
+          (roomHostName !== "" && myAliases.includes(roomHostName.toLowerCase()));
 
         if (!isAdminCaller && !isHostCaller) {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
@@ -11190,17 +11696,15 @@ export default {
           return json({ error: "رابط M3U غير صالح" }, 400);
         }
         try {
-          let resp = await fetch(targetUrl, {
-            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18", "Accept": "*/*" },
-            redirect: "follow"
+          let resp = await safeExternalFetch(targetUrl, {
+            headers: { "User-Agent": "VLC/3.0.18 LibVLC/3.0.18", "Accept": "*/*" }
           });
           if (!resp.ok && (resp.status === 403 || resp.status === 401 || resp.status === 406)) {
-            resp = await fetch(targetUrl, {
+            resp = await safeExternalFetch(targetUrl, {
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "*/*"
-              },
-              redirect: "follow"
+              }
             });
           }
           if (!resp.ok) {
@@ -11497,36 +12001,43 @@ export default {
       }
 
       if (url.pathname === "/init-db" || url.pathname === "/api/init-db") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "هذه العملية مخصصة للمدير" }, 403);
         if (env.DB) await ensureAllTables(env.DB, env, true);
         return json({ success: true, message: "Database tables initialized" });
       }
 
       if ((url.pathname === "/api/zego/config" || url.pathname === "/zego/config") && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ error: "يلزم تسجيل الدخول لإنشاء رمز اتصال Zego" }, 401);
         const cfg = await getZegoRuntimeConfig(env);
-        const reqUserId = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || "").trim();
         const hasValidSecret = cfg.serverSecret.length === 16 || cfg.serverSecret.length === 24 || cfg.serverSecret.length === 32;
-        let token = "";
-        if (hasValidSecret && reqUserId) {
-          token = await generateZegoToken04(cfg.appId, reqUserId, cfg.serverSecret, 3600, "").catch(() => "");
-        }
+        if (!hasValidSecret) return json({ error: "يجب ضبط ZEGO_SERVER_SECRET في Cloudflare Worker Secrets" }, 503);
+        const token = await generateZegoToken04(cfg.appId, auth.id, cfg.serverSecret, 3600, "").catch(() => "");
+        if (!token) return json({ error: "تعذر إنشاء رمز اتصال Zego" }, 503);
         return json({
           success: true,
           appId: cfg.appId,
-          appSign: cfg.appSign,
-          authMode: cfg.authMode,
-          preferToken: cfg.preferToken,
-          hasServerSecret: hasValidSecret,
+          authMode: "token",
+          preferToken: true,
+          requiresToken: true,
+          hasServerSecret: true,
+          userId: auth.id,
           token
         });
       }
 
       if ((url.pathname === "/api/agora/config" || url.pathname === "/agora/config") && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ error: "يلزم تسجيل الدخول لإنشاء رمز اتصال Agora" }, 401);
         const cfg = await getAgoraRuntimeConfig(env);
         const reqChannelId = String(url.searchParams.get("channelId") || url.searchParams.get("roomId") || url.searchParams.get("channel") || "").trim();
-        const reqUserId = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || url.searchParams.get("account") || "").trim();
+        if (!reqChannelId || reqChannelId.length > 128) return json({ error: "معرف القناة غير صالح" }, 400);
         let token = "";
-        if (cfg.hasCertificate && reqChannelId && reqUserId) {
-          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, reqUserId, 3600).catch(() => "");
+        if (cfg.hasCertificate) {
+          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, auth.id, 3600).catch(() => "");
+          if (!token) return json({ error: "تعذر إنشاء رمز اتصال Agora" }, 503);
         }
         return json({
           success: true,
@@ -11535,7 +12046,7 @@ export default {
           requiresToken: cfg.hasCertificate,
           token,
           channelId: reqChannelId,
-          userAccount: reqUserId,
+          userAccount: auth.id,
           expireSeconds: 3600,
           source: cfg.source
         });
@@ -11725,14 +12236,12 @@ export default {
 
       if ((url.pathname === "/api/zego/diagnostics" || url.pathname === "/api/zego/telemetry") && method === "POST") {
         const auth = await getAuthUser();
+        if (!auth?.id) return json({ error: "Unauthorized" }, 401);
         const body = await request.json<any>().catch(() => ({}));
-        const rawUserId = String(body.userId || body.user_id || auth?.id || "").trim().slice(0, 128);
+        const rawUserId = String(auth.id).trim().slice(0, 128);
         const rawRoomId = String(body.roomId || body.room_id || "").trim().slice(0, 128);
-        if (!rawUserId || !rawRoomId) {
-          return json({ error: "userId and roomId are required" }, 400);
-        }
-        if (auth?.id && rawUserId !== auth.id && !rawUserId.startsWith("stealth_") && auth.id !== "u_ahmed_1986") {
-          // Trust authenticated identity when mismatch isn't admin stealth
+        if (!rawRoomId) {
+          return json({ error: "roomId is required" }, 400);
         }
         const now = Date.now();
         const tsRaw = Number(body.timestamp || now);
