@@ -1793,7 +1793,9 @@ async function generateAgoraToken007(
   const putStr = (s: string) => putBytes(encoder.encode(s));
 
   const issueTs = Math.floor(Date.now() / 1000);
-  const expire = Math.max(60, Math.trunc(expireSeconds));
+  // AccessToken2 uses Unix expiration timestamps (not a duration) for the token
+  // and each RTC privilege. Cap the validity at Agora's 24-hour maximum.
+  const expire = issueTs + Math.min(24 * 60 * 60, Math.max(60, Math.trunc(expireSeconds)));
   const randBytes = new Uint8Array(4);
   crypto.getRandomValues(randBytes);
   const randUint = new DataView(randBytes.buffer).getUint32(0, true);
@@ -11874,9 +11876,13 @@ export default {
         const cfg = await getAgoraRuntimeConfig(env);
         const reqChannelId = String(url.searchParams.get("channelId") || url.searchParams.get("roomId") || url.searchParams.get("channel") || "").trim();
         if (!reqChannelId || reqChannelId.length > 128) return json({ error: "معرف القناة غير صالح" }, 400);
+        const userAccount = String(auth.id || "").trim()
+          .replace(/[^a-zA-Z0-9 _!#\$%&()+\-:;<=>.?@\[\]^{|}~]/g, "_")
+          .slice(0, 255);
+        if (!userAccount) return json({ error: "معرف المستخدم غير صالح لإنشاء رمز Agora" }, 400);
         let token = "";
         if (cfg.hasCertificate) {
-          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, auth.id, 3600).catch(() => "");
+          token = await generateAgoraToken007(cfg.appId, cfg.appCertificate, reqChannelId, userAccount, 3600).catch(() => "");
           if (!token) return json({ error: "تعذر إنشاء رمز اتصال Agora" }, 503);
         }
         return json({
@@ -11886,7 +11892,7 @@ export default {
           requiresToken: cfg.hasCertificate,
           token,
           channelId: reqChannelId,
-          userAccount: auth.id,
+          userAccount,
           expireSeconds: 3600,
           source: cfg.source
         });
