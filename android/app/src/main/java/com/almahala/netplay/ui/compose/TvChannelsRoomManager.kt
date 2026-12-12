@@ -283,7 +283,10 @@ object TvChannelsRoomManager {
                             saveRoomLocally(context, serverRoom)
                             mainHandler.post { onSuccess(serverRoom) }
                         } else {
-                            mainHandler.post { onError(json.optString("error").ifBlank { "فشل إنشاء الغرفة (HTTP " + resp.code + ")" }) }
+                            val serverError = json.optString("error").ifBlank { "فشل إنشاء الغرفة" }
+                            val requestId = json.optString("requestId").takeIf { it.isNotBlank() }
+                            val detail = "$serverError (HTTP ${resp.code})" + (requestId?.let { " | رقم التتبع: $it" } ?: "")
+                            mainHandler.post { onError(detail) }
                         }
                     } catch (e: Exception) {
                         mainHandler.post { onError("استجابة الخادم غير صالحة: " + e.message) }
