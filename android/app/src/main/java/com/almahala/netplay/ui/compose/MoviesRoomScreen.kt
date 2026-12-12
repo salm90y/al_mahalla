@@ -136,10 +136,10 @@ private fun formatTime(seconds: Float): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoviesRoomScreen(
-    roomId: String = "mov_room_default",
+    roomId: String = "",
     initialStreamUrl: String = "",
     roomTitle: String = "سينما الأفلام والمسلسلات",
-    roomCode: String = "#MOV-982142",
+    roomCode: String = "",
     isStealthMode: Boolean = false,
     onBack: () -> Unit
 ) {
