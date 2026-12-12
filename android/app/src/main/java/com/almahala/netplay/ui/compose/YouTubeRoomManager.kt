@@ -345,7 +345,10 @@ object YouTubeRoomManager {
                         failOnce(IOException("استجابة الخادم غير صالحة: " + e.message, e))
                         return
                     }
-                    failOnce(IOException("فشل إنشاء الغرفة على الخادم (HTTP " + resp.code + ")"))
+                    val serverError = try { JSONObject(body).optString("error").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
+                    val requestId = try { JSONObject(body).optString("requestId").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
+                    val detail = serverError ?: body.take(240).ifBlank { "استجابة فارغة من الخادم" }
+                    failOnce(IOException("فشل إنشاء الغرفة (HTTP ${resp.code}): ${detail}" + (requestId?.let { " | رقم التتبع: $it" } ?: "")))
                 }
             }
         })
