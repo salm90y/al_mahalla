@@ -43,7 +43,20 @@ export interface Env {
 // Durable Object for Real-Time Chat & Signaling
 export class ChatRoomDO {
   state: DurableObjectState;
-  sessions: Map<WebSocket, { userId: string; username: string; isStealth: boolean }>;
+  sessions: Map<WebSocket, {
+    userId: string;
+    username: string;
+    isStealth: boolean;
+    member?: {
+      role: string;
+      hasCameraActive: boolean;
+      isFrontCamera: boolean;
+      isTalking: boolean;
+      voiceLevel: number;
+      avatarUrl: string;
+      preventRoomScreenshot: boolean;
+    };
+  }>;
   currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
   currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
 
@@ -57,6 +70,7 @@ export class ChatRoomDO {
     if (url.pathname === "/room-closed") {
       this.currentVideo = null;
       this.currentMovie = null;
+      await this.state.storage.delete("youtube_current_video");
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
         try { ws.close(1000, "Room closed"); } catch {}
@@ -65,6 +79,15 @@ export class ChatRoomDO {
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }
     if (url.pathname === "/websocket") {
+      // Restore the last authoritative YouTube playback state after a Durable Object restart.
+      if (!this.currentVideo) {
+        try {
+          const savedVideo = await this.state.storage.get<typeof this.currentVideo>("youtube_current_video");
+          if (savedVideo?.videoId) this.currentVideo = savedVideo;
+        } catch (error) {
+          console.warn("Unable to restore YouTube room state", error);
+        }
+      }
       const upgradeHeader = request.headers.get("Upgrade");
       if (!upgradeHeader || upgradeHeader !== "websocket") {
         return new Response("Expected Upgrade: websocket", { status: 426 });
@@ -80,8 +103,32 @@ export class ChatRoomDO {
       server.accept();
       this.sessions.set(server, { userId, username, isStealth });
 
-      // Only broadcast presence if NOT in stealth mode
+      // Send a room-presence snapshot to the joining client. A live presence event alone
+      // only informs existing clients about the newcomer, not the newcomer about peers.
       if (!isStealth) {
+        for (const [existingSocket, existingSession] of this.sessions) {
+          if (existingSocket === server || existingSession.isStealth) continue;
+          try {
+            server.send(JSON.stringify({
+              type: "presence_room",
+              userId: existingSession.userId,
+              username: existingSession.username,
+              status: "online",
+              senderId: "server"
+            }));
+            if (existingSession.member) {
+              server.send(JSON.stringify({
+                type: "yt_member_hello",
+                userId: existingSession.userId,
+                username: existingSession.username,
+                ...existingSession.member,
+                senderId: "server"
+              }));
+            }
+          } catch (error) {
+            console.warn("Unable to send room presence snapshot", error);
+          }
+        }
         this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "online" }), server);
       }
 
@@ -143,6 +190,20 @@ export class ChatRoomDO {
           if (typeof event.data === "string") {
             try {
               const data = JSON.parse(event.data);
+              if (data.type === "yt_member_hello") {
+                const currentSession = this.sessions.get(server);
+                if (currentSession) {
+                  currentSession.member = {
+                    role: String(data.role || "مشاهد"),
+                    hasCameraActive: !!data.hasCameraActive,
+                    isFrontCamera: data.isFrontCamera !== false,
+                    isTalking: !!data.isTalking,
+                    voiceLevel: Number.isFinite(Number(data.voiceLevel)) ? Number(data.voiceLevel) : 0.15,
+                    avatarUrl: String(data.avatarUrl || ""),
+                    preventRoomScreenshot: !!data.preventRoomScreenshot
+                  };
+                }
+              }
               if (data.type === "yt_video_change" && data.videoId) {
                 const isSameVideo = this.currentVideo && this.currentVideo.videoId === data.videoId;
                 const incomingPos = typeof data.positionSec === "number" && Number.isFinite(data.positionSec) ? Math.max(0, data.positionSec) : null;
@@ -170,6 +231,9 @@ export class ChatRoomDO {
                   this.currentVideo.positionSec = Number(data.positionSec || 0);
                   this.currentVideo.updatedAt = Date.now();
                 }
+                if (this.currentVideo) {
+                  await this.state.storage.put("youtube_current_video", this.currentVideo);
+                }
               } else if (data.type === "movie_change" && data.streamUrl) {
                 const isSameMovie = this.currentMovie && this.currentMovie.streamUrl === data.streamUrl;
                 this.currentMovie = {
@@ -184,6 +248,9 @@ export class ChatRoomDO {
                 this.currentMovie.isPlaying = !!data.isPlaying;
                 this.currentMovie.positionSec = Number(data.positionSec || 0);
                 this.currentMovie.updatedAt = Date.now();
+              }
+              if (data.type === "yt_video_change" && this.currentVideo) {
+                await this.state.storage.put("youtube_current_video", this.currentVideo);
               }
               this.broadcast(JSON.stringify({ ...data, senderId: userId, senderName: username }), server);
             } catch {
