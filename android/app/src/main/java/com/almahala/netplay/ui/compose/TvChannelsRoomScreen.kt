@@ -301,6 +301,45 @@ fun TvChannelsRoomScreen(
     }
 
     // Search channels from Cloudflare backend or authentic local M3U
+    LaunchedEffect(Unit) {
+        if (com.almahala.netplay.AppSettingsManager.isCurrentUserAdminOrManager(context)) {
+            CloudflareClient.fetchAdminM3uPlaylists(context) { playlists ->
+                playlists.filter { it.id.startsWith("tv_", ignoreCase = true) }.forEach { playlist ->
+                    fun addImported(raw: String) {
+                        val parsed = parseM3uContent(raw)
+                        val mapped = parsed.map { item ->
+                            TvChannelItem(
+                                id = "admin_${playlist.id}_${item.id}",
+                                title = item.name,
+                                name = item.name,
+                                logo = "",
+                                streamUrl = item.streamUrl,
+                                category = item.groupTitle.ifBlank { "قنوات الإدارة" }
+                            )
+                        }
+                        if (mapped.isNotEmpty()) {
+                            channelsCatalog.removeAll { it.id.startsWith("admin_tv_") }
+                            channelsCatalog.addAll(0, mapped)
+                        }
+                    }
+                    when {
+                        playlist.content.isNotBlank() -> addImported(playlist.content)
+                        playlist.url.isNotBlank() && playlist.url.substringBefore('?').lowercase().let { it.endsWith(".m3u8") || it.endsWith(".ts") || it.endsWith(".mp4") } -> {
+                            val item = TvChannelItem("admin_tv_${playlist.id}", playlist.name, playlist.name, "", playlist.url, "قنوات الإدارة")
+                            channelsCatalog.add(0, item)
+                        }
+                        playlist.url.isNotBlank() -> CloudflareClient.fetchAdminM3uRemoteContent(context, playlist.url) { ok, raw ->
+                            if (ok && raw.isNotBlank() && !raw.startsWith("__DIRECT_STREAM__:")) addImported(raw)
+                            else if (ok && raw.startsWith("__DIRECT_STREAM__:")) {
+                                channelsCatalog.add(0, TvChannelItem("admin_tv_${playlist.id}", playlist.name, playlist.name, "", raw.removePrefix("__DIRECT_STREAM__:"), "قنوات الإدارة"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(searchQuery, selectedCategory) {
         TvChannelsRoomManager.searchChannelsFromCloudflare(
             context = context,
