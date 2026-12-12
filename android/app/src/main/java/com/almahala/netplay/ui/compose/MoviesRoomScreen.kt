@@ -229,6 +229,7 @@ fun MoviesRoomScreen(
 
     // Search Bar & Modal States
     var searchQuery by remember { mutableStateOf("") }
+    var selectedMediaType by remember { mutableStateOf("الكل") }
     var isSearchModalOpen by remember { mutableStateOf(false) }
     var isSearchingMovies by remember { mutableStateOf(false) }
     val searchResults = remember { mutableStateListOf<MovieItem>() }
@@ -1561,13 +1562,42 @@ fun MoviesRoomScreen(
                                     )
                                 }
 
+                                // Movie/series filters use the type parsed from admin M3U group metadata.
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    items(listOf("الكل", "الأفلام", "المسلسلات")) { kind ->
+                                        val selected = selectedMediaType == kind
+                                        Surface(
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = if (selected) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color(0xFFF1F5F9)),
+                                            border = BorderStroke(1.dp, if (selected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))),
+                                            modifier = Modifier.clickable { selectedMediaType = kind }
+                                        ) {
+                                            Text(
+                                                text = kind,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (selected) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF475569)),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
                                 // Admin-managed movies and series in responsive square cards.
-                                val visibleMovies = remember(moviesCatalog.toList(), searchQuery) {
+                                val visibleMovies = remember(moviesCatalog.toList(), searchQuery, selectedMediaType) {
                                     moviesCatalog.filter { movie ->
                                         searchQuery.isBlank() ||
                                             movie.title.contains(searchQuery, ignoreCase = true) ||
                                             movie.name.contains(searchQuery, ignoreCase = true) ||
                                             movie.category.contains(searchQuery, ignoreCase = true)
+                                    } && when (selectedMediaType) {
+                                        "الأفلام" -> !movie.isSeries
+                                        "المسلسلات" -> movie.isSeries
+                                        else -> true
                                     }
                                 }
                                 if (visibleMovies.isEmpty()) {
