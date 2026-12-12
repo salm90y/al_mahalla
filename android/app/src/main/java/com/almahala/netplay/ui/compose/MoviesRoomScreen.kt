@@ -1067,7 +1067,7 @@ fun MoviesRoomScreen(
                     Surface(
                         onClick = { isExitConfirmDialogOpen = true },
                         shape = RoundedCornerShape(12.dp),
-                        color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                        color = if (isDark) DarkSurface else Color(0xFFEFF6FF),
                         border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                         modifier = Modifier.height(30.dp)
                     ) {
@@ -1451,7 +1451,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     shadowElevation = 0.5.dp,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -1547,7 +1547,7 @@ fun MoviesRoomScreen(
                                             .height(3.dp)
                                             .clip(RoundedCornerShape(2.dp)),
                                         color = Color(0xFF2563EB),
-                                        trackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                        trackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
                                     )
                                 }
 
@@ -1596,7 +1596,7 @@ fun MoviesRoomScreen(
                                                 onClick = { playSelectedMovie(movie) },
                                                 shape = RoundedCornerShape(15.dp),
                                                 color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
-                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))),
+                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE))),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -2210,7 +2210,7 @@ fun MoviesRoomScreen(
                                                 .background(if (isCamOpen) Color(0xFF0F172A) else Color(0xFFF8FAFC))
                                                 .border(
                                                     2.dp,
-                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF38BDF8) else Color(0xFFE2E8F0),
+                                                    if (participant.isSpeaking) Color(0xFF10B981) else if (isCamOpen) Color(0xFF93C5FD) else Color(0xFFE2E8F0),
                                                     activeBoxShape
                                                 ),
                                             contentAlignment = Alignment.Center
@@ -2367,7 +2367,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2658,7 +2658,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2709,7 +2709,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2839,7 +2839,7 @@ fun MoviesRoomScreen(
                                                 colors = SliderDefaults.colors(
                                                     thumbColor = Color(0xFF2563EB),
                                                     activeTrackColor = Color(0xFF2563EB),
-                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
                                                 )
                                             )
                                         }
@@ -2877,7 +2877,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2997,7 +2997,7 @@ fun MoviesRoomScreen(
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -3261,7 +3261,7 @@ fun MoviesRoomScreen(
                     Surface(
                         shape = RoundedCornerShape(24.dp),
                         color = if (isDark) DarkSurface else Color.White,
-                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                         shadowElevation = 10.dp,
                         modifier = Modifier
                             .fillMaxSize()
@@ -3349,7 +3349,7 @@ fun MoviesRoomScreen(
                                             onClick = { playSelectedMovie(item) },
                                             shape = RoundedCornerShape(14.dp),
                                             color = if (isDark) Color(0xFF1E293B) else Color.White,
-                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
                                             Row(
@@ -3763,7 +3763,7 @@ private fun SettingsSwitchRow(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = Color(0xFF2563EB),
                 uncheckedThumbColor = Color(0xFFCBD5E1),
-                uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
             )
         )
     }
