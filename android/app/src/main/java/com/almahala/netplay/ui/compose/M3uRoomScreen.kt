@@ -1382,6 +1382,8 @@ fun M3uRoomScreen(
         onDispose {
             try {
                 ZegoCallManager.stopWatchPartyCamera()
+                ZegoCallManager.stopPublishingAudio()
+                RealVoipEngine.setMute(true)
                 ZegoCallManager.endCall(context.applicationContext, zegoRoomId)
                 RealVoipEngine.stopVoipSession(context.applicationContext)
             } catch (_: Throwable) {}
@@ -1432,7 +1434,11 @@ fun M3uRoomScreen(
     val parsedChannels = remember { mutableStateListOf<ParsedM3uChannel>() }
     var activeChannel by remember { mutableStateOf<ParsedM3uChannel?>(null) }
     val liveRoomMembers = remember(roomId) { mutableStateMapOf<String, M3uRoomMember>() }
+    val roomChatMessages = remember(roomId) { mutableStateListOf<MoviesChatMessage>() }
+    var roomChatDraft by remember { mutableStateOf("") }
+    var showRoomChatDialog by remember { mutableStateOf(false) }
     var isRoomCameraActive by remember(roomId) { mutableStateOf(false) }
+    var isRoomMicActive by remember(roomId) { mutableStateOf(false) }
     var isRoomFrontCamera by remember(roomId) { mutableStateOf(true) }
     var lastRemoteRoomStream by remember { mutableStateOf("") }
     var isPlayerFullscreen by remember { mutableStateOf(false) }
@@ -1554,13 +1560,15 @@ fun M3uRoomScreen(
             onPlaybackStateReceived = { playing, _ ->
                 isPlayerPaused = !playing
             },
-            onChatMessageReceived = { },
+            onChatMessageReceived = { message ->
+                if (roomChatMessages.none { it.id == message.id }) roomChatMessages.add(message)
+            },
             onStateRequested = { socket ->
                 socket.broadcastMemberHello(
                     role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
                     hasCameraActive = isRoomCameraActive,
                     isFrontCamera = isRoomFrontCamera,
-                    isTalking = false
+                    isTalking = isRoomMicActive
                 )
                 if (isAdmin) {
                     activeChannel?.let { channel ->
@@ -1578,6 +1586,15 @@ fun M3uRoomScreen(
                             name = userName.ifBlank { old?.name ?: "مشاهد" }
                         )
                     }
+                }
+            },
+            onVoiceStateReceived = { userId, userName, isTalking ->
+                if (userId.isNotBlank() && userId != currentUserId && !userId.startsWith("stealth_")) {
+                    val old = liveRoomMembers[userId]
+                    liveRoomMembers[userId] = (old ?: M3uRoomMember(userId, userName.ifBlank { "مشاهد" })).copy(
+                        name = userName.ifBlank { old?.name ?: "مشاهد" },
+                        isSpeaking = isTalking
+                    )
                 }
             },
             onMemberHelloReceived = { userId, userName, role, hasCam, _, isTalking ->
@@ -1607,7 +1624,7 @@ fun M3uRoomScreen(
             role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
             hasCameraActive = isRoomCameraActive,
             isFrontCamera = isRoomFrontCamera,
-            isTalking = false
+            isTalking = isRoomMicActive
         )
         if (isAdmin) {
             activeChannel?.let { roomSyncSocket.broadcastMovieChange(it.streamUrl, it.name, it.logoUrl) }
@@ -2032,6 +2049,43 @@ fun M3uRoomScreen(
                                 Text("${liveRoomMembers.size + 1} متصل الآن", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textSecondary)
                             }
                             if (!isStealthMode) {
+                                Surface(
+                                    onClick = { showRoomChatDialog = true },
+                                    shape = CircleShape,
+                                    color = Color(0xFFEFF6FF),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Default.ChatBubbleOutline, contentDescription = "دردشة الغرفة", tint = Color(0xFF2563EB), modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Surface(
+                                    onClick = {
+                                        val nextMicState = !isRoomMicActive
+                                        isRoomMicActive = nextMicState
+                                        ZegoCallManager.ensureAudioPublishingAfterPermission(
+                                            context = context.applicationContext,
+                                            roomId = zegoRoomId,
+                                            userId = currentUserId,
+                                            muted = !nextMicState
+                                        )
+                                        ZegoCallManager.setMicrophoneMute(!nextMicState)
+                                        RealVoipEngine.setMute(!nextMicState)
+                                        roomSyncSocket.broadcastVoiceState(nextMicState)
+                                    },
+                                    shape = CircleShape,
+                                    color = if (isRoomMicActive) Color(0xFFDCFCE7) else Color(0xFFEFF6FF),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (isRoomMicActive) Icons.Default.Mic else Icons.Default.MicOff,
+                                            contentDescription = "تشغيل أو كتم المايكروفون",
+                                            tint = if (isRoomMicActive) Color(0xFF15803D) else Color(0xFF2563EB),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                                 Surface(
                                     onClick = {
                                         val nextCameraState = !isRoomCameraActive
@@ -2548,6 +2602,79 @@ fun M3uRoomScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showRoomChatDialog) {
+        Dialog(onDismissRequest = { showRoomChatDialog = false }) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = surfaceBg,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier.fillMaxWidth().height(480.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("دردشة الغرفة", fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { showRoomChatDialog = false }) { Text("إغلاق", fontFamily = TajawalFontFamily) }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(roomChatMessages) { message ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (message.isMe) primarySoft else subtleBg)
+                                    .padding(10.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(message.sender, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = primaryBlue, modifier = Modifier.weight(1f))
+                                    Text(message.time, fontSize = 9.sp, fontFamily = TajawalFontFamily, color = textSecondary)
+                                }
+                                Text(message.text, fontSize = 12.sp, fontFamily = TajawalFontFamily, color = textPrimary)
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = roomChatDraft,
+                            onValueChange = { roomChatDraft = it },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            placeholder = { Text("اكتب رسالة...", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = TajawalFontFamily, fontSize = 12.sp)
+                        )
+                        Button(
+                            enabled = roomChatDraft.isNotBlank() && !isStealthMode,
+                            onClick = {
+                                val messageText = roomChatDraft.trim()
+                                if (messageText.isNotEmpty()) {
+                                    roomSyncSocket.broadcastChatMessage(messageText)
+                                    roomChatMessages.add(
+                                        MoviesChatMessage(
+                                            id = "m3u_${System.currentTimeMillis()}",
+                                            sender = currentUserName,
+                                            text = messageText,
+                                            time = "الآن",
+                                            isMe = true
+                                        )
+                                    )
+                                    roomChatDraft = ""
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("إرسال", fontFamily = TajawalFontFamily, fontSize = 11.sp)
                         }
                     }
                 }
