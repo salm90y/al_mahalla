@@ -1349,25 +1349,26 @@ fun MoviesRoomScreen(
                 // 3. SUB-TABS DOCK BAR (Slim, identical to YouTube Room)
                 // ====================================================
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(22.dp),
                     color = if (isDark) DarkSurface else Color.White,
-                    border = BorderStroke(0.5.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                    shadowElevation = 0.5.dp,
+                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                    shadowElevation = 2.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp)
+                        .height(60.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // 1. Catalog / Player
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.PlayCircle,
+                                label = "الأفلام",
                                 isActive = activeSubTab == MoviesRoomSubTab.PLAYER,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.PLAYER }
@@ -1377,6 +1378,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.ChatBubbleOutline,
+                                label = "الدردشة",
                                 isActive = activeSubTab == MoviesRoomSubTab.CHAT,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.CHAT }
@@ -1386,6 +1388,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.Videocam,
+                                label = "الكاميرات",
                                 isActive = activeSubTab == MoviesRoomSubTab.CAMERAS,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.CAMERAS }
@@ -1395,6 +1398,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.RecordVoiceOver,
+                                label = "النداء",
                                 isActive = activeSubTab == MoviesRoomSubTab.INTERCOM,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.INTERCOM }
@@ -1404,6 +1408,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.PeopleOutline,
+                                label = "الأعضاء",
                                 isActive = activeSubTab == MoviesRoomSubTab.USERS,
                                 badgeCount = roomUsers.size,
                                 isDark = isDark,
@@ -1414,6 +1419,7 @@ fun MoviesRoomScreen(
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             MoviesDockIconButton(
                                 icon = Icons.Default.Settings,
+                                label = "الإعدادات",
                                 isActive = activeSubTab == MoviesRoomSubTab.SETTINGS,
                                 isDark = isDark,
                                 onClick = { activeSubTab = MoviesRoomSubTab.SETTINGS }
@@ -3589,39 +3595,101 @@ private fun InlinePermissionChip(
 }
 
 @Composable
+@Composable
 private fun MoviesDockIconButton(
     icon: ImageVector,
+    label: String = "",
     isActive: Boolean,
     badgeCount: Int? = null,
+    showLiveDot: Boolean = false,
     isDark: Boolean = false,
     onClick: () -> Unit
 ) {
+    val activeBg by animateColorAsState(
+        targetValue = if (isActive) {
+            if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.55f) else Color(0xFFEFF6FF)
+        } else Color.Transparent,
+        animationSpec = tween(180),
+        label = "dock_bg"
+    )
+    val tintColor by animateColorAsState(
+        targetValue = if (isActive) {
+            if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB)
+        } else {
+            if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
+        },
+        animationSpec = tween(180),
+        label = "dock_tint"
+    )
+    val dockSurfaceBg = if (isDark) DarkSurface else Color.White
+
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.size(36.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(14.dp))
+            .background(activeBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 3.dp)
     ) {
-        IconButton(
-            onClick = onClick,
-            modifier = Modifier.size(32.dp)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (isActive) Color(0xFF2563EB) else (if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)),
-                modifier = Modifier.size(if (isActive) 21.dp else 19.dp)
-            )
-        }
-        if (badgeCount != null && badgeCount > 0) {
-            Text(
-                text = "$badgeCount",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.ExtraBold,
-                fontFamily = TajawalFontFamily,
-                color = Color(0xFFDC2626),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 2.dp, y = (-2).dp)
-            )
+            Box(
+                modifier = Modifier.size(width = 34.dp, height = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = tintColor,
+                    modifier = Modifier.size(if (isActive) 20.dp else 18.dp)
+                )
+                if (badgeCount != null && badgeCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .defaultMinSize(minWidth = 15.dp)
+                            .height(15.dp)
+                            .background(Color(0xFF2563EB), CircleShape)
+                            .border(1.5.dp, dockSurfaceBg, CircleShape)
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (badgeCount > 99) "99+" else "$badgeCount",
+                            fontSize = 8.5.sp,
+                            lineHeight = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White,
+                            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false))
+                        )
+                    }
+                } else if (showLiveDot) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .align(Alignment.TopEnd)
+                            .offset(x = (-1).dp, y = 1.dp)
+                            .background(Color(0xFF10B981), CircleShape)
+                            .border(1.5.dp, dockSurfaceBg, CircleShape)
+                    )
+                }
+            }
+            if (label.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(1.dp))
+                Text(
+                    text = label,
+                    fontSize = 9.sp,
+                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                    fontFamily = TajawalFontFamily,
+                    color = tintColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
