@@ -102,10 +102,12 @@ fun YouTubeLobbyScreen(
         isLoadingRooms = true
         refreshVisitedRooms()
         YouTubeRoomManager.fetchRealPublicRooms(context) { rooms ->
+            // Local cache is never proof of friendship or an active invitation.
+            // Only server-verified friend/invite rooms are accepted from fetchRealPublicRooms.
             val myRooms = YouTubeRoomManager.loadRoomsLocally(context).filter {
                 val isMine = it.hostId.equals(currentUserId, ignoreCase = true) ||
                     (currentUserName.isNotBlank() && it.hostName.equals(currentUserName, ignoreCase = true))
-                isAppOwner || it.isInvited || it.isFriendRoom || isMine || it.privacyMode == RoomPrivacyMode.PUBLIC
+                isAppOwner || isMine || it.privacyMode == RoomPrivacyMode.PUBLIC
             }
             val combined = (rooms + myRooms).distinctBy { it.roomId }.let { list ->
                 if (isAppOwner) list else list.filter { r ->

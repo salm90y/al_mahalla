@@ -286,6 +286,48 @@ object TvChannelsRoomManager {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    private fun Request.Builder.withAuthHeaders(context: Context): Request.Builder {
+        val token = CloudflareClient.getAuthToken(context)
+        val uid = CloudflareClient.getCurrentUserId(context)
+        val username = CloudflareClient.getCurrentUsername(context)
+        if (!token.isNullOrBlank()) addHeader("Authorization", "Bearer " + token)
+        if (uid.isNotBlank()) addHeader("X-User-Id", uid)
+        if (username.isNotBlank()) addHeader("X-User-Name", username)
+        return this
+    }
+
+    private fun parsePrivacyMode(raw: String): RoomPrivacyMode = when (raw.trim().uppercase()) {
+        "PUBLIC" -> RoomPrivacyMode.PUBLIC
+        "FRIENDS" -> RoomPrivacyMode.FRIENDS
+        "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
+        "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
+        else -> RoomPrivacyMode.FRIENDS
+    }
+
+    private fun toApiPrivacyMode(mode: RoomPrivacyMode): String = when (mode) {
+        RoomPrivacyMode.PUBLIC -> "PUBLIC"
+        RoomPrivacyMode.FRIENDS -> "FRIENDS"
+        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
+    }
+
+    private fun parseRoomJson(obj: JSONObject): PublicTvRoom {
+        val stream = obj.optString("streamUrl", DEFAULT_TV_CHANNELS.first().streamUrl)
+        return PublicTvRoom(
+            roomId = obj.optString("roomId"),
+            roomCode = obj.optString("roomCode"),
+            title = obj.optString("title", "غرفة قنوات تلفزيونية"),
+            hostName = obj.optString("hostName", "مضيف الغرفة"),
+            hostId = obj.optString("hostId", ""),
+            currentChannelTitle = obj.optString("currentChannelTitle", "بث مباشر"),
+            streamUrl = stream,
+            logoUrl = obj.optString("logoUrl", DEFAULT_TV_CHANNELS.first().logo),
+            viewersCount = obj.optInt("viewersCount", 1).coerceAtLeast(1),
+            isLive = obj.optBoolean("isLive", true),
+            privacyMode = parsePrivacyMode(obj.optString("privacyMode", obj.optString("privacy", "FRIENDS"))),
+            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+        )
+    }
+
     fun isAppOwner(context: Context): Boolean {
         return try {
             MoviesRoomManager.isAppOwner(context)
@@ -319,6 +361,7 @@ object TvChannelsRoomManager {
         }
         val request = Request.Builder()
             .url("$baseUrl/api/tv/rooms/update")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -425,9 +468,6 @@ object TvChannelsRoomManager {
             createdAt = System.currentTimeMillis()
         )
 
-        activeRealRooms.add(0, newRoom)
-        saveRoomLocally(context, newRoom)
-
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonPayload = JSONObject().apply {
             put("roomId", roomId)
@@ -438,21 +478,38 @@ object TvChannelsRoomManager {
             put("currentChannelTitle", finalChannel)
             put("streamUrl", finalUrl)
             put("logoUrl", finalLogo)
-            put("privacyMode", privacyMode.name)
+            put("privacyMode", toApiPrivacyMode(privacyMode))
         }
 
         val request = Request.Builder()
             .url("$baseUrl/api/tv/rooms/create")
+            .withAuthHeaders(context)
             .post(jsonPayload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onSuccess(newRoom) }
+                mainHandler.post { onError("تعذر إنشاء الغرفة على الخادم: " + e.message) }
             }
             override fun onResponse(call: Call, response: Response) {
-                response.close()
-                mainHandler.post { onSuccess(newRoom) }
+                response.use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    try {
+                        val json = JSONObject(body)
+                        val roomObj = json.optJSONObject("room")
+                        if (resp.isSuccessful && json.optBoolean("success", false) && roomObj != null) {
+                            val serverRoom = parseRoomJson(roomObj)
+                            activeRealRooms.removeAll { it.roomId == newRoom.roomId || it.roomCode == newRoom.roomCode }
+                            activeRealRooms.add(0, serverRoom)
+                            saveRoomLocally(context, serverRoom)
+                            mainHandler.post { onSuccess(serverRoom) }
+                        } else {
+                            mainHandler.post { onError(json.optString("error").ifBlank { "فشل إنشاء الغرفة (HTTP " + resp.code + ")" }) }
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post { onError("استجابة الخادم غير صالحة: " + e.message) }
+                    }
+                }
             }
         })
     }
@@ -466,21 +523,12 @@ object TvChannelsRoomManager {
         val cleanInput = inputCode.trim().uppercase()
         val formattedCode = if (cleanInput.startsWith("#")) cleanInput else "#$cleanInput"
 
-        val inMemoryMatch = activeRealRooms.find { it.roomCode.equals(formattedCode, ignoreCase = true) }
-        if (inMemoryMatch != null) {
-            onFound(inMemoryMatch)
-            return
-        }
-
-        val localMatch = loadRoomsLocally(context).find { it.roomCode.equals(formattedCode, ignoreCase = true) }
-        if (localMatch != null) {
-            onFound(localMatch)
-            return
-        }
+        // Never trust a local cache as permission to enter a private room.
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val request = Request.Builder()
             .url("$baseUrl/api/tv/rooms/verify?code=" + java.net.URLEncoder.encode(formattedCode, "UTF-8"))
+            .withAuthHeaders(context)
             .get()
             .build()
 
@@ -493,25 +541,11 @@ object TvChannelsRoomManager {
                 mainHandler.post {
                     try {
                         val json = JSONObject(bodyStr)
-                        if (json.optBoolean("success", false) || json.has("roomId")) {
-                            val rId = json.optString("roomId", "tv_remote")
-                            val rCode = json.optString("roomCode", formattedCode)
-                            val rTitle = json.optString("title", "غرفة قنوات تلفزيونية")
-                            val rHost = json.optString("hostName", "مضيف الغرفة")
-                            val rChannel = json.optString("currentChannelTitle", "بث مباشر")
-                            val rUrl = json.optString("streamUrl", DEFAULT_TV_CHANNELS[0].streamUrl)
-                            val rLogo = json.optString("logoUrl", DEFAULT_TV_CHANNELS[0].logo)
-
-                            val matched = PublicTvRoom(
-                                roomId = rId,
-                                roomCode = rCode,
-                                title = rTitle,
-                                hostName = rHost,
-                                currentChannelTitle = rChannel,
-                                streamUrl = rUrl,
-                                logoUrl = rLogo,
-                                viewersCount = json.optInt("viewersCount", 2)
-                            )
+                        if (json.optBoolean("success", false) && json.has("roomId")) {
+                            val matched = parseRoomJson(json)
+                            saveRoomLocally(context, matched)
+                            activeRealRooms.removeAll { it.roomId == matched.roomId }
+                            activeRealRooms.add(0, matched)
                             onFound(matched)
                         } else {
                             onError("لم يتم العثور على غرفة بهذا الرمز، تأكد من صحة الرمز")
@@ -530,16 +564,21 @@ object TvChannelsRoomManager {
         val endpoint = if (isOwner) "$baseUrl/api/tv/rooms/all" else "$baseUrl/api/tv/rooms/active"
         val request = Request.Builder()
             .url(endpoint)
+            .withAuthHeaders(context)
             .get()
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
-                    val merged = (activeRealRooms + local + getPreseededDefaultRooms()).distinctBy { it.roomId }.let { list ->
-                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val uid = CloudflareClient.getCurrentUserId(context)
+                    val uname = CloudflareClient.getCurrentUsername(context)
+                    val local = loadRoomsLocally(context).filter { room ->
+                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
                     }
+                    val merged = (activeRealRooms.filter { it.privacyMode == RoomPrivacyMode.PUBLIC || isOwner } + local + getPreseededDefaultRooms()).distinctBy { it.roomId }
                     onComplete(merged)
                 }
             }
@@ -551,29 +590,24 @@ object TvChannelsRoomManager {
                         val arr = JSONArray(body)
                         for (i in 0 until arr.length()) {
                             val obj = arr.getJSONObject(i)
-                            val privStr = obj.optString("privacyMode", obj.optString("privacy", "PUBLIC"))
-                            val privMode = try { RoomPrivacyMode.valueOf(privStr) } catch (_: Exception) { RoomPrivacyMode.PUBLIC }
-                            serverList.add(
-                                PublicTvRoom(
-                                    roomId = obj.optString("roomId"),
-                                    roomCode = obj.optString("roomCode"),
-                                    title = obj.optString("title"),
-                                    hostName = obj.optString("hostName"),
-                                    hostId = obj.optString("hostId"),
-                                    currentChannelTitle = obj.optString("currentChannelTitle"),
-                                    streamUrl = obj.optString("streamUrl"),
-                                    logoUrl = obj.optString("logoUrl", DEFAULT_TV_CHANNELS[0].logo),
-                                    viewersCount = obj.optInt("viewersCount", 1),
-                                    isLive = true,
-                                    privacyMode = privMode
-                                )
-                            )
+                            serverList.add(parseRoomJson(obj))
                         }
                     } catch (_: Exception) {}
 
-                    val local = loadRoomsLocally(context)
-                    val merged = (serverList + activeRealRooms + local + getPreseededDefaultRooms()).distinctBy { it.roomId }.let { list ->
-                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val uid = CloudflareClient.getCurrentUserId(context)
+                    val uname = CloudflareClient.getCurrentUsername(context)
+                    val serverIds = serverList.map { it.roomId }.toSet()
+                    val localSafe = loadRoomsLocally(context).filter { room ->
+                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
+                    }
+                    val merged = (serverList + localSafe + getPreseededDefaultRooms()).distinctBy { it.roomId }.let { list ->
+                        if (isOwner) list else list.filter { room ->
+                            room.roomId in serverIds || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                                (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                                (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
+                        }
                     }
                     onComplete(merged)
                 }
@@ -582,18 +616,35 @@ object TvChannelsRoomManager {
     }
 
     fun getRoomLatest(context: Context, roomId: String, onComplete: (PublicTvRoom?) -> Unit) {
-        val inMem = activeRealRooms.find { it.roomId == roomId }
-        if (inMem != null) {
-            onComplete(inMem)
-            return
-        }
-        val local = loadRoomsLocally(context).find { it.roomId == roomId }
-        if (local != null) {
-            onComplete(local)
-            return
-        }
-        val def = getPreseededDefaultRooms().find { it.roomId == roomId }
-        onComplete(def)
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val encodedId = java.net.URLEncoder.encode(roomId, "UTF-8")
+        val request = Request.Builder()
+            .url("$baseUrl/api/tv/rooms/verify?id=$encodedId")
+            .withAuthHeaders(context)
+            .get()
+            .build()
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(null) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    try {
+                        val json = JSONObject(body)
+                        if (resp.isSuccessful && json.optBoolean("success", false)) {
+                            val room = parseRoomJson(json)
+                            saveRoomLocally(context, room)
+                            activeRealRooms.removeAll { it.roomId == room.roomId }
+                            activeRealRooms.add(0, room)
+                            mainHandler.post { onComplete(room) }
+                            return
+                        }
+                    } catch (_: Exception) {}
+                    mainHandler.post { onComplete(null) }
+                }
+            }
+        })
     }
 
     private fun getPreseededDefaultRooms(): List<PublicTvRoom> {

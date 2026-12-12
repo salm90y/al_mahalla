@@ -151,22 +151,29 @@ object YouTubeRoomManager {
         return this
     }
 
+    private fun toApiPrivacyMode(mode: RoomPrivacyMode): String = when (mode) {
+        RoomPrivacyMode.PUBLIC -> "PUBLIC"
+        RoomPrivacyMode.FRIENDS -> "FRIENDS"
+        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
+    }
+
+    private fun parsePrivacyMode(raw: String): RoomPrivacyMode = when (raw.trim().uppercase()) {
+        "PUBLIC" -> RoomPrivacyMode.PUBLIC
+        "FRIENDS" -> RoomPrivacyMode.FRIENDS
+        "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
+        "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
+        else -> RoomPrivacyMode.FRIENDS
+    }
+
     /**
-     * Check if current user is the application owner
+     * Admin visibility is resolved from the authenticated profile role/ID.
+     * Email and username alone are never proof of administrator authority.
      */
     fun isAppOwner(context: Context): Boolean {
-        val u = UserManager.getCurrentUser(context)
-        val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
-        val email = (u?.email ?: "").trim()
-        val role = (u?.role ?: "").trim()
-        val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
-        return email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
-               uid == "u_ahmed_1986" ||
-               role == "مدير" ||
-               role == "أدمن" ||
-               name.equals("ahmed", ignoreCase = true) ||
-               name.equals("ahmed1986y5", ignoreCase = true) ||
-               name.equals("ahmed1986", ignoreCase = true)
+        val u = UserManager.getCurrentUser(context) ?: return false
+        val role = u.role.trim().lowercase()
+        return u.id.trim().equals("u_ahmed_1986", ignoreCase = true) ||
+            role in setOf("admin", "أدمن", "مدير", "manager", "superadmin")
     }
 
     /**
@@ -203,6 +210,7 @@ object YouTubeRoomManager {
         }
         val request = Request.Builder()
             .url("$baseUrl/api/youtube/rooms/update")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -248,22 +256,15 @@ object YouTubeRoomManager {
             createdAt = System.currentTimeMillis()
         )
 
-        saveRoomLocally(context, room)
-        mainHandler.post {
-            try {
-                synchronized(roomsLock) {
-                    removeMatchingActiveRooms { it.roomId == room.roomId || it.roomCode == room.roomCode }
-                    activeRealRooms.add(0, room)
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Non-fatal activeRealRooms local add warning: ${t.message}")
-            }
-        }
-
         val completed = java.util.concurrent.atomic.AtomicBoolean(false)
         fun finishOnce(target: PublicYouTubeRoom) {
             if (completed.compareAndSet(false, true)) {
                 mainHandler.post { onComplete(Result.success(target)) }
+            }
+        }
+        fun failOnce(error: Throwable) {
+            if (completed.compareAndSet(false, true)) {
+                mainHandler.post { onComplete(Result.failure(error)) }
             }
         }
 
@@ -276,17 +277,18 @@ object YouTubeRoomManager {
             put("hostId", hostId)
             put("videoId", room.videoId)
             put("videoTitle", room.currentVideoTitle)
-            put("privacyMode", privacyMode.name)
+            put("privacyMode", toApiPrivacyMode(privacyMode))
         }
 
         val request = Request.Builder()
             .url("$baseUrl/api/youtube/rooms/create")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         createRoomHttpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                finishOnce(room)
+                failOnce(IOException("تعذر إنشاء الغرفة على الخادم: " + e.message, e))
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -294,7 +296,7 @@ object YouTubeRoomManager {
                     try {
                         val body = resp.body?.string().orEmpty()
                         val obj = JSONObject(body)
-                        if (obj.optBoolean("success", false)) {
+                        if (resp.isSuccessful && obj.optBoolean("success", false)) {
                             val rObj = obj.optJSONObject("room")
                             if (rObj != null) {
                                 val resolvedVid = rObj.optString("videoId", room.videoId).ifBlank { room.videoId }
@@ -311,7 +313,7 @@ object YouTubeRoomManager {
                                     viewersCount = rObj.optInt("viewersCount", 1),
                                     isLive = true,
                                     durationText = "مباشر",
-                                    privacyMode = privacyMode,
+                                    privacyMode = parsePrivacyMode(rObj.optString("privacyMode", toApiPrivacyMode(privacyMode))),
                                     createdAt = rObj.optLong("createdAt", System.currentTimeMillis())
                                 )
                                 synchronized(roomsLock) {
@@ -339,8 +341,11 @@ object YouTubeRoomManager {
                                 return
                             }
                         }
-                    } catch (_: Exception) {}
-                    finishOnce(room)
+                    } catch (e: Exception) {
+                        failOnce(IOException("استجابة الخادم غير صالحة: " + e.message, e))
+                        return
+                    }
+                    failOnce(IOException("فشل إنشاء الغرفة على الخادم (HTTP " + resp.code + ")"))
                 }
             }
         })
@@ -374,11 +379,16 @@ object YouTubeRoomManager {
                 (currentUname.isNotBlank() && room.hostName.equals(currentUname, ignoreCase = true))
             return isMine
         }
+        fun isSafeLocalFallback(room: PublicYouTubeRoom): Boolean {
+            if (isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC) return true
+            return (currentUid.isNotBlank() && room.hostId.equals(currentUid, ignoreCase = true)) ||
+                (currentUname.isNotBlank() && room.hostName.equals(currentUname, ignoreCase = true))
+        }
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context).filter { isVisibleLocalRoom(it) }
+                    val local = loadRoomsLocally(context).filter { isSafeLocalFallback(it) }
                     onComplete(local)
                 }
             }
@@ -394,7 +404,7 @@ object YouTubeRoomManager {
                             for (i in 0 until arr.length()) {
                                 val rObj = arr.getJSONObject(i)
                                 val pMode = try {
-                                    RoomPrivacyMode.valueOf(rObj.optString("privacyMode", "PUBLIC"))
+                                    parsePrivacyMode(rObj.optString("privacyMode", "FRIENDS"))
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
@@ -426,7 +436,7 @@ object YouTubeRoomManager {
 
                     // Clean up local cache if authoritative server succeeded with empty or updated list:
                     // Keep only local rooms visible to user that aren't stale deleted rooms if network returned cleanly
-                    val local = loadRoomsLocally(context).filter { isVisibleLocalRoom(it) }
+                    val local = loadRoomsLocally(context).filter { isSafeLocalFallback(it) }
                     for (loc in local) {
                         val existingIdx = resultList.indexOfFirst { it.roomId == loc.roomId || it.roomCode == loc.roomCode }
                         if (existingIdx < 0 && !resp.isSuccessful) {
@@ -464,16 +474,26 @@ object YouTubeRoomManager {
         onComplete: (PublicYouTubeRoom?) -> Unit
     ) {
         val baseUrl = CloudflareClient.getBaseUrl(context)
+        fun safeLocalRoom(): PublicYouTubeRoom? {
+            val cached = loadRoomsLocally(context).find { it.roomId == roomId } ?: return null
+            if (isAppOwner(context) || cached.privacyMode == RoomPrivacyMode.PUBLIC) return cached
+            val uid = CloudflareClient.getCurrentUserId(context)
+            val username = CloudflareClient.getCurrentUsername(context)
+            return cached.takeIf {
+                (uid.isNotBlank() && it.hostId.equals(uid, ignoreCase = true)) ||
+                    (username.isNotBlank() && it.hostName.equals(username, ignoreCase = true))
+            }
+        }
         val request = Request.Builder()
             .url("$baseUrl/api/youtube/rooms/get?id=$roomId")
+            .withAuthHeaders(context)
             .get()
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val loc = loadRoomsLocally(context).find { it.roomId == roomId }
-                    onComplete(loc)
+                    onComplete(safeLocalRoom())
                 }
             }
 
@@ -486,7 +506,7 @@ object YouTubeRoomManager {
                             val rObj = obj.optJSONObject("room")
                             if (rObj != null) {
                                 val pMode = try {
-                                    RoomPrivacyMode.valueOf(rObj.optString("privacyMode", "PUBLIC"))
+                                    parsePrivacyMode(rObj.optString("privacyMode", "FRIENDS"))
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
@@ -514,8 +534,7 @@ object YouTubeRoomManager {
                         }
                     } catch (_: Exception) {}
                     mainHandler.post {
-                        val loc = loadRoomsLocally(context).find { it.roomId == roomId }
-                        onComplete(loc)
+                        onComplete(safeLocalRoom())
                     }
                 }
             }
@@ -537,20 +556,12 @@ object YouTubeRoomManager {
             return
         }
 
-        // Check local genuine rooms first
-        val localMatch = loadRoomsLocally(context).find {
-            it.roomCode.replace(Regex("[^0-9]"), "") == digitsOnly ||
-            it.roomId.contains(digitsOnly)
-        }
-        if (localMatch != null) {
-            onComplete(Result.success(localMatch))
-            return
-        }
-
+        // Always verify room access with the server; a local cache is not authorization.
         // Query Cloudflare backend
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val request = Request.Builder()
             .url("$baseUrl/api/youtube/rooms/get?code=$digitsOnly")
+            .withAuthHeaders(context)
             .get()
             .build()
 
@@ -570,7 +581,7 @@ object YouTubeRoomManager {
                             val rObj = obj.optJSONObject("room")
                             if (rObj != null) {
                                 val pMode = try {
-                                    RoomPrivacyMode.valueOf(rObj.optString("privacyMode", "PUBLIC"))
+                                    parsePrivacyMode(rObj.optString("privacyMode", "FRIENDS"))
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
@@ -653,7 +664,7 @@ object YouTubeRoomManager {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val pMode = try {
-                        RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC"))
+                        parsePrivacyMode(o.optString("privacyMode", "PUBLIC"))
                     } catch (_: Exception) {
                         RoomPrivacyMode.PUBLIC
                     }
@@ -773,7 +784,7 @@ object YouTubeRoomManager {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val pMode = try {
-                        RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC"))
+                        parsePrivacyMode(o.optString("privacyMode", "PUBLIC"))
                     } catch (_: Exception) {
                         RoomPrivacyMode.PUBLIC
                     }
@@ -824,7 +835,7 @@ object YouTubeRoomManager {
             put("roomId", roomId)
             put("roomTitle", roomTitle)
             put("roomCode", roomCode)
-            put("privacyMode", privacyMode.name)
+            put("privacyMode", toApiPrivacyMode(privacyMode))
             put("inviteeId", friendId)
             put("inviterName", inviterName)
         }
@@ -886,7 +897,7 @@ object YouTubeRoomManager {
                             for (i in 0 until arr.length()) {
                                 val item = arr.getJSONObject(i)
                                 val pMode = try {
-                                    RoomPrivacyMode.valueOf(item.optString("privacyMode", "PUBLIC"))
+                                    parsePrivacyMode(item.optString("privacyMode", "PUBLIC"))
                                 } catch (_: Exception) {
                                     RoomPrivacyMode.PUBLIC
                                 }
@@ -1051,7 +1062,14 @@ class YouTubeSyncWebSocket(
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
 
-        val request = Request.Builder().url(wsUrl).build()
+        val requestBuilder = Request.Builder().url(wsUrl)
+        val authToken = CloudflareClient.getAuthToken(context)
+        val authUserId = CloudflareClient.getCurrentUserId(context)
+        val authUsername = CloudflareClient.getCurrentUsername(context)
+        if (!authToken.isNullOrBlank()) requestBuilder.addHeader("Authorization", "Bearer " + authToken)
+        if (authUserId.isNotBlank()) requestBuilder.addHeader("X-User-Id", authUserId)
+        if (authUsername.isNotBlank()) requestBuilder.addHeader("X-User-Name", authUsername)
+        val request = requestBuilder.build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 isSocketOpen = true

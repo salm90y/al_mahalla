@@ -58,11 +58,14 @@ fun YouTubeCreateRoomScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val isDark = isAppInDarkTheme()
-    val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" } }
+    val isAdmin = remember { YouTubeRoomManager.isAppOwner(context) }
+    val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "مستخدم" } }
 
     var roomTitle by remember { mutableStateOf("غرفة $currentUserName") }
     var videoUrlInput by remember { mutableStateOf("") }
-    var selectedPrivacy by remember { mutableStateOf(RoomPrivacyMode.PUBLIC) }
+    var selectedPrivacy by remember(isAdmin) {
+        mutableStateOf(if (isAdmin) RoomPrivacyMode.PUBLIC else RoomPrivacyMode.FRIENDS)
+    }
     var isCreating by remember { mutableStateOf(false) }
     var isScreenActive by remember { mutableStateOf(true) }
 
@@ -76,33 +79,36 @@ fun YouTubeCreateRoomScreen(
         extractCreateRoomVideoId(videoUrlInput)
     }
 
-    val privacyOptions = remember {
+    val allPrivacyOptions = remember {
         listOf(
             PrivacyOptionUi(
                 mode = RoomPrivacyMode.PUBLIC,
                 title = "عامة للجميع",
-                subtitle = "تظهر في ردهة الغرف",
+                subtitle = "تظهر لجميع المستخدمين — للأدمن فقط",
                 icon = Icons.Default.Public
             ),
             PrivacyOptionUi(
                 mode = RoomPrivacyMode.FRIENDS,
-                title = "الأصدقاء فقط",
-                subtitle = "متاحة لقائمة أصدقائك",
+                title = "خاصة للأصدقاء",
+                subtitle = "تظهر للأصدقاء المقبولين لدى صاحب الغرفة",
                 icon = Icons.Default.Group
             ),
             PrivacyOptionUi(
                 mode = RoomPrivacyMode.INVITE_ONLY,
                 title = "بدعوة خاصة",
-                subtitle = "بالكود أو دعوة صديق",
+                subtitle = "بالدعوة فقط",
                 icon = Icons.Default.VpnKey
             ),
             PrivacyOptionUi(
                 mode = RoomPrivacyMode.ONLY_ME,
                 title = "خاصة لي",
-                subtitle = "خاصة وبإمكانك دعوة أصدقاء",
+                subtitle = "لا تظهر إلا لصاحب الغرفة والأدمن",
                 icon = Icons.Default.Lock
             )
         )
+    }
+    val privacyOptions = remember(isAdmin, allPrivacyOptions) {
+        if (isAdmin) allPrivacyOptions else allPrivacyOptions.filter { it.mode == RoomPrivacyMode.FRIENDS }
     }
 
     // Unified App Theme Tokens (Blue Primary matching Messenger / ChatListScreen + Dark/Light Support)
@@ -520,7 +526,7 @@ fun YouTubeCreateRoomScreen(
                                                 color = if (isSelected) primaryBlue else borderColor
                                             ),
                                             modifier = Modifier
-                                                .weight(1f)
+                                                .weight(if (rowItems.size == 1) 2f else 1f)
                                                 .fillMaxHeight()
                                         ) {
                                             Column(

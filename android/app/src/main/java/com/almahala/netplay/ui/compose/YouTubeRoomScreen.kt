@@ -739,7 +739,7 @@ fun YouTubeRoomScreen(
             },
             onVideoAudioShareStateReceived = { isShared, _ ->
                 if (!isHost) {
-                    YouTubeRoomPlaybackHolder.setRemoteVideoAudioShared(isShared)
+                    YouTubeRoomPlaybackHolder.updateRemoteVideoAudioShared(isShared)
                 }
             }
         )
@@ -4257,7 +4257,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             Slider(
                                                 value = videoVolume,
                                                 onValueChange = { newVol ->
-                                                    YouTubeRoomPlaybackHolder.setUserVolume(newVol)
+                                                    YouTubeRoomPlaybackHolder.updateUserVolume(newVol)
                                                 },
                                                 valueRange = 0f..1f,
                                                 colors = SliderDefaults.colors(

@@ -56,21 +56,27 @@ object MoviesRoomManager {
 
     fun isAppOwner(context: Context): Boolean {
         return try {
-            val u = UserManager.getCurrentUser(context)
-            val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
-            val email = (u?.email ?: "").trim()
-            val role = (u?.role ?: "").trim()
-            val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
-            email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
-                uid == "u_ahmed_1986" ||
-                role == "مدير" ||
-                role == "أدمن" ||
-                name.equals("ahmed", ignoreCase = true) ||
-                name.equals("ahmed1986y5", ignoreCase = true) ||
-                name.equals("ahmed1986", ignoreCase = true)
+            val u = UserManager.getCurrentUser(context) ?: return false
+            val role = u.role.trim().lowercase()
+            u.id.trim().equals("u_ahmed_1986", ignoreCase = true) ||
+                role in setOf("admin", "أدمن", "مدير", "manager", "superadmin")
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun parsePrivacyMode(raw: String): RoomPrivacyMode = when (raw.trim().uppercase()) {
+        "PUBLIC" -> RoomPrivacyMode.PUBLIC
+        "FRIENDS" -> RoomPrivacyMode.FRIENDS
+        "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
+        "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
+        else -> RoomPrivacyMode.FRIENDS
+    }
+
+    private fun toApiPrivacyMode(mode: RoomPrivacyMode): String = when (mode) {
+        RoomPrivacyMode.PUBLIC -> "PUBLIC"
+        RoomPrivacyMode.FRIENDS -> "FRIENDS"
+        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
     }
 
     fun updateRoomMovie(context: Context, roomId: String, streamUrl: String, movieTitle: String, posterUrl: String) {
@@ -98,6 +104,7 @@ object MoviesRoomManager {
         }
         val request = Request.Builder()
             .url("$baseUrl/api/movies/rooms/update")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -140,9 +147,6 @@ object MoviesRoomManager {
             createdAt = System.currentTimeMillis()
         )
 
-        activeRealRooms.add(0, room)
-        saveRoomLocally(context, room)
-
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonBody = JSONObject().apply {
             put("roomId", roomId)
@@ -153,18 +157,19 @@ object MoviesRoomManager {
             put("streamUrl", initialStreamUrl)
             put("movieTitle", initialMovieTitle)
             put("posterUrl", initialPosterUrl)
-            put("privacy", privacyMode.name)
-            put("privacyMode", privacyMode.name)
+            put("privacy", toApiPrivacyMode(privacyMode))
+            put("privacyMode", toApiPrivacyMode(privacyMode))
         }
 
         val request = Request.Builder()
             .url("$baseUrl/api/movies/rooms/create")
+            .withAuthHeaders(context)
             .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onComplete(Result.success(room)) }
+                mainHandler.post { onComplete(Result.failure(IOException("تعذر إنشاء غرفة الأفلام على الخادم: " + e.message, e))) }
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
@@ -181,8 +186,11 @@ object MoviesRoomManager {
                             return
                         }
                     }
-                } catch (_: Exception) {}
-                mainHandler.post { onComplete(Result.success(room)) }
+                } catch (e: Exception) {
+                    mainHandler.post { onComplete(Result.failure(IOException("استجابة إنشاء غرفة الأفلام غير صالحة: " + e.message, e))) }
+                    return
+                }
+                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام على الخادم (HTTP " + response.code + ")"))) }
             }
         })
     }
@@ -193,14 +201,19 @@ object MoviesRoomManager {
         val endpoint = if (isOwner) "$baseUrl/api/movies/rooms/all" else "$baseUrl/api/movies/rooms/public"
         val request = Request.Builder()
             .url(endpoint)
+            .withAuthHeaders(context)
             .get()
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context).let { list ->
-                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val uid = CloudflareClient.getCurrentUserId(context)
+                    val uname = CloudflareClient.getCurrentUsername(context)
+                    val local = loadRoomsLocally(context).filter { room ->
+                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
                     }
                     onResult(local)
                 }
@@ -220,9 +233,20 @@ object MoviesRoomManager {
                 } catch (_: Exception) {}
 
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
-                    val combined = (list + local).distinctBy { it.roomId }.let { merged ->
-                        if (isOwner) merged else merged.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val uid = CloudflareClient.getCurrentUserId(context)
+                    val uname = CloudflareClient.getCurrentUsername(context)
+                    val serverIds = list.map { it.roomId }.toSet()
+                    val localSafe = loadRoomsLocally(context).filter { room ->
+                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
+                    }
+                    val combined = (list + localSafe).distinctBy { it.roomId }.let { merged ->
+                        if (isOwner) merged else merged.filter { room ->
+                            room.roomId in serverIds || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                                (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                                (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
+                        }
                     }
                     activeRealRooms.clear()
                     activeRealRooms.addAll(combined)
@@ -235,13 +259,7 @@ object MoviesRoomManager {
     fun getRoomByCodeOrId(context: Context, query: String, onResult: (PublicMoviesRoom?) -> Unit) {
         val clean = query.trim().replace("#", "").replace("MOV-", "").replace("mov-", "")
         
-        val localMatch = activeRealRooms.find {
-            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
-            it.roomId.equals(query.trim(), ignoreCase = true)
-        } ?: loadRoomsLocally(context).find {
-            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
-            it.roomId.equals(query.trim(), ignoreCase = true)
-        }
+        // Room visibility is always verified by the server; local cache is not authorization.
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val url = if (clean.all { it.isDigit() }) {
@@ -250,10 +268,10 @@ object MoviesRoomManager {
             "$baseUrl/api/movies/rooms/get?id=${query.trim()}"
         }
 
-        val request = Request.Builder().url(url).get().build()
+        val request = Request.Builder().url(url).withAuthHeaders(context).get().build()
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onResult(localMatch) }
+                mainHandler.post { onResult(null) }
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
@@ -271,7 +289,7 @@ object MoviesRoomManager {
                         }
                     }
                 } catch (_: Exception) {}
-                mainHandler.post { onResult(localMatch) }
+                mainHandler.post { onResult(null) }
             }
         })
     }
@@ -383,7 +401,7 @@ object MoviesRoomManager {
 
     private fun parseRoomJson(obj: JSONObject): PublicMoviesRoom {
         val privStr = obj.optString("privacyMode", obj.optString("privacy", "PUBLIC"))
-        val priv = try { RoomPrivacyMode.valueOf(privStr) } catch (_: Exception) { RoomPrivacyMode.PUBLIC }
+        val priv = parsePrivacyMode(privStr)
         return PublicMoviesRoom(
             roomId = obj.optString("roomId", "mov_room_${Random.nextInt(1000, 9999)}"),
             roomCode = obj.optString("roomCode", "#MOV-${Random.nextInt(100000, 999999)}"),
@@ -433,7 +451,14 @@ class MoviesSyncWebSocket(
         val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
-        val request = Request.Builder().url(wsUrl).build()
+        val requestBuilder = Request.Builder().url(wsUrl)
+        val authToken = CloudflareClient.getAuthToken(context)
+        val authUserId = CloudflareClient.getCurrentUserId(context)
+        val authUsername = CloudflareClient.getCurrentUsername(context)
+        if (!authToken.isNullOrBlank()) requestBuilder.addHeader("Authorization", "Bearer " + authToken)
+        if (authUserId.isNotBlank()) requestBuilder.addHeader("X-User-Id", authUserId)
+        if (authUsername.isNotBlank()) requestBuilder.addHeader("X-User-Name", authUsername)
+        val request = requestBuilder.build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
