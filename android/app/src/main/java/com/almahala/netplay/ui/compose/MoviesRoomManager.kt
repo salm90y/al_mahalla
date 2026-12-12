@@ -118,9 +118,9 @@ object MoviesRoomManager {
         context: Context,
         title: String,
         privacyMode: RoomPrivacyMode,
-        initialStreamUrl: String = "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4",
-        initialMovieTitle: String = "ولاد رزق 3: القاضية",
-        initialPosterUrl: String = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+        initialStreamUrl: String = "",
+        initialMovieTitle: String = "اختر فيلماً من مكتبة الأدمن",
+        initialPosterUrl: String = "",
         onComplete: (Result<PublicMoviesRoom>) -> Unit
     ) {
         val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" }
@@ -409,9 +409,9 @@ object MoviesRoomManager {
             hostName = obj.optString("hostName", "المضيف"),
             hostId = obj.optString("hostId", ""),
             hostAvatarBg = Color(0xFF2563EB),
-            currentMovieTitle = obj.optString("currentMovieTitle", obj.optString("movieTitle", "ولاد رزق 3")),
-            streamUrl = obj.optString("streamUrl", "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4"),
-            posterUrl = obj.optString("posterUrl", "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80"),
+            currentMovieTitle = obj.optString("currentMovieTitle", obj.optString("movieTitle", "اختر فيلماً من مكتبة الأدمن")),
+            streamUrl = obj.optString("streamUrl", ""),
+            posterUrl = obj.optString("posterUrl", ""),
             viewersCount = obj.optInt("viewersCount", 1).coerceAtLeast(1),
             isLive = obj.optBoolean("isLive", true),
             durationText = obj.optString("durationText", "مباشر"),
