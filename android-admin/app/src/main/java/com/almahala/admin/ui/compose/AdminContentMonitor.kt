@@ -829,8 +829,7 @@ fun CategorizedMonitorTab(
                             }
                         }
                     }
-                    if (liveRooms.isNotEmpty()) {
-                        item {
+                    item {
                             var showCloseAllConfirm by remember { mutableStateOf(false) }
                             var isClosingAll by remember { mutableStateOf(false) }
                             Button(
@@ -843,7 +842,7 @@ fun CategorizedMonitorTab(
                                 Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (isClosingAll) "جارٍ حذف جميع الغرف..." else "حذف جميع الغرف (${liveRooms.size})",
+                                    text = if (isClosingAll) "جارٍ حذف جميع الغرف..." else "تنظيف جميع الغرف والقوائم",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -863,7 +862,7 @@ fun CategorizedMonitorTab(
                                     },
                                     text = {
                                         Text(
-                                            text = "هل تريد حذف وإغلاق جميع الغرف (${liveRooms.size}) في التلفزيون والقنوات واليوتيوب والأفلام نهائياً؟",
+                                            text = "سيتم إغلاق وحذف سجلات جميع الغرف (يوتيوب، تلفزيون، أفلام، وقوائم M3U) من السيرفر، حتى الغرف غير النشطة. لا يؤثر ذلك على حسابات المستخدمين.",
                                             fontFamily = TajawalFontFamily,
                                             fontSize = 13.sp
                                         )
@@ -896,7 +895,6 @@ fun CategorizedMonitorTab(
                                     }
                                 )
                             }
-                        }
                     }
                     if (liveRooms.isEmpty()) {
                         item { EmptyCategoryPlaceholder("لا توجد غرف بث نشطة حالياً", textMuted) }
