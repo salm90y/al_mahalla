@@ -240,7 +240,7 @@ fun TvChannelsLobbyScreen(
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "تحديث",
-                                tint = Color(0xFF0284C7),
+                                tint = Color(0xFF2563EB),
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -262,8 +262,8 @@ fun TvChannelsLobbyScreen(
                             .background(
                                 Brush.horizontalGradient(
                                     colors = listOf(
-                                        Color(0xFF0284C7).copy(alpha = 0.08f),
-                                        Color(0xFF0284C7).copy(alpha = 0.02f)
+                                        Color(0xFF2563EB).copy(alpha = 0.08f),
+                                        Color(0xFF2563EB).copy(alpha = 0.02f)
                                     )
                                 )
                             )
@@ -289,7 +289,7 @@ fun TvChannelsLobbyScreen(
                                         fontFamily = TajawalFontFamily,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 11.sp,
-                                        color = Color(0xFF0284C7)
+                                        color = Color(0xFF2563EB)
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -312,13 +312,13 @@ fun TvChannelsLobbyScreen(
                             Box(
                                 modifier = Modifier
                                     .size(52.dp)
-                                    .background(Color(0xFFE0F2FE), CircleShape),
+                                    .background(Color(0xFFEFF6FF), CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Tv,
                                     contentDescription = null,
-                                    tint = Color(0xFF0284C7),
+                                    tint = Color(0xFF2563EB),
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
@@ -421,7 +421,7 @@ fun TvChannelsLobbyScreen(
                         )
                         Box(
                             modifier = Modifier
-                                .background(Color(0xFFE0F2FE), RoundedCornerShape(10.dp))
+                                .background(Color(0xFFEFF6FF), RoundedCornerShape(10.dp))
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
@@ -429,7 +429,7 @@ fun TvChannelsLobbyScreen(
                                 fontFamily = TajawalFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp,
-                                color = Color(0xFF0284C7)
+                                color = Color(0xFF2563EB)
                             )
                         }
                     }
@@ -467,7 +467,7 @@ fun TvChannelsLobbyScreen(
                             Icon(
                                 imageVector = Icons.Default.Search,
                                 contentDescription = null,
-                                tint = Color(0xFF0284C7),
+                                tint = Color(0xFF2563EB),
                                 modifier = Modifier.size(18.dp)
                             )
                         },
@@ -487,7 +487,7 @@ fun TvChannelsLobbyScreen(
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = Color.White,
                             unfocusedContainerColor = Color.White,
-                            focusedBorderColor = Color(0xFF0284C7),
+                            focusedBorderColor = Color(0xFF2563EB),
                             unfocusedBorderColor = Color(0xFFE2E8F0)
                         ),
                         singleLine = true
@@ -503,7 +503,7 @@ fun TvChannelsLobbyScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         CircularProgressIndicator(
-                            color = Color(0xFF0284C7),
+                            color = Color(0xFF2563EB),
                             modifier = Modifier.size(32.dp),
                             strokeWidth = 3.dp
                         )
@@ -540,7 +540,7 @@ fun TvChannelsLobbyScreen(
                             )
                             Button(
                                 onClick = { isCreateRoomDialogOpen = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Text("إنشاء غرفة الآن", fontFamily = TajawalFontFamily, fontSize = 12.sp)
@@ -647,7 +647,7 @@ fun TvChannelsLobbyScreen(
                                             text = "القناة: ${room.currentChannelTitle}",
                                             fontFamily = TajawalFontFamily,
                                             fontSize = 11.sp,
-                                            color = Color(0xFF0284C7),
+                                            color = Color(0xFF2563EB),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -714,7 +714,7 @@ fun TvChannelsLobbyScreen(
                                                 isAppOwner && isStealthModeActive
                                             )
                                         },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                         shape = RoundedCornerShape(10.dp),
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                     ) {
@@ -934,7 +934,7 @@ fun TvChannelsLobbyScreen(
                                         )
                                     },
                                     modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
                                     if (isVerifyingJoin) {
