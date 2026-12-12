@@ -118,11 +118,11 @@ fun RoomsScreen(
                 add(
                     RoomItemData(
                         type = RoomType.M3U_ADMIN,
-                        title = "غرفة M3U",
+                        title = "غرفة المشاهدة الخاصة",
                         subtitle = if (isAdmin) {
-                            "إنشاء وإدارة غرف M3U ومشاركتها مع الحسابات"
+                            "إضافة قوائم وروابط مشاهدة خاصة ومشاركتها مع الحسابات"
                         } else {
-                            "غرف البث المخصصة لك (${accessibleM3uRooms.size})"
+                            "غرف المشاهدة الخاصة المخصصة لك (${accessibleM3uRooms.size})"
                         },
                         icon = Icons.Default.PlaylistPlay,
                         badgeText = if (isAdmin) "أدمن" else "مضاف"
