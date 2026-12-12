@@ -321,6 +321,49 @@ fun MoviesRoomScreen(
                 }
             } catch (_: Exception) {}
         }
+        CloudflareClient.fetchAdminM3uPlaylists(context) { playlists ->
+                playlists.filter { it.id.startsWith("movies_", ignoreCase = true) }.forEach { playlist ->
+                    fun addImported(raw: String) {
+                        val parsed = parseM3uContent(raw)
+                        val mapped = parsed.map { item ->
+                            MovieItem(
+                                id = "admin_${playlist.id}_${item.id}",
+                                title = item.name,
+                                name = item.name,
+                                poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                                streamUrl = item.streamUrl,
+                                category = item.groupTitle.ifBlank { "أفلام الإدارة" },
+                                duration = "مباشر",
+                                year = ""
+                            )
+                        }
+                        if (mapped.isNotEmpty()) {
+                            moviesCatalog.removeAll { it.id.startsWith("admin_movies_") }
+                            moviesCatalog.addAll(0, mapped)
+                        }
+                    }
+                    when {
+                        playlist.content.isNotBlank() -> addImported(playlist.content)
+                        playlist.url.isNotBlank() && playlist.url.substringBefore('?').lowercase().let { it.endsWith(".m3u8") || it.endsWith(".ts") || it.endsWith(".mp4") } -> {
+                            moviesCatalog.add(0, MovieItem(
+                                id = "admin_movies_${playlist.id}", title = playlist.name, name = playlist.name,
+                                poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                                streamUrl = playlist.url, category = "أفلام الإدارة", duration = "مباشر", year = ""
+                            ))
+                        }
+                        playlist.url.isNotBlank() -> CloudflareClient.fetchAdminM3uRemoteContent(context, playlist.url) { ok, raw ->
+                            if (ok && raw.isNotBlank() && !raw.startsWith("__DIRECT_STREAM__:")) addImported(raw)
+                            else if (ok && raw.startsWith("__DIRECT_STREAM__:")) {
+                                moviesCatalog.add(0, MovieItem(
+                                    id = "admin_movies_${playlist.id}", title = playlist.name, name = playlist.name,
+                                    poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                                    streamUrl = raw.removePrefix("__DIRECT_STREAM__:"), category = "أفلام الإدارة", duration = "مباشر", year = ""
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
     }
 
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION (unified .trim() identifier)

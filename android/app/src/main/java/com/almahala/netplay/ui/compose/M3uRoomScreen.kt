@@ -76,7 +76,7 @@ data class ParsedM3uChannel(
     val groupTitle: String = "عام"
 )
 
-private fun parseM3uContent(raw: String): List<ParsedM3uChannel> {
+fun parseM3uContent(raw: String): List<ParsedM3uChannel> {
     val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val result = mutableListOf<ParsedM3uChannel>()
     var pendingName = ""
@@ -523,7 +523,7 @@ fun M3uLobbyScreen(
 
     fun handleCreateAndEnter() {
         if (!isAdmin) return
-        val title = roomTitleInput.trim().ifBlank { "غرفة M3U" }
+        val title = roomTitleInput.trim().ifBlank { "غرفة المشاهدة الخاصة" }
         val streamUrl = streamUrlInput.trim()
         isCreating = true
         CloudflareClient.createM3uRoom(
@@ -539,7 +539,7 @@ fun M3uLobbyScreen(
                 Toast.makeText(context, "تم إنشاء الغرفة بنجاح", Toast.LENGTH_SHORT).show()
                 onEnterRoom(room)
             } else {
-                Toast.makeText(context, err ?: "تعذر إنشاء غرفة M3U", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, err ?: "تعذر إنشاء غرفة المشاهدة الخاصة", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -584,7 +584,7 @@ fun M3uLobbyScreen(
 
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "غرف M3U والبث المباشر",
+                                text = "غرفة المشاهدة الخاصة",
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
@@ -593,7 +593,7 @@ fun M3uLobbyScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (isAdmin) "أنشئ غرفة M3U وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
+                                text = if (isAdmin) "أنشئ غرفة مشاهدة خاصة وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
                                 fontSize = 11.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = textSecondary,
@@ -657,7 +657,7 @@ fun M3uLobbyScreen(
                                     }
                                     Column {
                                         Text(
-                                            text = "إنشاء غرفة M3U جديدة",
+                                            text = "إنشاء غرفة المشاهدة الخاصة جديدة",
                                             fontSize = 14.5.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
@@ -797,7 +797,7 @@ fun M3uLobbyScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (isAdmin) "غرف M3U المنشأة (${rooms.size})" else "غرف M3U المتاحة لك (${rooms.size})",
+                            text = if (isAdmin) "غرف المشاهدة الخاصة المنشأة (${rooms.size})" else "غرف المشاهدة الخاصة المتاحة لك (${rooms.size})",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
@@ -832,7 +832,7 @@ fun M3uLobbyScreen(
                             ) {
                                 Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(36.dp))
                                 Text(
-                                    text = if (isAdmin) "لم يتم إنشاء أي غرفة M3U بعد" else "لا توجد غرف M3U مضافة لحسابك حالياً",
+                                    text = if (isAdmin) "لم يتم إنشاء غرفة مشاهدة خاصة بعد" else "لا توجد غرف مشاهدة خاصة مضافة لحسابك حالياً",
                                     fontFamily = TajawalFontFamily,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
@@ -1401,6 +1401,27 @@ fun M3uRoomScreen(
     var playlistTitleInput by remember { mutableStateOf(roomTitle.ifBlank { "" }) }
     var m3uUrlInput by remember { mutableStateOf(initialStreamUrl) }
     var m3uRawInput by remember { mutableStateOf(initialM3uContent) }
+    val m3uFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val imported = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: throw IllegalStateException("تعذر قراءة الملف")
+                if (imported.length > 2_000_000) {
+                    throw IllegalArgumentException("حجم ملف M3U أكبر من الحد المسموح (2MB)")
+                }
+                if (!imported.contains("#EXTM3U", ignoreCase = true) && !imported.contains("#EXTINF", ignoreCase = true)) {
+                    throw IllegalArgumentException("الملف المحدد ليس قائمة M3U صالحة")
+                }
+                m3uRawInput = imported
+                m3uUrlInput = ""
+                Toast.makeText(context, "تم استيراد ملف M3U بنجاح", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, it.message ?: "تعذر استيراد ملف M3U", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     var channelSearchQuery by remember { mutableStateOf("") }
 
     var isLoadingRemote by remember { mutableStateOf(false) }
@@ -1522,9 +1543,13 @@ fun M3uRoomScreen(
         CloudflareClient.fetchAdminM3uPlaylists(context) { list ->
             isLoadingPlaylists = false
             savedPlaylists.clear()
-            savedPlaylists.addAll(list)
-            if (parsedChannels.isEmpty() && activeChannel == null && list.isNotEmpty() && initialStreamUrl.isBlank() && initialM3uContent.isBlank()) {
-                val first = list.first()
+            val privateRoomPlaylists = list.filter {
+                it.id.startsWith("private_", ignoreCase = true) ||
+                    (!it.id.startsWith("tv_", ignoreCase = true) && !it.id.startsWith("movies_", ignoreCase = true))
+            }
+            savedPlaylists.addAll(privateRoomPlaylists)
+            if (parsedChannels.isEmpty() && activeChannel == null && privateRoomPlaylists.isNotEmpty() && initialStreamUrl.isBlank() && initialM3uContent.isBlank()) {
+                val first = privateRoomPlaylists.first()
                 val channels = if (first.content.isNotBlank()) {
                     parseM3uContent(first.content)
                 } else if (first.url.isNotBlank()) {
@@ -1665,7 +1690,7 @@ fun M3uRoomScreen(
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = roomTitle.ifBlank { "غرفة M3U" },
+                                    text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
                                     fontSize = 15.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -2031,6 +2056,16 @@ fun M3uRoomScreen(
                                                     unfocusedContainerColor = inputBg
                                                 )
                                             )
+
+                                            OutlinedButton(
+                                                onClick = { m3uFilePicker.launch(arrayOf("audio/x-mpegurl", "application/vnd.apple.mpegurl", "text/plain", "*/*")) },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                                Spacer(Modifier.width(7.dp))
+                                                Text("استيراد ملف M3U من الجهاز", fontFamily = TajawalFontFamily, fontSize = 12.sp)
+                                            }
 
                                             OutlinedTextField(
                                                 value = m3uRawInput,

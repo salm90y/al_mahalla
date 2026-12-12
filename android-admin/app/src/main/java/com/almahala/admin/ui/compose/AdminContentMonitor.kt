@@ -11,6 +11,8 @@ import android.webkit.MimeTypeMap
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -118,6 +120,38 @@ fun CategorizedMonitorTab(
 
     var activeCategory by remember { mutableStateOf(ContentCategory.IMAGES) }
     var searchQuery by remember { mutableStateOf("") }
+
+    var adminM3uPlaylists by remember { mutableStateOf<List<AdminApiClient.AdminM3uPlaylist>>(emptyList()) }
+    var m3uCategory by remember { mutableStateOf("tv") }
+    var m3uName by remember { mutableStateOf("") }
+    var m3uUrl by remember { mutableStateOf("") }
+    var m3uContent by remember { mutableStateOf("") }
+    var isSavingM3u by remember { mutableStateOf(false) }
+    var showClearAllM3uConfirm by remember { mutableStateOf(false) }
+    var isClearingAllM3u by remember { mutableStateOf(false) }
+    val m3uFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: throw IllegalStateException("تعذر قراءة الملف")
+                if (raw.length > 2_000_000) throw IllegalArgumentException("ملف M3U أكبر من 2MB")
+                if (!raw.contains("#EXTM3U", true) && !raw.contains("#EXTINF", true)) {
+                    throw IllegalArgumentException("الملف المحدد ليس قائمة M3U صالحة")
+                }
+                m3uContent = raw
+                if (m3uName.isBlank()) m3uName = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "قائمة M3U"
+                Toast.makeText(context, "تم تحميل ملف M3U", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, it.message ?: "تعذر قراءة ملف M3U", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        AdminApiClient.fetchAdminM3uPlaylists(context) { ok, list, _ ->
+            if (ok) adminM3uPlaylists = list
+        }
+    }
 
     var previewImageItem by remember { mutableStateOf<AdminMediaContentItem?>(null) }
     var playVideoItem by remember { mutableStateOf<AdminMediaContentItem?>(null) }
@@ -701,8 +735,159 @@ fun CategorizedMonitorTab(
                             textMuted = textMuted
                         )
                     }
-                    if (liveRooms.isNotEmpty()) {
-                        item {
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                                .background(elevated).border(1.dp, border, RoundedCornerShape(14.dp)).padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            Text("مكتبة قوائم المشاهدة للإدارة", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            Text("أضف أكثر من ملف M3U وصنّفه حسب الغرفة. تظهر القوائم في الغرفة المطابقة فقط.", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                            OutlinedButton(
+                                onClick = { showClearAllM3uConfirm = true },
+                                enabled = !isClearingAllM3u && adminM3uPlaylists.isNotEmpty(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = CommandRose, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isClearingAllM3u) "جارٍ تنظيف القوائم..." else "مسح جميع قوائم M3U (${adminM3uPlaylists.size})", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = CommandRose)
+                            }
+                            if (showClearAllM3uConfirm) {
+                                AlertDialog(
+                                    onDismissRequest = { if (!isClearingAllM3u) showClearAllM3uConfirm = false },
+                                    title = { Text("مسح مكتبة قوائم M3U", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold) },
+                                    text = { Text("سيتم حذف كل قوائم M3U المحفوظة للفئات الثلاث: القنوات، الأفلام، والمشاهدة الخاصة. لن يتم حذف حسابات المستخدمين.", fontFamily = TajawalFontFamily, fontSize = 13.sp) },
+                                    confirmButton = {
+                                        Button(
+                                            enabled = !isClearingAllM3u,
+                                            onClick = {
+                                                val ids = adminM3uPlaylists.map { it.id }.distinct()
+                                                if (ids.isEmpty()) {
+                                                    showClearAllM3uConfirm = false
+                                                } else {
+                                                    isClearingAllM3u = true
+                                                    var completed = 0
+                                                    var failed = 0
+                                                    ids.forEach { id ->
+                                                        AdminApiClient.deleteAdminM3uPlaylist(context, id) { ok, _ ->
+                                                            if (!ok) failed++
+                                                            completed++
+                                                            if (completed == ids.size) {
+                                                                isClearingAllM3u = false
+                                                                showClearAllM3uConfirm = false
+                                                                if (failed == 0) {
+                                                                    adminM3uPlaylists = emptyList()
+                                                                    Toast.makeText(context, "تم مسح جميع قوائم M3U", Toast.LENGTH_SHORT).show()
+                                                                } else {
+                                                                    AdminApiClient.fetchAdminM3uPlaylists(context) { loaded, list, _ ->
+                                                                        if (loaded) adminM3uPlaylists = list
+                                                                    }
+                                                                    Toast.makeText(context, "تم حذف ${ids.size - failed} من أصل ${ids.size}", Toast.LENGTH_LONG).show()
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = CommandRose)
+                                        ) { Text("مسح الكل", fontFamily = TajawalFontFamily, color = Color.White) }
+                                    },
+                                    dismissButton = {
+                                        TextButton(enabled = !isClearingAllM3u, onClick = { showClearAllM3uConfirm = false }) {
+                                            Text("إلغاء", fontFamily = TajawalFontFamily)
+                                        }
+                                    }
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf("tv" to "غرفة القنوات", "movies" to "غرفة الأفلام", "private" to "المشاهدة الخاصة").forEach { (key, label) ->
+                                    FilterChip(
+                                        selected = m3uCategory == key,
+                                        onClick = { m3uCategory = key },
+                                        label = { Text(label, fontSize = 10.sp, fontFamily = TajawalFontFamily) }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = m3uName,
+                                onValueChange = { m3uName = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("اسم القائمة", fontFamily = TajawalFontFamily) }
+                            )
+                            OutlinedTextField(
+                                value = m3uUrl,
+                                onValueChange = { m3uUrl = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("رابط M3U8 أو TS أو MP4 (اختياري)", fontFamily = TajawalFontFamily) }
+                            )
+                            OutlinedButton(
+                                onClick = { m3uFilePicker.launch(arrayOf("audio/x-mpegurl", "application/vnd.apple.mpegurl", "text/plain", "*/*")) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("اختيار ملف M3U من الجهاز", fontFamily = TajawalFontFamily, fontSize = 11.sp)
+                            }
+                            OutlinedTextField(
+                                value = m3uContent,
+                                onValueChange = { m3uContent = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 2,
+                                maxLines = 4,
+                                label = { Text("محتوى القائمة (اختياري)", fontFamily = TajawalFontFamily) }
+                            )
+                            Button(
+                                enabled = !isSavingM3u && (m3uContent.isNotBlank() || m3uUrl.isNotBlank()),
+                                onClick = {
+                                    isSavingM3u = true
+                                    val count = m3uContent.lineSequence().count { it.trimStart().startsWith("#EXTINF", true) }
+                                        .coerceAtLeast(if (m3uUrl.isNotBlank()) 1 else 0)
+                                    AdminApiClient.saveAdminM3uPlaylist(
+                                        context, m3uCategory, m3uName, m3uUrl, m3uContent, count
+                                    ) { ok, _, err ->
+                                        isSavingM3u = false
+                                        if (ok) {
+                                            Toast.makeText(context, "تمت إضافة القائمة إلى الغرفة المحددة", Toast.LENGTH_SHORT).show()
+                                            m3uName = ""
+                                            m3uUrl = ""
+                                            m3uContent = ""
+                                            AdminApiClient.fetchAdminM3uPlaylists(context) { loaded, list, _ ->
+                                                if (loaded) adminM3uPlaylists = list
+                                            }
+                                        } else Toast.makeText(context, err ?: "تعذر حفظ القائمة", Toast.LENGTH_LONG).show()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (isSavingM3u) "جارٍ الحفظ..." else "إضافة القائمة للغرفة المحددة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                            }
+                            val visiblePlaylists = adminM3uPlaylists.filter { it.roomCategory == m3uCategory }
+                            Text("القوائم المحفوظة (${visiblePlaylists.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            visiblePlaylists.forEach { playlist ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(panel).padding(9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(playlist.name, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${playlist.channelCount} عنصر", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                                    }
+                                    IconButton(onClick = {
+                                        AdminApiClient.deleteAdminM3uPlaylist(context, playlist.id) { ok, err ->
+                                            if (ok) adminM3uPlaylists = adminM3uPlaylists.filterNot { it.id == playlist.id }
+                                            else Toast.makeText(context, err ?: "تعذر حذف القائمة", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "حذف القائمة", tint = CommandRose)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
                             var showCloseAllConfirm by remember { mutableStateOf(false) }
                             var isClosingAll by remember { mutableStateOf(false) }
                             Button(
@@ -715,7 +900,7 @@ fun CategorizedMonitorTab(
                                 Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (isClosingAll) "جارٍ حذف جميع الغرف..." else "حذف جميع الغرف (${liveRooms.size})",
+                                    text = if (isClosingAll) "جارٍ حذف جميع الغرف..." else "تنظيف جميع الغرف",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -735,7 +920,7 @@ fun CategorizedMonitorTab(
                                     },
                                     text = {
                                         Text(
-                                            text = "هل تريد حذف وإغلاق جميع الغرف (${liveRooms.size}) في التلفزيون والقنوات واليوتيوب والأفلام نهائياً؟",
+                                            text = "سيتم إغلاق وحذف سجلات جميع الغرف (يوتيوب، تلفزيون، أفلام، وغرف M3U) من السيرفر، حتى الغرف غير النشطة. لا يؤثر ذلك على حسابات المستخدمين.",
                                             fontFamily = TajawalFontFamily,
                                             fontSize = 13.sp
                                         )
@@ -768,7 +953,6 @@ fun CategorizedMonitorTab(
                                     }
                                 )
                             }
-                        }
                     }
                     if (liveRooms.isEmpty()) {
                         item { EmptyCategoryPlaceholder("لا توجد غرف بث نشطة حالياً", textMuted) }

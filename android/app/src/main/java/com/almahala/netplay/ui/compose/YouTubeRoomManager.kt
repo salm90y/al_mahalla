@@ -1100,10 +1100,12 @@ class YouTubeSyncWebSocket(
                     }
 
                     when (obj.optString("type")) {
-                        "presence" -> {
+                        "presence", "presence_room" -> {
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
-                            val status = obj.optString("status", "online")
+                            val status = obj.optString("status", "online").let {
+                                if (it == "left") "offline" else it
+                            }
                             if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
                                 mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
                             }

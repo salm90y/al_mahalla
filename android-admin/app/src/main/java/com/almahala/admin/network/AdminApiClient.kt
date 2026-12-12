@@ -45,6 +45,18 @@ import kotlin.concurrent.thread
 
 object AdminApiClient {
 
+    data class AdminM3uPlaylist(
+        val id: String,
+        val name: String,
+        val url: String,
+        val content: String,
+        val channelCount: Int,
+        val updatedAt: Long
+    ) {
+        val roomCategory: String
+            get() = id.substringBefore('_').lowercase().ifBlank { "private" }
+    }
+
     const val ALLOWED_MANAGER_EMAIL = "ahmed1986y5@gmail.com"
     private const val PREFS_NAME = "almahala_admin_prefs"
     private const val KEY_AUTH_TOKEN = "admin_auth_token"
@@ -1158,6 +1170,87 @@ object AdminApiClient {
             trimmed.startsWith("http://api.ahmed1986y.com", ignoreCase = true) ->
                 base + trimmed.substring("http://api.ahmed1986y.com".length)
             else -> trimmed
+        }
+    }
+
+    fun fetchAdminM3uPlaylists(
+        context: Context,
+        callback: (Boolean, List<AdminM3uPlaylist>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/m3u/playlists", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("playlists") ?: JSONArray()
+                val items = (0 until arr.length()).mapNotNull { index ->
+                    val item = arr.optJSONObject(index) ?: return@mapNotNull null
+                    AdminM3uPlaylist(
+                        id = item.optString("id"),
+                        name = item.optString("name", "قائمة M3U"),
+                        url = item.optString("url"),
+                        content = item.optString("content"),
+                        channelCount = item.optInt("channel_count", 0),
+                        updatedAt = item.optLong("updated_at", 0L)
+                    )
+                }
+                callback(true, items, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر قراءة قوائم M3U")
+            }
+        }
+    }
+
+    fun saveAdminM3uPlaylist(
+        context: Context,
+        category: String,
+        name: String,
+        url: String,
+        content: String,
+        channelCount: Int,
+        callback: (Boolean, AdminM3uPlaylist?, String?) -> Unit
+    ) {
+        val safeCategory = category.lowercase().takeIf { it in setOf("tv", "movies", "private") } ?: "private"
+        val body = JSONObject().apply {
+            put("id", "${safeCategory}_${System.currentTimeMillis()}")
+            put("name", name.trim().ifBlank { "قائمة مشاهدة" })
+            put("url", url.trim())
+            put("content", content)
+            put("channel_count", channelCount)
+        }
+        executeWithFallback(context, "/api/admin/m3u/playlists", "POST", body.toString()) { ok, response, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val item = JSONObject(response).optJSONObject("playlist")
+                val parsed = item?.let {
+                    AdminM3uPlaylist(
+                        id = it.optString("id"),
+                        name = it.optString("name"),
+                        url = it.optString("url"),
+                        content = it.optString("content"),
+                        channelCount = it.optInt("channel_count", channelCount),
+                        updatedAt = it.optLong("updated_at", System.currentTimeMillis())
+                    )
+                }
+                callback(true, parsed, null)
+            } catch (_: Exception) {
+                callback(true, null, null)
+            }
+        }
+    }
+
+    fun deleteAdminM3uPlaylist(
+        context: Context,
+        id: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        executeWithFallback(context, "/api/admin/m3u/playlists/$encoded", "DELETE") { ok, _, err ->
+            callback(ok, err)
         }
     }
 
