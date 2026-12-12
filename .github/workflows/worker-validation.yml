@@ -33,7 +33,7 @@ jobs:
           node-version: 22
 
       - name: Install Worker build tools
-        run: npm install --no-save --no-package-lock esbuild@0.25.12 wrangler@4 typescript@5.8.2 @cloudflare/workers-types@4
+        run: npm install --no-save --no-package-lock wrangler@4 typescript@5.8.2 @cloudflare/workers-types@4
 
       - name: Type-check Worker
         run: npx tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --lib ES2022,WebWorker --types @cloudflare/workers-types worker/src/index.ts
