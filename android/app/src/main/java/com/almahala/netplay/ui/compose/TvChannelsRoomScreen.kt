@@ -28,6 +28,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -89,7 +92,7 @@ data class TvRoomChatMessage(
     val text: String,
     val time: String,
     val isMe: Boolean = false,
-    val avatarColor: Color = Color(0xFF0284C7),
+    val avatarColor: Color = Color(0xFF2563EB),
     val imageUrl: String? = null,
     val audioUrl: String? = null,
     val audioDurationSec: Int = 0
@@ -104,7 +107,7 @@ data class TvRoomUserItem(
     val isSpeaking: Boolean = false,
     val hasCameraActive: Boolean = false,
     val isFrontCamera: Boolean = true,
-    val avatarBg: Color = Color(0xFF0284C7),
+    val avatarBg: Color = Color(0xFF2563EB),
     val canChangeVideo: Boolean = true,
     val isMutedVoice: Boolean = false,
     val isMutedChat: Boolean = false
@@ -219,7 +222,15 @@ fun TvChannelsRoomScreen(
     // Search Bar & Modal States
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("الكل") }
-    val channelCategories = listOf("الكل", "قنوات رياضية", "قنوات إسلامية", "قنوات إخبارية", "قنوات منوعة", "قنوات وثائقية", "قنوات سينمائية")
+    val channelCategories = remember(channelsCatalog.toList()) {
+        listOf("الكل") + channelsCatalog.map { it.category }.filter { it.isNotBlank() }.distinct()
+    }
+    val visibleChannels = remember(channelsCatalog.toList(), searchQuery, selectedCategory) {
+        channelsCatalog.filter { channel ->
+            (searchQuery.isBlank() || channel.name.contains(searchQuery, ignoreCase = true) || channel.title.contains(searchQuery, ignoreCase = true)) &&
+                (selectedCategory == "الكل" || channel.category == selectedCategory)
+        }
+    }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
     var isRoomDisposed by remember { mutableStateOf(false) }
 
@@ -252,7 +263,7 @@ fun TvChannelsRoomScreen(
                         isSpeaking = false,
                         hasCameraActive = false,
                         isFrontCamera = true,
-                        avatarBg = Color(0xFF0284C7),
+                        avatarBg = Color(0xFF2563EB),
                         canChangeVideo = true
                     )
                 )
@@ -283,7 +294,7 @@ fun TvChannelsRoomScreen(
     // Live Room Chat Messages State
     val chatMessages = remember {
         mutableStateListOf(
-            TvRoomChatMessage("1", "النظام", "مرحباً بك في غرفة $roomTitle! البث الفضائي والصوت متزامن بالكامل ⚡", "الآن", false, Color(0xFF0284C7))
+            TvRoomChatMessage("1", "النظام", "مرحباً بك في غرفة $roomTitle! البث الفضائي والصوت متزامن بالكامل ⚡", "الآن", false, Color(0xFF2563EB))
         )
     }
     val chatListState = rememberLazyListState()
@@ -333,18 +344,6 @@ fun TvChannelsRoomScreen(
             }
     }
 
-    LaunchedEffect(searchQuery, selectedCategory) {
-        TvChannelsRoomManager.searchChannelsFromCloudflare(
-            context = context,
-            query = searchQuery,
-            category = selectedCategory
-        ) { results ->
-            if (results.isNotEmpty()) {
-                channelsCatalog.clear()
-                channelsCatalog.addAll(results)
-            }
-        }
-    }
 
     // REAL ZEGO WALKIE-TALKIE AUDIO ROOM INITIALIZATION (unified .trim() identifier)
     val zegoAudioRoomId = remember(roomId) { roomId.trim() }
@@ -620,7 +619,7 @@ fun TvChannelsRoomScreen(
                                         text = "🎤 رسالة صوتية",
                                         time = "الآن",
                                         isMe = true,
-                                        avatarColor = Color(0xFF0284C7),
+                                        avatarColor = Color(0xFF2563EB),
                                         audioUrl = r2Url,
                                         audioDurationSec = dur
                                     )
@@ -791,7 +790,7 @@ fun TvChannelsRoomScreen(
                                         text = "📷 صورة",
                                         time = "الآن",
                                         isMe = true,
-                                        avatarColor = Color(0xFF0284C7),
+                                        avatarColor = Color(0xFF2563EB),
                                         imageUrl = r2Url
                                     )
                                     chatMessages.add(imgMsg)
@@ -1506,7 +1505,7 @@ fun TvChannelsRoomScreen(
                                         Icon(
                                             imageVector = Icons.Default.Search,
                                             contentDescription = null,
-                                            tint = Color(0xFF0284C7),
+                                            tint = Color(0xFF2563EB),
                                             modifier = Modifier.size(18.dp)
                                         )
                                     },
@@ -1527,7 +1526,7 @@ fun TvChannelsRoomScreen(
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedContainerColor = if (isDark) DarkSurface else Color.White,
                                         unfocusedContainerColor = if (isDark) DarkSurface else Color.White,
-                                        focusedBorderColor = Color(0xFF0284C7),
+                                        focusedBorderColor = Color(0xFF2563EB),
                                         unfocusedBorderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0),
                                         focusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
                                         unfocusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
@@ -1546,8 +1545,8 @@ fun TvChannelsRoomScreen(
                                         val isSelected = cat == selectedCategory
                                         Surface(
                                             shape = RoundedCornerShape(20.dp),
-                                            color = if (isSelected) Color(0xFF0284C7) else (if (isDark) DarkSurface else Color(0xFFF1F5F9)),
-                                            border = BorderStroke(1.dp, if (isSelected) Color(0xFF0284C7) else (if (isDark) DarkBorder else Color(0xFFE2E8F0))),
+                                            color = if (isSelected) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color(0xFFF1F5F9)),
+                                            border = BorderStroke(1.dp, if (isSelected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2E8F0))),
                                             modifier = Modifier.clickable {
                                                 selectedCategory = cat
                                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1564,94 +1563,92 @@ fun TvChannelsRoomScreen(
                                     }
                                 }
 
-                                // Channels List
-                                LazyColumn(
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.weight(1f).fillMaxWidth()
-                                ) {
-                                    items(channelsCatalog, key = { it.id }) { channel ->
-                                        val isCurrent = channel.streamUrl == currentChannel.streamUrl
-                                        Surface(
-                                            onClick = { playSelectedChannel(channel) },
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = if (isCurrent) (if (isDark) Color(0xFF0C4A6E) else Color(0xFFE0F2FE)) else (if (isDark) DarkSurface else Color.White),
-                                            border = BorderStroke(
-                                                width = if (isCurrent) 1.5.dp else 0.5.dp,
-                                                color = if (isCurrent) Color(0xFF0284C7) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))
-                                            ),
-                                            shadowElevation = 0.5.dp,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                // Admin-managed TV channels displayed as square cards.
+                                if (visibleChannels.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Icon(Icons.Default.Tv, contentDescription = null, tint = if (isDark) DarkTextSecondary else Color(0xFF94A3B8), modifier = Modifier.size(34.dp))
+                                            Text(
+                                                text = if (channelsCatalog.isEmpty()) "لا توجد قنوات مضافة حالياً" else "لا توجد قنوات تطابق البحث",
+                                                fontSize = 12.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                            )
+                                            Text(
+                                                text = "تتم إضافة القنوات حصرياً من تطبيق الأدمن عبر ملفات M3U.",
+                                                fontSize = 10.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(minSize = 116.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                                        contentPadding = PaddingValues(bottom = 10.dp)
+                                    ) {
+                                        gridItems(visibleChannels, key = { it.id }) { channel ->
+                                            val isCurrent = channel.streamUrl == currentChannel.streamUrl
+                                            Surface(
+                                                onClick = { playSelectedChannel(channel) },
+                                                shape = RoundedCornerShape(15.dp),
+                                                color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
+                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                                modifier = Modifier.fillMaxWidth()
                                             ) {
-                                                // Channel Logo
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(54.dp)
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .background(Color(0xFF0F172A)),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    AsyncImage(
-                                                        model = channel.logo,
-                                                        contentDescription = channel.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                }
-
-                                                // Channel Details
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = channel.title,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (isCurrent) Color(0xFF0284C7) else (if (isDark) DarkTextPrimary else Color(0xFF0F172A)),
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                        modifier = Modifier.padding(top = 2.dp)
+                                                Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    Box(
+                                                        modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                                                            .clip(RoundedCornerShape(10.dp)).background(if (isDark) Color(0xFF0F172A) else Color(0xFFE2E8F0)),
+                                                        contentAlignment = Alignment.Center
                                                     ) {
-                                                        Surface(
-                                                            shape = RoundedCornerShape(4.dp),
-                                                            color = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
-                                                        ) {
-                                                            Text(
-                                                                text = channel.category,
-                                                                fontSize = 9.sp,
-                                                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
-                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        if (channel.logo.isNotBlank()) {
+                                                            AsyncImage(
+                                                                model = channel.logo,
+                                                                contentDescription = channel.title,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize()
                                                             )
+                                                        } else {
+                                                            Icon(Icons.Default.Tv, contentDescription = null, tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(30.dp))
                                                         }
-                                                        Text(
-                                                            text = "• بث فضائي حي",
-                                                            fontSize = 9.sp,
-                                                            color = Color(0xFF10B981),
-                                                            fontWeight = FontWeight.Bold
+                                                        Surface(
+                                                            modifier = Modifier.align(Alignment.BottomStart).padding(5.dp),
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = Color(0xCC0F172A)
+                                                        ) {
+                                                            Text("مباشر", fontSize = 9.sp, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
+                                                        }
+                                                        Icon(
+                                                            imageVector = if (isCurrent) Icons.Default.Equalizer else Icons.Default.PlayCircle,
+                                                            contentDescription = if (isCurrent) "مشغل الآن" else "تشغيل",
+                                                            tint = Color.White,
+                                                            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
                                                         )
                                                     }
-                                                }
-
-                                                // Play / Active Indicator
-                                                if (isCurrent) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Equalizer,
-                                                        contentDescription = "مشغل الآن",
-                                                        tint = Color(0xFF0284C7),
-                                                        modifier = Modifier.size(20.dp)
+                                                    Text(
+                                                        text = channel.name.ifBlank { channel.title },
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
                                                     )
-                                                } else {
-                                                    Icon(
-                                                        imageVector = Icons.Default.PlayCircle,
-                                                        contentDescription = "تشغيل",
-                                                        tint = Color(0xFF0284C7),
-                                                        modifier = Modifier.size(20.dp)
+                                                    Text(
+                                                        text = channel.category,
+                                                        fontSize = 9.sp,
+                                                        fontFamily = TajawalFontFamily,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
                                                     )
                                                 }
                                             }
@@ -1661,7 +1658,6 @@ fun TvChannelsRoomScreen(
                             }
                         }
 
-                        // ----------------------------------------------------
                         // 3B. CHAT SUB-VIEW (RTL, Bubbles, Images)
                         // ----------------------------------------------------
                         TvRoomSubTab.CHAT -> {
@@ -1698,7 +1694,7 @@ fun TvChannelsRoomScreen(
                                                         Icon(
                                                             imageVector = Icons.Default.Info,
                                                             contentDescription = null,
-                                                            tint = Color(0xFF0284C7),
+                                                            tint = Color(0xFF2563EB),
                                                             modifier = Modifier.size(12.dp)
                                                         )
                                                         Text(
@@ -1723,10 +1719,10 @@ fun TvChannelsRoomScreen(
                                                         bottomStart = if (msg.isMe) 14.dp else 3.dp,
                                                         bottomEnd = if (msg.isMe) 3.dp else 14.dp
                                                     ),
-                                                    color = if (msg.isMe) Color(0xFF0284C7) else (if (isDark) DarkSurface else Color.White),
+                                                    color = if (msg.isMe) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color.White),
                                                     border = BorderStroke(
                                                         width = if (msg.imageUrl != null) 0.5.dp else 1.dp,
-                                                        color = if (msg.isMe) Color(0xFF0369A1) else (if (isDark) DarkBorder else Color(0xFFE2E8F0))
+                                                        color = if (msg.isMe) Color(0xFF1D4ED8) else (if (isDark) DarkBorder else Color(0xFFE2E8F0))
                                                     ),
                                                     shadowElevation = 0.5.dp,
                                                     modifier = Modifier.widthIn(max = 280.dp)
@@ -1742,7 +1738,7 @@ fun TvChannelsRoomScreen(
                                                                 text = msg.sender,
                                                                 fontSize = 10.sp,
                                                                 fontWeight = FontWeight.Bold,
-                                                                color = Color(0xFF0284C7),
+                                                                color = Color(0xFF2563EB),
                                                                 modifier = Modifier.padding(bottom = 2.dp)
                                                             )
                                                         }
@@ -1840,7 +1836,7 @@ fun TvChannelsRoomScreen(
                                             onClick = { stopRoomAudioNoteRecording(true) },
                                             modifier = Modifier
                                                 .size(40.dp)
-                                                .background(Color(0xFF0284C7), CircleShape)
+                                                .background(Color(0xFF2563EB), CircleShape)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Send,
@@ -1868,7 +1864,7 @@ fun TvChannelsRoomScreen(
                                             Icon(
                                                 imageVector = Icons.Default.Image,
                                                 contentDescription = "إرسال صورة",
-                                                tint = Color(0xFF0284C7),
+                                                tint = Color(0xFF2563EB),
                                                 modifier = Modifier.size(19.dp)
                                             )
                                         }
@@ -1930,7 +1926,7 @@ fun TvChannelsRoomScreen(
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedContainerColor = if (isDark) DarkSurface else Color.White,
                                                 unfocusedContainerColor = if (isDark) DarkSurface else Color.White,
-                                                focusedBorderColor = Color(0xFF0284C7),
+                                                focusedBorderColor = Color(0xFF2563EB),
                                                 unfocusedBorderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0),
                                                 focusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
                                                 unfocusedTextColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
@@ -1951,7 +1947,7 @@ fun TvChannelsRoomScreen(
                                                             text = t,
                                                             time = "الآن",
                                                             isMe = true,
-                                                            avatarColor = Color(0xFF0284C7)
+                                                            avatarColor = Color(0xFF2563EB)
                                                         )
                                                         chatMessages.add(m)
                                                         syncSocket.broadcastChatMessage(t)
@@ -1960,7 +1956,7 @@ fun TvChannelsRoomScreen(
                                                 },
                                                 modifier = Modifier
                                                     .size(38.dp)
-                                                    .background(Color(0xFF0284C7), CircleShape)
+                                                    .background(Color(0xFF2563EB), CircleShape)
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.Send,
@@ -2000,7 +1996,7 @@ fun TvChannelsRoomScreen(
                                                 onClick = { toggleCameraWithPermission() },
                                                 shape = RoundedCornerShape(8.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (isCameraActive) Color(0xFFDC2626) else Color(0xFF0284C7)
+                                                    containerColor = if (isCameraActive) Color(0xFFDC2626) else Color(0xFF2563EB)
                                                 ),
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                                 modifier = Modifier.height(32.dp)
@@ -2032,7 +2028,7 @@ fun TvChannelsRoomScreen(
                                                     Icon(
                                                         imageVector = Icons.Default.FlipCameraAndroid,
                                                         contentDescription = "تبديل الكاميرا",
-                                                        tint = Color(0xFF0284C7)
+                                                        tint = Color(0xFF2563EB)
                                                     )
                                                 }
                                             }
@@ -2064,7 +2060,7 @@ fun TvChannelsRoomScreen(
                                                     .size(cameraBoxSize.sizeDp)
                                                     .clip(activeBoxShape)
                                                     .background(if (isDark) Color(0xFF0F172A) else Color(0xFFF8FAFC))
-                                                    .border(2.dp, if (isCameraActive) Color(0xFF0284C7) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)), activeBoxShape),
+                                                    .border(2.dp, if (isCameraActive) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFCBD5E1)), activeBoxShape),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                             if (isCameraActive) {
@@ -2099,18 +2095,18 @@ fun TvChannelsRoomScreen(
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxSize()
-                                                        .background(Color(0xFF0284C7).copy(alpha = 0.14f)),
+                                                        .background(Color(0xFF2563EB).copy(alpha = 0.14f)),
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Box(
                                                         modifier = Modifier
                                                             .size(32.dp)
-                                                            .background(Color(0xFF0284C7).copy(alpha = 0.25f), CircleShape),
+                                                            .background(Color(0xFF2563EB).copy(alpha = 0.25f), CircleShape),
                                                         contentAlignment = Alignment.Center
                                                     ) {
                                                         Text(
                                                             text = currentUserName.take(1).ifBlank { "أ" },
-                                                            color = Color(0xFF0284C7),
+                                                            color = Color(0xFF2563EB),
                                                             fontWeight = FontWeight.Bold,
                                                             fontSize = 12.sp
                                                         )
@@ -2269,7 +2265,7 @@ fun TvChannelsRoomScreen(
                                     modifier = Modifier
                                         .size(135.dp)
                                         .background(
-                                            if (isMutedByMod) Color(0xFF64748B) else if (isIntercomTalking) Color(0xFF10B981) else Color(0xFF0284C7),
+                                            if (isMutedByMod) Color(0xFF64748B) else if (isIntercomTalking) Color(0xFF10B981) else Color(0xFF2563EB),
                                             CircleShape
                                         )
                                         .border(4.dp, Color.White, CircleShape)
@@ -2290,7 +2286,7 @@ fun TvChannelsRoomScreen(
                                     text = if (isMutedByMod) "المايك مكتوم من قبل المشرف 🔇" else if (isIntercomTalking) "الميكروفون مفتوح - البث مباشر لجميع الأعضاء 🎙️" else "اضغط للتحدث في الهوكي توكي الصوتي المباشر",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isIntercomTalking) Color(0xFF10B981) else Color(0xFF0369A1)
+                                    color = if (isIntercomTalking) Color(0xFF10B981) else Color(0xFF1D4ED8)
                                 )
                                 Text(
                                     text = "الصوت مباشر من مكبر الصوت لجميع المتواجدين (Zego Audio Engine)",
@@ -2365,7 +2361,7 @@ fun TvChannelsRoomScreen(
                                                                 Text(
                                                                     text = "(أنت)",
                                                                     fontSize = 10.sp,
-                                                                    color = Color(0xFF0284C7),
+                                                                    color = Color(0xFF2563EB),
                                                                     fontWeight = FontWeight.Bold
                                                                 )
                                                             }
@@ -2373,7 +2369,7 @@ fun TvChannelsRoomScreen(
                                                         Text(
                                                             text = user.role,
                                                             fontSize = 9.sp,
-                                                            color = if (user.isHost) Color(0xFF0284C7) else (if (isDark) DarkTextSecondary else Color(0xFF64748B))
+                                                            color = if (user.isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B))
                                                         )
                                                     }
                                                 }
@@ -2412,7 +2408,7 @@ fun TvChannelsRoomScreen(
                                                             TvInlinePermissionChip(
                                                                 label = if (user.role.contains("مشرف")) "إلغاء الإشراف" else "ترقية لمشرف 🛡️",
                                                                 icon = Icons.Default.Shield,
-                                                                color = Color(0xFF0284C7),
+                                                                color = Color(0xFF2563EB),
                                                                 modifier = Modifier.weight(1f),
                                                                 onClick = {
                                                                     val newRole = if (user.role.contains("مشرف")) "مشاهد" else "مشرف 🛡️"
@@ -2510,7 +2506,7 @@ fun TvChannelsRoomScreen(
                                                 Icon(
                                                     imageVector = Icons.Default.LiveTv,
                                                     contentDescription = null,
-                                                    tint = Color(0xFF0284C7),
+                                                    tint = Color(0xFF2563EB),
                                                     modifier = Modifier.size(20.dp)
                                                 )
                                                 Text(
@@ -2522,13 +2518,13 @@ fun TvChannelsRoomScreen(
                                             }
                                             Surface(
                                                 shape = RoundedCornerShape(8.dp),
-                                                color = if (isHost) (if (isDark) Color(0xFF0C4A6E) else Color(0xFFE0F2FE)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
+                                                color = if (isHost) (if (isDark) Color(0xFF1E3A8A) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
                                             ) {
                                                 Text(
                                                     text = if (isHost) "مضيف الغرفة 👑" else "مشاهد متصل 👤",
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = if (isHost) Color(0xFF0284C7) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                                                    color = if (isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
                                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                                 )
                                             }
@@ -2847,7 +2843,7 @@ private fun TvDockIconButton(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (isActive) Color(0xFF0284C7) else (if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)),
+                tint = if (isActive) Color(0xFF2563EB) else (if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)),
                 modifier = Modifier.size(if (isActive) 21.dp else 19.dp)
             )
         }
@@ -2928,7 +2924,7 @@ private fun TvSettingsSwitchRow(
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
-                checkedTrackColor = Color(0xFF0284C7),
+                checkedTrackColor = Color(0xFF2563EB),
                 uncheckedThumbColor = Color(0xFFCBD5E1),
                 uncheckedTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
             )
@@ -3026,8 +3022,8 @@ private fun TvRoomVoiceBubble(
 
     val fgColor = if (isMe) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
     val subColor = if (isMe) Color(0xFFBAE6FD) else (if (isDark) DarkTextSecondary else Color(0xFF64748B))
-    val accentBg = if (isMe) Color.White.copy(alpha = 0.22f) else Color(0xFF0284C7).copy(alpha = 0.14f)
-    val accentTint = if (isMe) Color.White else Color(0xFF0284C7)
+    val accentBg = if (isMe) Color.White.copy(alpha = 0.22f) else Color(0xFF2563EB).copy(alpha = 0.14f)
+    val accentTint = if (isMe) Color.White else Color(0xFF2563EB)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
