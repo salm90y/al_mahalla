@@ -293,8 +293,8 @@ object YouTubeRoomManager {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    val body = resp.body?.string().orEmpty()
                     try {
-                        val body = resp.body?.string().orEmpty()
                         val obj = JSONObject(body)
                         if (resp.isSuccessful && obj.optBoolean("success", false)) {
                             val rObj = obj.optJSONObject("room")
