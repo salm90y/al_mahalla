@@ -76,7 +76,7 @@ data class ParsedM3uChannel(
     val groupTitle: String = "عام"
 )
 
-private fun parseM3uContent(raw: String): List<ParsedM3uChannel> {
+fun parseM3uContent(raw: String): List<ParsedM3uChannel> {
     val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val result = mutableListOf<ParsedM3uChannel>()
     var pendingName = ""
