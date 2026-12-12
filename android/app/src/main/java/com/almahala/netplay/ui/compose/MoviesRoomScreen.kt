@@ -1309,7 +1309,7 @@ fun MoviesRoomScreen(
                                     </body>
                                     </html>
                                 """.trimIndent()
-                                loadDataWithBaseURL("http://maxshowplayer.site:2052", playerHtml, "text/html", "UTF-8", null)
+                                loadDataWithBaseURL(null, playerHtml, "text/html", "UTF-8", null)
                             }
                         } catch (_: Throwable) {
                             android.view.View(ctx).apply {
