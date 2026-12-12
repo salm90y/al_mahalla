@@ -477,29 +477,64 @@ object TvChannelsRoomManager {
     }
 
     fun loadRoomsLocally(context: Context): List<PublicTvRoom> {
+        val prefs = getPrefs(context)
+        val clearLegacyMediaOnce = !prefs.getBoolean("legacy_media_reset_v1", false)
+        val raw = prefs.getString(KEY_LOCAL_ROOMS, null)
+        if (raw == null) {
+            if (clearLegacyMediaOnce) prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
+            return emptyList()
+        }
         val list = mutableListOf<PublicTvRoom>()
         try {
-            val raw = getPrefs(context).getString(KEY_LOCAL_ROOMS, null) ?: return emptyList()
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val parsed = PublicTvRoom(
+                    roomId = o.getString("roomId"),
+                    roomCode = o.optString("roomCode", ""),
+                    title = o.getString("title"),
+                    hostName = o.getString("hostName"),
+                    hostId = o.optString("hostId", ""),
+                    currentChannelTitle = o.optString("currentChannelTitle", "اختر قناة من مكتبة الأدمن"),
+                    streamUrl = o.optString("streamUrl", ""),
+                    logoUrl = o.optString("logoUrl", ""),
+                    viewersCount = o.optInt("viewersCount", 1),
+                    privacyMode = try { RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC")) } catch (_: Exception) { RoomPrivacyMode.PUBLIC },
+                    createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                )
+                // Remove stale bundled streams on the first read after upgrade only.
+                // Preserve administrator-selected streams on every subsequent cache read.
                 list.add(
-                    PublicTvRoom(
-                        roomId = o.getString("roomId"),
-                        roomCode = o.optString("roomCode", ""),
-                        title = o.getString("title"),
-                        hostName = o.getString("hostName"),
-                        hostId = o.optString("hostId", ""),
+                    if (clearLegacyMediaOnce) parsed.copy(
                         currentChannelTitle = "اختر قناة من مكتبة الأدمن",
                         streamUrl = "",
-                        logoUrl = "",
-                        viewersCount = o.optInt("viewersCount", 1),
-                        privacyMode = try { RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC")) } catch (_: Exception) { RoomPrivacyMode.PUBLIC },
-                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
-                    )
+                        logoUrl = ""
+                    ) else parsed
                 )
             }
         } catch (_: Exception) {}
+        if (clearLegacyMediaOnce) {
+            val sanitized = JSONArray()
+            list.take(20).forEach { room ->
+                sanitized.put(JSONObject().apply {
+                    put("roomId", room.roomId)
+                    put("roomCode", room.roomCode)
+                    put("title", room.title)
+                    put("hostName", room.hostName)
+                    put("hostId", room.hostId)
+                    put("currentChannelTitle", room.currentChannelTitle)
+                    put("streamUrl", room.streamUrl)
+                    put("logoUrl", room.logoUrl)
+                    put("viewersCount", room.viewersCount)
+                    put("privacyMode", room.privacyMode.name)
+                    put("createdAt", room.createdAt)
+                })
+            }
+            prefs.edit()
+                .putString(KEY_LOCAL_ROOMS, sanitized.toString())
+                .putBoolean("legacy_media_reset_v1", true)
+                .apply()
+        }
         return list
     }
 }
