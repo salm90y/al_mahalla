@@ -2815,7 +2815,50 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
     const migrationId = "2026-12-12-admin-managed-tv-catalog";
     const applied = await db.prepare("SELECT id FROM app_migrations WHERE id = ?").bind(migrationId).first();
     if (!applied) {
+      // Remove the old static TV catalog and clear previously selected built-in media
+      // from existing TV/movie rooms while preserving room IDs, owners, privacy and invitations.
       await db.prepare("DELETE FROM tv_channels").run();
+      const legacyRooms = await db.prepare(
+        "SELECT room_id, room_type, payload_json FROM media_rooms WHERE room_type IN ('tv', 'movies')"
+      ).all();
+      for (const row of (legacyRooms?.results || []) as any[]) {
+        try {
+          const payload = JSON.parse(String(row.payload_json || "{}"));
+          const roomType = String(row.room_type || "");
+          if (roomType === "tv") {
+            payload.streamUrl = "";
+            payload.logoUrl = "";
+            payload.currentChannelTitle = "اختر قناة من مكتبة الأدمن";
+          } else {
+            payload.streamUrl = "";
+            payload.posterUrl = "";
+            payload.currentMovieTitle = "اختر فيلماً من مكتبة الأدمن";
+            payload.movieTitle = "اختر فيلماً من مكتبة الأدمن";
+          }
+          await db.prepare("UPDATE media_rooms SET payload_json = ? WHERE room_id = ?")
+            .bind(JSON.stringify(payload), String(row.room_id)).run();
+          if (env?.SESSIONS) {
+            const prefix = roomType === "tv" ? "tv_room:" : "mov_room:";
+            const cached = await env.SESSIONS.get(prefix + String(row.room_id));
+            if (cached) {
+              const cachedPayload = JSON.parse(cached);
+              if (roomType === "tv") {
+                cachedPayload.streamUrl = "";
+                cachedPayload.logoUrl = "";
+                cachedPayload.currentChannelTitle = "اختر قناة من مكتبة الأدمن";
+              } else {
+                cachedPayload.streamUrl = "";
+                cachedPayload.posterUrl = "";
+                cachedPayload.currentMovieTitle = "اختر فيلماً من مكتبة الأدمن";
+                cachedPayload.movieTitle = "اختر فيلماً من مكتبة الأدمن";
+              }
+              await env.SESSIONS.put(prefix + String(row.room_id), JSON.stringify(cachedPayload), { expirationTtl: 86400 });
+            }
+          }
+        } catch (roomCleanupError) {
+          console.warn("Unable to clear legacy media selection for room", row?.room_id, roomCleanupError);
+        }
+      }
       await db.prepare("INSERT INTO app_migrations (id, applied_at) VALUES (?, ?)").bind(migrationId, Date.now()).run();
     }
   } catch (cleanupError) {
