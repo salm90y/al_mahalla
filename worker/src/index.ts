@@ -2833,6 +2833,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
       // Remove the old static TV catalog and clear previously selected built-in media
       // from existing TV/movie rooms while preserving room IDs, owners, privacy and invitations.
       await db.prepare("DELETE FROM tv_channels").run();
+      const cleanedRoomIds = new Set<string>();
       const legacyRooms = await db.prepare(
         "SELECT room_id, room_type, payload_json FROM media_rooms WHERE room_type IN ('tv', 'movies')"
       ).all();
@@ -2852,6 +2853,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
           }
           await db.prepare("UPDATE media_rooms SET payload_json = ? WHERE room_id = ?")
             .bind(JSON.stringify(payload), String(row.room_id)).run();
+          cleanedRoomIds.add(String(row.room_id));
           if (env?.CHAT_ROOM) {
             try {
               const roomDoId = env.CHAT_ROOM.idFromName(String(row.room_id));
@@ -2907,7 +2909,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
                   cachedPayload.movieTitle = "اختر فيلماً من مكتبة الأدمن";
                 }
                 await env.SESSIONS.put(key.name, JSON.stringify(cachedPayload), { expirationTtl: 86400 });
-                if (env.CHAT_ROOM) {
+                if (env.CHAT_ROOM && !cleanedRoomIds.has(roomId)) {
                   const roomDo = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
                   await roomDo.fetch("https://chat-room/clear-legacy-media", { method: "POST" });
                 }
