@@ -308,7 +308,19 @@ export class ChatRoomDO {
               if (data.type === "yt_video_change" && this.currentVideo) {
                 await this.state.storage.put("youtube_current_video", this.currentVideo);
               }
-              this.broadcast(JSON.stringify({ ...data, senderId: userId, senderName: username }), server);
+              const outgoingData =
+                (data.type === "yt_member_hello" || data.type === "movie_member_hello") && session
+                  ? {
+                      ...session.member?.payload,
+                      type: data.type,
+                      userId: session.userId,
+                      username: session.username,
+                      userName: session.username,
+                      senderId: "server",
+                      senderName: session.username
+                    }
+                  : { ...data, senderId: userId, senderName: username };
+              this.broadcast(JSON.stringify(outgoingData), server);
             } catch {
               this.broadcast(event.data, server);
             }
