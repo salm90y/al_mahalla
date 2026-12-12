@@ -900,7 +900,14 @@ fun clearAuthToken(context: Context) {
                 .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .build()
-            val req = Request.Builder().url(url).get().build()
+            val requestBuilder = Request.Builder().url(url).get()
+            // The Worker protects /api/agora/config with the user's session JWT.
+            // Without this header the endpoint returns 401 and the RTC engine falls
+            // back to App-ID-only mode, so remote audio/video cannot join a secured app.
+            getAuthToken(context)?.let { token ->
+                requestBuilder.header("Authorization", "Bearer $token")
+            }
+            val req = requestBuilder.build()
             quickClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val obj = JSONObject(resp.body?.string() ?: "{}")
@@ -1076,6 +1083,7 @@ fun clearAuthToken(context: Context) {
                         fromServer = true
                     )
                 } else {
+                    Log.w(TAG, "Agora runtime auth request failed: HTTP ${resp.code}; token not issued")
                     AgoraRuntimeAuth(
                         appId = cachedAppId,
                         hasCertificate = cachedHasCert,
