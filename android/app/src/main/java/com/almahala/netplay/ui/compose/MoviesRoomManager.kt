@@ -201,14 +201,19 @@ object MoviesRoomManager {
         val endpoint = if (isOwner) "$baseUrl/api/movies/rooms/all" else "$baseUrl/api/movies/rooms/public"
         val request = Request.Builder()
             .url(endpoint)
+            .withAuthHeaders(context)
             .get()
             .build()
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context).let { list ->
-                        if (isOwner) list else list.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val uid = CloudflareClient.getCurrentUserId(context)
+                    val uname = CloudflareClient.getCurrentUsername(context)
+                    val local = loadRoomsLocally(context).filter { room ->
+                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
                     }
                     onResult(local)
                 }
@@ -228,9 +233,20 @@ object MoviesRoomManager {
                 } catch (_: Exception) {}
 
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
-                    val combined = (list + local).distinctBy { it.roomId }.let { merged ->
-                        if (isOwner) merged else merged.filter { it.privacyMode == RoomPrivacyMode.PUBLIC }
+                    val uid = CloudflareClient.getCurrentUserId(context)
+                    val uname = CloudflareClient.getCurrentUsername(context)
+                    val serverIds = list.map { it.roomId }.toSet()
+                    val localSafe = loadRoomsLocally(context).filter { room ->
+                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
+                    }
+                    val combined = (list + localSafe).distinctBy { it.roomId }.let { merged ->
+                        if (isOwner) merged else merged.filter { room ->
+                            room.roomId in serverIds || room.privacyMode == RoomPrivacyMode.PUBLIC ||
+                                (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
+                                (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
+                        }
                     }
                     activeRealRooms.clear()
                     activeRealRooms.addAll(combined)
@@ -243,13 +259,7 @@ object MoviesRoomManager {
     fun getRoomByCodeOrId(context: Context, query: String, onResult: (PublicMoviesRoom?) -> Unit) {
         val clean = query.trim().replace("#", "").replace("MOV-", "").replace("mov-", "")
         
-        val localMatch = activeRealRooms.find {
-            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
-            it.roomId.equals(query.trim(), ignoreCase = true)
-        } ?: loadRoomsLocally(context).find {
-            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
-            it.roomId.equals(query.trim(), ignoreCase = true)
-        }
+        // Room visibility is always verified by the server; local cache is not authorization.
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val url = if (clean.all { it.isDigit() }) {
@@ -258,10 +268,10 @@ object MoviesRoomManager {
             "$baseUrl/api/movies/rooms/get?id=${query.trim()}"
         }
 
-        val request = Request.Builder().url(url).get().build()
+        val request = Request.Builder().url(url).withAuthHeaders(context).get().build()
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onResult(localMatch) }
+                mainHandler.post { onResult(null) }
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
@@ -279,7 +289,7 @@ object MoviesRoomManager {
                         }
                     }
                 } catch (_: Exception) {}
-                mainHandler.post { onResult(localMatch) }
+                mainHandler.post { onResult(null) }
             }
         })
     }
@@ -391,7 +401,7 @@ object MoviesRoomManager {
 
     private fun parseRoomJson(obj: JSONObject): PublicMoviesRoom {
         val privStr = obj.optString("privacyMode", obj.optString("privacy", "PUBLIC"))
-        val priv = try { RoomPrivacyMode.valueOf(privStr) } catch (_: Exception) { RoomPrivacyMode.PUBLIC }
+        val priv = parsePrivacyMode(privStr)
         return PublicMoviesRoom(
             roomId = obj.optString("roomId", "mov_room_${Random.nextInt(1000, 9999)}"),
             roomCode = obj.optString("roomCode", "#MOV-${Random.nextInt(100000, 999999)}"),
@@ -441,7 +451,7 @@ class MoviesSyncWebSocket(
         val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
-        val request = Request.Builder().url(wsUrl).build()
+        val request = Request.Builder().url(wsUrl).withAuthHeaders(context).build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
