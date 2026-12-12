@@ -1401,6 +1401,27 @@ fun M3uRoomScreen(
     var playlistTitleInput by remember { mutableStateOf(roomTitle.ifBlank { "" }) }
     var m3uUrlInput by remember { mutableStateOf(initialStreamUrl) }
     var m3uRawInput by remember { mutableStateOf(initialM3uContent) }
+    val m3uFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val imported = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: throw IllegalStateException("تعذر قراءة الملف")
+                if (imported.length > 2_000_000) {
+                    throw IllegalArgumentException("حجم ملف M3U أكبر من الحد المسموح (2MB)")
+                }
+                if (!imported.contains("#EXTM3U", ignoreCase = true) && !imported.contains("#EXTINF", ignoreCase = true)) {
+                    throw IllegalArgumentException("الملف المحدد ليس قائمة M3U صالحة")
+                }
+                m3uRawInput = imported
+                m3uUrlInput = ""
+                Toast.makeText(context, "تم استيراد ملف M3U بنجاح", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(context, it.message ?: "تعذر استيراد ملف M3U", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     var channelSearchQuery by remember { mutableStateOf("") }
 
     var isLoadingRemote by remember { mutableStateOf(false) }
@@ -2031,6 +2052,16 @@ fun M3uRoomScreen(
                                                     unfocusedContainerColor = inputBg
                                                 )
                                             )
+
+                                            OutlinedButton(
+                                                onClick = { m3uFilePicker.launch(arrayOf("audio/x-mpegurl", "application/vnd.apple.mpegurl", "text/plain", "*/*")) },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                                Spacer(Modifier.width(7.dp))
+                                                Text("استيراد ملف M3U من الجهاز", fontFamily = TajawalFontFamily, fontSize = 12.sp)
+                                            }
 
                                             OutlinedTextField(
                                                 value = m3uRawInput,
