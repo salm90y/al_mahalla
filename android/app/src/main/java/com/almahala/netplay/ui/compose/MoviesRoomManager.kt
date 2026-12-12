@@ -438,6 +438,7 @@ class MoviesSyncWebSocket(
     private val onRoomClosed: (() -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
+    @Volatile private var lastMemberHello: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
@@ -464,6 +465,9 @@ class MoviesSyncWebSocket(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.i("MoviesSync", "Connected to movies room: $cleanRoomId (stealth=$isStealthMode)")
                 if (!isStealthMode) {
+                    // Re-register the member after reconnect; the Durable Object may have
+                    // rebuilt its in-memory room roster during a connection recovery.
+                    lastMemberHello?.let { webSocket.send(it) }
                     requestCurrentState()
                 }
             }
@@ -609,7 +613,9 @@ class MoviesSyncWebSocket(
             put("preventRoomScreenshot", preventRoomScreenshot)
             put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        val encoded = payload.toString()
+        lastMemberHello = encoded
+        webSocket?.send(encoded)
     }
 
     fun broadcastRoomPrivacyState(preventRoomScreenshot: Boolean) {
