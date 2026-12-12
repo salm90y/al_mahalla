@@ -1645,7 +1645,7 @@ fun M3uRoomScreen(
                 if (!isPlayerFullscreen) {
                     Surface(
                         color = surfaceBg,
-                        shadowElevation = 2.dp,
+                        shadowElevation = 1.dp,
                         border = BorderStroke(0.6.dp, borderColor),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -1653,89 +1653,64 @@ fun M3uRoomScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .statusBarsPadding()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(
-                                onClick = onBack,
-                                shape = CircleShape,
-                                color = subtleBg,
-                                border = BorderStroke(1.dp, borderColor),
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowForward,
-                                        contentDescription = "رجوع",
-                                        tint = primaryBlue,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                            Text(
+                                text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (isAdmin && roomId.isNotBlank()) {
+                                    Surface(
+                                        onClick = { showRoomMembersDialog = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = primarySoft,
+                                        border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f)),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Default.PersonAdd, contentDescription = "إضافة حسابات", tint = primaryBlue, modifier = Modifier.size(14.dp))
+                                            Text("حسابات (${roomInvitedIds.size})", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = primaryBlue)
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = { showDeleteRoomConfirmDialog = true },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (isDark) DarkSurface else Color(0xFFFEF2F2),
+                                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFFECACA)),
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.DeleteOutline, contentDescription = "حذف الغرفة", tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
+                                        }
+                                    }
                                 }
-                            }
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
-                                    fontSize = 15.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (roomCode.isNotBlank()) "$roomCode • ${roomInvitedIds.size} حساب مضاف" else "بث M3U مباشر",
-                                    fontSize = 11.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            if (isAdmin && roomId.isNotBlank()) {
                                 Surface(
-                                    onClick = { showRoomMembersDialog = true },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = primarySoft,
-                                    border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f))
+                                    onClick = onBack,
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isDark) DarkSurface else Color(0xFFEEF5FF),
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                                    modifier = Modifier.height(30.dp)
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.PersonAdd,
-                                            contentDescription = "إضافة حسابات",
-                                            tint = primaryBlue,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Text(
-                                            text = "حسابات (${roomInvitedIds.size})",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = primaryBlue
-                                        )
-                                    }
-                                }
-
-                                Surface(
-                                    onClick = { showDeleteRoomConfirmDialog = true },
-                                    shape = CircleShape,
-                                    color = Color(0xFFFEF2F2),
-                                    border = BorderStroke(1.dp, Color(0xFFFECACA)),
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.DeleteOutline,
-                                            contentDescription = "حذف الغرفة",
-                                            tint = Color(0xFFDC2626),
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        Icon(Icons.Default.Logout, contentDescription = "خروج", tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(13.5.dp))
+                                        Text("خروج", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A))
                                     }
                                 }
                             }
