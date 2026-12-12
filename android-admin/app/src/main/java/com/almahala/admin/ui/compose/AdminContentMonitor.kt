@@ -803,7 +803,7 @@ fun CategorizedMonitorTab(
                                 listOf("tv" to "غرفة القنوات", "movies" to "غرفة الأفلام", "private" to "المشاهدة الخاصة").forEach { (key, label) ->
                                     FilterChip(
                                         selected = m3uCategory == key,
-                                        onClick = { m3uCategory = key },
+                                        onClick = { m3uCategory = key; if (key != "private") m3uUrl = "" },
                                         label = { Text(label, fontSize = 10.sp, fontFamily = TajawalFontFamily) }
                                     )
                                 }
@@ -815,13 +815,17 @@ fun CategorizedMonitorTab(
                                 singleLine = true,
                                 label = { Text("اسم القائمة", fontFamily = TajawalFontFamily) }
                             )
-                            OutlinedTextField(
-                                value = m3uUrl,
-                                onValueChange = { m3uUrl = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                label = { Text("رابط M3U8 أو TS أو MP4 (اختياري)", fontFamily = TajawalFontFamily) }
-                            )
+                            if (m3uCategory == "private") {
+                                OutlinedTextField(
+                                    value = m3uUrl,
+                                    onValueChange = { m3uUrl = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    label = { Text("رابط M3U8 أو TS أو MP4 (اختياري)", fontFamily = TajawalFontFamily) }
+                                )
+                            } else {
+                                Text("غرفتا القنوات والأفلام تستقبلان ملفات قوائم M3U فقط.", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                            }
                             OutlinedButton(
                                 onClick = { m3uFilePicker.launch(arrayOf("audio/x-mpegurl", "application/vnd.apple.mpegurl", "text/plain", "*/*")) },
                                 modifier = Modifier.fillMaxWidth()
@@ -839,7 +843,7 @@ fun CategorizedMonitorTab(
                                 label = { Text("محتوى القائمة (اختياري)", fontFamily = TajawalFontFamily) }
                             )
                             Button(
-                                enabled = !isSavingM3u && (m3uContent.isNotBlank() || m3uUrl.isNotBlank()),
+                                enabled = !isSavingM3u && (m3uContent.isNotBlank() || (m3uCategory == "private" && m3uUrl.isNotBlank())),
                                 onClick = {
                                     isSavingM3u = true
                                     val count = m3uContent.lineSequence().count { it.trimStart().startsWith("#EXTINF", true) }
