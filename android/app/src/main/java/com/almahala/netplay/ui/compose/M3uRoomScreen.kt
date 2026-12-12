@@ -523,7 +523,7 @@ fun M3uLobbyScreen(
 
     fun handleCreateAndEnter() {
         if (!isAdmin) return
-        val title = roomTitleInput.trim().ifBlank { "غرفة M3U" }
+        val title = roomTitleInput.trim().ifBlank { "غرفة المشاهدة الخاصة" }
         val streamUrl = streamUrlInput.trim()
         isCreating = true
         CloudflareClient.createM3uRoom(
@@ -539,7 +539,7 @@ fun M3uLobbyScreen(
                 Toast.makeText(context, "تم إنشاء الغرفة بنجاح", Toast.LENGTH_SHORT).show()
                 onEnterRoom(room)
             } else {
-                Toast.makeText(context, err ?: "تعذر إنشاء غرفة M3U", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, err ?: "تعذر إنشاء غرفة المشاهدة الخاصة", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -584,7 +584,7 @@ fun M3uLobbyScreen(
 
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "غرف M3U والبث المباشر",
+                                text = "غرفة المشاهدة الخاصة",
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
@@ -593,7 +593,7 @@ fun M3uLobbyScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (isAdmin) "أنشئ غرفة M3U وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
+                                text = if (isAdmin) "أنشئ غرفة مشاهدة خاصة وحدد الحسابات المسموح لها بالدخول" else "غرف البث المخصصة لحسابك",
                                 fontSize = 11.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = textSecondary,
@@ -657,7 +657,7 @@ fun M3uLobbyScreen(
                                     }
                                     Column {
                                         Text(
-                                            text = "إنشاء غرفة M3U جديدة",
+                                            text = "إنشاء غرفة المشاهدة الخاصة جديدة",
                                             fontSize = 14.5.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
@@ -797,7 +797,7 @@ fun M3uLobbyScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (isAdmin) "غرف M3U المنشأة (${rooms.size})" else "غرف M3U المتاحة لك (${rooms.size})",
+                            text = if (isAdmin) "غرف المشاهدة الخاصة المنشأة (${rooms.size})" else "غرف المشاهدة الخاصة المتاحة لك (${rooms.size})",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
@@ -832,7 +832,7 @@ fun M3uLobbyScreen(
                             ) {
                                 Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(36.dp))
                                 Text(
-                                    text = if (isAdmin) "لم يتم إنشاء أي غرفة M3U بعد" else "لا توجد غرف M3U مضافة لحسابك حالياً",
+                                    text = if (isAdmin) "لم يتم إنشاء غرفة مشاهدة خاصة بعد" else "لا توجد غرف مشاهدة خاصة مضافة لحسابك حالياً",
                                     fontFamily = TajawalFontFamily,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
@@ -1665,7 +1665,7 @@ fun M3uRoomScreen(
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = roomTitle.ifBlank { "غرفة M3U" },
+                                    text = roomTitle.ifBlank { "غرفة المشاهدة الخاصة" },
                                     fontSize = 15.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
