@@ -1381,6 +1381,7 @@ fun M3uRoomScreen(
     DisposableEffect(zegoRoomId) {
         onDispose {
             try {
+                ZegoCallManager.stopWatchPartyCamera()
                 ZegoCallManager.endCall(context.applicationContext, zegoRoomId)
                 RealVoipEngine.stopVoipSession(context.applicationContext)
             } catch (_: Throwable) {}
@@ -1431,6 +1432,8 @@ fun M3uRoomScreen(
     val parsedChannels = remember { mutableStateListOf<ParsedM3uChannel>() }
     var activeChannel by remember { mutableStateOf<ParsedM3uChannel?>(null) }
     val liveRoomMembers = remember(roomId) { mutableStateMapOf<String, M3uRoomMember>() }
+    var isRoomCameraActive by remember(roomId) { mutableStateOf(false) }
+    var isRoomFrontCamera by remember(roomId) { mutableStateOf(true) }
     var lastRemoteRoomStream by remember { mutableStateOf("") }
     var isPlayerFullscreen by remember { mutableStateOf(false) }
     var isPlayerMuted by remember { mutableStateOf(false) }
@@ -1555,8 +1558,8 @@ fun M3uRoomScreen(
             onStateRequested = { socket ->
                 socket.broadcastMemberHello(
                     role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
-                    hasCameraActive = false,
-                    isFrontCamera = true,
+                    hasCameraActive = isRoomCameraActive,
+                    isFrontCamera = isRoomFrontCamera,
                     isTalking = false
                 )
                 if (isAdmin) {
@@ -1602,8 +1605,8 @@ fun M3uRoomScreen(
         delay(350)
         roomSyncSocket.broadcastMemberHello(
             role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
-            hasCameraActive = false,
-            isFrontCamera = true,
+            hasCameraActive = isRoomCameraActive,
+            isFrontCamera = isRoomFrontCamera,
             isTalking = false
         )
         if (isAdmin) {
@@ -2028,6 +2031,42 @@ fun M3uRoomScreen(
                                 Text("أعضاء الغرفة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                                 Text("${liveRoomMembers.size + 1} متصل الآن", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textSecondary)
                             }
+                            if (!isStealthMode) {
+                                Surface(
+                                    onClick = {
+                                        val nextCameraState = !isRoomCameraActive
+                                        isRoomCameraActive = nextCameraState
+                                        if (nextCameraState) {
+                                            ZegoCallManager.startWatchPartyCamera(
+                                                context = context.applicationContext,
+                                                roomId = zegoRoomId,
+                                                userId = currentUserId,
+                                                isFront = isRoomFrontCamera
+                                            )
+                                        } else {
+                                            ZegoCallManager.stopWatchPartyCamera()
+                                        }
+                                        roomSyncSocket.broadcastMemberHello(
+                                            role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
+                                            hasCameraActive = nextCameraState,
+                                            isFrontCamera = isRoomFrontCamera,
+                                            isTalking = false
+                                        )
+                                    },
+                                    shape = CircleShape,
+                                    color = if (isRoomCameraActive) Color(0xFFDCFCE7) else Color(0xFFEFF6FF),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (isRoomCameraActive) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                            contentDescription = "تشغيل أو إيقاف الكاميرا",
+                                            tint = if (isRoomCameraActive) Color(0xFF15803D) else Color(0xFF2563EB),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Surface(shape = CircleShape, color = Color(0xFF2563EB).copy(alpha = 0.12f), modifier = Modifier.size(30.dp)) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(currentUserName.take(1).ifBlank { "أ" }, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
@@ -2042,6 +2081,56 @@ fun M3uRoomScreen(
                             }
                             if (liveRoomMembers.size > 5) {
                                 Text("+${liveRoomMembers.size - 5}", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = primaryBlue)
+                            }
+                        }
+                    }
+                }
+
+                if (!isPlayerFullscreen && (isRoomCameraActive || liveRoomMembers.values.any { it.hasCamera })) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isRoomCameraActive) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(116.dp)
+                                        .height(142.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black)
+                                        .border(1.dp, primaryBlue.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                                ) {
+                                    AndroidView(
+                                        factory = { ctx -> TextureView(ctx).also { ZegoCallManager.attachWatchPartyLocalView(it) } },
+                                        update = { ZegoCallManager.attachWatchPartyLocalView(it) },
+                                        onRelease = { ZegoCallManager.attachWatchPartyLocalView(null) },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Text(currentUserName, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1)
+                            }
+                        }
+                        liveRoomMembers.values.filter { it.hasCamera }.take(5).forEach { member ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(116.dp)
+                                        .height(142.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black)
+                                        .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+                                ) {
+                                    AndroidView(
+                                        factory = { ctx -> TextureView(ctx).also { ZegoCallManager.attachWatchPartyRemoteView(member.id, it) } },
+                                        update = { ZegoCallManager.attachWatchPartyRemoteView(member.id, it) },
+                                        onRelease = { ZegoCallManager.attachWatchPartyRemoteView(member.id, null) },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Text(member.name, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1)
                             }
                         }
                     }
