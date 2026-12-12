@@ -474,6 +474,16 @@ object YouTubeRoomManager {
         onComplete: (PublicYouTubeRoom?) -> Unit
     ) {
         val baseUrl = CloudflareClient.getBaseUrl(context)
+        fun safeLocalRoom(): PublicYouTubeRoom? {
+            val cached = loadRoomsLocally(context).find { it.roomId == roomId } ?: return null
+            if (isAppOwner(context) || cached.privacyMode == RoomPrivacyMode.PUBLIC) return cached
+            val uid = CloudflareClient.getCurrentUserId(context)
+            val username = CloudflareClient.getCurrentUsername(context)
+            return cached.takeIf {
+                (uid.isNotBlank() && it.hostId.equals(uid, ignoreCase = true)) ||
+                    (username.isNotBlank() && it.hostName.equals(username, ignoreCase = true))
+            }
+        }
         val request = Request.Builder()
             .url("$baseUrl/api/youtube/rooms/get?id=$roomId")
             .withAuthHeaders(context)
@@ -483,8 +493,7 @@ object YouTubeRoomManager {
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val loc = loadRoomsLocally(context).find { it.roomId == roomId }
-                    onComplete(loc)
+                    onComplete(safeLocalRoom())
                 }
             }
 
@@ -525,8 +534,7 @@ object YouTubeRoomManager {
                         }
                     } catch (_: Exception) {}
                     mainHandler.post {
-                        val loc = loadRoomsLocally(context).find { it.roomId == roomId }
-                        onComplete(loc)
+                        onComplete(safeLocalRoom())
                     }
                 }
             }
