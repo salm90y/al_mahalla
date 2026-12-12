@@ -451,7 +451,14 @@ class MoviesSyncWebSocket(
         val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
-        val request = Request.Builder().url(wsUrl).withAuthHeaders(context).build()
+        val requestBuilder = Request.Builder().url(wsUrl)
+        val authToken = CloudflareClient.getAuthToken(context)
+        val authUserId = CloudflareClient.getCurrentUserId(context)
+        val authUsername = CloudflareClient.getCurrentUsername(context)
+        if (!authToken.isNullOrBlank()) requestBuilder.addHeader("Authorization", "Bearer " + authToken)
+        if (authUserId.isNotBlank()) requestBuilder.addHeader("X-User-Id", authUserId)
+        if (authUsername.isNotBlank()) requestBuilder.addHeader("X-User-Name", authUsername)
+        val request = requestBuilder.build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
