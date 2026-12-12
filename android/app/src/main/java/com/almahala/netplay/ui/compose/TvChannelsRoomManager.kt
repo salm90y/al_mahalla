@@ -490,9 +490,9 @@ object TvChannelsRoomManager {
                         title = o.getString("title"),
                         hostName = o.getString("hostName"),
                         hostId = o.optString("hostId", ""),
-                        currentChannelTitle = o.optString("currentChannelTitle", "بث مباشر"),
-                        streamUrl = o.getString("streamUrl"),
-                        logoUrl = o.optString("logoUrl", ""),
+                        currentChannelTitle = "اختر قناة من مكتبة الأدمن",
+                        streamUrl = "",
+                        logoUrl = "",
                         viewersCount = o.optInt("viewersCount", 1),
                         privacyMode = try { RoomPrivacyMode.valueOf(o.optString("privacyMode", "PUBLIC")) } catch (_: Exception) { RoomPrivacyMode.PUBLIC },
                         createdAt = o.optLong("createdAt", System.currentTimeMillis())
