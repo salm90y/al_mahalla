@@ -1326,6 +1326,18 @@ fun MoviesRoomScreen(
                     },
                     modifier = Modifier.fillMaxSize()
                     )
+                    if (currentMovie.streamUrl.isBlank()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(Color(0xB3000000)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Icon(Icons.Default.Movie, contentDescription = null, tint = Color(0xFF93C5FD), modifier = Modifier.size(38.dp))
+                                Text("بانتظار اختيار فيلم أو مسلسل", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                Text("اختر محتوى من مربعات المكتبة أدناه", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = Color(0xFFCBD5E1))
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
