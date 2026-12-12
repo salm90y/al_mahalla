@@ -2473,7 +2473,10 @@ async function ensureMediaRoomsTable(db: any) {
       await db.prepare(`CREATE INDEX IF NOT EXISTS idx_media_rooms_type_priv ON media_rooms(room_type, privacy_mode, last_active DESC)`).run();
       await db.prepare(`CREATE INDEX IF NOT EXISTS idx_media_rooms_code ON media_rooms(room_code)`).run();
       isolateMediaRoomsReady = true;
-    } catch (_) {}
+    } catch (error) {
+      console.error("[media_rooms] table/index initialization failed", error);
+      throw new Error("تعذر تهيئة جدول غرف المشاهدة في قاعدة البيانات: " + (error instanceof Error ? error.message : String(error)));
+    }
   }
   if (!isolateRoomInvitesReady) {
     try {
@@ -2494,7 +2497,10 @@ async function ensureMediaRoomsTable(db: any) {
       await db.prepare(`CREATE INDEX IF NOT EXISTS idx_room_invites_invitee ON room_invites(invitee_id, status, created_at DESC)`).run();
       await db.prepare(`CREATE INDEX IF NOT EXISTS idx_room_invites_room ON room_invites(room_id, invitee_id)`).run();
       isolateRoomInvitesReady = true;
-    } catch (_) {}
+    } catch (error) {
+      console.error("[room_invites] table/index initialization failed", error);
+      throw new Error("تعذر تهيئة جدول دعوات الغرف: " + (error instanceof Error ? error.message : String(error)));
+    }
   }
 }
 
@@ -9465,7 +9471,8 @@ export default {
       if ((url.pathname === "/api/youtube/rooms/create" || url.pathname === "/youtube/rooms/create") && method === "POST") {
         const auth = await getAuthUser();
         if (!auth?.id) return json({ success: false, error: "Unauthorized" }, 401);
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (!env.DB) return json({ success: false, error: "قاعدة بيانات الغرف غير متاحة حالياً" }, 503);
+        await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const title = String(body.title || "غرفة سينما").trim().slice(0, 100) || "غرفة سينما";
         const hostName = String(auth.username || "المضيف").trim().slice(0, 80);
@@ -11671,7 +11678,8 @@ export default {
 
       // ----------------- M3U Rooms & Registered Accounts Invitations APIs (/api/m3u/rooms/*) -----------------
       if (url.pathname === "/api/m3u/rooms/create" && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (!env.DB) return json({ success: false, error: "قاعدة بيانات الغرف غير متاحة حالياً" }, 503);
+        await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed || !auth) {
@@ -12458,7 +12466,16 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
 
       return json({ error: "Not Found" }, 404);
     } catch (e: any) {
-      return json({ error: e.message || "Internal Server Error" }, 500);
+      const requestId = crypto.randomUUID();
+      console.error("[worker] unhandled request error", {
+        requestId,
+        method: request.method,
+        path: new URL(request.url).pathname,
+        errorName: e?.name || "Error",
+        errorMessage: e?.message || String(e),
+        stack: e?.stack || ""
+      });
+      return json({ success: false, error: e?.message || "Internal Server Error", requestId }, 500);
     }
   },
 };
