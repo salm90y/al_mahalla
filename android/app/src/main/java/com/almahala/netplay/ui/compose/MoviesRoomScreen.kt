@@ -32,6 +32,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -326,7 +329,7 @@ fun MoviesRoomScreen(
                                 id = "admin_${playlist.id}_${item.id}",
                                 title = item.name,
                                 name = item.name,
-                                poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                                poster = item.logoUrl,
                                 streamUrl = item.streamUrl,
                                 category = item.groupTitle.ifBlank { "أفلام الإدارة" },
                                 duration = "مباشر",
@@ -1000,23 +1003,17 @@ fun MoviesRoomScreen(
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val cleanQuery = query.trim()
         searchQuery = cleanQuery
-        isSearchModalOpen = true
-        isSearchingMovies = true
-
-        coroutineScope.launch {
-            try {
-                val results = MoviesSearchEngine.searchMovies(context, cleanQuery)
-                searchResults.clear()
-                if (results.isNotEmpty()) {
-                    searchResults.addAll(results)
-                    results.reversed().forEach { rv ->
-                        moviesCatalog.removeAll { it.streamUrl == rv.streamUrl }
-                        moviesCatalog.add(0, rv)
-                    }
-                }
-            } catch (_: Exception) {}
-            isSearchingMovies = false
+        searchResults.clear()
+        val matches = moviesCatalog.filter { item ->
+            cleanQuery.isBlank() ||
+                item.title.contains(cleanQuery, ignoreCase = true) ||
+                item.name.contains(cleanQuery, ignoreCase = true) ||
+                item.category.contains(cleanQuery, ignoreCase = true) ||
+                item.year.contains(cleanQuery)
         }
+        searchResults.addAll(matches)
+        isSearchingMovies = false
+        isSearchModalOpen = true
     }
 
     // Camera box shape converter
@@ -1533,63 +1530,104 @@ fun MoviesRoomScreen(
                                     )
                                 }
 
-                                // List of Movies Catalog / Suggestions from M3U
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    items(moviesCatalog) { movie ->
-                                        val isCurrent = movie.streamUrl == currentMovie.streamUrl
-                                        Surface(
-                                            onClick = { playSelectedMovie(movie) },
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
-                                            border = BorderStroke(1.dp, if (isCurrent) (if (isDark) Color(0xFF3B82F6) else Color(0xFF2563EB)) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                // Admin-managed movies and series in responsive square cards.
+                                val visibleMovies = remember(moviesCatalog.toList(), searchQuery) {
+                                    moviesCatalog.filter { movie ->
+                                        searchQuery.isBlank() ||
+                                            movie.title.contains(searchQuery, ignoreCase = true) ||
+                                            movie.name.contains(searchQuery, ignoreCase = true) ||
+                                            movie.category.contains(searchQuery, ignoreCase = true)
+                                    }
+                                }
+                                if (visibleMovies.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = if (isDark) DarkTextSecondary else Color(0xFF94A3B8), modifier = Modifier.size(34.dp))
+                                            Text(
+                                                text = if (searchQuery.isBlank()) "لا توجد أفلام أو مسلسلات حالياً" else "لا توجد نتائج مطابقة",
+                                                fontSize = 12.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                            )
+                                            Text(
+                                                text = "تُضاف مكتبة الأفلام والمسلسلات من تطبيق الأدمن عبر ملفات M3U.",
+                                                fontSize = 10.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(minSize = 116.dp),
+                                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                                        contentPadding = PaddingValues(bottom = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        gridItems(visibleMovies, key = { it.id }) { movie ->
+                                            val isCurrent = movie.streamUrl == currentMovie.streamUrl
+                                            Surface(
+                                                onClick = { playSelectedMovie(movie) },
+                                                shape = RoundedCornerShape(15.dp),
+                                                color = if (isCurrent) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.6f) else Color(0xFFEFF6FF)) else (if (isDark) DarkSurface else Color.White),
+                                                border = BorderStroke(1.dp, if (isCurrent) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))),
+                                                modifier = Modifier.fillMaxWidth()
                                             ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(width = 75.dp, height = 50.dp)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(Color.Black)
-                                                ) {
-                                                    AsyncImage(
-                                                        model = movie.poster,
-                                                        contentDescription = movie.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                }
-                                                Column(modifier = Modifier.weight(1f)) {
+                                                Column(modifier = Modifier.padding(7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    Box(
+                                                        modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                                                            .clip(RoundedCornerShape(10.dp)).background(if (isDark) Color(0xFF0F172A) else Color(0xFFE2E8F0)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        if (movie.poster.isNotBlank()) {
+                                                            AsyncImage(
+                                                                model = movie.poster,
+                                                                contentDescription = movie.title,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize()
+                                                            )
+                                                        } else {
+                                                            Icon(Icons.Default.Movie, contentDescription = null, tint = if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB), modifier = Modifier.size(30.dp))
+                                                        }
+                                                        Surface(
+                                                            modifier = Modifier.align(Alignment.BottomStart).padding(5.dp),
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = Color(0xCC0F172A)
+                                                        ) {
+                                                            Text(
+                                                                if (movie.isSeries) "مسلسل" else "فيلم",
+                                                                fontSize = 9.sp,
+                                                                fontFamily = TajawalFontFamily,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = Color.White,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                            )
+                                                        }
+                                                        if (isCurrent) {
+                                                            Icon(Icons.Default.Equalizer, contentDescription = "مشغل الآن", tint = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
+                                                        }
+                                                    }
                                                     Text(
                                                         text = movie.title,
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         fontFamily = TajawalFontFamily,
-                                                        maxLines = 1,
+                                                        maxLines = 2,
                                                         overflow = TextOverflow.Ellipsis,
                                                         color = if (isCurrent) (if (isDark) Color(0xFF93C5FD) else Color(0xFF2563EB)) else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
                                                     )
                                                     Text(
-                                                        text = "${movie.category} • ${movie.year}",
-                                                        fontSize = 10.sp,
+                                                        text = movie.category,
+                                                        fontSize = 9.sp,
                                                         fontFamily = TajawalFontFamily,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                         color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
-                                                    )
-                                                }
-                                                if (isCurrent) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Equalizer,
-                                                        contentDescription = "مشغل الآن",
-                                                        tint = if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB),
-                                                        modifier = Modifier.size(16.dp)
                                                     )
                                                 }
                                             }
@@ -1599,7 +1637,6 @@ fun MoviesRoomScreen(
                             }
                         }
 
-                        // ----------------------------------------------------
                         // 4B. CHAT SUB-VIEW (Identical layout to YouTube room)
                         // ----------------------------------------------------
                         MoviesRoomSubTab.CHAT -> {
