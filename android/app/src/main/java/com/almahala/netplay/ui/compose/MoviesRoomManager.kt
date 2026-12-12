@@ -123,7 +123,7 @@ object MoviesRoomManager {
         initialPosterUrl: String = "",
         onComplete: (Result<PublicMoviesRoom>) -> Unit
     ) {
-        val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" }
+        val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "مضيف الغرفة" }
         val hostId = CloudflareClient.getCurrentUserId(context)
         val cleanTitle = if (title.isBlank()) "سينما $hostName" else title.trim()
 
