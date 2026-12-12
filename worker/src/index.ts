@@ -2479,7 +2479,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v13");
+      const cachedFlag = await env.SESSIONS.get("schema_ready_v14");
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -2825,7 +2825,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v13", "1", { expirationTtl: 30 * 86400 });
+      await env.SESSIONS.put("schema_ready_v14", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
