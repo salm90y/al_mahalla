@@ -2883,6 +2883,42 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
           console.warn("Unable to clear legacy media selection for room", row?.room_id, roomCleanupError);
         }
       }
+      // Also sweep orphaned KV room records that may not have a matching D1 row.
+      if (env?.SESSIONS) {
+        for (const prefix of ["tv_room:", "mov_room:"]) {
+          let cursor: string | undefined;
+          do {
+            const page = await env.SESSIONS.list({ prefix, limit: 100, cursor });
+            for (const key of (page.keys || [])) {
+              try {
+                const raw = await env.SESSIONS.get(key.name);
+                if (!raw) continue;
+                const cachedPayload = JSON.parse(raw);
+                const roomId = key.name.slice(prefix.length);
+                const isTvRoom = prefix === "tv_room:";
+                if (isTvRoom) {
+                  cachedPayload.streamUrl = "";
+                  cachedPayload.logoUrl = "";
+                  cachedPayload.currentChannelTitle = "اختر قناة من مكتبة الأدمن";
+                } else {
+                  cachedPayload.streamUrl = "";
+                  cachedPayload.posterUrl = "";
+                  cachedPayload.currentMovieTitle = "اختر فيلماً من مكتبة الأدمن";
+                  cachedPayload.movieTitle = "اختر فيلماً من مكتبة الأدمن";
+                }
+                await env.SESSIONS.put(key.name, JSON.stringify(cachedPayload), { expirationTtl: 86400 });
+                if (env.CHAT_ROOM) {
+                  const roomDo = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(roomId));
+                  await roomDo.fetch("https://chat-room/clear-legacy-media", { method: "POST" });
+                }
+              } catch (kvCleanupError) {
+                console.warn("Unable to clear orphaned legacy room cache", key?.name, kvCleanupError);
+              }
+            }
+            cursor = page.list_complete ? undefined : page.cursor;
+          } while (cursor);
+        }
+      }
       await db.prepare("INSERT INTO app_migrations (id, applied_at) VALUES (?, ?)").bind(migrationId, Date.now()).run();
     }
   } catch (cleanupError) {
