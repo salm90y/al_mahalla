@@ -363,20 +363,33 @@ object MoviesRoomManager {
     }
 
     fun loadRoomsLocally(context: Context): List<PublicMoviesRoom> {
-        val raw = getPrefs(context).getString(KEY_LOCAL_ROOMS, null) ?: return emptyList()
+        val prefs = getPrefs(context)
+        val clearLegacyMediaOnce = !prefs.getBoolean("legacy_media_reset_v1", false)
+        val raw = prefs.getString(KEY_LOCAL_ROOMS, null)
+        if (raw == null) {
+            if (clearLegacyMediaOnce) prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
+            return emptyList()
+        }
         val list = mutableListOf<PublicMoviesRoom>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
+                val parsed = parseRoomJson(arr.getJSONObject(i))
+                // Clear stale pre-migration streams once only. Do not erase a new
+                // administrator-selected movie every time the local room cache is read.
                 list.add(
-                    parseRoomJson(arr.getJSONObject(i)).copy(
+                    if (clearLegacyMediaOnce) parsed.copy(
                         currentMovieTitle = "اختر فيلماً من مكتبة الأدمن",
                         streamUrl = "",
                         posterUrl = ""
-                    )
+                    ) else parsed
                 )
             }
         } catch (_: Exception) {}
+        if (clearLegacyMediaOnce) {
+            saveAllRoomsLocally(context, list)
+            prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
+        }
         return list
     }
 
