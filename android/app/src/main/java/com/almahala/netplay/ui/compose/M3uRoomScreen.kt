@@ -1543,9 +1543,13 @@ fun M3uRoomScreen(
         CloudflareClient.fetchAdminM3uPlaylists(context) { list ->
             isLoadingPlaylists = false
             savedPlaylists.clear()
-            savedPlaylists.addAll(list)
-            if (parsedChannels.isEmpty() && activeChannel == null && list.isNotEmpty() && initialStreamUrl.isBlank() && initialM3uContent.isBlank()) {
-                val first = list.first()
+            val privateRoomPlaylists = list.filter {
+                it.id.startsWith("private_", ignoreCase = true) ||
+                    (!it.id.startsWith("tv_", ignoreCase = true) && !it.id.startsWith("movies_", ignoreCase = true))
+            }
+            savedPlaylists.addAll(privateRoomPlaylists)
+            if (parsedChannels.isEmpty() && activeChannel == null && privateRoomPlaylists.isNotEmpty() && initialStreamUrl.isBlank() && initialM3uContent.isBlank()) {
+                val first = privateRoomPlaylists.first()
                 val channels = if (first.content.isNotBlank()) {
                     parseM3uContent(first.content)
                 } else if (first.url.isNotBlank()) {
