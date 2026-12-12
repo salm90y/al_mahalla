@@ -134,7 +134,7 @@ private fun formatTime(seconds: Float): String {
 @Composable
 fun MoviesRoomScreen(
     roomId: String = "mov_room_default",
-    initialStreamUrl: String = "http://maxshowplayer.site:2052/get.php?username=13968296781874&password=20098269331298&type=m3u&output=mpegts",
+    initialStreamUrl: String = "",
     roomTitle: String = "سينما الأفلام والمسلسلات",
     roomCode: String = "#MOV-982142",
     isStealthMode: Boolean = false,
@@ -188,11 +188,7 @@ fun MoviesRoomScreen(
     var roomAudioFile by remember { mutableStateOf<File?>(null) }
 
     // Movies Catalog state populated from authentic M3U playlist
-    val moviesCatalog = remember {
-        mutableStateListOf<MovieItem>().apply {
-            addAll(MoviesSearchEngine.REAL_M3U_CATALOG)
-        }
-    }
+    val moviesCatalog = remember { mutableStateListOf<MovieItem>() }
 
     // Active currently playing movie
     var currentMovie by remember(initialStreamUrl) {
@@ -202,9 +198,9 @@ fun MoviesRoomScreen(
                 id = "m3u_active",
                 title = roomTitle.ifBlank { "فلم سينمائي متزامن" },
                 name = roomTitle.ifBlank { "فلم سينمائي متزامن" },
-                poster = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+                poster = "",
                 streamUrl = initialStreamUrl,
-                category = "أفلام ومسلسلات M3U",
+                category = "محتوى الأدمن",
                 duration = "مباشر",
                 year = "2024"
             )
@@ -338,7 +334,7 @@ fun MoviesRoomScreen(
                             )
                         }
                         if (mapped.isNotEmpty()) {
-                            moviesCatalog.removeAll { it.id.startsWith("admin_movies_") }
+                            moviesCatalog.removeAll { it.id == "admin_movies_${playlist.id}" || it.id.startsWith("admin_${playlist.id}_") }
                             moviesCatalog.addAll(0, mapped)
                         }
                     }
