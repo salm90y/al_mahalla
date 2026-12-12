@@ -76,13 +76,8 @@ export class ChatRoomDO {
     username: string;
     isStealth: boolean;
     member?: {
-      role: string;
-      hasCameraActive: boolean;
-      isFrontCamera: boolean;
-      isTalking: boolean;
-      voiceLevel: number;
-      avatarUrl: string;
-      preventRoomScreenshot: boolean;
+      type: string;
+      payload: Record<string, unknown>;
     };
   }>;
   currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
@@ -99,6 +94,7 @@ export class ChatRoomDO {
       this.currentVideo = null;
       this.currentMovie = null;
       await this.state.storage.delete("youtube_current_video");
+      await this.state.storage.delete("room_current_movie");
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
         try { ws.close(1000, "Room closed"); } catch {}
@@ -114,6 +110,14 @@ export class ChatRoomDO {
           if (savedVideo?.videoId) this.currentVideo = savedVideo;
         } catch (error) {
           console.warn("Unable to restore YouTube room state", error);
+        }
+      }
+      if (!this.currentMovie) {
+        try {
+          const savedMovie = await this.state.storage.get<typeof this.currentMovie>("room_current_movie");
+          if (savedMovie?.streamUrl) this.currentMovie = savedMovie;
+        } catch (error) {
+          console.warn("Unable to restore room stream state", error);
         }
       }
       const upgradeHeader = request.headers.get("Upgrade");
@@ -143,12 +147,21 @@ export class ChatRoomDO {
               status: "online",
               senderId: "server"
             }));
+            // Backward compatibility for older room clients that only listen for "presence".
+            server.send(JSON.stringify({
+              type: "presence",
+              userId: existingSession.userId,
+              username: existingSession.username,
+              status: "online",
+              senderId: "server"
+            }));
             if (existingSession.member) {
               server.send(JSON.stringify({
-                type: "yt_member_hello",
+                ...existingSession.member.payload,
+                type: existingSession.member.type,
                 userId: existingSession.userId,
                 username: existingSession.username,
-                ...existingSession.member,
+                userName: existingSession.username,
                 senderId: "server"
               }));
             }
@@ -217,17 +230,19 @@ export class ChatRoomDO {
           if (typeof event.data === "string") {
             try {
               const data = JSON.parse(event.data);
-              if (data.type === "yt_member_hello") {
+              if (data.type === "yt_member_hello" || data.type === "movie_member_hello") {
                 const currentSession = this.sessions.get(server);
                 if (currentSession) {
+                  // The server owns identity fields; never cache a client-supplied identity.
                   currentSession.member = {
-                    role: String(data.role || "مشاهد"),
-                    hasCameraActive: !!data.hasCameraActive,
-                    isFrontCamera: data.isFrontCamera !== false,
-                    isTalking: !!data.isTalking,
-                    voiceLevel: Number.isFinite(Number(data.voiceLevel)) ? Number(data.voiceLevel) : 0.15,
-                    avatarUrl: String(data.avatarUrl || ""),
-                    preventRoomScreenshot: !!data.preventRoomScreenshot
+                    type: data.type,
+                    payload: {
+                      ...data,
+                      userId: currentSession.userId,
+                      username: currentSession.username,
+                      userName: currentSession.username,
+                      senderId: "server"
+                    }
                   };
                 }
               }
@@ -265,16 +280,18 @@ export class ChatRoomDO {
                 const isSameMovie = this.currentMovie && this.currentMovie.streamUrl === data.streamUrl;
                 this.currentMovie = {
                   streamUrl: data.streamUrl,
-                  title: data.title || "فلم / مسلسل متزامن",
+                  title: data.title || "بث متزامن",
                   posterUrl: data.posterUrl || "",
                   isPlaying: isSameMovie ? this.currentMovie!.isPlaying : true,
                   positionSec: isSameMovie ? this.currentMovie!.positionSec : 0,
                   updatedAt: Date.now()
                 };
+                await this.state.storage.put("room_current_movie", this.currentMovie);
               } else if (data.type === "movie_playback_state" && this.currentMovie) {
                 this.currentMovie.isPlaying = !!data.isPlaying;
                 this.currentMovie.positionSec = Number(data.positionSec || 0);
                 this.currentMovie.updatedAt = Date.now();
+                await this.state.storage.put("room_current_movie", this.currentMovie);
               }
               if (data.type === "yt_video_change" && this.currentVideo) {
                 await this.state.storage.put("youtube_current_video", this.currentVideo);

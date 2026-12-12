@@ -476,7 +476,7 @@ class MoviesSyncWebSocket(
                     if (senderId == myId || senderId.startsWith("stealth_")) return
 
                     when (obj.optString("type")) {
-                        "presence" -> {
+                        "presence", "presence_room" -> {
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
                             val status = obj.optString("status", "online")
@@ -484,7 +484,7 @@ class MoviesSyncWebSocket(
                                 mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
                             }
                         }
-                        "movie_member_hello" -> {
+                        "movie_member_hello", "yt_member_hello" -> {
                             val uId = obj.optString("userId", senderId)
                             val uName = obj.optString("userName", obj.optString("username", "مشاهد"))
                             val role = obj.optString("role", "مشاهد")

@@ -2,7 +2,7 @@
 
 Run these checks in a staging environment with two ordinary test accounts and one administrator test account. Do not use production customer accounts or production data for destructive tests.
 
-## YouTube room presence and playback
+## YouTube, Movies, TV, and private M3U room presence and playback
 
 1. **Public room, existing member snapshot**
    - Sign in as the administrator and create a public YouTube room.
@@ -28,7 +28,14 @@ Run these checks in a staging environment with two ordinary test accounts and on
    - Close the room as its owner/admin; confirm clients receive the room-closed event and the stored video state is cleared.
    - Create a new room and confirm it does not inherit the previous room's video.
 
-5. **Privacy and membership**
+5. **Private M3U room**
+   - Create a private room, invite account A, and keep account B uninvited.
+   - Join as the owner and account A; confirm both appear in the live participant strip.
+   - Change the selected M3U/M3U8 stream as the owner; confirm account A receives and plays the same stream without waiting for the polling interval.
+   - Reconnect account A and confirm the current stream is restored immediately.
+   - Confirm account B is rejected before opening the room socket.
+
+6. **Privacy and membership**
    - Confirm stealth users remain hidden from presence snapshots.
    - Confirm leaving a room removes the member from other clients' presence lists.
    - Confirm a user cannot view or join a private room without a valid invitation/authorization.

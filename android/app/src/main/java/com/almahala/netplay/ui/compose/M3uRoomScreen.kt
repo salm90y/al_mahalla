@@ -76,6 +76,14 @@ data class ParsedM3uChannel(
     val groupTitle: String = "عام"
 )
 
+private data class M3uRoomMember(
+    val id: String,
+    val name: String,
+    val role: String = "مشاهد",
+    val hasCamera: Boolean = false,
+    val isSpeaking: Boolean = false
+)
+
 fun parseM3uContent(raw: String): List<ParsedM3uChannel> {
     val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val result = mutableListOf<ParsedM3uChannel>()
@@ -598,7 +606,6 @@ fun M3uLobbyScreen(
                                     Icon(Icons.Default.ArrowForward, contentDescription = "رجوع", tint = primaryBlue, modifier = Modifier.size(15.dp))
                                 }
                             }
-                        }
                     }
                 }
             }
@@ -1422,6 +1429,8 @@ fun M3uRoomScreen(
     val savedPlaylists = remember { mutableStateListOf<CloudflareClient.AdminM3uPlaylistItem>() }
     val parsedChannels = remember { mutableStateListOf<ParsedM3uChannel>() }
     var activeChannel by remember { mutableStateOf<ParsedM3uChannel?>(null) }
+    val liveRoomMembers = remember(roomId) { mutableStateMapOf<String, M3uRoomMember>() }
+    var lastRemoteRoomStream by remember { mutableStateOf("") }
     var isPlayerFullscreen by remember { mutableStateOf(false) }
     var isPlayerMuted by remember { mutableStateOf(false) }
     var isPlayerPaused by remember { mutableStateOf(false) }
@@ -1515,6 +1524,105 @@ fun M3uRoomScreen(
                 val fallback = ParsedM3uChannel("direct_1", playlistTitleInput.trim().ifBlank { "بث مباشر" }, url, groupTitle = "بث مباشر")
                 applyChannelListAndPlay(listOf(fallback), syncToServer = syncToServer)
             }
+        }
+    }
+
+    val roomSyncSocket = remember(roomId) {
+        MoviesSyncWebSocket(
+            context = context,
+            roomId = roomId,
+            isStealthMode = isStealthMode,
+            onMovieChangeReceived = { stream, title, poster ->
+                if (stream.isNotBlank()) {
+                    lastRemoteRoomStream = stream
+                    val existing = parsedChannels.find { it.streamUrl == stream }
+                    activeChannel = existing ?: ParsedM3uChannel(
+                        id = "room_sync_${stream.hashCode()}",
+                        name = title.ifBlank { "بث الغرفة" },
+                        streamUrl = stream,
+                        logoUrl = poster,
+                        groupTitle = "بث متزامن"
+                    )
+                    isPlayerPaused = false
+                    playerErrorText = null
+                }
+            },
+            onPlaybackStateReceived = { playing, _ ->
+                isPlayerPaused = !playing
+            },
+            onChatMessageReceived = { },
+            onStateRequested = { socket ->
+                socket.broadcastMemberHello(
+                    role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
+                    hasCameraActive = false,
+                    isFrontCamera = true,
+                    isTalking = false
+                )
+                if (isAdmin) {
+                    activeChannel?.let { channel ->
+                        socket.broadcastMovieChange(channel.streamUrl, channel.name, channel.logoUrl)
+                    }
+                }
+            },
+            onPresenceReceived = { userId, userName, status ->
+                if (userId.isNotBlank() && userId != currentUserId && !userId.startsWith("stealth_")) {
+                    if (status == "offline" || status == "left") {
+                        liveRoomMembers.remove(userId)
+                    } else {
+                        val old = liveRoomMembers[userId]
+                        liveRoomMembers[userId] = (old ?: M3uRoomMember(userId, userName.ifBlank { "مشاهد" })).copy(
+                            name = userName.ifBlank { old?.name ?: "مشاهد" }
+                        )
+                    }
+                }
+            },
+            onMemberHelloReceived = { userId, userName, role, hasCam, _, isTalking ->
+                if (userId.isNotBlank() && userId != currentUserId && !userId.startsWith("stealth_")) {
+                    val old = liveRoomMembers[userId]
+                    liveRoomMembers[userId] = M3uRoomMember(
+                        id = userId,
+                        name = userName.ifBlank { old?.name ?: "مشاهد" },
+                        role = role.ifBlank { "مشاهد" },
+                        hasCamera = hasCam,
+                        isSpeaking = isTalking
+                    )
+                }
+            },
+            onRoomClosed = {
+                Toast.makeText(context, "تم إغلاق غرفة المشاهدة", Toast.LENGTH_LONG).show()
+                onBack()
+            }
+        )
+    }
+
+    LaunchedEffect(accessVerified, roomId) {
+        if (!accessVerified || roomId.isBlank()) return@LaunchedEffect
+        roomSyncSocket.connect()
+        delay(350)
+        roomSyncSocket.broadcastMemberHello(
+            role = if (isAdmin) "مضيف الغرفة 👑" else "مشاهد",
+            hasCameraActive = false,
+            isFrontCamera = true,
+            isTalking = false
+        )
+        if (isAdmin) {
+            activeChannel?.let { roomSyncSocket.broadcastMovieChange(it.streamUrl, it.name, it.logoUrl) }
+        }
+    }
+
+    DisposableEffect(roomSyncSocket) {
+        onDispose { roomSyncSocket.disconnect() }
+    }
+
+    LaunchedEffect(activeChannel?.streamUrl) {
+        val stream = activeChannel?.streamUrl.orEmpty()
+        if (stream.isBlank()) return@LaunchedEffect
+        if (stream == lastRemoteRoomStream) {
+            lastRemoteRoomStream = ""
+            return@LaunchedEffect
+        }
+        if (isAdmin && accessVerified) {
+            roomSyncSocket.broadcastMovieChange(stream, activeChannel?.name.orEmpty(), activeChannel?.logoUrl.orEmpty())
         }
     }
 
@@ -1638,17 +1746,11 @@ fun M3uRoomScreen(
             containerColor = screenBg,
             topBar = {
                 if (!isPlayerFullscreen) {
-                    Surface(
-                        color = surfaceBg,
-                        shadowElevation = 1.dp,
-                        border = BorderStroke(0.6.dp, borderColor),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .statusBarsPadding()
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1726,11 +1828,12 @@ fun M3uRoomScreen(
                         .then(
                             if (isPlayerFullscreen) Modifier.fillMaxSize()
                             else Modifier
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                                .height(220.dp)
-                                .clip(RoundedCornerShape(16.dp))
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .height(212.dp)
+                                .clip(RoundedCornerShape(24.dp))
                         )
                         .background(Color.Black)
+                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp))
                 ) {
                     M3uMultiEngineVideoPlayer(
                         streamUrl = activeChannel?.streamUrl.orEmpty(),
@@ -1902,6 +2005,43 @@ fun M3uRoomScreen(
                                     tint = Color.White,
                                     modifier = Modifier.size(17.dp)
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (!isPlayerFullscreen) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = surfaceBg,
+                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("أعضاء الغرفة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                                Text("${liveRoomMembers.size + 1} متصل الآن", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textSecondary)
+                            }
+                            Surface(shape = CircleShape, color = Color(0xFF2563EB).copy(alpha = 0.12f), modifier = Modifier.size(30.dp)) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(currentUserName.take(1).ifBlank { "أ" }, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                }
+                            }
+                            liveRoomMembers.values.take(5).forEach { member ->
+                                Surface(shape = CircleShape, color = if (member.isSpeaking) Color(0xFFDCFCE7) else Color(0xFFEFF6FF), modifier = Modifier.size(30.dp)) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(member.name.take(1).ifBlank { "م" }, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1D4ED8))
+                                    }
+                                }
+                            }
+                            if (liveRoomMembers.size > 5) {
+                                Text("+${liveRoomMembers.size - 5}", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = primaryBlue)
                             }
                         }
                     }
