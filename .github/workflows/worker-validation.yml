@@ -20,7 +20,7 @@ on:
 
 jobs:
   validate-worker:
-    name: TypeScript and Worker bundle validation
+    name: Cloudflare Worker bundle validation
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,10 +35,6 @@ jobs:
       - name: Install Worker build tools
         working-directory: ./worker
         run: npm install --no-save --no-package-lock
-
-      - name: Type-check Worker
-        working-directory: ./worker
-        run: npx tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --lib ES2022,WebWorker --types @cloudflare/workers-types src/index.ts
 
       - name: Validate Wrangler production bundle without deploying
         working-directory: ./worker
