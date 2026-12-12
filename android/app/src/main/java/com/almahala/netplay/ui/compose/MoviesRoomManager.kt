@@ -190,7 +190,10 @@ object MoviesRoomManager {
                     mainHandler.post { onComplete(Result.failure(IOException("استجابة إنشاء غرفة الأفلام غير صالحة: " + e.message, e))) }
                     return
                 }
-                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام على الخادم (HTTP " + response.code + ")"))) }
+                val serverError = try { JSONObject(body.orEmpty()).optString("error").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
+                val requestId = try { JSONObject(body.orEmpty()).optString("requestId").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
+                val detail = serverError ?: body.orEmpty().take(240).ifBlank { "استجابة فارغة من الخادم" }
+                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام (HTTP ${response.code}): ${detail}" + (requestId?.let { " | رقم التتبع: $it" } ?: "")))) }
             }
         })
     }
