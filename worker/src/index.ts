@@ -2853,12 +2853,12 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
           }
           await db.prepare("UPDATE media_rooms SET payload_json = ? WHERE room_id = ?")
             .bind(JSON.stringify(payload), String(row.room_id)).run();
-          cleanedRoomIds.add(String(row.room_id));
           if (env?.CHAT_ROOM) {
             try {
               const roomDoId = env.CHAT_ROOM.idFromName(String(row.room_id));
               const roomDo = env.CHAT_ROOM.get(roomDoId);
               await roomDo.fetch("https://chat-room/clear-legacy-media", { method: "POST" });
+              cleanedRoomIds.add(String(row.room_id));
             } catch (doCleanupError) {
               console.warn("Unable to clear legacy playback state for room", row?.room_id, doCleanupError);
             }
