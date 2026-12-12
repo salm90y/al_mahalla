@@ -172,8 +172,9 @@ object MoviesRoomManager {
                 mainHandler.post { onComplete(Result.failure(IOException("تعذر إنشاء غرفة الأفلام على الخادم: " + e.message, e))) }
             }
             override fun onResponse(call: Call, response: Response) {
+                var body: String? = null
                 try {
-                    val body = response.body?.string()
+                    body = response.body?.string()
                     if (response.isSuccessful && !body.isNullOrBlank()) {
                         val json = JSONObject(body)
                         val rObj = json.optJSONObject("room")
@@ -190,7 +191,10 @@ object MoviesRoomManager {
                     mainHandler.post { onComplete(Result.failure(IOException("استجابة إنشاء غرفة الأفلام غير صالحة: " + e.message, e))) }
                     return
                 }
-                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام على الخادم (HTTP " + response.code + ")"))) }
+                val serverError = try { JSONObject(body.orEmpty()).optString("error").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
+                val requestId = try { JSONObject(body.orEmpty()).optString("requestId").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
+                val detail = serverError ?: body.orEmpty().take(240).ifBlank { "استجابة فارغة من الخادم" }
+                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام (HTTP ${response.code}): ${detail}" + (requestId?.let { " | رقم التتبع: $it" } ?: "")))) }
             }
         })
     }
