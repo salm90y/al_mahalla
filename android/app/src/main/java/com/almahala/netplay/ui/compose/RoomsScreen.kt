@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -34,6 +35,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation.NavController
 import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.network.CloudflareClient
@@ -63,12 +66,27 @@ fun RoomsScreen(
     val isDark = isAppInDarkTheme()
     val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
     val accessibleM3uRooms = remember { mutableStateListOf<CloudflareClient.M3uRoomItem>() }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(isAdmin) {
+    fun refreshM3uRooms() {
         CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
             accessibleM3uRooms.clear()
             accessibleM3uRooms.addAll(list)
         }
+    }
+
+    LaunchedEffect(isAdmin) {
+        refreshM3uRooms()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshM3uRooms()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val hasM3uAccess = isAdmin || accessibleM3uRooms.isNotEmpty()
@@ -118,11 +136,11 @@ fun RoomsScreen(
                 add(
                     RoomItemData(
                         type = RoomType.M3U_ADMIN,
-                        title = "غرفة المشاهدة الخاصة",
+                        title = "غرفة M3U",
                         subtitle = if (isAdmin) {
-                            "إضافة قوائم وروابط مشاهدة خاصة ومشاركتها مع الحسابات"
+                            "غرف المشاهدة الخاصة (M3U / TS / MP4) من الإدارة (${accessibleM3uRooms.size})"
                         } else {
-                            "غرف المشاهدة الخاصة المخصصة لك (${accessibleM3uRooms.size})"
+                            "غرف البث المخصصة لك (${accessibleM3uRooms.size})"
                         },
                         icon = Icons.Default.PlaylistPlay,
                         badgeText = if (isAdmin) "أدمن" else "مضاف"

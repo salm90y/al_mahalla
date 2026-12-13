@@ -1547,6 +1547,348 @@ object AdminApiClient {
         )
     }
 
+    // ----------------- Admin Room Media Management (Movies .m3u / TV .m3u / Private M3U .m3u/.ts/.m3u8/.mp4) -----------------
+    fun fetchRoomMediaList(
+        context: Context,
+        targetFilter: String = "",
+        callback: (Boolean, List<com.almahala.admin.model.AdminRoomMediaItem>, String?) -> Unit
+    ) {
+        val qs = if (targetFilter.isNotBlank()) "?target=${URLEncoder.encode(targetFilter.trim(), "UTF-8")}" else ""
+        executeWithFallback(context, "/api/admin/room-media/list$qs", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("items") ?: JSONArray()
+                val list = mutableListOf<com.almahala.admin.model.AdminRoomMediaItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    list.add(parseRoomMediaItem(context, o))
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر قراءة قائمة ملفات الغرف")
+            }
+        }
+    }
+
+    fun saveRoomMediaSource(
+        context: Context,
+        targetRoom: String,
+        title: String,
+        fileType: String,
+        streamUrl: String,
+        m3uContent: String,
+        invitedUserIds: List<String>,
+        callback: (Boolean, com.almahala.admin.model.AdminRoomMediaItem?, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("target_room", targetRoom.trim().lowercase())
+            put("title", title.trim())
+            put("file_type", fileType.trim().lowercase())
+            put("stream_url", streamUrl.trim())
+            put("m3u_content", m3uContent)
+            put("invited_user_ids", JSONArray(invitedUserIds))
+        }
+        executeWithFallback(context, "/api/admin/room-media/save", "POST", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            try {
+                val itemObj = JSONObject(resp).optJSONObject("item")
+                val parsed = itemObj?.let { parseRoomMediaItem(context, it) }
+                callback(true, parsed, null)
+            } catch (_: Exception) {
+                callback(true, null, null)
+            }
+        }
+    }
+
+    fun uploadRoomMediaFromUri(
+        context: Context,
+        fileUri: Uri,
+        targetRoom: String,
+        title: String,
+        invitedUserIds: List<String>,
+        onProgress: (Int, Long, Long) -> Unit,
+        callback: (Boolean, com.almahala.admin.model.AdminRoomMediaItem?, String?) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        val token = getAuthToken(appCtx)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, null, "انتهت جلسة المدير") }
+            return
+        }
+        thread(start = true) {
+            try {
+                var detectedName = "media_${System.currentTimeMillis()}"
+                var detectedSize = -1L
+                appCtx.contentResolver.query(fileUri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIdx >= 0) detectedName = cursor.getString(nameIdx) ?: detectedName
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) detectedSize = cursor.getLong(sizeIdx)
+                    }
+                }
+                if (detectedSize <= 0L) {
+                    appCtx.contentResolver.openAssetFileDescriptor(fileUri, "r")?.use { afd ->
+                        if (afd.length > 0L) detectedSize = afd.length
+                    }
+                }
+                val lowerName = detectedName.lowercase()
+                val ext = lowerName.substringAfterLast('.', "").ifBlank { "m3u" }
+                val allowed = if (targetRoom == "m3u_private") setOf("m3u", "ts", "m3u8", "mp4") else setOf("m3u")
+                if (!allowed.contains(ext)) {
+                    val hint = if (targetRoom == "m3u_private") "(.m3u, .ts, .m3u8, .mp4)" else "(.m3u فقط)"
+                    mainHandler.post { callback(false, null, "صيغة الملف غير متوافقة مع هذا القسم $hint") }
+                    return@thread
+                }
+
+                val safeTitle = title.trim().ifBlank { detectedName.substringBeforeLast('.') }
+                val baseUrl = getBaseUrl(appCtx)
+
+                // Files larger than 12 MB use R2 multipart upload cleanly
+                if (detectedSize > 12L * 1024L * 1024L) {
+                    val mpRes = uploadLargeRoomMediaMultipartSync(
+                        context = appCtx,
+                        baseUrl = baseUrl,
+                        token = token,
+                        fileUri = fileUri,
+                        fileName = detectedName,
+                        totalSize = detectedSize,
+                        targetRoom = targetRoom,
+                        title = safeTitle,
+                        fileType = ext,
+                        invitedUserIds = invitedUserIds,
+                        onProgress = onProgress
+                    )
+                    mainHandler.post {
+                        if (mpRes.first != null) {
+                            onProgress(100, detectedSize, detectedSize)
+                            callback(true, mpRes.first, null)
+                        } else {
+                            callback(false, null, mpRes.second ?: "تعذر رفع الملف الكبير")
+                        }
+                    }
+                    return@thread
+                }
+
+                val streamBody = object : RequestBody() {
+                    override fun contentType(): MediaType? = "application/octet-stream".toMediaTypeOrNull()
+                    override fun contentLength(): Long = if (detectedSize > 0L) detectedSize else -1L
+                    override fun writeTo(sink: BufferedSink) {
+                        val input = appCtx.contentResolver.openInputStream(fileUri)
+                            ?: throw IOException("تعذر فتح الملف المختار")
+                        input.use { stream ->
+                            val buf = ByteArray(64 * 1024)
+                            var sent = 0L
+                            var lastUiAt = 0L
+                            while (true) {
+                                val read = stream.read(buf)
+                                if (read == -1) break
+                                sink.write(buf, 0, read)
+                                sent += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiAt >= 100L || (detectedSize > 0L && sent >= detectedSize)) {
+                                    lastUiAt = now
+                                    val pct = if (detectedSize > 0L) ((sent * 100L) / detectedSize).toInt().coerceIn(0, 99) else 50
+                                    mainHandler.post { onProgress(pct, sent, detectedSize.coerceAtLeast(sent)) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/room-media/upload")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-Target-Room", targetRoom)
+                    .addHeader("X-Media-Title", URLEncoder.encode(safeTitle, "UTF-8"))
+                    .addHeader("X-File-Name", URLEncoder.encode(detectedName, "UTF-8"))
+                    .addHeader("X-Invited-Users", URLEncoder.encode(JSONArray(invitedUserIds).toString(), "UTF-8"))
+                    .post(streamBody)
+                    .build()
+
+                apkUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (resp.isSuccessful) {
+                        val parsed = JSONObject(raw).optJSONObject("item")?.let { parseRoomMediaItem(appCtx, it) }
+                        mainHandler.post {
+                            onProgress(100, detectedSize.coerceAtLeast(1L), detectedSize.coerceAtLeast(1L))
+                            callback(true, parsed, null)
+                        }
+                    } else {
+                        val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع الملف (${resp.code})" }
+                        mainHandler.post { callback(false, null, msg) }
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { callback(false, null, "تعذر رفع الملف: ${e.message ?: "خطأ في الشبكة"}") }
+            }
+        }
+    }
+
+    private fun uploadLargeRoomMediaMultipartSync(
+        context: Context,
+        baseUrl: String,
+        token: String,
+        fileUri: Uri,
+        fileName: String,
+        totalSize: Long,
+        targetRoom: String,
+        title: String,
+        fileType: String,
+        invitedUserIds: List<String>,
+        onProgress: (Int, Long, Long) -> Unit
+    ): Pair<com.almahala.admin.model.AdminRoomMediaItem?, String?> {
+        val startJson = JSONObject().apply {
+            put("target_room", targetRoom)
+            put("file_name", fileName)
+        }
+        val startReq = Request.Builder()
+            .url("$baseUrl/api/admin/room-media/multipart/start")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post(startJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        var uploadId = ""
+        var r2Key = ""
+        apkUploadClient.newCall(startReq).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                    .ifBlank { "فشل بدء رفع الملف (${resp.code})" }
+                return Pair(null, msg)
+            }
+            val j = JSONObject(raw)
+            uploadId = j.optString("upload_id")
+            r2Key = j.optString("r2_key")
+        }
+        if (uploadId.isBlank() || r2Key.isBlank()) {
+            return Pair(null, "لم يتم استلام معرف الرفع من الخادم")
+        }
+
+        val partSize = 6 * 1024 * 1024 // 6MB chunks (>5MB R2 minimum)
+        val partsArr = JSONArray()
+        var totalSent = 0L
+        val input = context.contentResolver.openInputStream(fileUri)
+            ?: return Pair(null, "تعذر قراءة الملف")
+        input.use { stream ->
+            val buf = ByteArray(partSize)
+            var partNumber = 1
+            while (true) {
+                var filled = 0
+                while (filled < partSize) {
+                    val r = stream.read(buf, filled, partSize - filled)
+                    if (r == -1) break
+                    filled += r
+                }
+                if (filled <= 0) break
+
+                val partBody = buf.toRequestBody("application/octet-stream".toMediaTypeOrNull(), 0, filled)
+                val partUrl = "$baseUrl/api/admin/room-media/multipart/part?r2Key=${URLEncoder.encode(r2Key, "UTF-8")}&uploadId=${URLEncoder.encode(uploadId, "UTF-8")}&partNumber=$partNumber"
+                val partReq = Request.Builder()
+                    .url(partUrl)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .post(partBody)
+                    .build()
+
+                apkUploadClient.newCall(partReq).execute().use { pResp ->
+                    val pRaw = pResp.body?.string() ?: "{}"
+                    if (!pResp.isSuccessful) {
+                        val msg = runCatching { JSONObject(pRaw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع الجزء $partNumber" }
+                        return Pair(null, msg)
+                    }
+                    val pj = JSONObject(pRaw)
+                    partsArr.put(JSONObject().apply {
+                        put("partNumber", pj.optInt("partNumber", partNumber))
+                        put("etag", pj.optString("etag"))
+                    })
+                }
+                totalSent += filled
+                val pct = if (totalSize > 0L) ((totalSent * 100L) / totalSize).toInt().coerceIn(0, 99) else 50
+                mainHandler.post { onProgress(pct, totalSent, totalSize) }
+                partNumber++
+            }
+        }
+
+        val completeJson = JSONObject().apply {
+            put("r2_key", r2Key)
+            put("upload_id", uploadId)
+            put("target_room", targetRoom)
+            put("title", title)
+            put("file_type", fileType)
+            put("file_size", totalSent)
+            put("invited_user_ids", JSONArray(invitedUserIds))
+            put("parts", partsArr)
+        }
+        val completeReq = Request.Builder()
+            .url("$baseUrl/api/admin/room-media/multipart/complete")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post(completeJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        apkUploadClient.newCall(completeReq).execute().use { cResp ->
+            val raw = cResp.body?.string() ?: "{}"
+            if (cResp.isSuccessful) {
+                val parsed = JSONObject(raw).optJSONObject("item")?.let { parseRoomMediaItem(context, it) }
+                return Pair(parsed, null)
+            } else {
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                    .ifBlank { "فشل إتمام رفع الملف (${cResp.code})" }
+                return Pair(null, msg)
+            }
+        }
+    }
+
+    fun deleteRoomMedia(
+        context: Context,
+        id: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val body = JSONObject().apply { put("id", id) }
+        executeWithFallback(context, "/api/admin/room-media/delete", "POST", body.toString()) { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    private fun parseRoomMediaItem(context: Context, o: JSONObject): com.almahala.admin.model.AdminRoomMediaItem {
+        val itemsArr = o.optJSONArray("items")
+        val invArr = o.optJSONArray("invited_user_ids")
+        val invited = mutableListOf<String>()
+        if (invArr != null) {
+            for (i in 0 until invArr.length()) {
+                val s = invArr.optString(i).trim()
+                if (s.isNotEmpty()) invited.add(s)
+            }
+        }
+        return com.almahala.admin.model.AdminRoomMediaItem(
+            id = o.optString("id"),
+            targetRoom = o.optString("target_room", "movies"),
+            title = o.optString("title", ""),
+            fileType = o.optString("file_type", "m3u"),
+            sourceType = o.optString("source_type", "url"),
+            streamUrl = normalizeMediaUrl(context, o.optString("stream_url", "")),
+            r2Key = o.optString("r2_key", ""),
+            itemsCount = itemsArr?.length() ?: o.optInt("items_count", 0),
+            invitedUserIds = invited,
+            linkedRoomId = o.optString("linked_room_id", ""),
+            fileSize = o.optLong("file_size", 0L),
+            createdBy = o.optString("created_by", ""),
+            createdAt = o.optLong("created_at", 0L),
+            updatedAt = o.optLong("updated_at", 0L)
+        )
+    }
+
     private fun executeWithFallback(
         context: Context,
         path: String,

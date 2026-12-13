@@ -977,9 +977,7 @@ object CallSignalingManager {
     fun startRecipientRingtone(context: Context, roomId: String = globalIncomingCall?.callRoomId.orEmpty()) {
         val appCtx = context.applicationContext ?: context
         if (!AppSettingsManager.shouldPlayCallSound(appCtx)) return
-        try {
-            RealVoipEngine.onVoipCallSessionStateChanged?.invoke(true)
-        } catch (_: Throwable) {}
+        RealVoipEngine.notifyVoipCallSessionChanged(true)
         synchronized(ringLock) {
             val alreadyPlayingSameRoom = roomId.isNotBlank() &&
                 activeRingingRoomId == roomId &&

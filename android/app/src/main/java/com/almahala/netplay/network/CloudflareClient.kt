@@ -392,6 +392,7 @@ fun getBaseUrl(context: Context): String {
         }
         return saved
     }
+    fun getDefaultBaseUrl(): String = DEFAULT_BASE_URL
 fun setBaseUrl(context: Context, url: String) {
         getPrefs(context).edit().putString(KEY_BASE_URL, url.trimEnd('/')).apply()
     }
@@ -5228,7 +5229,10 @@ override fun onResponse(call: Call, response: Response) {
         val hostName: String,
         val invitedUserIds: List<String>,
         val createdAt: Long,
-        val lastActive: Long
+        val lastActive: Long,
+        val fileType: String = "m3u",
+        val currentChannelTitle: String = "",
+        val privacyMode: String = "PRIVATE"
     )
 
     private fun parseM3uRoomJson(obj: JSONObject): M3uRoomItem {
@@ -5250,7 +5254,10 @@ override fun onResponse(call: Call, response: Response) {
             hostName = obj.optString("hostName", "المدير"),
             invitedUserIds = invitedList,
             createdAt = obj.optLong("createdAt", 0L),
-            lastActive = obj.optLong("lastActive", 0L)
+            lastActive = obj.optLong("lastActive", 0L),
+            fileType = obj.optString("fileType", obj.optString("file_type", "m3u")),
+            currentChannelTitle = obj.optString("currentChannelTitle", obj.optString("channelTitle", "")),
+            privacyMode = obj.optString("privacyMode", if (invitedList.contains("*")) "PUBLIC" else "PRIVATE")
         )
     }
 
@@ -5260,12 +5267,15 @@ override fun onResponse(call: Call, response: Response) {
             mainHandler.post { callback(emptyList()) }
             return
         }
-        val req = Request.Builder()
+        val uid = getCurrentUserId(context)
+        val uname = getCurrentUsername(context)
+        val reqBuilder = Request.Builder()
             .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/list")
             .addHeader("Authorization", "Bearer $token")
             .get()
-            .build()
-        httpClient.newCall(req).enqueue(object : Callback {
+        if (uid.isNotBlank()) reqBuilder.addHeader("X-User-Id", uid)
+        if (uname.isNotBlank()) reqBuilder.addHeader("X-User-Name", uname)
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post { callback(emptyList()) }
             }
@@ -5285,6 +5295,87 @@ override fun onResponse(call: Call, response: Response) {
                         } catch (_: Exception) {}
                     }
                     mainHandler.post { callback(emptyList()) }
+                }
+            }
+        })
+    }
+
+    fun fetchM3uRoomLatest(context: Context, roomId: String, callback: (M3uRoomItem?) -> Unit) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty() || roomId.isBlank()) {
+            mainHandler.post { callback(null) }
+            return
+        }
+        val uid = getCurrentUserId(context)
+        val uname = getCurrentUsername(context)
+        val encId = try { URLEncoder.encode(roomId.trim(), "UTF-8") } catch (_: Exception) { roomId.trim() }
+        val reqBuilder = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/get?id=$encId")
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+        if (uid.isNotBlank()) reqBuilder.addHeader("X-User-Id", uid)
+        if (uname.isNotBlank()) reqBuilder.addHeader("X-User-Name", uname)
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(null) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val rObj = json.optJSONObject("room")
+                            val room = rObj?.let { parseM3uRoomJson(it) }
+                            mainHandler.post { callback(room) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(null) }
+                }
+            }
+        })
+    }
+
+    fun verifyM3uRoomByCode(
+        context: Context,
+        code: String,
+        callback: (Boolean, M3uRoomItem?, String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        val cleanCode = code.trim()
+        if (token.isNullOrEmpty() || cleanCode.isBlank()) {
+            mainHandler.post { callback(false, null, "يرجى إدخال كود الغرفة الصحيح") }
+            return
+        }
+        val uid = getCurrentUserId(context)
+        val uname = getCurrentUsername(context)
+        val encCode = try { URLEncoder.encode(cleanCode, "UTF-8") } catch (_: Exception) { cleanCode }
+        val reqBuilder = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/m3u/rooms/get?code=$encCode")
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+        if (uid.isNotBlank()) reqBuilder.addHeader("X-User-Id", uid)
+        if (uname.isNotBlank()) reqBuilder.addHeader("X-User-Name", uname)
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "تعذر الاتصال بالسيرفر للتحقق من الكود") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(raw)
+                            val rObj = json.optJSONObject("room")
+                            val room = rObj?.let { parseM3uRoomJson(it) }
+                            if (room != null) {
+                                mainHandler.post { callback(true, room, null) }
+                                return
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    val err = try { JSONObject(raw).optString("error", "لم يتم العثور على الغرفة أو ليست مصرحة لحسابك") } catch (_: Exception) { "لم يتم العثور على الغرفة" }
+                    mainHandler.post { callback(false, null, err) }
                 }
             }
         })

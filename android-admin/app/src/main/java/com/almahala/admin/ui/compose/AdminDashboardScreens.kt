@@ -316,12 +316,13 @@ fun AdminDashboardRoot(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             val navItems = listOf(
                                 Triple(0, "القيادة", Icons.Default.Analytics),
                                 Triple(1, "الحسابات", Icons.Default.People),
+                                Triple(7, "البث", Icons.Default.LiveTv),
                                 Triple(6, "Zego", Icons.Default.GraphicEq),
                                 Triple(2, "الإشعارات", Icons.Default.Campaign),
                                 Triple(3, "البيانات", Icons.Default.Dns),
@@ -340,19 +341,19 @@ fun AdminDashboardRoot(
                                         .clickable { selectedTab = idx }
                                 ) {
                                     Column(
-                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 2.dp),
+                                        modifier = Modifier.padding(vertical = 7.dp, horizontal = 1.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         Icon(
                                             imageVector = icon,
                                             contentDescription = label,
                                             tint = if (selected) primaryAccent else textMuted,
-                                            modifier = Modifier.size(19.dp)
+                                            modifier = Modifier.size(18.dp)
                                         )
                                         Text(
                                             text = label,
-                                            fontSize = 10.sp,
+                                            fontSize = 9.sp,
                                             fontFamily = TajawalFontFamily,
                                             fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
                                             color = if (selected) primaryAccent else textMuted,
@@ -380,7 +381,8 @@ fun AdminDashboardRoot(
                         onOpenUsers = { selectedTab = 1 },
                         onOpenBroadcasts = { selectedTab = 2 },
                         onOpenData = { selectedTab = 3 },
-                        onOpenZegoMonitor = { selectedTab = 6 }
+                        onOpenZegoMonitor = { selectedTab = 6 },
+                        onOpenRoomMedia = { selectedTab = 7 }
                     )
                     1 -> AccountsConsoleTab(
                         users = allUsers,
@@ -438,6 +440,10 @@ fun AdminDashboardRoot(
                         onRefresh = { refreshAllData() }
                     )
                     6 -> ZegoDiagnosticsMonitorTab(isDark = isDark)
+                    7 -> AdminRoomMediaTab(
+                        users = allUsers,
+                        isDark = isDark
+                    )
                 }
             }
         }
@@ -452,7 +458,8 @@ private fun ConsoleCommandTab(
     onOpenUsers: () -> Unit,
     onOpenBroadcasts: () -> Unit,
     onOpenData: () -> Unit,
-    onOpenZegoMonitor: () -> Unit
+    onOpenZegoMonitor: () -> Unit,
+    onOpenRoomMedia: () -> Unit
 ) {
     val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
     val elevated = if (isDark) ConsoleElevatedDark else ConsoleElevatedLight
@@ -556,6 +563,62 @@ private fun ConsoleCommandTab(
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
                         color = CommandCyan
+                    )
+                }
+            }
+        }
+
+        // Quick Shortcut Banner to Room Media Manager (Movies .m3u / TV .m3u / Private .m3u/.ts/.m3u8/.mp4)
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = primaryAccent.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenRoomMedia)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LiveTv,
+                            contentDescription = null,
+                            tint = primaryAccent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "إدارة بث الغرف (M3U / TS / M3U8 / MP4)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "رفع وإدارة ملفات غرفة الأفلام، القنوات، والمشاهدة الخاصة",
+                                fontSize = 10.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+                    Text(
+                        text = "إدارة",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = primaryAccent
                     )
                 }
             }

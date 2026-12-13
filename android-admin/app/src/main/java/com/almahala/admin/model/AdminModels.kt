@@ -238,6 +238,23 @@ data class AdminAgoraConfig(
     val updatedAt: Long = 0L
 )
 
+data class AdminRoomMediaItem(
+    val id: String = "",
+    val targetRoom: String = "movies", // "movies" | "tv" | "m3u_private"
+    val title: String = "",
+    val fileType: String = "m3u",    // "m3u" | "ts" | "m3u8" | "mp4"
+    val sourceType: String = "url",  // "url" | "file" | "text"
+    val streamUrl: String = "",
+    val r2Key: String = "",
+    val itemsCount: Int = 0,
+    val invitedUserIds: List<String> = emptyList(),
+    val linkedRoomId: String = "",
+    val fileSize: Long = 0L,
+    val createdBy: String = "",
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

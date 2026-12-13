@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -35,8 +36,28 @@ object RealVoipEngine {
         }
     }
 
-    /** Optional hook invoked on background/caller thread when a 1-to-1 VoIP session starts or stops. */
+    /** Optional legacy hook invoked on background/caller thread when a 1-to-1 VoIP session starts or stops. */
     @Volatile var onVoipCallSessionStateChanged: ((active: Boolean) -> Unit)? = null
+    private val voipSessionListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
+
+    fun addVoipCallSessionListener(listener: (Boolean) -> Unit) {
+        if (!voipSessionListeners.contains(listener)) {
+            voipSessionListeners.add(listener)
+        }
+    }
+
+    fun removeVoipCallSessionListener(listener: (Boolean) -> Unit) {
+        voipSessionListeners.remove(listener)
+    }
+
+    fun notifyVoipCallSessionChanged(active: Boolean) {
+        try {
+            onVoipCallSessionStateChanged?.invoke(active)
+        } catch (_: Throwable) {}
+        voipSessionListeners.forEach { listener ->
+            try { listener(active) } catch (_: Throwable) {}
+        }
+    }
 
     fun isSessionActive(): Boolean = hasActiveSession.get()
 
@@ -194,9 +215,7 @@ object RealVoipEngine {
         isSpeaker.set(speakerOn)
         isMuted.set(false)
 
-        try {
-            onVoipCallSessionStateChanged?.invoke(true)
-        } catch (_: Throwable) {}
+        notifyVoipCallSessionChanged(true)
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         requestVoiceAudioFocus(audioManager)
@@ -304,7 +323,7 @@ object RealVoipEngine {
             }
             audioManager?.isMicrophoneMute = false
             if (wasActive) {
-                try { onVoipCallSessionStateChanged?.invoke(false) } catch (_: Throwable) {}
+                notifyVoipCallSessionChanged(false)
             }
             logAudioState(context, "stopVoipSession")
         } catch (_: Exception) {}

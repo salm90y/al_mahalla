@@ -15,6 +15,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -32,7 +34,10 @@ data class PublicMoviesRoom(
     val isLive: Boolean = true,
     val durationText: String = "مباشر",
     val privacyMode: RoomPrivacyMode = RoomPrivacyMode.PUBLIC,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val isInvited: Boolean = false,
+    val invitedByName: String = "",
+    val isFriendRoom: Boolean = false
 )
 
 object MoviesRoomManager {
@@ -41,13 +46,37 @@ object MoviesRoomManager {
     private const val KEY_LOCAL_ROOMS = "active_movies_real_rooms_json"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    val sharedSyncHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    // In-memory list of genuine real active rooms
+    val DEFAULT_OFFICIAL_MOVIES_ROOMS = listOf(
+        PublicMoviesRoom(
+            roomId = "mov_main_cinema",
+            roomCode = "#MOV-CINEMA",
+            title = "سينما الأفلام والمسلسلات الرسمية",
+            hostName = "إدارة المحلة",
+            hostId = "u_ahmed_1986",
+            hostAvatarBg = Color(0xFF2563EB),
+            currentMovieTitle = "ولاد رزق 3: القاضية (2024)",
+            streamUrl = "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4",
+            posterUrl = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
+            viewersCount = 1,
+            isLive = true,
+            durationText = "مباشر 4K",
+            privacyMode = RoomPrivacyMode.PUBLIC
+        )
+    )
+
     val activeRealRooms = mutableListOf<PublicMoviesRoom>()
 
     private fun getPrefs(context: Context): SharedPreferences {
@@ -56,27 +85,21 @@ object MoviesRoomManager {
 
     fun isAppOwner(context: Context): Boolean {
         return try {
-            val u = UserManager.getCurrentUser(context) ?: return false
-            val role = u.role.trim().lowercase()
-            u.id.trim().equals("u_ahmed_1986", ignoreCase = true) ||
-                role in setOf("admin", "أدمن", "مدير", "manager", "superadmin")
+            val u = UserManager.getCurrentUser(context)
+            val name = (u?.username ?: CloudflareClient.getCurrentUsername(context)).trim()
+            val email = (u?.email ?: "").trim()
+            val role = (u?.role ?: "").trim()
+            val uid = (u?.id ?: CloudflareClient.getCurrentUserId(context)).trim()
+            email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                uid == "u_ahmed_1986" ||
+                role == "مدير" ||
+                role == "أدمن" ||
+                name.equals("ahmed", ignoreCase = true) ||
+                name.equals("ahmed1986y5", ignoreCase = true) ||
+                name.equals("ahmed1986", ignoreCase = true)
         } catch (_: Throwable) {
             false
         }
-    }
-
-    private fun parsePrivacyMode(raw: String): RoomPrivacyMode = when (raw.trim().uppercase()) {
-        "PUBLIC" -> RoomPrivacyMode.PUBLIC
-        "FRIENDS" -> RoomPrivacyMode.FRIENDS
-        "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
-        "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
-        else -> RoomPrivacyMode.FRIENDS
-    }
-
-    private fun toApiPrivacyMode(mode: RoomPrivacyMode): String = when (mode) {
-        RoomPrivacyMode.PUBLIC -> "PUBLIC"
-        RoomPrivacyMode.FRIENDS -> "FRIENDS"
-        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
     }
 
     fun updateRoomMovie(context: Context, roomId: String, streamUrl: String, movieTitle: String, posterUrl: String) {
@@ -114,95 +137,40 @@ object MoviesRoomManager {
         })
     }
 
+    /**
+     * User room creation is strictly disabled; rooms are managed centrally by Admin.
+     */
     fun createRealRoom(
         context: Context,
         title: String,
         privacyMode: RoomPrivacyMode,
-        initialStreamUrl: String = "",
-        initialMovieTitle: String = "اختر فيلماً من مكتبة الأدمن",
-        initialPosterUrl: String = "",
+        initialStreamUrl: String = "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4",
+        initialMovieTitle: String = "ولاد رزق 3: القاضية",
+        initialPosterUrl: String = "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80",
         onComplete: (Result<PublicMoviesRoom>) -> Unit
     ) {
-        val hostName = CloudflareClient.getCurrentUsername(context).ifBlank { "مضيف الغرفة" }
-        val hostId = CloudflareClient.getCurrentUserId(context)
-        val cleanTitle = if (title.isBlank()) "سينما $hostName" else title.trim()
-
-        val codeNum = Random.nextInt(100000, 999999)
-        val roomCode = "#MOV-$codeNum"
-        val roomId = "mov_room_$codeNum"
-
-        val room = PublicMoviesRoom(
-            roomId = roomId,
-            roomCode = roomCode,
-            title = cleanTitle,
-            hostName = hostName,
-            hostId = hostId,
-            hostAvatarBg = Color(0xFF2563EB),
-            currentMovieTitle = initialMovieTitle,
-            streamUrl = initialStreamUrl,
-            posterUrl = initialPosterUrl,
-            viewersCount = 1,
-            isLive = true,
-            privacyMode = privacyMode,
-            createdAt = System.currentTimeMillis()
-        )
-
-        val baseUrl = CloudflareClient.getBaseUrl(context)
-        val jsonBody = JSONObject().apply {
-            put("roomId", roomId)
-            put("roomCode", roomCode)
-            put("title", cleanTitle)
-            put("hostName", hostName)
-            put("hostId", hostId)
-            put("streamUrl", initialStreamUrl)
-            put("movieTitle", initialMovieTitle)
-            put("posterUrl", initialPosterUrl)
-            put("privacy", toApiPrivacyMode(privacyMode))
-            put("privacyMode", toApiPrivacyMode(privacyMode))
+        mainHandler.post {
+            onComplete(Result.failure(Exception("إنشاء غرف الأفلام متاح من تطبيق الإدارة فقط")))
         }
+    }
 
-        val request = Request.Builder()
-            .url("$baseUrl/api/movies/rooms/create")
-            .withAuthHeaders(context)
-            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onComplete(Result.failure(IOException("تعذر إنشاء غرفة الأفلام على الخادم: " + e.message, e))) }
-            }
-            override fun onResponse(call: Call, response: Response) {
-                var body: String? = null
-                try {
-                    body = response.body?.string()
-                    if (response.isSuccessful && !body.isNullOrBlank()) {
-                        val json = JSONObject(body)
-                        val rObj = json.optJSONObject("room")
-                        if (rObj != null) {
-                            val serverRoom = parseRoomJson(rObj)
-                            activeRealRooms.removeAll { it.roomId == room.roomId }
-                            activeRealRooms.add(0, serverRoom)
-                            saveRoomLocally(context, serverRoom)
-                            mainHandler.post { onComplete(Result.success(serverRoom)) }
-                            return
-                        }
-                    }
-                } catch (e: Exception) {
-                    mainHandler.post { onComplete(Result.failure(IOException("استجابة إنشاء غرفة الأفلام غير صالحة: " + e.message, e))) }
-                    return
-                }
-                val serverError = try { JSONObject(body.orEmpty()).optString("error").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
-                val requestId = try { JSONObject(body.orEmpty()).optString("requestId").takeIf { it.isNotBlank() } } catch (_: Exception) { null }
-                val detail = serverError ?: body.orEmpty().take(240).ifBlank { "استجابة فارغة من الخادم" }
-                mainHandler.post { onComplete(Result.failure(IOException("فشل إنشاء غرفة الأفلام (HTTP ${response.code}): ${detail}" + (requestId?.let { " | رقم التتبع: $it" } ?: "")))) }
-            }
-        })
+    private fun isRoomVisibleToUser(room: PublicMoviesRoom, currentUserId: String, currentUserName: String, isOwner: Boolean): Boolean {
+        if (isOwner) return true
+        val isMine = (currentUserId.isNotBlank() && room.hostId.equals(currentUserId, ignoreCase = true)) ||
+            (currentUserName.isNotBlank() && room.hostName.equals(currentUserName, ignoreCase = true))
+        return room.privacyMode == RoomPrivacyMode.PUBLIC || room.isInvited || room.isFriendRoom || isMine
     }
 
     fun fetchRealPublicRooms(context: Context, onResult: (List<PublicMoviesRoom>) -> Unit) {
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val isOwner = isAppOwner(context)
-        val endpoint = if (isOwner) "$baseUrl/api/movies/rooms/all" else "$baseUrl/api/movies/rooms/public"
+        val uid = CloudflareClient.getCurrentUserId(context)
+        val uname = CloudflareClient.getCurrentUsername(context)
+        val endpoint = if (isOwner) {
+            "$baseUrl/api/movies/rooms/all?userId=${Uri.encode(uid)}"
+        } else {
+            "$baseUrl/api/movies/rooms/public?userId=${Uri.encode(uid)}"
+        }
         val request = Request.Builder()
             .url(endpoint)
             .withAuthHeaders(context)
@@ -212,14 +180,13 @@ object MoviesRoomManager {
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val uid = CloudflareClient.getCurrentUserId(context)
-                    val uname = CloudflareClient.getCurrentUsername(context)
-                    val local = loadRoomsLocally(context).filter { room ->
-                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
-                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
-                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
-                    }
-                    onResult(local)
+                    val local = loadRoomsLocally(context)
+                    val combined = (local + DEFAULT_OFFICIAL_MOVIES_ROOMS)
+                        .distinctBy { it.roomId }
+                        .filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    activeRealRooms.clear()
+                    activeRealRooms.addAll(combined)
+                    onResult(combined)
                 }
             }
             override fun onResponse(call: Call, response: Response) {
@@ -237,21 +204,10 @@ object MoviesRoomManager {
                 } catch (_: Exception) {}
 
                 mainHandler.post {
-                    val uid = CloudflareClient.getCurrentUserId(context)
-                    val uname = CloudflareClient.getCurrentUsername(context)
-                    val serverIds = list.map { it.roomId }.toSet()
-                    val localSafe = loadRoomsLocally(context).filter { room ->
-                        isOwner || room.privacyMode == RoomPrivacyMode.PUBLIC ||
-                            (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
-                            (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
-                    }
-                    val combined = (list + localSafe).distinctBy { it.roomId }.let { merged ->
-                        if (isOwner) merged else merged.filter { room ->
-                            room.roomId in serverIds || room.privacyMode == RoomPrivacyMode.PUBLIC ||
-                                (uid.isNotBlank() && room.hostId.equals(uid, ignoreCase = true)) ||
-                                (uname.isNotBlank() && room.hostName.equals(uname, ignoreCase = true))
-                        }
-                    }
+                    val local = loadRoomsLocally(context)
+                    val combined = (list + local + DEFAULT_OFFICIAL_MOVIES_ROOMS)
+                        .distinctBy { it.roomId }
+                        .filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
                     activeRealRooms.clear()
                     activeRealRooms.addAll(combined)
                     onResult(combined)
@@ -262,40 +218,67 @@ object MoviesRoomManager {
 
     fun getRoomByCodeOrId(context: Context, query: String, onResult: (PublicMoviesRoom?) -> Unit) {
         val clean = query.trim().replace("#", "").replace("MOV-", "").replace("mov-", "")
-        
-        // Room visibility is always verified by the server; local cache is not authorization.
-
-        val baseUrl = CloudflareClient.getBaseUrl(context)
-        val url = if (clean.all { it.isDigit() }) {
-            "$baseUrl/api/movies/rooms/get?code=$clean"
-        } else {
-            "$baseUrl/api/movies/rooms/get?id=${query.trim()}"
+        val localMatch = activeRealRooms.find {
+            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
+                it.roomId.equals(query.trim(), ignoreCase = true)
+        } ?: loadRoomsLocally(context).find {
+            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
+                it.roomId.equals(query.trim(), ignoreCase = true)
+        } ?: DEFAULT_OFFICIAL_MOVIES_ROOMS.find {
+            it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
+                it.roomId.equals(query.trim(), ignoreCase = true)
         }
 
-        val request = Request.Builder().url(url).withAuthHeaders(context).get().build()
-        httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onResult(null) }
-            }
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    val body = response.body?.string()
-                    if (response.isSuccessful && !body.isNullOrBlank()) {
-                        val json = JSONObject(body)
-                        if (json.optBoolean("success", false)) {
-                            val rObj = json.optJSONObject("room")
-                            if (rObj != null) {
-                                val r = parseRoomJson(rObj)
-                                saveRoomLocally(context, r)
-                                mainHandler.post { onResult(r) }
-                                return
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val fallbackUrl = CloudflareClient.getDefaultBaseUrl()
+        val trimmedQuery = query.trim()
+        val looksLikeRoomId = trimmedQuery.startsWith("mov_", ignoreCase = true)
+        val pathSegment = if (looksLikeRoomId) {
+            "/api/movies/rooms/get?id=${Uri.encode(trimmedQuery)}"
+        } else {
+            "/api/movies/rooms/get?code=${Uri.encode(trimmedQuery)}"
+        }
+
+        fun fetchRoom(targetBase: String, allowFallback: Boolean) {
+            val request = Request.Builder()
+                .url("$targetBase$pathSegment")
+                .withAuthHeaders(context)
+                .get()
+                .build()
+            httpClient.newCall(request).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (allowFallback && targetBase != fallbackUrl) {
+                        fetchRoom(fallbackUrl, false)
+                    } else {
+                        mainHandler.post { onResult(localMatch) }
+                    }
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    if (allowFallback && targetBase != fallbackUrl && (response.code == 404 || response.code >= 500)) {
+                        response.close()
+                        fetchRoom(fallbackUrl, false)
+                        return
+                    }
+                    try {
+                        val body = response.body?.string()
+                        if (response.isSuccessful && !body.isNullOrBlank()) {
+                            val json = JSONObject(body)
+                            if (json.optBoolean("success", false)) {
+                                val rObj = json.optJSONObject("room")
+                                if (rObj != null) {
+                                    val r = parseRoomJson(rObj)
+                                    saveRoomLocally(context, r)
+                                    mainHandler.post { onResult(r) }
+                                    return
+                                }
                             }
                         }
-                    }
-                } catch (_: Exception) {}
-                mainHandler.post { onResult(null) }
-            }
-        })
+                    } catch (_: Exception) {}
+                    mainHandler.post { onResult(localMatch) }
+                }
+            })
+        }
+        fetchRoom(baseUrl, baseUrl != fallbackUrl)
     }
 
     fun getRoomLatest(context: Context, roomId: String, onComplete: (PublicMoviesRoom?) -> Unit) {
@@ -367,33 +350,14 @@ object MoviesRoomManager {
     }
 
     fun loadRoomsLocally(context: Context): List<PublicMoviesRoom> {
-        val prefs = getPrefs(context)
-        val clearLegacyMediaOnce = !prefs.getBoolean("legacy_media_reset_v1", false)
-        val raw = prefs.getString(KEY_LOCAL_ROOMS, null)
-        if (raw == null) {
-            if (clearLegacyMediaOnce) prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
-            return emptyList()
-        }
+        val raw = getPrefs(context).getString(KEY_LOCAL_ROOMS, null) ?: return emptyList()
         val list = mutableListOf<PublicMoviesRoom>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
-                val parsed = parseRoomJson(arr.getJSONObject(i))
-                // Clear stale pre-migration streams once only. Do not erase a new
-                // administrator-selected movie every time the local room cache is read.
-                list.add(
-                    if (clearLegacyMediaOnce) parsed.copy(
-                        currentMovieTitle = "اختر فيلماً من مكتبة الأدمن",
-                        streamUrl = "",
-                        posterUrl = ""
-                    ) else parsed
-                )
+                list.add(parseRoomJson(arr.getJSONObject(i)))
             }
         } catch (_: Exception) {}
-        if (clearLegacyMediaOnce) {
-            saveAllRoomsLocally(context, list)
-            prefs.edit().putBoolean("legacy_media_reset_v1", true).apply()
-        }
         return list
     }
 
@@ -415,6 +379,9 @@ object MoviesRoomManager {
                     put("durationText", r.durationText)
                     put("privacyMode", r.privacyMode.name)
                     put("createdAt", r.createdAt)
+                    put("isInvited", r.isInvited)
+                    put("invitedByName", r.invitedByName)
+                    put("isFriendRoom", r.isFriendRoom)
                 }
                 arr.put(obj)
             }
@@ -424,22 +391,25 @@ object MoviesRoomManager {
 
     private fun parseRoomJson(obj: JSONObject): PublicMoviesRoom {
         val privStr = obj.optString("privacyMode", obj.optString("privacy", "PUBLIC"))
-        val priv = parsePrivacyMode(privStr)
+        val priv = try { RoomPrivacyMode.valueOf(privStr) } catch (_: Exception) { RoomPrivacyMode.PUBLIC }
         return PublicMoviesRoom(
             roomId = obj.optString("roomId", "mov_room_${Random.nextInt(1000, 9999)}"),
             roomCode = obj.optString("roomCode", "#MOV-${Random.nextInt(100000, 999999)}"),
             title = obj.optString("title", "سينما الأفلام والمسلسلات"),
-            hostName = obj.optString("hostName", "المضيف"),
+            hostName = obj.optString("hostName", "إدارة المحلة"),
             hostId = obj.optString("hostId", ""),
             hostAvatarBg = Color(0xFF2563EB),
-            currentMovieTitle = obj.optString("currentMovieTitle", obj.optString("movieTitle", "اختر فيلماً من مكتبة الأدمن")),
-            streamUrl = obj.optString("streamUrl", ""),
-            posterUrl = obj.optString("posterUrl", ""),
+            currentMovieTitle = obj.optString("currentMovieTitle", obj.optString("movieTitle", "ولاد رزق 3")),
+            streamUrl = obj.optString("streamUrl", "http://maxshowplayer.site:2052/movie/13968296781874/20098269331298/101.mp4"),
+            posterUrl = obj.optString("posterUrl", "https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=600&auto=format&fit=crop&q=80"),
             viewersCount = obj.optInt("viewersCount", 1).coerceAtLeast(1),
             isLive = obj.optBoolean("isLive", true),
             durationText = obj.optString("durationText", "مباشر"),
             privacyMode = priv,
-            createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+            createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+            isInvited = obj.optBoolean("isInvited", false),
+            invitedByName = obj.optString("invitedByName", ""),
+            isFriendRoom = obj.optBoolean("isFriendRoom", false)
         )
     }
 }
@@ -458,16 +428,30 @@ class MoviesSyncWebSocket(
     private val onPresenceReceived: ((userId: String, userName: String, status: String) -> Unit)? = null,
     private val onMemberHelloReceived: ((userId: String, userName: String, role: String, hasCamActive: Boolean, isFront: Boolean, isTalking: Boolean) -> Unit)? = null,
     private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null,
-    private val onRoomClosed: (() -> Unit)? = null
+    private val onRoomClosed: (() -> Unit)? = null,
+    private val onConnectionStateChanged: ((isConnected: Boolean) -> Unit)? = null,
+    private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null,
+    private val onCameraLayoutReceived: ((layoutMode: String, boxSize: String, boxShape: String) -> Unit)? = null,
+    private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null,
+    private val onMemberAvatarHelloReceived: ((userId: String, avatarUrl: String) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
-    @Volatile private var lastMemberHello: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .build()
+    private val clientToken: String = UUID.randomUUID().toString()
+    private val outgoingQueue = ConcurrentLinkedQueue<String>()
+    private var isManuallyClosed: Boolean = false
+    private var isSocketOpen: Boolean = false
+    private var reconnectAttempt: Int = 0
+    private val client = MoviesRoomManager.sharedSyncHttpClient
 
     fun connect() {
+        isManuallyClosed = false
+        reconnectAttempt = 0
+        openSocket()
+    }
+
+    private fun openSocket() {
+        if (isManuallyClosed) return
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val wsBase = baseUrl.replace("https://", "wss://").replace("http://", "ws://")
         val userId = if (isStealthMode) "stealth_${System.currentTimeMillis()}" else CloudflareClient.getCurrentUserId(context)
@@ -475,22 +459,21 @@ class MoviesSyncWebSocket(
         val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
-        val requestBuilder = Request.Builder().url(wsUrl)
-        val authToken = CloudflareClient.getAuthToken(context)
-        val authUserId = CloudflareClient.getCurrentUserId(context)
-        val authUsername = CloudflareClient.getCurrentUsername(context)
-        if (!authToken.isNullOrBlank()) requestBuilder.addHeader("Authorization", "Bearer " + authToken)
-        if (authUserId.isNotBlank()) requestBuilder.addHeader("X-User-Id", authUserId)
-        if (authUsername.isNotBlank()) requestBuilder.addHeader("X-User-Name", authUsername)
-        val request = requestBuilder.build()
+        val request = Request.Builder().url(wsUrl).build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i("MoviesSync", "Connected to movies room: $cleanRoomId (stealth=$isStealthMode)")
+                isSocketOpen = true
+                reconnectAttempt = 0
+                Log.i("MoviesSync", "Connected to room: $cleanRoomId (stealth=$isStealthMode)")
+                mainHandler.post { onConnectionStateChanged?.invoke(true) }
+
+                while (true) {
+                    val queued = outgoingQueue.poll() ?: break
+                    webSocket.send(queued)
+                }
+
                 if (!isStealthMode) {
-                    // Re-register the member after reconnect; the Durable Object may have
-                    // rebuilt its in-memory room roster during a connection recovery.
-                    lastMemberHello?.let { webSocket.send(it) }
                     requestCurrentState()
                 }
             }
@@ -498,12 +481,17 @@ class MoviesSyncWebSocket(
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
                     val obj = JSONObject(text)
+                    val incomingToken = obj.optString("clientToken", "")
+                    if (incomingToken.isNotEmpty() && incomingToken == clientToken) return
+
                     val senderId = obj.optString("senderId", "")
                     val myId = CloudflareClient.getCurrentUserId(context)
-                    if (senderId == myId || senderId.startsWith("stealth_")) return
+                    if (incomingToken.isEmpty() && senderId != "server" && senderId == myId && myId.isNotBlank() && myId != "user_me") {
+                        return
+                    }
 
                     when (obj.optString("type")) {
-                        "presence", "presence_room" -> {
+                        "presence" -> {
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
                             val status = obj.optString("status", "online")
@@ -511,18 +499,24 @@ class MoviesSyncWebSocket(
                                 mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
                             }
                         }
-                        "movie_member_hello", "yt_member_hello" -> {
+                        "movie_member_hello" -> {
                             val uId = obj.optString("userId", senderId)
                             val uName = obj.optString("userName", obj.optString("username", "مشاهد"))
                             val role = obj.optString("role", "مشاهد")
                             val hasCam = obj.optBoolean("hasCameraActive", false)
                             val isFront = obj.optBoolean("isFrontCamera", true)
                             val isTalking = obj.optBoolean("isTalking", false)
+                            val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.8 else 0.15).toFloat()
+                            val avatarUrl = obj.optString("avatarUrl", "")
                             val preventShot = obj.optBoolean("preventRoomScreenshot", false)
                             if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
                                 mainHandler.post {
                                     onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking)
+                                    onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
                                     onRoomPrivacyReceived?.invoke(uId, preventShot)
+                                    if (avatarUrl.isNotBlank()) {
+                                        onMemberAvatarHelloReceived?.invoke(uId, avatarUrl)
+                                    }
                                 }
                             }
                         }
@@ -537,8 +531,16 @@ class MoviesSyncWebSocket(
                             val stream = obj.optString("streamUrl")
                             val title = obj.optString("title")
                             val poster = obj.optString("posterUrl")
+                            val hasPos = obj.has("positionSec")
+                            val pos = obj.optDouble("positionSec", 0.0).toFloat()
+                            val playing = obj.optBoolean("isPlaying", true)
                             if (stream.isNotEmpty()) {
-                                mainHandler.post { onMovieChangeReceived(stream, title, poster) }
+                                mainHandler.post {
+                                    onMovieChangeReceived(stream, title, poster)
+                                    if (hasPos && pos > 0f) {
+                                        onPlaybackStateReceived(playing, pos)
+                                    }
+                                }
                             }
                         }
                         "movie_playback_state" -> {
@@ -551,7 +553,7 @@ class MoviesSyncWebSocket(
                             val sName = obj.optString("senderName", "مشاهد")
                             val time = obj.optString("time", "الآن")
                             val msg = MoviesChatMessage(
-                                id = obj.optString("id", "${System.currentTimeMillis()}"),
+                                id = obj.optString("id", "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"),
                                 sender = sName,
                                 text = msgText,
                                 time = time,
@@ -581,7 +583,13 @@ class MoviesSyncWebSocket(
                             if (uId.startsWith("stealth_")) return
                             val uName = obj.optString("userName", "")
                             val isTalking = obj.optBoolean("isTalking", false)
-                            mainHandler.post { onVoiceStateReceived?.invoke(uId, uName, isTalking) }
+                            val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.85 else 0.15).toFloat()
+                            mainHandler.post {
+                                onVoiceStateReceived?.invoke(uId, uName, isTalking)
+                                if (uId.isNotEmpty()) {
+                                    onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
+                                }
+                            }
                         }
                         "camera_state" -> {
                             val uId = obj.optString("userId", senderId)
@@ -590,6 +598,21 @@ class MoviesSyncWebSocket(
                             val isCamActive = obj.optBoolean("isCamActive", false)
                             val isFront = obj.optBoolean("isFront", true)
                             mainHandler.post { onCameraStateReceived?.invoke(uId, uName, isCamActive, isFront) }
+                        }
+                        "camera_layout" -> {
+                            val layoutMode = obj.optString("layoutMode", "")
+                            val boxSize = obj.optString("boxSize", "")
+                            val boxShape = obj.optString("boxShape", "")
+                            if (layoutMode.isNotEmpty() || boxSize.isNotEmpty() || boxShape.isNotEmpty()) {
+                                mainHandler.post { onCameraLayoutReceived?.invoke(layoutMode, boxSize, boxShape) }
+                            }
+                        }
+                        "video_audio_state" -> {
+                            val uId = obj.optString("userId", senderId)
+                            val isShared = obj.optBoolean("isShared", false)
+                            if (uId != myId) {
+                                mainHandler.post { onVideoAudioShareStateReceived?.invoke(isShared, uId) }
+                            }
                         }
                         "yt_room_closed", "movie_room_closed", "tv_room_closed", "room_closed" -> {
                             mainHandler.post { onRoomClosed?.invoke() }
@@ -600,10 +623,46 @@ class MoviesSyncWebSocket(
                 }
             }
 
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                isSocketOpen = false
+                mainHandler.post { onConnectionStateChanged?.invoke(false) }
+                scheduleReconnect()
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                isSocketOpen = false
                 Log.w("MoviesSync", "WebSocket error: ${t.message}")
+                mainHandler.post { onConnectionStateChanged?.invoke(false) }
+                scheduleReconnect()
             }
         })
+    }
+
+    private fun scheduleReconnect() {
+        if (isManuallyClosed) return
+        val delayMs = (1500L * (1 shl reconnectAttempt.coerceAtMost(3))).coerceAtMost(8000L)
+        reconnectAttempt++
+        mainHandler.postDelayed({
+            if (!isManuallyClosed) {
+                openSocket()
+            }
+        }, delayMs)
+    }
+
+    private fun safeSend(payload: JSONObject) {
+        if (isStealthMode) return
+        try {
+            payload.put("clientToken", clientToken)
+            if (!payload.has("senderId")) {
+                payload.put("senderId", CloudflareClient.getCurrentUserId(context))
+            }
+            val msgStr = payload.toString()
+            val sent = if (isSocketOpen) (webSocket?.send(msgStr) == true) else false
+            if (!sent) {
+                if (outgoingQueue.size > 40) outgoingQueue.poll()
+                outgoingQueue.offer(msgStr)
+            }
+        } catch (_: Exception) {}
     }
 
     fun requestCurrentState() {
@@ -612,9 +671,8 @@ class MoviesSyncWebSocket(
             put("type", "request_state")
             put("requesterId", CloudflareClient.getCurrentUserId(context))
             put("requesterName", CloudflareClient.getCurrentUsername(context))
-            put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
     fun broadcastMemberHello(
@@ -622,7 +680,10 @@ class MoviesSyncWebSocket(
         hasCameraActive: Boolean,
         isFrontCamera: Boolean,
         isTalking: Boolean,
-        preventRoomScreenshot: Boolean = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context)
+        preventRoomScreenshot: Boolean = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context),
+        voiceLevel: Float = if (isTalking) 0.85f else 0.15f,
+        avatarUrl: String = UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
+            ?: CloudflareClient.getCachedUserAvatar(context, CloudflareClient.getCurrentUserId(context), CloudflareClient.getCurrentUsername(context))
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -633,12 +694,11 @@ class MoviesSyncWebSocket(
             put("hasCameraActive", hasCameraActive)
             put("isFrontCamera", isFrontCamera)
             put("isTalking", isTalking)
+            put("voiceLevel", voiceLevel.toDouble())
+            put("avatarUrl", avatarUrl)
             put("preventRoomScreenshot", preventRoomScreenshot)
-            put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        val encoded = payload.toString()
-        lastMemberHello = encoded
-        webSocket?.send(encoded)
+        safeSend(payload)
     }
 
     fun broadcastRoomPrivacyState(preventRoomScreenshot: Boolean) {
@@ -647,21 +707,44 @@ class MoviesSyncWebSocket(
             put("type", "movie_room_privacy")
             put("userId", CloudflareClient.getCurrentUserId(context))
             put("preventRoomScreenshot", preventRoomScreenshot)
-            put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
-    fun broadcastMovieChange(streamUrl: String, title: String, posterUrl: String) {
+    fun broadcastCameraLayout(layoutMode: String, boxSize: String, boxShape: String) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "camera_layout")
+            put("layoutMode", layoutMode)
+            put("boxSize", boxSize)
+            put("boxShape", boxShape)
+        }
+        safeSend(payload)
+    }
+
+    fun broadcastVideoAudioShareState(isShared: Boolean) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "video_audio_state")
+            put("isShared", isShared)
+            put("userId", CloudflareClient.getCurrentUserId(context))
+        }
+        safeSend(payload)
+    }
+
+    fun broadcastMovieChange(streamUrl: String, title: String, posterUrl: String, positionSec: Float = 0f, isPlaying: Boolean = true) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "movie_change")
             put("streamUrl", streamUrl)
             put("title", title)
             put("posterUrl", posterUrl)
-            put("senderId", CloudflareClient.getCurrentUserId(context))
+            if (positionSec > 0f) {
+                put("positionSec", positionSec.toDouble())
+                put("isPlaying", isPlaying)
+            }
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
     fun broadcastPlaybackState(isPlaying: Boolean, positionSec: Float) {
@@ -670,33 +753,32 @@ class MoviesSyncWebSocket(
             put("type", "movie_playback_state")
             put("isPlaying", isPlaying)
             put("positionSec", positionSec.toDouble())
-            put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
     fun broadcastChatMessage(text: String) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "movie_chat_message")
+            put("id", "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
             put("text", text)
             put("senderName", CloudflareClient.getCurrentUsername(context))
-            put("senderId", CloudflareClient.getCurrentUserId(context))
             put("time", "الآن")
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
-    fun broadcastVoiceState(isTalking: Boolean) {
+    fun broadcastVoiceState(isTalking: Boolean, voiceLevel: Float = if (isTalking) 0.85f else 0.15f) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "voice_state")
             put("userId", CloudflareClient.getCurrentUserId(context))
             put("userName", CloudflareClient.getCurrentUsername(context))
             put("isTalking", isTalking)
-            put("senderId", CloudflareClient.getCurrentUserId(context))
+            put("voiceLevel", voiceLevel.toDouble())
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
     fun broadcastCameraState(isCamActive: Boolean, isFront: Boolean) {
@@ -707,9 +789,8 @@ class MoviesSyncWebSocket(
             put("userName", CloudflareClient.getCurrentUsername(context))
             put("isCamActive", isCamActive)
             put("isFront", isFront)
-            put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
     fun broadcastMemberAction(targetUserId: String, action: String) {
@@ -718,13 +799,17 @@ class MoviesSyncWebSocket(
             put("type", "member_action")
             put("targetId", targetUserId)
             put("action", action)
-            put("senderId", CloudflareClient.getCurrentUserId(context))
         }
-        webSocket?.send(payload.toString())
+        safeSend(payload)
     }
 
     fun disconnect() {
-        webSocket?.close(1000, "Leaving room")
-        webSocket = null
+        isManuallyClosed = true
+        isSocketOpen = false
+        outgoingQueue.clear()
+        try {
+            webSocket?.close(1000, "Leaving room")
+            webSocket = null
+        } catch (_: Exception) {}
     }
 }

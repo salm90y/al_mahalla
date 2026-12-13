@@ -173,7 +173,7 @@ data class YouTubeRoomUser(
 // Initial library (empty by default until host searches)
 val INITIAL_YOUTUBE_CATALOG: List<YouTubeVideoItem> = emptyList()
 
-private fun formatTime(seconds: Float): String {
+internal fun formatTime(seconds: Float): String {
     val totalSec = seconds.toInt().coerceAtLeast(0)
     val mins = totalSec / 60
     val secs = totalSec % 60
@@ -739,7 +739,7 @@ fun YouTubeRoomScreen(
             },
             onVideoAudioShareStateReceived = { isShared, _ ->
                 if (!isHost) {
-                    YouTubeRoomPlaybackHolder.updateRemoteVideoAudioShared(isShared)
+                    YouTubeRoomPlaybackHolder.applyRemoteVideoAudioShared(isShared)
                 }
             }
         )
@@ -4257,7 +4257,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             Slider(
                                                 value = videoVolume,
                                                 onValueChange = { newVol ->
-                                                    YouTubeRoomPlaybackHolder.updateUserVolume(newVol)
+                                                    YouTubeRoomPlaybackHolder.applyUserVolume(newVol)
                                                 },
                                                 valueRange = 0f..1f,
                                                 colors = SliderDefaults.colors(
@@ -5136,7 +5136,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
 // HELPER COMPOSABLE SUB-COMPONENTS
 // ----------------------------------------------------
 @Composable
-private fun InlinePermissionChip(
+internal fun InlinePermissionChip(
     label: String,
     icon: ImageVector,
     color: Color,
@@ -5171,7 +5171,7 @@ private fun InlinePermissionChip(
 }
 
 @Composable
-private fun YouTubeDockIconButton(
+internal fun YouTubeDockIconButton(
     icon: ImageVector,
     label: String = "",
     isActive: Boolean,
@@ -5270,7 +5270,7 @@ private fun YouTubeDockIconButton(
 }
 
 @Composable
-private fun PlaybackControlButton(
+internal fun PlaybackControlButton(
     icon: ImageVector,
     label: String,
     color: Color,
@@ -5310,7 +5310,7 @@ private fun PlaybackControlButton(
 }
 
 @Composable
-private fun YouTubeCameraTileWithVoiceBar(
+internal fun YouTubeCameraTileWithVoiceBar(
     entry: YouTubeRoomUser,
     isMe: Boolean,
     isLarge: Boolean,
@@ -5602,7 +5602,7 @@ private fun YouTubeCameraTileWithVoiceBar(
 }
 
 @Composable
-private fun YouTubeVerticalVoiceMeter(
+internal fun YouTubeVerticalVoiceMeter(
     isSpeaking: Boolean,
     level: Float,
     isDark: Boolean,
@@ -5674,7 +5674,7 @@ private fun YouTubeVerticalVoiceMeter(
 }
 
 @Composable
-private fun MicrophoneSensitivitySliderCard(
+internal fun MicrophoneSensitivitySliderCard(
     micSensitivity: Float,
     onSensitivityChange: (Float) -> Unit,
     isDark: Boolean
@@ -5731,7 +5731,7 @@ private fun MicrophoneSensitivitySliderCard(
 }
 
 @Composable
-private fun SettingsSwitchRow(
+internal fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -5772,7 +5772,7 @@ private fun SettingsSwitchRow(
 }
 
 @Composable
-private fun YouTubeRoomVoiceBubble(
+internal fun YouTubeRoomVoiceBubble(
     audioUrl: String,
     durationSec: Int,
     isMe: Boolean,

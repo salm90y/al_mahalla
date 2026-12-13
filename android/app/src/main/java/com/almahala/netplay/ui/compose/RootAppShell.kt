@@ -82,7 +82,10 @@ fun RootAppShell() {
         while (true) {
             YouTubeRoomManager.fetchPendingRoomInvites(appCtx) { fetchedInvites ->
                 val liveRoute = navController.currentBackStackEntry?.destination?.route.orEmpty()
-                val activeInRoom = liveRoute.startsWith("youtube_room")
+                val activeInRoom = liveRoute.startsWith("youtube_room") ||
+                    liveRoute.startsWith("movies_room") ||
+                    liveRoute.startsWith("tv_room") ||
+                    liveRoute.startsWith("m3u_room")
                 val filtered = fetchedInvites.filter { inv ->
                     !dismissedRoomInviteIds.contains(inv.id) &&
                         !(activeInRoom && RoomNavState.activeRoomId == inv.roomId)
@@ -802,8 +805,14 @@ fun RootAppShell() {
                                     )
                                 }
 
+                                val inviteTypeLabel = when {
+                                    activeInvite.roomType == "movies" || activeInvite.roomId.startsWith("mov_", ignoreCase = true) -> "دعوة إلى غرفة الأفلام والمسلسلات"
+                                    activeInvite.roomType == "tv" || activeInvite.roomId.startsWith("tv_", ignoreCase = true) -> "دعوة إلى غرفة القنوات المباشرة"
+                                    activeInvite.roomType == "m3u" || activeInvite.roomId.startsWith("m3u_", ignoreCase = true) -> "دعوة إلى غرفة المشاهدة الخاصة M3U"
+                                    else -> "دعوة إلى غرفة مشاهدة يوتيوب"
+                                }
                                 Text(
-                                    text = "دعوة إلى غرفة مشاهدة يوتيوب",
+                                    text = inviteTypeLabel,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
@@ -848,33 +857,89 @@ fun RootAppShell() {
                                             dismissedRoomInviteIds.add(inv.id)
                                             pendingRoomInvites.removeAll { it.id == inv.id }
                                             YouTubeRoomManager.respondToRoomInvite(context, inv.id, "accepted")
-                                            YouTubeRoomManager.getRoomLatest(context, inv.roomId) { latest ->
-                                                val vId = latest?.videoId.orEmpty()
-                                                val title = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle
-                                                val code = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode
-                                                YouTubeRoomManager.recordVisitedRoom(
-                                                    context = context.applicationContext,
-                                                    roomId = inv.roomId,
-                                                    roomCode = code,
-                                                    title = title,
-                                                    hostName = latest?.hostName ?: inv.inviterName,
-                                                    hostId = latest?.hostId ?: inv.inviterId,
-                                                    videoId = vId,
-                                                    currentVideoTitle = latest?.currentVideoTitle.orEmpty(),
-                                                    privacyMode = latest?.privacyMode ?: inv.privacyMode
-                                                )
-                                                RoomNavState.setRoom(
-                                                    roomId = inv.roomId,
-                                                    videoId = vId,
-                                                    roomTitle = title,
-                                                    roomCode = code,
-                                                    isStealth = false
-                                                )
-                                                try {
-                                                    navController.navigate("youtube_room") {
-                                                        launchSingleTop = true
+                                            val resolvedType = inv.roomType.ifBlank {
+                                                when {
+                                                    inv.roomId.startsWith("mov_", ignoreCase = true) || inv.roomCode.startsWith("#MOV", ignoreCase = true) -> "movies"
+                                                    inv.roomId.startsWith("tv_", ignoreCase = true) || inv.roomCode.startsWith("#TV", ignoreCase = true) -> "tv"
+                                                    inv.roomId.startsWith("m3u_", ignoreCase = true) || inv.roomCode.startsWith("#M3U", ignoreCase = true) -> "m3u"
+                                                    else -> "youtube"
+                                                }
+                                            }
+                                            when (resolvedType) {
+                                                "movies" -> {
+                                                    MoviesRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                                                        RoomNavState.setRoom(
+                                                            roomId = inv.roomId,
+                                                            streamUrl = latest?.streamUrl.orEmpty(),
+                                                            roomTitle = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle,
+                                                            roomCode = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode,
+                                                            isStealth = false
+                                                        )
+                                                        try {
+                                                            navController.navigate("movies_room") { launchSingleTop = true }
+                                                        } catch (_: Throwable) {}
                                                     }
-                                                } catch (_: Throwable) {}
+                                                }
+                                                "tv" -> {
+                                                    TvChannelsRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                                                        RoomNavState.setRoom(
+                                                            roomId = inv.roomId,
+                                                            streamUrl = latest?.streamUrl.orEmpty(),
+                                                            roomTitle = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle,
+                                                            roomCode = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode,
+                                                            isStealth = false
+                                                        )
+                                                        try {
+                                                            navController.navigate("tv_room") { launchSingleTop = true }
+                                                        } catch (_: Throwable) {}
+                                                    }
+                                                }
+                                                "m3u" -> {
+                                                    CloudflareClient.fetchM3uRoomLatest(context, inv.roomId) { latest ->
+                                                        RoomNavState.setRoom(
+                                                            roomId = inv.roomId,
+                                                            streamUrl = latest?.streamUrl.orEmpty(),
+                                                            roomTitle = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle,
+                                                            roomCode = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode,
+                                                            isStealth = false,
+                                                            m3uContent = latest?.m3uContent.orEmpty(),
+                                                            m3uInvitedIds = latest?.invitedUserIds ?: emptyList()
+                                                        )
+                                                        try {
+                                                            navController.navigate("m3u_room") { launchSingleTop = true }
+                                                        } catch (_: Throwable) {}
+                                                    }
+                                                }
+                                                else -> {
+                                                    YouTubeRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                                                        val vId = latest?.videoId.orEmpty()
+                                                        val title = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle
+                                                        val code = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode
+                                                        YouTubeRoomManager.recordVisitedRoom(
+                                                            context = context.applicationContext,
+                                                            roomId = inv.roomId,
+                                                            roomCode = code,
+                                                            title = title,
+                                                            hostName = latest?.hostName ?: inv.inviterName,
+                                                            hostId = latest?.hostId ?: inv.inviterId,
+                                                            videoId = vId,
+                                                            currentVideoTitle = latest?.currentVideoTitle.orEmpty(),
+                                                            privacyMode = latest?.privacyMode ?: inv.privacyMode
+                                                        )
+                                                        RoomNavState.setRoom(
+                                                            roomId = inv.roomId,
+                                                            videoId = vId,
+                                                            roomTitle = title,
+                                                            roomCode = code,
+                                                            isStealth = false
+                                                        )
+                                                        try {
+                                                            navController.navigate("youtube_room") {
+                                                                launchSingleTop = true
+                                                            }
+                                                        } catch (_: Throwable) {}
+                                                    }
+                                                }
                                             }
                                         },
                                         shape = RoundedCornerShape(12.dp),

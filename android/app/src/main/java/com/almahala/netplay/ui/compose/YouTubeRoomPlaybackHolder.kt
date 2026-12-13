@@ -195,7 +195,7 @@ object YouTubeRoomPlaybackHolder {
         applyEffectivePlayerVolume()
     }
 
-    fun updateRemoteVideoAudioShared(shared: Boolean) {
+    fun applyRemoteVideoAudioShared(shared: Boolean) {
         if (isRemoteVideoAudioShared == shared) return
         isRemoteVideoAudioShared = shared
         applyEffectivePlayerVolume()
@@ -216,7 +216,7 @@ object YouTubeRoomPlaybackHolder {
         return if (!isHostForCurrentRoom && isRemoteVideoAudioShared) 0f else userVolume.coerceIn(0f, 1f)
     }
 
-    fun updateUserVolume(volume: Float) {
+    fun applyUserVolume(volume: Float) {
         userVolume = volume.coerceIn(0f, 1f)
         applyEffectivePlayerVolume()
     }
