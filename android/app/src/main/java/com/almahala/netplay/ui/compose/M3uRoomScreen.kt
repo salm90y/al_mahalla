@@ -1017,7 +1017,16 @@ fun M3uRoomScreen(
     LaunchedEffect(zegoRoomId, accessVerified, roomPermissionsReady) {
         if (!accessVerified || !roomPermissionsReady || isRoomDisposed) return@LaunchedEffect
         hasJoinedZegoAudio = true
-        try { ZegoCallManager.joinWatchParty(context.applicationContext, zegoRoomId, currentUserId, currentUserName, isStealthMode, "m3u") } catch (_: Throwable) {}
+        try {
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode,
+                roomType = "m3u"
+            )
+        } catch (_: Throwable) {}
     }
 
     DisposableEffect(zegoRoomId) {
@@ -1546,7 +1555,7 @@ fun M3uRoomScreen(
             roomId = zegoRoomId,
             roomTitle = roomTitle.ifBlank { "غرفة M3U" },
             roomCode = roomCode,
-            privacyMode = if (roomInvitedIds.contains("*")) RoomPrivacyMode.PUBLIC else RoomPrivacyMode.PRIVATE,
+            privacyMode = if (roomInvitedIds.contains("*")) RoomPrivacyMode.PUBLIC else RoomPrivacyMode.INVITE_ONLY,
             currentUserId = currentUserId,
             friendsForInvite = friendsForInvite,
             isLoadingInviteFriends = isLoadingInviteFriends,

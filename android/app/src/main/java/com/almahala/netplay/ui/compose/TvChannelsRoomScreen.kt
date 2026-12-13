@@ -740,7 +740,14 @@ fun TvChannelsRoomScreen(
         if (!roomPermissionsReady || isRoomDisposed) return@LaunchedEffect
         hasJoinedZegoAudio = true
         try {
-            ZegoCallManager.joinWatchParty(context.applicationContext, zegoAudioRoomId, currentUserId, currentUserName, isStealthMode, "tv")
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode,
+                roomType = "tv"
+            )
         } catch (_: Throwable) {}
     }
 
