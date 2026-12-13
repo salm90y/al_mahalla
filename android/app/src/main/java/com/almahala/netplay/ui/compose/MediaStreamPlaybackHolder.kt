@@ -1,6 +1,10 @@
 package com.almahala.netplay.ui.compose
 
 import android.content.Context
+import android.content.MutableContextWrapper
+import android.graphics.Color as AndroidColor
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -8,7 +12,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.annotation.OptIn
@@ -125,6 +131,9 @@ object MediaStreamPlaybackHolder {
     private var exoPlayer: ExoPlayer? = null
     private var retainedWebView: BackgroundKeepAliveWebView? = null
     private var currentTextureView: TextureView? = null
+    private var currentSurfaceTexture: SurfaceTexture? = null
+    private var currentVideoSurface: Surface? = null
+    private var surfaceBoundPlayer: ExoPlayer? = null
     private var progressJob: Job? = null
     private var audioFocusRequest: Any? = null
     private var appContextRef: Context? = null
@@ -580,6 +589,11 @@ object MediaStreamPlaybackHolder {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     lastVideoSizeWidth = videoSize.width
                     lastVideoSizeHeight = videoSize.height
+                    mainHandler.post {
+                        currentTextureView?.let { tv ->
+                            applyTextureAspectRatio(tv, videoSize.width, videoSize.height)
+                        }
+                    }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -619,7 +633,11 @@ object MediaStreamPlaybackHolder {
             })
 
             currentTextureView?.let { tv ->
-                try { player.setVideoTextureView(tv) } catch (_: Throwable) {}
+                if (tv.isAvailable && tv.surfaceTexture != null) {
+                    bindSurfaceTexture(player, tv.surfaceTexture!!)
+                }
+            } ?: currentSurfaceTexture?.let { st ->
+                bindSurfaceTexture(player, st)
             }
 
             player.setMediaItem(MediaItem.fromUri(playbackUrl))
@@ -721,20 +739,89 @@ object MediaStreamPlaybackHolder {
         }
     }
 
+    private fun bindSurfaceTexture(player: ExoPlayer?, st: SurfaceTexture) {
+        if (player == null) return
+        try {
+            val existingSurface = currentVideoSurface
+            if (currentSurfaceTexture === st && existingSurface != null && existingSurface.isValid) {
+                if (surfaceBoundPlayer !== player) {
+                    player.setVideoSurface(existingSurface)
+                    surfaceBoundPlayer = player
+                }
+                return
+            }
+            currentSurfaceTexture = st
+            try { currentVideoSurface?.release() } catch (_: Throwable) {}
+            val newSurface = Surface(st)
+            currentVideoSurface = newSurface
+            player.setVideoSurface(newSurface)
+            surfaceBoundPlayer = player
+        } catch (t: Throwable) {
+            Log.w(TAG, "bindSurfaceTexture warning: ${t.message}")
+        }
+    }
+
+    fun applyTextureAspectRatio(tv: TextureView, videoWidth: Int, videoHeight: Int) {
+        if (videoWidth <= 0 || videoHeight <= 0) return
+        val viewWidth = tv.width.toFloat()
+        val viewHeight = tv.height.toFloat()
+        if (viewWidth <= 0f || viewHeight <= 0f) return
+        val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
+        val viewAspect = viewWidth / viewHeight
+        val sx = if (videoAspect > viewAspect) 1f else videoAspect / viewAspect
+        val sy = if (videoAspect > viewAspect) viewAspect / videoAspect else 1f
+        val matrix = Matrix()
+        matrix.setScale(sx, sy, viewWidth / 2f, viewHeight / 2f)
+        tv.setTransform(matrix)
+    }
+
     fun attachTextureView(textureView: TextureView) {
         currentTextureView = textureView
-        try {
-            exoPlayer?.setVideoTextureView(textureView)
-        } catch (_: Throwable) {}
+        if (textureView.isAvailable) {
+            textureView.surfaceTexture?.let { st ->
+                bindSurfaceTexture(exoPlayer, st)
+            }
+        }
+        if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
+            applyTextureAspectRatio(textureView, lastVideoSizeWidth, lastVideoSizeHeight)
+        }
+    }
+
+    fun onSurfaceTextureAvailable(textureView: TextureView, st: SurfaceTexture) {
+        currentTextureView = textureView
+        bindSurfaceTexture(exoPlayer, st)
+        if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
+            applyTextureAspectRatio(textureView, lastVideoSizeWidth, lastVideoSizeHeight)
+        }
+    }
+
+    fun onSurfaceTextureSizeChanged(textureView: TextureView) {
+        if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
+            applyTextureAspectRatio(textureView, lastVideoSizeWidth, lastVideoSizeHeight)
+        }
+    }
+
+    fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        if (currentSurfaceTexture === st) {
+            try { exoPlayer?.clearVideoSurface(currentVideoSurface) } catch (_: Throwable) {}
+            try { currentVideoSurface?.release() } catch (_: Throwable) {}
+            currentVideoSurface = null
+            currentSurfaceTexture = null
+        }
+        return true
     }
 
     fun detachTextureView(textureView: TextureView) {
+        val st = try { textureView.surfaceTexture } catch (_: Throwable) { null }
         if (currentTextureView === textureView) {
             currentTextureView = null
         }
-        try {
-            exoPlayer?.clearVideoTextureView(textureView)
-        } catch (_: Throwable) {}
+        if (st != null && currentSurfaceTexture === st) {
+            try { exoPlayer?.clearVideoSurface(currentVideoSurface) } catch (_: Throwable) {}
+            try { currentVideoSurface?.release() } catch (_: Throwable) {}
+            currentVideoSurface = null
+            currentSurfaceTexture = null
+        }
     }
 
     fun getOrCreateRetainedWebView(
@@ -743,11 +830,25 @@ object MediaStreamPlaybackHolder {
     ): BackgroundKeepAliveWebView {
         val existing = retainedWebView
         if (existing != null && existing.tag != "wv_destroyed") {
+            (existing.context as? MutableContextWrapper)?.baseContext = context
             (existing.parent as? ViewGroup)?.removeView(existing)
+            try {
+                existing.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                existing.setBackgroundColor(AndroidColor.TRANSPARENT)
+                existing.onResume()
+                existing.resumeTimers()
+            } catch (_: Throwable) {}
             return existing
         }
-        val created = BackgroundKeepAliveWebView(context.applicationContext ?: context).apply {
+        val wrappedContext = MutableContextWrapper(context)
+        val created = BackgroundKeepAliveWebView(wrappedContext).apply {
             keepAliveInBackground = true
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setBackgroundColor(AndroidColor.TRANSPARENT)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            onResume()
+            resumeTimers()
             configureAndLoad(this)
         }
         retainedWebView = created
@@ -758,6 +859,7 @@ object MediaStreamPlaybackHolder {
         if (webView == null) return
         try {
             (webView.parent as? ViewGroup)?.removeView(webView)
+            (webView.context as? MutableContextWrapper)?.baseContext = appContextRef ?: webView.context.applicationContext
         } catch (_: Throwable) {}
     }
 
@@ -839,9 +941,11 @@ object MediaStreamPlaybackHolder {
         progressJob?.cancel()
         progressJob = null
         isMediaPrepared = false
+        surfaceBoundPlayer = null
         val old = exoPlayer
         exoPlayer = null
         if (old != null) {
+            try { old.clearVideoSurface() } catch (_: Throwable) {}
             try { old.stop() } catch (_: Throwable) {}
             try { old.release() } catch (_: Throwable) {}
         }
@@ -880,6 +984,9 @@ object MediaStreamPlaybackHolder {
         releaseRetainedWebViewOnly()
         abandonMediaAudioFocus(appCtx)
         YouTubePlaybackService.stop(appCtx)
+        try { currentVideoSurface?.release() } catch (_: Throwable) {}
+        currentVideoSurface = null
+        currentSurfaceTexture = null
         currentTextureView = null
         activeRoomId = ""
         activeRoomTitle = ""

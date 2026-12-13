@@ -5,9 +5,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -232,27 +235,24 @@ internal fun SharedMediaStreamPlayerBox(
                         TextureView(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                             textureViewRefHolder.set(this)
-                            MediaStreamPlaybackHolder.attachTextureView(this)
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    MediaStreamPlaybackHolder.attachTextureView(this@apply)
-                                    updateAspect(this@apply, MediaStreamPlaybackHolder.lastVideoSizeWidth, MediaStreamPlaybackHolder.lastVideoSizeHeight)
+                                    MediaStreamPlaybackHolder.onSurfaceTextureAvailable(this@apply, st)
                                 }
                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                    updateAspect(this@apply, MediaStreamPlaybackHolder.lastVideoSizeWidth, MediaStreamPlaybackHolder.lastVideoSizeHeight)
+                                    MediaStreamPlaybackHolder.onSurfaceTextureSizeChanged(this@apply)
                                 }
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    MediaStreamPlaybackHolder.detachTextureView(this@apply)
-                                    return true
+                                    return MediaStreamPlaybackHolder.onSurfaceTextureDestroyed(st)
                                 }
                                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                             }
+                            MediaStreamPlaybackHolder.attachTextureView(this)
                         }
                     },
                     update = { tv ->
                         textureViewRefHolder.set(tv)
                         MediaStreamPlaybackHolder.attachTextureView(tv)
-                        updateAspect(tv, MediaStreamPlaybackHolder.lastVideoSizeWidth, MediaStreamPlaybackHolder.lastVideoSizeHeight)
                     },
                     onRelease = { tv ->
                         textureViewRefHolder.compareAndSet(tv, null)
@@ -295,72 +295,99 @@ internal fun SharedMediaStreamPlayerBox(
         } else {
             val effectivePlayUrl = MediaStreamPlaybackHolder.currentEffectiveUrl.ifBlank { currentStreamUrl }
             val workerOrigin = remember { CloudflareClient.getBaseUrl(context).trimEnd('/') }
+            var lastLoadedWebStreamUrl by remember(roomId) { mutableStateOf("") }
+            fun configureAndAttachStreamWebView(container: FrameLayout, ctx: Context) {
+                try {
+                    val wv = MediaStreamPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
+                        newWv.apply {
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                            setBackgroundColor(AndroidColor.TRANSPARENT)
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                mediaPlaybackRequiresUserGesture = false
+                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                userAgentString = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                            }
+                            webChromeClient = object : WebChromeClient() {
+                                override fun getDefaultVideoPoster(): Bitmap {
+                                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                                        eraseColor(AndroidColor.TRANSPARENT)
+                                    }
+                                }
+                                override fun onPermissionRequest(request: PermissionRequest?) {
+                                    if (request == null) return
+                                    val res = request.resources ?: emptyArray()
+                                    val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                    val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                                    val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                    if (hasAudio && hasVideo) request.grant(res) else request.deny()
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                                    if (view != null) webViewRefHolder.compareAndSet(view, null)
+                                    MediaStreamPlaybackHolder.webViewCrashFallback = true
+                                    return true
+                                }
+                            }
+                            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                            addJavascriptInterface(
+                                object {
+                                    @JavascriptInterface
+                                    fun reportTime(curr: Float, dur: Float) {
+                                        mainHandler.post { MediaStreamPlaybackHolder.updateWebViewReportedTime(curr, dur) }
+                                    }
+                                },
+                                "AndroidBridge"
+                            )
+                            lastLoadedWebStreamUrl = effectivePlayUrl
+                            val escUrl = escapeStreamJs(effectivePlayUrl)
+                            val html = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden}video{width:100%;height:100%;object-fit:contain;background:transparent}</style></head><body><video id="v" playsinline autoplay controls></video><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script><script>var v=document.getElementById('v'),hls=null;function loadStream(u){if(!u)return;try{if(hls){hls.destroy();hls=null;}if(u.toLowerCase().indexOf('m3u8')>=0&&typeof Hls!=='undefined'&&Hls.isSupported()){hls=new Hls();hls.loadSource(u);hls.attachMedia(v);hls.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=u;v.load();v.play().catch(function(){});}}catch(e){}}window.playVideo=function(){try{v.play().catch(function(){});}catch(e){}};window.pauseVideo=function(){try{v.pause();}catch(e){}};window.seekTo=function(s){try{if(isFinite(s))v.currentTime=s;}catch(e){}};window.setPlayerVolume=function(p){try{v.volume=Math.max(0,Math.min(1,p/100));v.muted=(p<=0);}catch(e){}};setInterval(function(){if(v&&v.duration>0&&isFinite(v.duration)&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(v.currentTime||0,v.duration);},400);loadStream('$escUrl');</script></body></html>"""
+                            loadDataWithBaseURL(workerOrigin, html, "text/html", "UTF-8", null)
+                        }
+                    }
+                    webViewRefHolder.set(wv)
+                    container.removeAllViews()
+                    container.addView(wv)
+                } catch (_: Throwable) {}
+            }
             AndroidView(
                 factory = { ctx ->
-                    val container = FrameLayout(ctx).apply {
+                    FrameLayout(ctx).apply {
                         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        setBackgroundColor(AndroidColor.TRANSPARENT)
+                        configureAndAttachStreamWebView(this, ctx)
                     }
-                    try {
-                        val wv = MediaStreamPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
-                            newWv.apply {
-                                CookieManager.getInstance().setAcceptCookie(true)
-                                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                                settings.apply {
-                                    javaScriptEnabled = true
-                                    domStorageEnabled = true
-                                    mediaPlaybackRequiresUserGesture = false
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                    useWideViewPort = true
-                                    loadWithOverviewMode = true
-                                    userAgentString = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-                                }
-                                webChromeClient = object : WebChromeClient() {
-                                    override fun onPermissionRequest(request: PermissionRequest?) {
-                                        if (request == null) return
-                                        val res = request.resources ?: emptyArray()
-                                        val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                                        val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
-                                        val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                        val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                                        if (hasAudio && hasVideo) request.grant(res) else request.deny()
-                                    }
-                                }
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
-                                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                                        if (view != null) webViewRefHolder.compareAndSet(view, null)
-                                        MediaStreamPlaybackHolder.webViewCrashFallback = true
-                                        return true
-                                    }
-                                }
-                                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                                addJavascriptInterface(
-                                    object {
-                                        @JavascriptInterface
-                                        fun reportTime(curr: Float, dur: Float) {
-                                            mainHandler.post { MediaStreamPlaybackHolder.updateWebViewReportedTime(curr, dur) }
-                                        }
-                                    },
-                                    "AndroidBridge"
-                                )
-                                val escUrl = escapeStreamJs(effectivePlayUrl)
-                                val html = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}video{width:100%;height:100%;object-fit:contain;background:#000}</style></head><body><video id="v" playsinline autoplay controls></video><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script><script>var v=document.getElementById('v'),hls=null;function loadStream(u){if(!u)return;try{if(hls){hls.destroy();hls=null;}if(u.toLowerCase().indexOf('m3u8')>=0&&typeof Hls!=='undefined'&&Hls.isSupported()){hls=new Hls();hls.loadSource(u);hls.attachMedia(v);hls.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=u;v.load();v.play().catch(function(){});}}catch(e){}}window.playVideo=function(){try{v.play().catch(function(){});}catch(e){}};window.pauseVideo=function(){try{v.pause();}catch(e){}};window.seekTo=function(s){try{if(isFinite(s))v.currentTime=s;}catch(e){}};window.setPlayerVolume=function(p){try{v.volume=Math.max(0,Math.min(1,p/100));v.muted=(p<=0);}catch(e){}};setInterval(function(){if(v&&v.duration>0&&isFinite(v.duration)&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(v.currentTime||0,v.duration);},400);loadStream('$escUrl');</script></body></html>"""
-                                loadDataWithBaseURL(workerOrigin, html, "text/html", "UTF-8", null)
-                            }
-                        }
-                        webViewRefHolder.set(wv)
-                        container.addView(wv)
-                    } catch (_: Throwable) {}
-                    container
                 },
                 update = { container ->
-                    val wv = (container as? FrameLayout)?.getChildAt(0) as? WebView
-                    if (!isRoomDisposed && wv != null && wv.tag != "wv_destroyed") {
-                        webViewRefHolder.set(wv)
+                    if (!isRoomDisposed) {
+                        val child = container.getChildAt(0) as? WebView
+                        if (child == null || child.tag == "wv_destroyed") {
+                            configureAndAttachStreamWebView(container, container.context)
+                        } else {
+                            webViewRefHolder.set(child)
+                            try {
+                                child.onResume()
+                                child.resumeTimers()
+                            } catch (_: Throwable) {}
+                            if (effectivePlayUrl.isNotBlank() && lastLoadedWebStreamUrl != effectivePlayUrl) {
+                                lastLoadedWebStreamUrl = effectivePlayUrl
+                                MediaStreamPlaybackHolder.evaluateJsInRetainedWebView(
+                                    "if (typeof loadStream === 'function') { loadStream('${escapeStreamJs(effectivePlayUrl)}'); }"
+                                )
+                            }
+                        }
                     }
                 },
                 onRelease = { container ->
-                    val wv = (container as? FrameLayout)?.getChildAt(0) as? WebView
+                    val wv = container.getChildAt(0) as? WebView
                     if (wv != null) {
                         webViewRefHolder.compareAndSet(wv, null)
                         MediaStreamPlaybackHolder.detachRetainedWebView(wv)
@@ -1024,9 +1051,88 @@ internal fun SharedMediaUsersPanel(
     onSelectUserId: (String?) -> Unit,
     onAction: (YouTubeRoomUser, String) -> Unit,
     onGreetUser: (YouTubeRoomUser) -> Unit,
-    onLeaveClick: () -> Unit
+    onLeaveClick: () -> Unit,
+    onInviteFriendsClick: () -> Unit
 ) {
-    LazyColumn(modifier = Modifier.fillMaxSize().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val haptics = LocalHapticFeedback.current
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        item(key = "shared_invite_friends_header_card") {
+            Surface(
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onInviteFriendsClick()
+                },
+                shape = RoundedCornerShape(16.dp),
+                color = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.28f) else Color(0xFFEFF6FF),
+                border = BorderStroke(1.dp, if (isDark) Color(0xFF2563EB).copy(alpha = 0.45f) else Color(0xFFBFDBFE)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Brush.horizontalGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8)))),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PersonAdd,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "دعوة الأصدقاء",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                        )
+                        Text(
+                            text = "أضف أصدقاءك للانضمام فوراً والمشاهدة معك",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = if (isDark) DarkTextSecondary else Color(0xFF475569),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Transparent,
+                        shadowElevation = 2.dp
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .background(Brush.horizontalGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))), RoundedCornerShape(50))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(Icons.Default.GroupAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                Text("دعوة", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         items(roomUsers.distinctBy { it.id.lowercase() }, key = { it.id.lowercase() }) { user ->
             val isSelected = selectedUserId == user.id
             val isMe = user.id == currentUserId
@@ -1262,6 +1368,126 @@ internal fun SharedMediaInviteFriendsDialog(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SharedMediaExitRoomSettingsCard(
+    isHost: Boolean,
+    isStealthMode: Boolean,
+    canDeleteRoom: Boolean,
+    isDark: Boolean,
+    onLeaveClick: () -> Unit,
+    onDeleteRoomClick: (() -> Unit)? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isDark) DarkSurface else Color.White,
+        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFFECACA)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Logout,
+                    contentDescription = null,
+                    tint = Color(0xFFEF4444),
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = if (isHost) "إنهاء الغرفة للمشرف" else "مغادرة الغرفة",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = Color(0xFFDC2626)
+                )
+            }
+            Text(
+                text = if (isHost)
+                    "بصفتك المضيف، سيؤدي خروجك إلى إغلاق الغرفة وإنهاء المشاهدة المتزامنة لجميع المشاركين."
+                else
+                    "يمكنك مغادرة الغرفة والعودة في أي وقت عبر رابط أو كود الغرفة.",
+                fontSize = 10.sp,
+                fontFamily = TajawalFontFamily,
+                color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+            )
+
+            Surface(
+                onClick = onLeaveClick,
+                shape = RoundedCornerShape(13.dp),
+                color = Color.Transparent,
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.horizontalGradient(listOf(Color(0xFFEF4444), Color(0xFFB91C1C))),
+                            RoundedCornerShape(13.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ExitToApp,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isHost && !isStealthMode) "إنهاء الغرفة وإغلاقها للجميع 🚪" else "مغادرة الغرفة الآن 🚪",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            if (canDeleteRoom && onDeleteRoomClick != null) {
+                Surface(
+                    onClick = onDeleteRoomClick,
+                    shape = RoundedCornerShape(13.dp),
+                    color = Color(0xFF991B1B),
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteForever,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "حذف وإنهاء الغرفة نهائياً 🗑️",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White
+                        )
                     }
                 }
             }

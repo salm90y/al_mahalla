@@ -255,7 +255,7 @@ fun TvChannelsLobbyScreen(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
+                                .height(46.dp),
                             shape = RoundedCornerShape(23.dp),
                             singleLine = true,
                             leadingIcon = {

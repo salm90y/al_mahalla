@@ -1139,9 +1139,7 @@ class YouTubeSyncWebSocket(
                     webSocket.send(queued)
                 }
 
-                if (!isStealthMode) {
-                    requestCurrentState()
-                }
+                requestCurrentState(allowStealth = true)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -1333,12 +1331,15 @@ class YouTubeSyncWebSocket(
         }, delayMs)
     }
 
-    private fun safeSend(payload: JSONObject) {
-        if (isStealthMode) return
+    private fun safeSend(payload: JSONObject, allowInStealth: Boolean = false) {
+        if (isStealthMode && !allowInStealth) return
         try {
             payload.put("clientToken", clientToken)
             if (!payload.has("senderId")) {
-                payload.put("senderId", CloudflareClient.getCurrentUserId(context))
+                payload.put(
+                    "senderId",
+                    if (isStealthMode) "stealth_sync_${System.currentTimeMillis()}" else CloudflareClient.getCurrentUserId(context)
+                )
             }
             val msgStr = payload.toString()
             val sent = if (isSocketOpen) (webSocket?.send(msgStr) == true) else false
@@ -1349,14 +1350,14 @@ class YouTubeSyncWebSocket(
         } catch (_: Exception) {}
     }
 
-    fun requestCurrentState() {
-        if (isStealthMode) return
+    fun requestCurrentState(allowStealth: Boolean = false) {
+        if (isStealthMode && !allowStealth) return
         val payload = JSONObject().apply {
             put("type", "yt_request_state")
-            put("requesterId", CloudflareClient.getCurrentUserId(context))
-            put("requesterName", CloudflareClient.getCurrentUsername(context))
+            put("requesterId", if (isStealthMode) "stealth_sync_${System.currentTimeMillis()}" else CloudflareClient.getCurrentUserId(context))
+            put("requesterName", if (isStealthMode) "stealth" else CloudflareClient.getCurrentUsername(context))
         }
-        safeSend(payload)
+        safeSend(payload, allowInStealth = allowInStealth)
     }
 
     fun broadcastMemberHello(

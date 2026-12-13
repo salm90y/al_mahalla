@@ -6,6 +6,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
@@ -1292,7 +1294,7 @@ fun YouTubeRoomScreen(
             syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
         } else {
-            syncSocket.requestCurrentState()
+            syncSocket.requestCurrentState(allowStealth = isStealthMode)
             Toast.makeText(context, "جاري المزامنة مع المضيف... ⚡", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1597,39 +1599,24 @@ fun YouTubeRoomScreen(
                                                 ViewGroup.LayoutParams.MATCH_PARENT
                                             )
                                             textureViewRefHolder.set(this)
-                                            YouTubeRoomPlaybackHolder.attachTextureView(this)
                                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                                    YouTubeRoomPlaybackHolder.attachTextureView(this@apply)
-                                                    val vw = YouTubeRoomPlaybackHolder.lastVideoSizeWidth
-                                                    val vh = YouTubeRoomPlaybackHolder.lastVideoSizeHeight
-                                                    if (vw > 0 && vh > 0) {
-                                                        updateTextureAspectRatio(this@apply, vw, vh)
-                                                    }
+                                                    YouTubeRoomPlaybackHolder.onSurfaceTextureAvailable(this@apply, st)
                                                 }
                                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                                    val vw = YouTubeRoomPlaybackHolder.lastVideoSizeWidth
-                                                    val vh = YouTubeRoomPlaybackHolder.lastVideoSizeHeight
-                                                    if (vw > 0 && vh > 0) {
-                                                        updateTextureAspectRatio(this@apply, vw, vh)
-                                                    }
+                                                    YouTubeRoomPlaybackHolder.onSurfaceTextureSizeChanged(this@apply)
                                                 }
                                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                                    YouTubeRoomPlaybackHolder.detachTextureView(this@apply)
-                                                    return true
+                                                    return YouTubeRoomPlaybackHolder.onSurfaceTextureDestroyed(st)
                                                 }
                                                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                                             }
+                                            YouTubeRoomPlaybackHolder.attachTextureView(this)
                                         }
                                     },
                                     update = { tv ->
                                         textureViewRefHolder.set(tv)
                                         YouTubeRoomPlaybackHolder.attachTextureView(tv)
-                                        val vw = YouTubeRoomPlaybackHolder.lastVideoSizeWidth
-                                        val vh = YouTubeRoomPlaybackHolder.lastVideoSizeHeight
-                                        if (vw > 0 && vh > 0) {
-                                            updateTextureAspectRatio(tv, vw, vh)
-                                        }
                                     },
                                     onRelease = { tv ->
                                         textureViewRefHolder.compareAndSet(tv, null)
@@ -1680,14 +1667,15 @@ fun YouTubeRoomScreen(
                                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
                             }
                         }
+                        var lastWebViewSyncedVideoId by remember(roomId) { mutableStateOf("") }
                         fun buildNoCookiePlayerHtml(videoId: String, autoPlay: Boolean, volPercent: Int, startSec: Int): String {
-                            val cleanId = videoId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16).ifBlank { "dQw4w9WgXcQ" }
+                            val cleanId = videoId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
                             val ap = if (autoPlay) 1 else 0
                             val v = volPercent.coerceIn(0, 100)
                             val safeStart = startSec.coerceAtLeast(0)
                             return """<!DOCTYPE html>
 <html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe{width:100%;height:100%;background:#000;border:none;overflow:hidden}</style>
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe{width:100%;height:100%;background:transparent;border:none;overflow:hidden}</style>
 </head><body><div id="wrap"><div id="player"></div></div>
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
@@ -1695,6 +1683,7 @@ var player=null,isPlayerReady=false,currentVideoId='$cleanId',pendingVideoId=nul
 function onYouTubeIframeAPIReady(){
   try{
     var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
+    if(!initId)return;
     player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
       onReady:function(e){isPlayerReady=true;try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){e.target.seekTo(pendingSeek,true);pendingSeek=null;}if(pendingPlayState)e.target.playVideo();else e.target.pauseVideo();}}catch(err){}},
       onStateChange:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);},
@@ -1707,206 +1696,234 @@ function playVideo(){pendingPlayState=true;try{if(player&&isPlayerReady)player.p
 function pauseVideo(){pendingPlayState=false;try{if(player&&isPlayerReady)player.pauseVideo();}catch(e){}}
 function seekTo(sec){pendingSeek=sec;try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
 function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
-function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;try{if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
+function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
 </script></body></html>"""
+                        }
+                        fun configureAndAttachWebView(container: FrameLayout, ctx: Context) {
+                            try {
+                                val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
+                                    newWv.apply {
+                                        try {
+                                            val cookieMgr = CookieManager.getInstance()
+                                            cookieMgr.setAcceptCookie(true)
+                                            cookieMgr.setAcceptThirdPartyCookies(this, true)
+                                            cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                                            cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                                            cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                                            cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                                            cookieMgr.flush()
+                                        } catch (_: Throwable) {}
+                                        layoutParams = FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                                        setBackgroundColor(AndroidColor.TRANSPARENT)
+                                        settings.apply {
+                                            userAgentString = genuineBrowserUa
+                                            javaScriptEnabled = true
+                                            domStorageEnabled = true
+                                            databaseEnabled = true
+                                            mediaPlaybackRequiresUserGesture = false
+                                            javaScriptCanOpenWindowsAutomatically = false
+                                            setSupportMultipleWindows(false)
+                                            loadWithOverviewMode = true
+                                            useWideViewPort = true
+                                            allowContentAccess = true
+                                            allowFileAccess = true
+                                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                            cacheMode = WebSettings.LOAD_DEFAULT
+                                        }
+                                        webChromeClient = object : WebChromeClient() {
+                                            override fun getDefaultVideoPoster(): Bitmap {
+                                                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                                                    eraseColor(AndroidColor.TRANSPARENT)
+                                                }
+                                            }
+                                            override fun onPermissionRequest(request: PermissionRequest?) {
+                                                if (request == null) return
+                                                val res = request.resources ?: emptyArray()
+                                                val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                                                val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                                                val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                                val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                                Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
+                                                if (hasAudio && hasVideo) {
+                                                    request.grant(res)
+                                                } else {
+                                                    request.deny()
+                                                }
+                                            }
+                                        }
+                                        var fallbackWatchVideoId = ""
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                                val rawUrl = request?.url?.toString() ?: return true
+                                                val urlStr = rawUrl.lowercase()
+                                                if (urlStr.startsWith("https://accounts.google.com") ||
+                                                    urlStr.startsWith("https://accounts.youtube.com") ||
+                                                    urlStr.startsWith("https://myaccount.google.com") ||
+                                                    urlStr.contains("/servicelogin") ||
+                                                    urlStr.startsWith("https://www.youtube.com/signin") ||
+                                                    urlStr.startsWith("https://m.youtube.com/signin")
+                                                ) {
+                                                    return true
+                                                }
+                                                val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
+                                                    urlStr.startsWith("https://www.youtube.com/embed/") ||
+                                                    urlStr.startsWith("https://youtube.com/embed/") ||
+                                                    urlStr.startsWith("https://m.youtube.com/watch") ||
+                                                    urlStr.startsWith("https://www.youtube.com/watch") ||
+                                                    urlStr == "about:blank"
+                                                return !isAllowedUrl
+                                            }
+                                            override fun onPageFinished(view: WebView?, url: String?) {
+                                                try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                                                val lower = url?.lowercase() ?: ""
+                                                if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
+                                                    val syncSeekOnWatch = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                                    val watchShimJs = """
+                                                        (function(){
+                                                          try {
+                                                            var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
+                                                            s.id = 'almahala-yt-shim';
+                                                            s.textContent = 'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar{display:none!important}body{background:transparent!important}';
+                                                            if (!s.parentNode) document.head.appendChild(s);
+                                                            function getV(){ return document.querySelector('video'); }
+                                                            window.playVideo = function(){ var v=getV(); if(v){ v.muted=false; v.play().catch(function(){}); } };
+                                                            window.pauseVideo = function(){ var v=getV(); if(v) v.pause(); };
+                                                            window.seekTo = function(sec){ var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
+                                                            window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
+                                                            window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
+                                                            var targetInitSec = $syncSeekOnWatch;
+                                                            if(!window.__almahalaTimer){
+                                                              window.__almahalaTimer = setInterval(function(){
+                                                                var v = getV();
+                                                                if(v){
+                                                                  if(targetInitSec > 2 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) > 3){ v.currentTime = targetInitSec; targetInitSec = 0; }
+                                                                  if(window.AndroidBridge){
+                                                                    if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
+                                                                    if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
+                                                                  }
+                                                                }
+                                                              }, 350);
+                                                            }
+                                                            var v = getV();
+                                                            if(v && ${if (YouTubeRoomPlaybackHolder.isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
+                                                          } catch(e){}
+                                                        })();
+                                                    """.trimIndent()
+                                                    view?.evaluateJavascript(watchShimJs, null)
+                                                }
+                                            }
+                                            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                                                if (view != null) {
+                                                    webViewRefHolder.compareAndSet(view, null)
+                                                }
+                                                YouTubeRoomPlaybackHolder.webViewCrashFallback = true
+                                                return true
+                                            }
+                                        }
+                                        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                                        addJavascriptInterface(
+                                            object {
+                                                @JavascriptInterface
+                                                fun reportTime(curr: Float, dur: Float) {
+                                                    mainHandler.post {
+                                                        YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur)
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun reportState(state: Int) {
+                                                    mainHandler.post {
+                                                        if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 900L) return@post
+                                                        if (!hasPlaybackPermission) {
+                                                            if (YouTubeRoomPlaybackHolder.isPlaying && state == 2) {
+                                                                safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
+                                                            } else if (!YouTubeRoomPlaybackHolder.isPlaying && state == 1) {
+                                                                safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                                                            }
+                                                            return@post
+                                                        }
+                                                        if (state == 1 && !YouTubeRoomPlaybackHolder.isPlaying) {
+                                                            YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, true)
+                                                            syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                                        } else if (state == 2 && YouTubeRoomPlaybackHolder.isPlaying) {
+                                                            YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, false)
+                                                            syncSocket.broadcastPlaybackState(false, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                                        }
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun reportEmbedError(code: Int) {
+                                                    mainHandler.post {
+                                                        val activeId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
+                                                        if (activeId.isNotBlank() && fallbackWatchVideoId != activeId) {
+                                                            fallbackWatchVideoId = activeId
+                                                            loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "AndroidBridge"
+                                        )
+
+                                        val initialId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
+                                        lastWebViewSyncedVideoId = initialId
+                                        val initialVolPercent = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
+                                        val initialStartSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                        loadDataWithBaseURL(
+                                            "https://www.youtube-nocookie.com",
+                                            buildNoCookiePlayerHtml(initialId, YouTubeRoomPlaybackHolder.isPlaying, initialVolPercent, initialStartSec),
+                                            "text/html",
+                                            "utf-8",
+                                            "https://www.youtube-nocookie.com"
+                                        )
+                                    }
+                                }
+                                webViewRefHolder.set(wv)
+                                container.removeAllViews()
+                                container.addView(wv)
+                            } catch (_: Throwable) {}
                         }
                         Box(modifier = Modifier.fillMaxSize()) {
                             AndroidView(
                                 factory = { ctx ->
-                                    val container = FrameLayout(ctx).apply {
+                                    FrameLayout(ctx).apply {
                                         layoutParams = ViewGroup.LayoutParams(
                                             ViewGroup.LayoutParams.MATCH_PARENT,
                                             ViewGroup.LayoutParams.MATCH_PARENT
                                         )
+                                        setBackgroundColor(AndroidColor.TRANSPARENT)
+                                        configureAndAttachWebView(this, ctx)
                                     }
-                                    try {
-                                        val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
-                                            newWv.apply {
-                                                try {
-                                                    val cookieMgr = CookieManager.getInstance()
-                                                    cookieMgr.setAcceptCookie(true)
-                                                    cookieMgr.setAcceptThirdPartyCookies(this, true)
-                                                    cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
-                                                    cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
-                                                    cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
-                                                    cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
-                                                    cookieMgr.flush()
-                                                } catch (_: Throwable) {}
-                                                layoutParams = FrameLayout.LayoutParams(
-                                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                                )
-                                                settings.apply {
-                                                    userAgentString = genuineBrowserUa
-                                                    javaScriptEnabled = true
-                                                    domStorageEnabled = true
-                                                    databaseEnabled = true
-                                                    mediaPlaybackRequiresUserGesture = false
-                                                    javaScriptCanOpenWindowsAutomatically = false
-                                                    setSupportMultipleWindows(false)
-                                                    loadWithOverviewMode = true
-                                                    useWideViewPort = true
-                                                    allowContentAccess = true
-                                                    allowFileAccess = true
-                                                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                                    cacheMode = WebSettings.LOAD_DEFAULT
-                                                }
-                                                webChromeClient = object : WebChromeClient() {
-                                                    override fun onPermissionRequest(request: PermissionRequest?) {
-                                                        if (request == null) return
-                                                        val res = request.resources ?: emptyArray()
-                                                        val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                                                        val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
-                                                        val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                                        val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                                                        Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
-                                                        if (hasAudio && hasVideo) {
-                                                            request.grant(res)
-                                                        } else {
-                                                            request.deny()
-                                                        }
-                                                    }
-                                                }
-                                                var fallbackWatchVideoId = ""
-                                                webViewClient = object : WebViewClient() {
-                                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                                        val rawUrl = request?.url?.toString() ?: return true
-                                                        val urlStr = rawUrl.lowercase()
-                                                        if (urlStr.startsWith("https://accounts.google.com") ||
-                                                            urlStr.startsWith("https://accounts.youtube.com") ||
-                                                            urlStr.startsWith("https://myaccount.google.com") ||
-                                                            urlStr.contains("/servicelogin") ||
-                                                            urlStr.startsWith("https://www.youtube.com/signin") ||
-                                                            urlStr.startsWith("https://m.youtube.com/signin")
-                                                        ) {
-                                                            return true
-                                                        }
-                                                        val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
-                                                            urlStr.startsWith("https://www.youtube.com/embed/") ||
-                                                            urlStr.startsWith("https://youtube.com/embed/") ||
-                                                            urlStr.startsWith("https://m.youtube.com/watch") ||
-                                                            urlStr.startsWith("https://www.youtube.com/watch") ||
-                                                            urlStr == "about:blank"
-                                                        return !isAllowedUrl
-                                                    }
-                                                    override fun onPageFinished(view: WebView?, url: String?) {
-                                                        try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
-                                                        val lower = url?.lowercase() ?: ""
-                                                        if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
-                                                            val syncSeekOnWatch = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
-                                                            val watchShimJs = """
-                                                                (function(){
-                                                                  try {
-                                                                    var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
-                                                                    s.id = 'almahala-yt-shim';
-                                                                    s.textContent = 'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar{display:none!important}body{background:#000!important}';
-                                                                    if (!s.parentNode) document.head.appendChild(s);
-                                                                    function getV(){ return document.querySelector('video'); }
-                                                                    window.playVideo = function(){ var v=getV(); if(v){ v.muted=false; v.play().catch(function(){}); } };
-                                                                    window.pauseVideo = function(){ var v=getV(); if(v) v.pause(); };
-                                                                    window.seekTo = function(sec){ var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
-                                                                    window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
-                                                                    window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
-                                                                    var targetInitSec = $syncSeekOnWatch;
-                                                                    if(!window.__almahalaTimer){
-                                                                      window.__almahalaTimer = setInterval(function(){
-                                                                        var v = getV();
-                                                                        if(v){
-                                                                          if(targetInitSec > 2 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) > 3){ v.currentTime = targetInitSec; targetInitSec = 0; }
-                                                                          if(window.AndroidBridge){
-                                                                            if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
-                                                                            if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
-                                                                          }
-                                                                        }
-                                                                      }, 350);
-                                                                    }
-                                                                    var v = getV();
-                                                                    if(v && ${if (YouTubeRoomPlaybackHolder.isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
-                                                                  } catch(e){}
-                                                                })();
-                                                            """.trimIndent()
-                                                            view?.evaluateJavascript(watchShimJs, null)
-                                                        }
-                                                    }
-                                                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                                                        if (view != null) {
-                                                            webViewRefHolder.compareAndSet(view, null)
-                                                        }
-                                                        YouTubeRoomPlaybackHolder.webViewCrashFallback = true
-                                                        return true
-                                                    }
-                                                }
-                                                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                                                addJavascriptInterface(
-                                                    object {
-                                                        @JavascriptInterface
-                                                        fun reportTime(curr: Float, dur: Float) {
-                                                            mainHandler.post {
-                                                                YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur)
-                                                            }
-                                                        }
-
-                                                        @JavascriptInterface
-                                                        fun reportState(state: Int) {
-                                                            mainHandler.post {
-                                                                if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 900L) return@post
-                                                                if (!hasPlaybackPermission) {
-                                                                    if (YouTubeRoomPlaybackHolder.isPlaying && state == 2) {
-                                                                        safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
-                                                                    } else if (!YouTubeRoomPlaybackHolder.isPlaying && state == 1) {
-                                                                        safeEvaluateJs("if (typeof pauseVideo === 'function') { pauseVideo(); }")
-                                                                    }
-                                                                    return@post
-                                                                }
-                                                                if (state == 1 && !YouTubeRoomPlaybackHolder.isPlaying) {
-                                                                    YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, true)
-                                                                    syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec)
-                                                                } else if (state == 2 && YouTubeRoomPlaybackHolder.isPlaying) {
-                                                                    YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, false)
-                                                                    syncSocket.broadcastPlaybackState(false, YouTubeRoomPlaybackHolder.currentPositionSec)
-                                                                }
-                                                            }
-                                                        }
-
-                                                        @JavascriptInterface
-                                                        fun reportEmbedError(code: Int) {
-                                                            mainHandler.post {
-                                                                val activeId = YouTubeRoomPlaybackHolder.currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
-                                                                if (fallbackWatchVideoId != activeId) {
-                                                                    fallbackWatchVideoId = activeId
-                                                                    loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                    "AndroidBridge"
-                                                )
-
-                                                val initialId = YouTubeRoomPlaybackHolder.currentVideo.id.ifBlank { "dQw4w9WgXcQ" }
-                                                val initialVolPercent = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
-                                                val initialStartSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
-                                                loadDataWithBaseURL(
-                                                    "https://www.youtube-nocookie.com",
-                                                    buildNoCookiePlayerHtml(initialId, YouTubeRoomPlaybackHolder.isPlaying, initialVolPercent, initialStartSec),
-                                                    "text/html",
-                                                    "utf-8",
-                                                    "https://www.youtube-nocookie.com"
+                                },
+                                update = { container ->
+                                    if (!isRoomDisposed) {
+                                        val child = container.getChildAt(0) as? WebView
+                                        if (child == null || child.tag == "wv_destroyed") {
+                                            configureAndAttachWebView(container, container.context)
+                                        } else {
+                                            webViewRefHolder.set(child)
+                                            try {
+                                                child.onResume()
+                                                child.resumeTimers()
+                                            } catch (_: Throwable) {}
+                                            val latestVid = currentVideo.id.trim()
+                                            if (latestVid.isNotBlank() && lastWebViewSyncedVideoId != latestVid) {
+                                                lastWebViewSyncedVideoId = latestVid
+                                                val seekSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                                YouTubeRoomPlaybackHolder.evaluateJsInRetainedWebView(
+                                                    "if (typeof loadVideoById === 'function') { loadVideoById('${latestVid.replace("'", "")}', ${YouTubeRoomPlaybackHolder.isPlaying}, $seekSec); }"
                                                 )
                                             }
                                         }
-                                        webViewRefHolder.set(wv)
-                                        container.addView(wv)
-                                    } catch (_: Throwable) {}
-                                    container
-                                },
-                                update = { container ->
-                                    val wv = (container as? FrameLayout)?.getChildAt(0) as? WebView
-                                    if (!isRoomDisposed && wv != null && wv.tag != "wv_destroyed") {
-                                        webViewRefHolder.set(wv)
                                     }
                                 },
                                 onRelease = { container ->
-                                    val wv = (container as? FrameLayout)?.getChildAt(0) as? WebView
+                                    val wv = container.getChildAt(0) as? WebView
                                     if (wv != null) {
                                         webViewRefHolder.compareAndSet(wv, null)
                                         YouTubeRoomPlaybackHolder.detachRetainedWebView(wv)
@@ -3778,8 +3795,109 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(vertical = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                item(key = "invite_friends_header_card") {
+                                    Surface(
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            inviteSearchQuery = ""
+                                            isLoadingInviteFriends = true
+                                            isInviteFriendsDialogOpen = true
+                                            CloudflareClient.getFriendsList(context) { loaded ->
+                                                friendsForInvite = loaded.filter { !it.isBlocked }
+                                                isLoadingInviteFriends = false
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.28f) else Color(0xFFEFF6FF),
+                                        border = BorderStroke(1.dp, if (isDark) Color(0xFF2563EB).copy(alpha = 0.45f) else Color(0xFFBFDBFE)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(38.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        Brush.horizontalGradient(
+                                                            listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+                                                        )
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.PersonAdd,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "دعوة الأصدقاء",
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                                )
+                                                Text(
+                                                    text = "أضف أصدقاءك للانضمام فوراً والمشاهدة معك",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextSecondary else Color(0xFF475569),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = Color.Transparent,
+                                                shadowElevation = 2.dp
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(
+                                                            Brush.horizontalGradient(
+                                                                listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+                                                            ),
+                                                            RoundedCornerShape(50)
+                                                        )
+                                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.GroupAdd,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                        Text(
+                                                            text = "دعوة",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = Color.White
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 items(roomUsers.distinctBy { it.id.lowercase() }, key = { it.id.lowercase() }) { user ->
                                     val isSelected = selectedUserForPermissions?.id == user.id
                                     val isMe = user.id == currentUserId
@@ -4310,73 +4428,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                     isDark = isDark
                                 )
 
-                                // 4. Add Friend / Invite Friends to Room Card
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Icon(
-                                                imageVector = Icons.Default.PersonAdd,
-                                                contentDescription = null,
-                                                tint = Color(0xFF2563EB),
-                                                modifier = Modifier.size(19.dp)
-                                            )
-                                            Text(
-                                                text = "دعوة وإضافة أصدقاء للغرفة",
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                fontFamily = TajawalFontFamily,
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                            )
-                                        }
-                                        Text(
-                                            text = "أضف أي صديق من قائمة أصدقائك ليظهر له إشعار دعوة فوري وتظهر الغرفة لديه حتى لو كانت خاصة.",
-                                            fontSize = 10.sp,
-                                            fontFamily = TajawalFontFamily,
-                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
-                                        )
-                                        Button(
-                                            onClick = {
-                                                inviteSearchQuery = ""
-                                                isLoadingInviteFriends = true
-                                                isInviteFriendsDialogOpen = true
-                                                CloudflareClient.getFriendsList(context) { loaded ->
-                                                    friendsForInvite = loaded.filter { !it.isBlocked }
-                                                    isLoadingInviteFriends = false
-                                                }
-                                            },
-                                            shape = RoundedCornerShape(13.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(44.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.GroupAdd,
-                                                contentDescription = null,
-                                                tint = Color.White,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = "إضافة صديق",
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                fontFamily = TajawalFontFamily,
-                                                color = Color.White
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // 5. Exit Room Action Card (زر مغادرة / إنهاء الغرفة في حاوية الضبط)
+                                // 4. Exit Room Action Card (زر مغادرة / إنهاء الغرفة في حاوية الضبط)
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,

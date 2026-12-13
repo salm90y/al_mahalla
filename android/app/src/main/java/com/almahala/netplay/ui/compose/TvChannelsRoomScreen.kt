@@ -880,16 +880,20 @@ fun TvChannelsRoomScreen(
 
                 AnimatedVisibility(visible = !isCompactChatTyping) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(7.dp))
                         Surface(
                             shape = RoundedCornerShape(22.dp),
                             color = if (isDark) DarkSurface else Color.White,
                             border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                            shadowElevation = 3.dp,
-                            modifier = Modifier.fillMaxWidth()
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp)
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 3.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -964,6 +968,25 @@ fun TvChannelsRoomScreen(
                                         if (searchQuery.isNotEmpty()) {
                                             IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(24.dp)) {
                                                 Icon(Icons.Default.Close, contentDescription = "مسح", tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B), modifier = Modifier.size(15.dp))
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                loadChannels(searchQuery, selectedCategory)
+                                            },
+                                            shape = RoundedCornerShape(50),
+                                            color = Color.Transparent,
+                                            shadowElevation = 2.dp,
+                                            modifier = Modifier.height(33.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .background(Brush.horizontalGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))), RoundedCornerShape(50))
+                                                    .padding(horizontal = 14.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("بحث", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
                                             }
                                         }
                                     }
@@ -1170,29 +1193,54 @@ fun TvChannelsRoomScreen(
                                     syncSocket.broadcastChatMessage(msg)
                                     selectedUserId = null
                                 },
-                                onLeaveClick = { isExitConfirmDialogOpen = true }
+                                onLeaveClick = { isExitConfirmDialogOpen = true },
+                                onInviteFriendsClick = {
+                                    isLoadingInviteFriends = true
+                                    isInviteFriendsDialogOpen = true
+                                    CloudflareClient.getFriendsList(context) { loaded ->
+                                        friendsForInvite = loaded.filter { !it.isBlocked }
+                                        isLoadingInviteFriends = false
+                                    }
+                                }
                             )
                         }
 
                         TvRoomSubTab.SETTINGS -> {
                             Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                // 1. Room Name & Identity Card
                                 Surface(shape = RoundedCornerShape(16.dp), color = if (isDark) DarkSurface else Color.White, border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)), modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Icon(Icons.Default.LiveTv, contentDescription = null, tint = Color(0xFF0284C7), modifier = Modifier.size(20.dp))
-                                                Text(roomTitle, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                                                Icon(Icons.Default.LiveTv, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
+                                                Text(roomTitle, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
-                                            Text(if (isHost) "مضيف الغرفة 👑" else "عضو متصل 👤", fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFF0284C7))
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isHost) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.5f) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
+                                            ) {
+                                                Text(
+                                                    text = if (isHost) "مضيف الغرفة 👑" else "عضو متصل 👤",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
                                         }
-                                        Text("كود الانضمام: $roomCode • معرّف الغرفة: $roomId", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF64748B))
+                                        Text("معرّف الغرفة: $roomId • كود الانضمام: $roomCode", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF64748B))
                                     }
                                 }
 
+                                // 2. Live Broadcast Controls
                                 Surface(shape = RoundedCornerShape(16.dp), color = if (isDark) DarkSurface else Color.White, border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)), modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("التحكم في البث التلفزيوني", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Icon(Icons.Default.LiveTv, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(20.dp))
+                                                Text("التحكم في البث التلفزيوني", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                            }
                                             Text(if (MediaStreamPlaybackHolder.isLiveStream) "بث مباشر 🔴" else formatStreamTime(displayPositionSec), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFFDC2626))
                                         }
                                         if (hasPlaybackPermission) {
@@ -1201,11 +1249,16 @@ fun TvChannelsRoomScreen(
                                                     value = displayPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
                                                     onValueChange = { isScrubbingVideoSlider = true; sliderScrubSec = it },
                                                     onValueChangeFinished = { isScrubbingVideoSlider = false; MediaStreamPlaybackHolder.seekTo(sliderScrubSec); syncSocket.broadcastPlaybackState(isPlaying, sliderScrubSec) },
-                                                    valueRange = 0f..totalDurationSec.coerceAtLeast(1f)
+                                                    valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
+                                                    colors = SliderDefaults.colors(
+                                                        thumbColor = Color(0xFF2563EB),
+                                                        activeTrackColor = Color(0xFF2563EB),
+                                                        inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+                                                    )
                                                 )
                                             }
                                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                                                PlaybackControlButton(if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled, if (isPlaying) "إيقاف" else "تشغيل", if (isPlaying) Color(0xFFDC2626) else Color(0xFF10B981), isLarge = true) {
+                                                PlaybackControlButton(if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled, if (isPlaying) "إيقاف مؤقت" else "تشغيل", if (isPlaying) Color(0xFFDC2626) else Color(0xFF10B981), isLarge = true) {
                                                     val next = !isPlaying
                                                     MediaStreamPlaybackHolder.setPlaybackPlaying(context, next)
                                                     syncSocket.broadcastPlaybackState(next, currentPositionSec)
@@ -1216,19 +1269,62 @@ fun TvChannelsRoomScreen(
                                                     }
                                                 }
                                             }
+                                        } else {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC),
+                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF64748B), modifier = Modifier.size(16.dp))
+                                                    Text("التحكم في البث متاح لصاحب الغرفة أو من يمنحه الإذن فقط", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF475569), modifier = Modifier.weight(1f))
+                                                }
+                                            }
                                         }
                                         SettingsSwitchRow("تكبير شاشة العرض", "توسيع إطار شاشة البث في الأعلى", isPlayerExpanded, isDark) { isPlayerExpanded = it }
                                         SettingsSwitchRow("تشغيل عبر بروكسي السحابة", "تفعيل البروكسي السحابي عند تقطع القناة", MediaStreamPlaybackHolder.useCloudProxy, isDark) {
                                             MediaStreamPlaybackHolder.applyCloudProxyMode(context, it)
                                         }
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("مستوى صوت البث", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
-                                            Text("${(videoVolume * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                        Column(modifier = Modifier.padding(top = 2.dp)) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Icon(
+                                                        imageVector = if (videoVolume == 0f) Icons.Default.VolumeOff else if (videoVolume > 0.5f) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF2563EB),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Text("مستوى صوت البث", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                                }
+                                                Text("${(videoVolume * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                            }
+                                            Slider(
+                                                value = videoVolume,
+                                                onValueChange = { MediaStreamPlaybackHolder.applyUserVolume(it) },
+                                                valueRange = 0f..1f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = Color(0xFF2563EB),
+                                                    activeTrackColor = Color(0xFF2563EB),
+                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                                )
+                                            )
                                         }
-                                        Slider(value = videoVolume, onValueChange = { MediaStreamPlaybackHolder.applyUserVolume(it) }, valueRange = 0f..1f)
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isDark) Color(0xFF052E16) else Color(0xFFF0FDF4),
+                                            border = BorderStroke(1.dp, if (isDark) Color(0xFF14532D) else Color(0xFFBBF7D0)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Icon(Icons.Default.Bolt, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(16.dp))
+                                                Text("المزامنة الحقيقية نشطة: أي تغيير في القناة أو التشغيل يطبق فوراً على الجميع.", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D))
+                                            }
+                                        }
                                     }
                                 }
 
+                                // 3. Microphone Sensitivity Bar
                                 MicrophoneSensitivitySliderCard(
                                     micSensitivity = micSensitivity,
                                     onSensitivityChange = {
@@ -1238,53 +1334,20 @@ fun TvChannelsRoomScreen(
                                     isDark = isDark
                                 )
 
-                                Button(
-                                    onClick = {
-                                        isLoadingInviteFriends = true
-                                        isInviteFriendsDialogOpen = true
-                                        CloudflareClient.getFriendsList(context) { loaded ->
-                                            friendsForInvite = loaded.filter { !it.isBlocked }
-                                            isLoadingInviteFriends = false
+                                // 4. Exit Room Card
+                                SharedMediaExitRoomSettingsCard(
+                                    isHost = isHost,
+                                    isStealthMode = isStealthMode,
+                                    canDeleteRoom = isAppOwner || isHost,
+                                    isDark = isDark,
+                                    onLeaveClick = { isExitConfirmDialogOpen = true },
+                                    onDeleteRoomClick = {
+                                        TvChannelsRoomManager.deleteRoom(context, roomId) { ok, msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            if (ok) exitRoomCleanly()
                                         }
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp)
-                                ) {
-                                    Icon(Icons.Default.GroupAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("إضافة صديق للغرفة", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
-                                }
-
-                                if (isAppOwner || isHost) {
-                                    Button(
-                                        onClick = {
-                                            TvChannelsRoomManager.deleteRoom(context, roomId) { ok, msg ->
-                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                                if (ok) exitRoomCleanly()
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(14.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C)),
-                                        modifier = Modifier.fillMaxWidth().height(44.dp)
-                                    ) {
-                                        Icon(Icons.Default.DeleteForever, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("حذف وإنهاء الغرفة نهائياً", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
                                     }
-                                }
-
-                                Surface(
-                                    onClick = { isExitConfirmDialogOpen = true },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = Color.Transparent,
-                                    shadowElevation = 2.dp,
-                                    modifier = Modifier.fillMaxWidth().height(44.dp)
-                                ) {
-                                    Box(modifier = Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0xFFEF4444), Color(0xFFB91C1C))), RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
-                                        Text("مغادرة الغرفة", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
-                                    }
-                                }
+                                )
                             }
                         }
                     }

@@ -1,6 +1,7 @@
 package com.almahala.netplay.ui.compose
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -18,6 +19,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -285,22 +287,28 @@ fun M3uLobbyScreen(
     onEnterRoom: (CloudflareClient.M3uRoomItem) -> Unit
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) || MoviesRoomManager.isAppOwner(context) }
 
     val isDark = isAppInDarkTheme()
-    val screenBg = if (isDark) DarkBg else if (AppSettingsManager.bgThemeState.value == "default") Color(0xFFF4F8FD) else getAppScreenBackground()
+    val screenBg = if (isDark) DarkBg else getAppScreenBackground()
     val surfaceBg = if (isDark) DarkSurface else Color.White
     val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
-    val inputBg = if (isDark) DarkBg else Color(0xFFF4F7FB)
     val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
-    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
+    val cardBorderColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+    val primaryBlue = if (isDark) DarkPrimaryBlue else Color(0xFF2563EB)
     val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
     val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
     val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
 
     var searchQuery by remember { mutableStateOf("") }
-    var joinCodeInput by remember { mutableStateOf("") }
-    var isVerifyingCode by remember { mutableStateOf(false) }
+    var isSearchActive by remember { mutableStateOf(false) }
+    var isJoinRoomDialogOpen by remember { mutableStateOf(false) }
+    var joinRoomCodeInput by remember { mutableStateOf("") }
+    var joinErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isVerifyingJoin by remember { mutableStateOf(false) }
+    var roomToDeleteConfirm by remember { mutableStateOf<CloudflareClient.M3uRoomItem?>(null) }
+    var isDeletingRoom by remember { mutableStateOf(false) }
     var editingRoomForMembers by remember { mutableStateOf<CloudflareClient.M3uRoomItem?>(null) }
     var isLoadingRooms by remember { mutableStateOf(true) }
     val rooms = remember { mutableStateListOf<CloudflareClient.M3uRoomItem>() }
@@ -323,157 +331,776 @@ fun M3uLobbyScreen(
     }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize().background(screenBg),
-            containerColor = screenBg,
-            topBar = {
-                Surface(color = surfaceBg, shadowElevation = 2.dp, border = BorderStroke(0.6.dp, borderColor), modifier = Modifier.fillMaxWidth()) {
-                    Row(modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Surface(onClick = onBack, shape = CircleShape, color = subtleBg, border = BorderStroke(1.dp, borderColor), modifier = Modifier.size(34.dp)) {
-                            Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.ArrowForward, contentDescription = "رجوع", tint = primaryBlue, modifier = Modifier.size(18.dp)) }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(screenBg)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                // 1. TOP HEADER (YouTubeLobbyScreen-matched circular buttons + centered title/subtitle)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .background(surfaceBg, CircleShape)
+                            .border(1.dp, borderColor, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowForward,
+                            contentDescription = "رجوع",
+                            tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "غرف المشاهدة الخاصة (M3U)",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                        Text(
+                            text = if (rooms.isEmpty()) "بث M3U / M3U8 / TS / MP4 المتزامن" else "${rooms.size} غرفة خاصة متاحة الآن",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textSecondary
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconButton(
+                            onClick = { isSearchActive = !isSearchActive },
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(surfaceBg, CircleShape)
+                                .border(1.dp, borderColor, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = if (isSearchActive) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = "بحث",
+                                tint = primaryBlue,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("غرف المشاهدة الخاصة (M3U)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("انضم للغرف المضافة لحسابك أو عبر رمز الغرفة", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+                        IconButton(
+                            onClick = {
+                                refreshRooms()
+                                Toast.makeText(context, "تم تحديث الغرف النشطة", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(surfaceBg, CircleShape)
+                                .border(1.dp, borderColor, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "تحديث",
+                                tint = primaryBlue,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
-                        IconButton(onClick = { refreshRooms() }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryBlue, modifier = Modifier.size(20.dp))
+                    }
+                }
+
+                // Expandable Rounded Search Bar
+                AnimatedVisibility(visible = isSearchActive) {
+                    Column {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = {
+                                Text(
+                                    "ابحث برمز الغرفة أو العنوان أو المضيف...",
+                                    fontSize = 11.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textSecondary
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            shape = RoundedCornerShape(23.dp),
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(Icons.Default.Search, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(16.dp))
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = textPrimary,
+                                unfocusedTextColor = textPrimary,
+                                focusedContainerColor = surfaceBg,
+                                unfocusedContainerColor = surfaceBg,
+                                focusedBorderColor = primaryBlue,
+                                unfocusedBorderColor = borderColor
+                            )
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                }
+
+                if (isAdmin) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = primarySoft,
+                        border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "🛡️ مالك التطبيق (تظهر كافة غرف M3U مع إدارة الأعضاء المصرحة والحذف)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E40AF)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // 2. ORGANIZED MODERN ACTION CARD (YouTubeLobbyScreen-matched 20dp card + Join by Code modal button)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = surfaceBg,
+                    border = BorderStroke(1.dp, borderColor),
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(primarySoft)
+                                    .border(1.dp, primaryBlue.copy(alpha = 0.3f), RoundedCornerShape(11.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlaylistPlay,
+                                    contentDescription = null,
+                                    tint = primaryBlue,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "المشاهدة الخاصة المدارة (M3U)",
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary
+                                )
+                                Text(
+                                    text = "تُضاف الغرف والملفات عبر تطبيق الإدارة فقط — انضم للغرف المتاحة أو بكود الغرفة",
+                                    fontSize = 11.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textSecondary
+                                )
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                joinRoomCodeInput = ""
+                                joinErrorMessage = null
+                                isJoinRoomDialogOpen = true
+                            },
+                            shape = RoundedCornerShape(11.dp),
+                            border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.35f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = primarySoft,
+                                contentColor = primaryBlue
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VpnKey,
+                                contentDescription = null,
+                                tint = primaryBlue,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "دخول بكود الغرفة (#M3U-)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = primaryBlue,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Active Rooms Counter Chip Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(Color(0xFF10B981), CircleShape)
+                        )
+                        Text(
+                            text = if (isAdmin) "كل غرف M3U (${filteredRooms.size})" else "الغرف المتاحة (${filteredRooms.size})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = primarySoft,
+                        border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f))
+                    ) {
+                        Text(
+                            text = "M3U / TS / MP4",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = primaryBlue,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // 3. ROOMS LIST / EMPTY STATE
+                if (isLoadingRooms && filteredRooms.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = primaryBlue, modifier = Modifier.size(32.dp))
+                    }
+                } else if (filteredRooms.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = surfaceBg,
+                        border = BorderStroke(1.dp, borderColor),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 36.dp, horizontal = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .background(primarySoft, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlaylistPlay,
+                                    contentDescription = null,
+                                    tint = primaryBlue,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                            Text(
+                                text = "لا توجد غرف متاحة لحسابك حالياً",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "عند إضافتك من الإدارة أو إدخال كود الغرفة الخاصة (#M3U-) ستتمكن من الدخول والمشاهدة المتزامنة فوراً.",
+                                fontSize = 12.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(filteredRooms, key = { it.roomId }) { room ->
+                            Surface(
+                                onClick = { onEnterRoom(room) },
+                                shape = RoundedCornerShape(18.dp),
+                                color = surfaceBg,
+                                border = BorderStroke(1.dp, cardBorderColor),
+                                shadowElevation = 1.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = 96.dp, height = 68.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(Color(0xFF0F172A)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.PlaylistPlay,
+                                                contentDescription = room.title,
+                                                tint = Color(0xFF60A5FA),
+                                                modifier = Modifier.size(30.dp)
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomEnd)
+                                                    .padding(4.dp)
+                                                    .background(Color(0xCC2563EB), RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                            ) {
+                                                Text(
+                                                    text = room.fileType.uppercase().ifBlank { "M3U" },
+                                                    fontSize = 8.5.sp,
+                                                    color = Color.White,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = room.title.ifBlank { "غرفة مشاهدة خاصة" },
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = "بث M3U متزامن • ${room.fileType.uppercase().ifBlank { "STREAM" }}",
+                                                fontSize = 11.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(18.dp)
+                                                        .background(primaryBlue, CircleShape),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = room.hostName.take(1).ifBlank { "إ" },
+                                                        fontSize = 9.sp,
+                                                        color = Color.White,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                                Text(
+                                                    text = room.hostName.ifBlank { "الإدارة" },
+                                                    fontSize = 10.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = textSecondary
+                                                )
+                                                Text(
+                                                    text = "• 🔒 خاصة",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = Color(0xFFB45309)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    HorizontalDivider(color = borderColor.copy(alpha = 0.6f), thickness = 0.8.dp)
+                                    Spacer(modifier = Modifier.height(8.dp))
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isDark) Color(0xFF7F1D1D).copy(alpha = 0.25f) else Color(0xFFFEF2F2),
+                                            border = BorderStroke(1.dp, if (isDark) Color(0xFF991B1B) else Color(0xFFFECACA))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .background(Color(0xFFDC2626), CircleShape)
+                                                )
+                                                Text(
+                                                    text = "${room.invitedUserIds.size} مصرح له",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) Color(0xFFFCA5A5) else Color(0xFFDC2626)
+                                                )
+                                            }
+                                        }
+
+                                        Surface(
+                                            onClick = {
+                                                try {
+                                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    clipboard.setPrimaryClip(ClipData.newPlainText("كود الغرفة", room.roomCode))
+                                                    Toast.makeText(context, "تم نسخ كود الغرفة (${room.roomCode})", Toast.LENGTH_SHORT).show()
+                                                } catch (_: Exception) {}
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = subtleBg,
+                                            border = BorderStroke(1.dp, borderColor)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.ContentCopy,
+                                                    contentDescription = "نسخ",
+                                                    tint = textSecondary,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                                Text(
+                                                    text = room.roomCode,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = textPrimary
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (isAdmin) {
+                                                IconButton(
+                                                    onClick = { editingRoomForMembers = room },
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .background(primarySoft, CircleShape)
+                                                        .border(1.dp, primaryBlue.copy(alpha = 0.35f), CircleShape)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.GroupAdd,
+                                                        contentDescription = "الأعضاء المصرح لهم",
+                                                        tint = primaryBlue,
+                                                        modifier = Modifier.size(17.dp)
+                                                    )
+                                                }
+
+                                                IconButton(
+                                                    onClick = {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        roomToDeleteConfirm = room
+                                                    },
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .background(Color(0xFFFEF2F2), CircleShape)
+                                                        .border(1.dp, Color(0xFFFECACA), CircleShape)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DeleteForever,
+                                                        contentDescription = "حذف وإنهاء الغرفة",
+                                                        tint = Color(0xFFDC2626),
+                                                        modifier = Modifier.size(17.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            IconButton(
+                                                onClick = { onEnterRoom(room) },
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .background(primaryBlue, CircleShape)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.ArrowBack,
+                                                    contentDescription = "دخول الغرفة",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        ) { innerPadding ->
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(innerPadding).navigationBarsPadding(),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+        }
+
+        // JOIN BY CODE MODAL DIALOG (YouTubeLobbyScreen-matched)
+        if (isJoinRoomDialogOpen) {
+            Dialog(
+                onDismissRequest = { if (!isVerifyingJoin) isJoinRoomDialogOpen = false },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    securePolicy = AppSettingsManager.composeSecurePolicy()
+                )
             ) {
-                item {
-                    Surface(shape = RoundedCornerShape(14.dp), color = primarySoft, border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.25f)), modifier = Modifier.fillMaxWidth()) {
-                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(20.dp))
-                            Text("إنشاء غرف المشاهدة وإضافة ملفات M3U / M3U8 / TS / MP4 متاح عبر تطبيق الإدارة فقط 🔒", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1E3A8A))
-                        }
-                    }
-                }
-
-                item {
-                    Surface(shape = RoundedCornerShape(16.dp), color = surfaceBg, border = BorderStroke(1.dp, borderColor), modifier = Modifier.fillMaxWidth()) {
-                        Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = joinCodeInput,
-                                onValueChange = { joinCodeInput = it },
-                                placeholder = { Text("أدخل كود الغرفة (#M3U-...)...", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary) },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f),
-                                colors = OutlinedTextFieldDefaults.colors(focusedTextColor = textPrimary, unfocusedTextColor = textPrimary, focusedBorderColor = primaryBlue, unfocusedBorderColor = borderColor, focusedContainerColor = inputBg, unfocusedContainerColor = inputBg)
-                            )
-                            Button(
-                                onClick = {
-                                    val code = joinCodeInput.trim()
-                                    if (code.isBlank()) {
-                                        Toast.makeText(context, "أدخل كود الغرفة أولاً", Toast.LENGTH_SHORT).show()
-                                        return@Button
-                                    }
-                                    isVerifyingCode = true
-                                    CloudflareClient.verifyM3uRoomByCode(context, code) { ok, matched, err ->
-                                        isVerifyingCode = false
-                                        if (ok && matched != null) onEnterRoom(matched)
-                                        else Toast.makeText(context, err ?: "تعذر الدخول للغرفة", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                enabled = !isVerifyingCode,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
-                                modifier = Modifier.height(48.dp)
-                            ) {
-                                if (isVerifyingCode) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                                else Text("دخول", fontFamily = TajawalFontFamily, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            }
-                        }
-                    }
-                }
-
-                item {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("ابحث عن غرفة M3U متاحة...", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = textSecondary) },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(18.dp)) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(focusedTextColor = textPrimary, unfocusedTextColor = textPrimary, focusedBorderColor = primaryBlue, unfocusedBorderColor = borderColor, focusedContainerColor = surfaceBg, unfocusedContainerColor = surfaceBg)
-                    )
-                }
-
-                if (isLoadingRooms && filteredRooms.isEmpty()) {
-                    item {
-                        Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = primaryBlue)
-                        }
-                    }
-                } else if (filteredRooms.isEmpty()) {
-                    item {
-                        Surface(shape = RoundedCornerShape(16.dp), color = surfaceBg, border = BorderStroke(1.dp, borderColor), modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(Icons.Default.LiveTv, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(34.dp))
-                                Text("لا توجد غرف متاحة لحسابك حالياً", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, textAlign = TextAlign.Center)
-                                Text("عند إضافتك من الإدارة أو استلام كود الغرفة ستظهر هنا مباشرة.", fontSize = 11.5.sp, fontFamily = TajawalFontFamily, color = textSecondary, textAlign = TextAlign.Center)
-                            }
-                        }
-                    }
-                } else {
-                    items(filteredRooms, key = { it.roomId }) { room ->
-                        Surface(
-                            onClick = { onEnterRoom(room) },
-                            shape = RoundedCornerShape(16.dp),
-                            color = surfaceBg,
-                            border = BorderStroke(1.dp, borderColor),
-                            shadowElevation = 1.5.dp,
-                            modifier = Modifier.fillMaxWidth()
+                AppSettingsManager.EnforceSecureDialogWindow()
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = surfaceBg,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Box(modifier = Modifier.size(42.dp).clip(RoundedCornerShape(12.dp)).background(primarySoft), contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(22.dp))
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(room.title.ifBlank { "غرفة مشاهدة خاصة" }, fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("${room.roomCode} • ${room.fileType.uppercase()} • ${room.hostName}", fontSize = 10.5.sp, fontFamily = TajawalFontFamily, color = textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                    Surface(shape = RoundedCornerShape(10.dp), color = primaryBlue) {
-                                        Text("دخول", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                            Text(
+                                text = "الانضمام إلى غرفة M3U بكود 🔑",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            IconButton(
+                                onClick = { isJoinRoomDialogOpen = false },
+                                modifier = Modifier.size(30.dp),
+                                enabled = !isVerifyingJoin
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = textSecondary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = joinRoomCodeInput,
+                            onValueChange = {
+                                joinRoomCodeInput = it
+                                joinErrorMessage = null
+                            },
+                            label = { Text("كود الغرفة", fontSize = 12.sp, fontFamily = TajawalFontFamily) },
+                            placeholder = { Text("مثال: #M3U-492104", fontSize = 11.sp, fontFamily = TajawalFontFamily) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            singleLine = true,
+                            isError = joinErrorMessage != null,
+                            enabled = !isVerifyingJoin,
+                            trailingIcon = {
+                                IconButton(onClick = {
+                                    try {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        val clip = clipboard.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+                                        if (clip.isNotEmpty()) {
+                                            joinRoomCodeInput = clip
+                                            joinErrorMessage = null
+                                        }
+                                    } catch (_: Exception) {}
+                                }) {
+                                    Icon(Icons.Default.ContentPaste, contentDescription = "لصق", tint = primaryBlue, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        )
+
+                        joinErrorMessage?.let { errMsg ->
+                            Text(
+                                text = errMsg,
+                                color = Color(0xFFDC2626),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                val code = joinRoomCodeInput.trim()
+                                if (code.isEmpty()) {
+                                    joinErrorMessage = "يرجى إدخال كود الغرفة"
+                                    return@Button
+                                }
+                                isVerifyingJoin = true
+                                joinErrorMessage = null
+                                CloudflareClient.verifyM3uRoomByCode(context, code) { ok, matched, err ->
+                                    isVerifyingJoin = false
+                                    if (ok && matched != null) {
+                                        isJoinRoomDialogOpen = false
+                                        onEnterRoom(matched)
+                                    } else {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        joinErrorMessage = err ?: "رمز الغرفة غير صحيح أو الغرفة غير متاحة لحسابك"
                                     }
                                 }
-                                if (isAdmin) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(
-                                            onClick = { editingRoomForMembers = room },
-                                            shape = RoundedCornerShape(10.dp),
-                                            modifier = Modifier.weight(1f).height(34.dp),
-                                            contentPadding = PaddingValues(horizontal = 8.dp)
-                                        ) {
-                                            Text("الأعضاء (${room.invitedUserIds.size})", fontSize = 11.sp, fontFamily = TajawalFontFamily)
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                CloudflareClient.deleteM3uRoom(context, room.roomId) { ok ->
-                                                    if (ok) {
-                                                        rooms.removeAll { it.roomId == room.roomId }
-                                                        Toast.makeText(context, "تم حذف الغرفة", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            },
-                                            shape = RoundedCornerShape(10.dp),
-                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626)),
-                                            modifier = Modifier.height(34.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp)
-                                        ) {
-                                            Text("حذف", fontSize = 11.sp, fontFamily = TajawalFontFamily)
+                            },
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
+                            enabled = !isVerifyingJoin
+                        ) {
+                            if (isVerifyingJoin) {
+                                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp))
+                            } else {
+                                Text("انضمام الآن", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // DELETE CONFIRM DIALOG (Admin)
+        roomToDeleteConfirm?.let { targetRoom ->
+            Dialog(
+                onDismissRequest = { if (!isDeletingRoom) roomToDeleteConfirm = null },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    securePolicy = AppSettingsManager.composeSecurePolicy()
+                )
+            ) {
+                AppSettingsManager.EnforceSecureDialogWindow()
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = surfaceBg,
+                    border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .padding(16.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .background(Color(0xFFFEF2F2), CircleShape)
+                                .border(1.dp, Color(0xFFFECACA), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.DeleteForever, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(25.dp))
+                        }
+                        Text(
+                            text = "حذف وإنهاء الغرفة نهائياً",
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "هل أنت متأكد من حذف وإنهاء غرفة \"${targetRoom.title}\"؟",
+                            fontSize = 12.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = { roomToDeleteConfirm = null },
+                                enabled = !isDeletingRoom,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, borderColor),
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            ) {
+                                Text("إلغاء", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            }
+                            Button(
+                                onClick = {
+                                    isDeletingRoom = true
+                                    CloudflareClient.deleteM3uRoom(context, targetRoom.roomId) { ok ->
+                                        isDeletingRoom = false
+                                        roomToDeleteConfirm = null
+                                        if (ok) {
+                                            rooms.removeAll { it.roomId == targetRoom.roomId }
+                                            Toast.makeText(context, "تم حذف الغرفة بنجاح", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "تعذر حذف الغرفة", Toast.LENGTH_SHORT).show()
                                         }
                                     }
+                                },
+                                enabled = !isDeletingRoom,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            ) {
+                                if (isDeletingRoom) {
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                } else {
+                                    Text("حذف وإنهاء", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
                                 }
                             }
                         }
@@ -1104,9 +1731,23 @@ fun M3uRoomScreen(
 
                 AnimatedVisibility(visible = !isCompactChatTyping) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Surface(shape = RoundedCornerShape(22.dp), color = if (isDark) DarkSurface else Color.White, border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)), shadowElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
-                            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(modifier = Modifier.height(7.dp))
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = if (isDark) DarkSurface else Color.White,
+                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Box(Modifier.weight(1f), Alignment.Center) { YouTubeDockIconButton(Icons.Default.PlaylistPlay, "القنوات", activeSubTab == M3uRoomSubTab.PLAYER, isDark = isDark) { activeSubTab = M3uRoomSubTab.PLAYER } }
                                 Box(Modifier.weight(1f), Alignment.Center) { YouTubeDockIconButton(Icons.Default.ChatBubbleOutline, "الدردشة", activeSubTab == M3uRoomSubTab.CHAT, badgeCount = unreadChatCount, isDark = isDark) { activeSubTab = M3uRoomSubTab.CHAT } }
                                 Box(Modifier.weight(1f), Alignment.Center) { YouTubeDockIconButton(Icons.Default.Videocam, "الكاميرات", activeSubTab == M3uRoomSubTab.CAMERAS, badgeCount = activeCamCount, isDark = isDark) { activeSubTab = M3uRoomSubTab.CAMERAS } }
@@ -1150,6 +1791,27 @@ fun M3uRoomScreen(
                                                     inner()
                                                 }
                                             )
+                                            if (channelSearchQuery.isNotEmpty()) {
+                                                IconButton(onClick = { channelSearchQuery = "" }, modifier = Modifier.size(24.dp)) {
+                                                    Icon(Icons.Default.Close, contentDescription = "مسح", tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B), modifier = Modifier.size(15.dp))
+                                                }
+                                            }
+                                            Surface(
+                                                onClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) },
+                                                shape = RoundedCornerShape(50),
+                                                color = Color.Transparent,
+                                                shadowElevation = 2.dp,
+                                                modifier = Modifier.height(33.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(Brush.horizontalGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))), RoundedCornerShape(50))
+                                                        .padding(horizontal = 14.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text("بحث", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                                }
+                                            }
                                         }
                                     }
                                     if (isAdmin) {
@@ -1401,23 +2063,54 @@ fun M3uRoomScreen(
                                     syncSocket.broadcastChatMessage(msg)
                                     selectedUserId = null
                                 },
-                                onLeaveClick = { isExitConfirmDialogOpen = true }
+                                onLeaveClick = { isExitConfirmDialogOpen = true },
+                                onInviteFriendsClick = {
+                                    isLoadingInviteFriends = true
+                                    isInviteFriendsDialogOpen = true
+                                    CloudflareClient.getFriendsList(context) { loaded ->
+                                        friendsForInvite = loaded.filter { !it.isBlocked }
+                                        isLoadingInviteFriends = false
+                                    }
+                                }
                             )
                         }
 
                         M3uRoomSubTab.SETTINGS -> {
                             Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                // 1. Room Name & Identity Card
                                 Surface(shape = RoundedCornerShape(16.dp), color = if (isDark) DarkSurface else Color.White, border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)), modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(roomTitle.ifBlank { "غرفة M3U الخاصة" }, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
-                                        Text("كود الانضمام: $roomCode • معرّف الغرفة: $zegoRoomId", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF64748B))
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                                                Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
+                                                Text(roomTitle.ifBlank { "غرفة M3U الخاصة" }, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isHost) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.5f) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
+                                            ) {
+                                                Text(
+                                                    text = if (isHost) "مضيف الغرفة 👑" else "عضو متصل 👤",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                        Text("معرّف الغرفة: $zegoRoomId • كود الانضمام: $roomCode", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF64748B))
                                     }
                                 }
 
+                                // 2. Playback Controls
                                 Surface(shape = RoundedCornerShape(16.dp), color = if (isDark) DarkSurface else Color.White, border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)), modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("التحكم في التشغيل", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Icon(Icons.Default.FastForward, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
+                                                Text("التحكم في التشغيل", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                            }
                                             Text(if (MediaStreamPlaybackHolder.isLiveStream) "بث مباشر 🔴" else "${formatStreamTime(displayPositionSec)} / ${formatStreamTime(totalDurationSec)}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
                                         }
                                         if (hasPlaybackPermission) {
@@ -1426,11 +2119,16 @@ fun M3uRoomScreen(
                                                     value = displayPositionSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f)),
                                                     onValueChange = { isScrubbingVideoSlider = true; sliderScrubSec = it },
                                                     onValueChangeFinished = { isScrubbingVideoSlider = false; MediaStreamPlaybackHolder.seekTo(sliderScrubSec); syncSocket.broadcastPlaybackState(isPlaying, sliderScrubSec) },
-                                                    valueRange = 0f..totalDurationSec.coerceAtLeast(1f)
+                                                    valueRange = 0f..totalDurationSec.coerceAtLeast(1f),
+                                                    colors = SliderDefaults.colors(
+                                                        thumbColor = Color(0xFF2563EB),
+                                                        activeTrackColor = Color(0xFF2563EB),
+                                                        inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+                                                    )
                                                 )
                                             }
                                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                                                PlaybackControlButton(if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled, if (isPlaying) "إيقاف" else "تشغيل", if (isPlaying) Color(0xFFDC2626) else Color(0xFF10B981), isLarge = true) {
+                                                PlaybackControlButton(if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled, if (isPlaying) "إيقاف مؤقت" else "تشغيل", if (isPlaying) Color(0xFFDC2626) else Color(0xFF10B981), isLarge = true) {
                                                     val next = !isPlaying
                                                     MediaStreamPlaybackHolder.setPlaybackPlaying(context, next)
                                                     syncSocket.broadcastPlaybackState(next, currentPositionSec)
@@ -1439,59 +2137,98 @@ fun M3uRoomScreen(
                                                     if (currentStreamUrl.isNotBlank()) MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, currentStreamUrl, MediaStreamPlaybackHolder.currentMediaTitle, forceReload = true)
                                                 }
                                             }
+                                        } else {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC),
+                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF64748B), modifier = Modifier.size(16.dp))
+                                                    Text("التحكم في البث متاح لصاحب الغرفة أو الإدارة فقط", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF475569), modifier = Modifier.weight(1f))
+                                                }
+                                            }
                                         }
                                         SettingsSwitchRow("تكبير شاشة العرض", "توسيع إطار المشغل في الأعلى", isPlayerExpanded, isDark) { isPlayerExpanded = it }
                                         SettingsSwitchRow("تشغيل عبر بروكسي السحابة", "تفعيل البروكسي السحابي عند تعذر البث المباشر", MediaStreamPlaybackHolder.useCloudProxy, isDark) {
                                             MediaStreamPlaybackHolder.applyCloudProxyMode(context, it)
                                         }
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("مستوى صوت البث", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
-                                            Text("${(videoVolume * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                        Column(modifier = Modifier.padding(top = 2.dp)) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Icon(
+                                                        imageVector = if (videoVolume == 0f) Icons.Default.VolumeOff else if (videoVolume > 0.5f) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF2563EB),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Text("مستوى صوت البث", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                                                }
+                                                Text("${(videoVolume * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB))
+                                            }
+                                            Slider(
+                                                value = videoVolume,
+                                                onValueChange = { MediaStreamPlaybackHolder.applyUserVolume(it) },
+                                                valueRange = 0f..1f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = Color(0xFF2563EB),
+                                                    activeTrackColor = Color(0xFF2563EB),
+                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                                )
+                                            )
                                         }
-                                        Slider(value = videoVolume, onValueChange = { MediaStreamPlaybackHolder.applyUserVolume(it) }, valueRange = 0f..1f)
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isDark) Color(0xFF052E16) else Color(0xFFF0FDF4),
+                                            border = BorderStroke(1.dp, if (isDark) Color(0xFF14532D) else Color(0xFFBBF7D0)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Icon(Icons.Default.Bolt, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(16.dp))
+                                                Text("المزامنة الحقيقية نشطة: أي تغيير أو إيقاف يطبق فوراً على جميع المتواجدين.", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D))
+                                            }
+                                        }
                                     }
                                 }
 
-                                MicrophoneSensitivitySliderCard(micSensitivity = micSensitivity, onSensitivityChange = { micSensitivity = it; if (isIntercomTalking) syncSocket.broadcastVoiceState(true, ((it - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f)) }, isDark = isDark)
-
-                                Button(
-                                    onClick = {
-                                        isLoadingInviteFriends = true; isInviteFriendsDialogOpen = true
-                                        CloudflareClient.getFriendsList(context) { loaded -> friendsForInvite = loaded.filter { !it.isBlocked }; isLoadingInviteFriends = false }
+                                // 3. Microphone Sensitivity Bar
+                                MicrophoneSensitivitySliderCard(
+                                    micSensitivity = micSensitivity,
+                                    onSensitivityChange = {
+                                        micSensitivity = it
+                                        if (isIntercomTalking) syncSocket.broadcastVoiceState(true, ((it - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f))
                                     },
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp)
-                                ) {
-                                    Icon(Icons.Default.GroupAdd, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("إضافة صديق للغرفة", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
-                                }
+                                    isDark = isDark
+                                )
 
                                 if (isAdmin) {
-                                    OutlinedButton(onClick = { showRoomMembersDialog = true }, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(44.dp)) {
-                                        Text("إدارة الحسابات المصرحة (${roomInvitedIds.size})", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
-                                    }
-                                    Button(
-                                        onClick = {
-                                            CloudflareClient.deleteM3uRoom(context, zegoRoomId) { ok ->
-                                                if (ok) { Toast.makeText(context, "تم حذف وإنهاء الغرفة نهائياً", Toast.LENGTH_SHORT).show(); exitRoomCleanly() }
-                                                else Toast.makeText(context, "تعذر حذف الغرفة", Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
+                                    OutlinedButton(
+                                        onClick = { showRoomMembersDialog = true },
                                         shape = RoundedCornerShape(14.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C)),
+                                        border = BorderStroke(1.dp, Color(0xFFBFDBFE)),
                                         modifier = Modifier.fillMaxWidth().height(44.dp)
                                     ) {
-                                        Text("حذف وإنهاء الغرفة نهائياً", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("إدارة الحسابات المصرحة (${roomInvitedIds.size})", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
                                     }
                                 }
 
-                                Surface(onClick = { isExitConfirmDialogOpen = true }, shape = RoundedCornerShape(14.dp), color = Color.Transparent, shadowElevation = 2.dp, modifier = Modifier.fillMaxWidth().height(44.dp)) {
-                                    Box(modifier = Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0xFFEF4444), Color(0xFFB91C1C))), RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
-                                        Text("مغادرة الغرفة", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                // 4. Exit Room Card
+                                SharedMediaExitRoomSettingsCard(
+                                    isHost = isHost,
+                                    isStealthMode = isStealthMode,
+                                    canDeleteRoom = isAdmin,
+                                    isDark = isDark,
+                                    onLeaveClick = { isExitConfirmDialogOpen = true },
+                                    onDeleteRoomClick = {
+                                        CloudflareClient.deleteM3uRoom(context, zegoRoomId) { ok ->
+                                            if (ok) { Toast.makeText(context, "تم حذف وإنهاء الغرفة نهائياً", Toast.LENGTH_SHORT).show(); exitRoomCleanly() }
+                                            else Toast.makeText(context, "تعذر حذف الغرفة", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                }
+                                )
                             }
                         }
                     }
