@@ -1357,7 +1357,7 @@ class YouTubeSyncWebSocket(
             put("requesterId", if (isStealthMode) "stealth_sync_${System.currentTimeMillis()}" else CloudflareClient.getCurrentUserId(context))
             put("requesterName", if (isStealthMode) "stealth" else CloudflareClient.getCurrentUsername(context))
         }
-        safeSend(payload, allowInStealth = allowInStealth)
+        safeSend(payload, allowInStealth = allowStealth)
     }
 
     fun broadcastMemberHello(
