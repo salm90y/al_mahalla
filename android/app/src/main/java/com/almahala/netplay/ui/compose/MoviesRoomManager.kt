@@ -259,6 +259,7 @@ object MoviesRoomManager {
                         fetchRoom(fallbackUrl, false)
                         return
                     }
+                    val statusCode = response.code
                     try {
                         val body = response.body?.string()
                         if (response.isSuccessful && !body.isNullOrBlank()) {
@@ -274,6 +275,12 @@ object MoviesRoomManager {
                             }
                         }
                     } catch (_: Exception) {}
+                    if (statusCode == 403 || statusCode == 404) {
+                        activeRealRooms.removeAll { it.roomId == codeOrId || it.roomCode.equals(codeOrId, true) }
+                        saveAllRoomsLocally(context, loadRoomsLocally(context).filter { it.roomId != codeOrId && !it.roomCode.equals(codeOrId, true) })
+                        mainHandler.post { onResult(null) }
+                        return
+                    }
                     mainHandler.post { onResult(localMatch) }
                 }
             })
@@ -433,7 +440,8 @@ class MoviesSyncWebSocket(
     private val onVoiceLevelReceived: ((userId: String, isTalking: Boolean, voiceLevel: Float) -> Unit)? = null,
     private val onCameraLayoutReceived: ((layoutMode: String, boxSize: String, boxShape: String) -> Unit)? = null,
     private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null,
-    private val onMemberAvatarHelloReceived: ((userId: String, avatarUrl: String) -> Unit)? = null
+    private val onMemberAvatarHelloReceived: ((userId: String, avatarUrl: String) -> Unit)? = null,
+    private val onMemberPermissionHelloReceived: ((userId: String, canChangeVideo: Boolean) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -486,7 +494,7 @@ class MoviesSyncWebSocket(
 
                     val senderId = obj.optString("senderId", "")
                     val myId = CloudflareClient.getCurrentUserId(context)
-                    if (incomingToken.isEmpty() && senderId != "server" && senderId == myId && myId.isNotBlank() && myId != "user_me") {
+                    if (incomingToken.isEmpty() && senderId != "server" && senderId.equals(myId, ignoreCase = true) && myId.isNotBlank() && myId != "user_me") {
                         return
                     }
 
@@ -495,7 +503,7 @@ class MoviesSyncWebSocket(
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
                             val status = obj.optString("status", "online")
-                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                            if (uId.isNotEmpty() && !uId.equals(myId, ignoreCase = true) && !uId.startsWith("stealth_")) {
                                 mainHandler.post { onPresenceReceived?.invoke(uId, uName, status) }
                             }
                         }
@@ -509,9 +517,11 @@ class MoviesSyncWebSocket(
                             val vLevel = obj.optDouble("voiceLevel", if (isTalking) 0.8 else 0.15).toFloat()
                             val avatarUrl = obj.optString("avatarUrl", "")
                             val preventShot = obj.optBoolean("preventRoomScreenshot", false)
-                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                            val canChangeVideo = obj.optBoolean("canChangeVideo", false)
+                            if (uId.isNotEmpty() && !uId.equals(myId, ignoreCase = true) && !uId.startsWith("stealth_")) {
                                 mainHandler.post {
                                     onMemberHelloReceived?.invoke(uId, uName, role, hasCam, isFront, isTalking)
+                                    onMemberPermissionHelloReceived?.invoke(uId, canChangeVideo)
                                     onVoiceLevelReceived?.invoke(uId, isTalking, vLevel)
                                     onRoomPrivacyReceived?.invoke(uId, preventShot)
                                     if (avatarUrl.isNotBlank()) {
@@ -523,7 +533,7 @@ class MoviesSyncWebSocket(
                         "movie_room_privacy" -> {
                             val uId = obj.optString("userId", senderId)
                             val preventShot = obj.optBoolean("preventRoomScreenshot", false)
-                            if (uId.isNotEmpty() && uId != myId && !uId.startsWith("stealth_")) {
+                            if (uId.isNotEmpty() && !uId.equals(myId, ignoreCase = true) && !uId.startsWith("stealth_")) {
                                 mainHandler.post { onRoomPrivacyReceived?.invoke(uId, preventShot) }
                             }
                         }
@@ -567,7 +577,7 @@ class MoviesSyncWebSocket(
                             val reqId = obj.optString("requesterId", senderId)
                             val reqName = obj.optString("requesterName", "مشاهد")
                             mainHandler.post {
-                                if (reqId.isNotEmpty() && reqId != myId && !reqId.startsWith("stealth_")) {
+                                if (reqId.isNotEmpty() && !reqId.equals(myId, ignoreCase = true) && !reqId.startsWith("stealth_")) {
                                     onPresenceReceived?.invoke(reqId, reqName, "online")
                                 }
                                 onStateRequested?.invoke(this@MoviesSyncWebSocket)
@@ -610,7 +620,7 @@ class MoviesSyncWebSocket(
                         "video_audio_state" -> {
                             val uId = obj.optString("userId", senderId)
                             val isShared = obj.optBoolean("isShared", false)
-                            if (uId != myId) {
+                            if (!uId.equals(myId, ignoreCase = true)) {
                                 mainHandler.post { onVideoAudioShareStateReceived?.invoke(isShared, uId) }
                             }
                         }
@@ -683,7 +693,8 @@ class MoviesSyncWebSocket(
         preventRoomScreenshot: Boolean = com.almahala.netplay.AppSettingsManager.isRoomScreenshotBlock(context),
         voiceLevel: Float = if (isTalking) 0.85f else 0.15f,
         avatarUrl: String = UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
-            ?: CloudflareClient.getCachedUserAvatar(context, CloudflareClient.getCurrentUserId(context), CloudflareClient.getCurrentUsername(context))
+            ?: CloudflareClient.getCachedUserAvatar(context, CloudflareClient.getCurrentUserId(context), CloudflareClient.getCurrentUsername(context)),
+        canChangeVideo: Boolean = false
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -697,6 +708,7 @@ class MoviesSyncWebSocket(
             put("voiceLevel", voiceLevel.toDouble())
             put("avatarUrl", avatarUrl)
             put("preventRoomScreenshot", preventRoomScreenshot)
+            put("canChangeVideo", canChangeVideo)
         }
         safeSend(payload)
     }

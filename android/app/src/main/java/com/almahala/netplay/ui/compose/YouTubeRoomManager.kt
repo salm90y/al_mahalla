@@ -520,6 +520,7 @@ object YouTubeRoomManager {
                             fetchLatest(fallbackUrl, false)
                             return
                         }
+                        val statusCode = resp.code
                         try {
                             val body = resp.body?.string().orEmpty()
                             val obj = JSONObject(body)
@@ -554,6 +555,12 @@ object YouTubeRoomManager {
                                 }
                             }
                         } catch (_: Exception) {}
+                        if (statusCode == 403 || statusCode == 404) {
+                            activeRealRooms.removeAll { it.roomId == roomId }
+                            saveRoomsListLocally(context, loadRoomsLocally(context).filter { it.roomId != roomId })
+                            mainHandler.post { onComplete(null) }
+                            return
+                        }
                         mainHandler.post {
                             val loc = loadRoomsLocally(context).find { it.roomId == roomId }
                             onComplete(loc)
@@ -580,17 +587,7 @@ object YouTubeRoomManager {
             return
         }
 
-        // Check local genuine rooms first
-        val localMatch = loadRoomsLocally(context).find {
-            it.roomCode.replace(Regex("[^0-9]"), "") == digitsOnly ||
-            it.roomId.contains(digitsOnly)
-        }
-        if (localMatch != null) {
-            onComplete(Result.success(localMatch))
-            return
-        }
-
-        // Query Cloudflare backend
+        // Query Cloudflare backend directly so deleted/ended rooms cannot be re-entered from stale local cache
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val fallbackUrl = CloudflareClient.getDefaultBaseUrl()
         val encCode = Uri.encode(digitsOnly)
@@ -1098,7 +1095,9 @@ class YouTubeSyncWebSocket(
     private val onCameraLayoutReceived: ((layoutMode: String, boxSize: String, boxShape: String) -> Unit)? = null,
     private val onRoomClosed: (() -> Unit)? = null,
     private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null,
-    private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null
+    private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null,
+    private val onVideoChangeDetailed: ((videoId: String, videoTitle: String, senderId: String, explicitControl: Boolean) -> Unit)? = null,
+    private val onPlaybackStateDetailed: ((isPlaying: Boolean, positionSec: Float, senderId: String, explicitControl: Boolean) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1185,13 +1184,23 @@ class YouTubeSyncWebSocket(
                             val vId = obj.optString("videoId")
                             val vTitle = obj.optString("videoTitle")
                             val hasPos = obj.has("positionSec")
+                            val hasPlaying = obj.has("isPlaying")
                             val pos = obj.optDouble("positionSec", 0.0).toFloat()
                             val playing = obj.optBoolean("isPlaying", true)
+                            val explicit = obj.optBoolean("explicitControl", false)
                             if (vId.isNotEmpty()) {
                                 mainHandler.post {
-                                    onVideoChangeReceived(vId, vTitle)
-                                    if (hasPos && pos > 0f) {
-                                        onPlaybackStateReceived(playing, pos)
+                                    if (onVideoChangeDetailed != null) {
+                                        onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
+                                    } else {
+                                        onVideoChangeReceived(vId, vTitle)
+                                    }
+                                    if (hasPos || hasPlaying) {
+                                        if (onPlaybackStateDetailed != null) {
+                                            onPlaybackStateDetailed.invoke(playing, pos, senderId, explicit)
+                                        } else {
+                                            onPlaybackStateReceived(playing, pos)
+                                        }
                                     }
                                 }
                             }
@@ -1201,11 +1210,20 @@ class YouTubeSyncWebSocket(
                             val vTitle = obj.optString("videoTitle", "")
                             val isPlaying = obj.optBoolean("isPlaying", true)
                             val pos = obj.optDouble("positionSec", 0.0).toFloat()
+                            val explicit = obj.optBoolean("explicitControl", false)
                             mainHandler.post {
                                 if (vId.isNotEmpty()) {
-                                    onVideoChangeReceived(vId, vTitle)
+                                    if (onVideoChangeDetailed != null) {
+                                        onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
+                                    } else {
+                                        onVideoChangeReceived(vId, vTitle)
+                                    }
                                 }
-                                onPlaybackStateReceived(isPlaying, pos)
+                                if (onPlaybackStateDetailed != null) {
+                                    onPlaybackStateDetailed.invoke(isPlaying, pos, senderId, explicit)
+                                } else {
+                                    onPlaybackStateReceived(isPlaying, pos)
+                                }
                             }
                         }
                         "yt_chat_message" -> {
@@ -1407,26 +1425,42 @@ class YouTubeSyncWebSocket(
         safeSend(payload)
     }
 
-    fun broadcastVideoChange(videoId: String, videoTitle: String, positionSec: Float = 0f, isPlaying: Boolean = true) {
+    fun broadcastVideoChange(
+        videoId: String,
+        videoTitle: String,
+        positionSec: Float = 0f,
+        isPlaying: Boolean = true,
+        explicitControl: Boolean = false
+    ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_video_change")
             put("videoId", videoId)
             put("videoTitle", videoTitle)
-            if (positionSec > 0f) {
+            if (positionSec >= 0f) {
                 put("positionSec", positionSec.toDouble())
                 put("isPlaying", isPlaying)
+            }
+            if (explicitControl) {
+                put("explicitControl", true)
             }
         }
         safeSend(payload)
     }
 
-    fun broadcastPlaybackState(isPlaying: Boolean, positionSec: Float) {
+    fun broadcastPlaybackState(
+        isPlaying: Boolean,
+        positionSec: Float,
+        explicitControl: Boolean = false
+    ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_playback_state")
             put("isPlaying", isPlaying)
             put("positionSec", positionSec.toDouble())
+            if (explicitControl) {
+                put("explicitControl", true)
+            }
         }
         safeSend(payload)
     }

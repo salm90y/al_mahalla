@@ -4,6 +4,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class AdminRoomPermissions(
+    val youtube: Boolean = true,
+    val movies: Boolean = false,
+    val tv: Boolean = false,
+    val m3u: Boolean = false
+)
+
 data class AdminUser(
     val id: String,
     val username: String,
@@ -19,7 +26,8 @@ data class AdminUser(
     val emailVerified: Boolean,
     val createdAt: Long,
     val lastSeen: Long,
-    val hiddenFromSearch: Boolean = false
+    val hiddenFromSearch: Boolean = false,
+    val roomPermissions: AdminRoomPermissions = AdminRoomPermissions()
 ) {
     val isOnline: Boolean
         get() = status.equals("online", ignoreCase = true) ||

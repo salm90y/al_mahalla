@@ -19,7 +19,11 @@ data class UserProfile(
     val preventChatScreenshot: Boolean = false,
     val preventRoomScreenshot: Boolean = false,
     val blockFriendSearch: Boolean = false,
-    val exactUsernameSearchOnly: Boolean = true
+    val exactUsernameSearchOnly: Boolean = true,
+    val allowYoutubeRoom: Boolean = true,
+    val allowMoviesRoom: Boolean = false,
+    val allowTvRoom: Boolean = false,
+    val allowM3uRoom: Boolean = false
 ) {
     val avatarUrl: String
         get() = avatar
@@ -53,6 +57,10 @@ private fun getPrefs(context: Context): SharedPreferences {
             put("preventRoomScreenshot", user.preventRoomScreenshot)
             put("blockFriendSearch", user.blockFriendSearch)
             put("exactUsernameSearchOnly", user.exactUsernameSearchOnly)
+            put("allowYoutubeRoom", user.allowYoutubeRoom)
+            put("allowMoviesRoom", user.allowMoviesRoom)
+            put("allowTvRoom", user.allowTvRoom)
+            put("allowM3uRoom", user.allowM3uRoom)
         }
         getPrefs(context).edit()
             .putString(KEY_AUTH_USER_JSON, userObj.toString())
@@ -97,7 +105,11 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
                 preventChatScreenshot = obj.optBoolean("preventChatScreenshot", false),
                 preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false),
                 blockFriendSearch = obj.optBoolean("blockFriendSearch", false),
-                exactUsernameSearchOnly = if (obj.has("exactUsernameSearchOnly")) obj.optBoolean("exactUsernameSearchOnly", true) else true
+                exactUsernameSearchOnly = if (obj.has("exactUsernameSearchOnly")) obj.optBoolean("exactUsernameSearchOnly", true) else true,
+                allowYoutubeRoom = isSuper || (if (obj.has("allowYoutubeRoom")) obj.optBoolean("allowYoutubeRoom", true) else true),
+                allowMoviesRoom = isSuper || obj.optBoolean("allowMoviesRoom", false),
+                allowTvRoom = isSuper || obj.optBoolean("allowTvRoom", false),
+                allowM3uRoom = isSuper || obj.optBoolean("allowM3uRoom", false)
             )
         } catch (e: Exception) {
             null
@@ -149,7 +161,11 @@ val usersList = mutableListOf<UserProfile>()
                             preventChatScreenshot = obj.optBoolean("preventChatScreenshot", false),
                             preventRoomScreenshot = obj.optBoolean("preventRoomScreenshot", false),
                             blockFriendSearch = obj.optBoolean("blockFriendSearch", false),
-                            exactUsernameSearchOnly = if (obj.has("exactUsernameSearchOnly")) obj.optBoolean("exactUsernameSearchOnly", true) else true
+                            exactUsernameSearchOnly = if (obj.has("exactUsernameSearchOnly")) obj.optBoolean("exactUsernameSearchOnly", true) else true,
+                            allowYoutubeRoom = isSuper || (if (obj.has("allowYoutubeRoom")) obj.optBoolean("allowYoutubeRoom", true) else true),
+                            allowMoviesRoom = isSuper || obj.optBoolean("allowMoviesRoom", false),
+                            allowTvRoom = isSuper || obj.optBoolean("allowTvRoom", false),
+                            allowM3uRoom = isSuper || obj.optBoolean("allowM3uRoom", false)
                         )
                     )
                 }
@@ -177,6 +193,10 @@ fun saveAllUsers(context: Context, list: List<UserProfile>) {
                 put("preventRoomScreenshot", u.preventRoomScreenshot)
                 put("blockFriendSearch", u.blockFriendSearch)
                 put("exactUsernameSearchOnly", u.exactUsernameSearchOnly)
+                put("allowYoutubeRoom", u.allowYoutubeRoom)
+                put("allowMoviesRoom", u.allowMoviesRoom)
+                put("allowTvRoom", u.allowTvRoom)
+                put("allowM3uRoom", u.allowM3uRoom)
             }
             array.put(obj)
         }

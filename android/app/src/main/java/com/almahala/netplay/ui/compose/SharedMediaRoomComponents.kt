@@ -189,6 +189,8 @@ internal fun SharedMediaStreamPlayerBox(
         tv.setTransform(matrix)
     }
 
+    var lastLoadedWebStreamUrl by remember(roomId) { mutableStateOf("") }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -229,6 +231,9 @@ internal fun SharedMediaStreamPlayerBox(
                 ) { Text("إعادة تشغيل المشغل", fontFamily = TajawalFontFamily, color = Color.White) }
             }
         } else if (!useWebViewFallback) {
+            LaunchedEffect(useWebViewFallback) {
+                lastLoadedWebStreamUrl = ""
+            }
             Box(modifier = Modifier.fillMaxSize()) {
                 AndroidView(
                     factory = { ctx ->
@@ -295,7 +300,6 @@ internal fun SharedMediaStreamPlayerBox(
         } else {
             val effectivePlayUrl = MediaStreamPlaybackHolder.currentEffectiveUrl.ifBlank { currentStreamUrl }
             val workerOrigin = remember { CloudflareClient.getBaseUrl(context).trimEnd('/') }
-            var lastLoadedWebStreamUrl by remember(roomId) { mutableStateOf("") }
             fun configureAndAttachStreamWebView(container: FrameLayout, ctx: Context) {
                 try {
                     val wv = MediaStreamPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
@@ -1135,7 +1139,7 @@ internal fun SharedMediaUsersPanel(
 
         items(roomUsers.distinctBy { it.id.lowercase() }, key = { it.id.lowercase() }) { user ->
             val isSelected = selectedUserId == user.id
-            val isMe = user.id == currentUserId
+            val isMe = user.id.equals(currentUserId, ignoreCase = true)
             val canManage = (isHost || isAppOwner) && !isMe
 
             Column(
@@ -1219,7 +1223,9 @@ internal fun SharedMediaUsersPanel(
 @Composable
 internal fun SharedMediaExitConfirmDialog(
     onDismiss: () -> Unit,
-    onConfirmExit: () -> Unit
+    onConfirmExit: () -> Unit,
+    isHostOrOwner: Boolean = false,
+    onConfirmEndAndDeleteRoom: (() -> Unit)? = null
 ) {
     val isDialogDark = isAppInDarkTheme()
     Dialog(
@@ -1234,7 +1240,7 @@ internal fun SharedMediaExitConfirmDialog(
             border = BorderStroke(1.dp, if (isDialogDark) DarkBorder else Color(0xFFE2E8F0)),
             shadowElevation = 10.dp
         ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(
                     modifier = Modifier.size(50.dp).background(if (isDialogDark) Color(0xFF450A0A) else Color(0xFFFEF2F2), CircleShape).border(1.dp, Color(0xFFFECACA).copy(alpha = if (isDialogDark) 0.35f else 1f), CircleShape),
                     contentAlignment = Alignment.Center
@@ -1242,7 +1248,16 @@ internal fun SharedMediaExitConfirmDialog(
                     Icon(Icons.Default.Logout, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(24.dp))
                 }
                 Text("هل تود الخروج من الغرفة؟", fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDialogDark) DarkTextPrimary else Color(0xFF0F172A), textAlign = TextAlign.Center)
-                Text("يمكنك العودة للانضمام إلى الغرفة لاحقاً.", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = if (isDialogDark) DarkTextSecondary else Color(0xFF64748B), textAlign = TextAlign.Center)
+                Text(
+                    if (isHostOrOwner && onConfirmEndAndDeleteRoom != null)
+                        "يمكنك الخروج مؤقتاً أو إنهاء وحذف الغرفة للجميع لتنتهي صلاحية الدخول فوراً."
+                    else
+                        "يمكنك العودة للانضمام إلى الغرفة لاحقاً.",
+                    fontSize = 11.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = if (isDialogDark) DarkTextSecondary else Color(0xFF64748B),
+                    textAlign = TextAlign.Center
+                )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = onDismiss,
@@ -1255,8 +1270,16 @@ internal fun SharedMediaExitConfirmDialog(
                         onClick = onConfirmExit,
                         modifier = Modifier.weight(1f).height(40.dp),
                         shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White)
+                    ) { Text(if (isHostOrOwner && onConfirmEndAndDeleteRoom != null) "خروج مؤقت" else "نعم", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily) }
+                }
+                if (isHostOrOwner && onConfirmEndAndDeleteRoom != null) {
+                    Button(
+                        onClick = onConfirmEndAndDeleteRoom,
+                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White)
-                    ) { Text("نعم", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily) }
+                    ) { Text("إنهاء وإغلاق الغرفة للجميع 🗑️", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily) }
                 }
             }
         }
@@ -1273,7 +1296,8 @@ internal fun SharedMediaInviteFriendsDialog(
     friendsForInvite: List<FriendItem>,
     isLoadingInviteFriends: Boolean,
     invitedFriendIds: MutableList<String>,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onInviteSucceeded: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isDialogDark = isAppInDarkTheme()
@@ -1352,6 +1376,7 @@ internal fun SharedMediaInviteFriendsDialog(
                                                     sendingInviteFriendId = null
                                                     if (ok) {
                                                         if (!invitedFriendIds.contains(friend.id)) invitedFriendIds.add(friend.id)
+                                                        onInviteSucceeded?.invoke(friend.id)
                                                         Toast.makeText(context, "تم إرسال الدعوة إلى ${friend.name}", Toast.LENGTH_SHORT).show()
                                                     } else Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                                 }

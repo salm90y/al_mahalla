@@ -585,6 +585,34 @@ fun setHideOnline(context: Context, enabled: Boolean) {
         return result
     }
 
+    fun isCurrentUserManagerOnly(context: Context): Boolean {
+        val currentUser = runCatching { UserManager.getCurrentUser(context) }.getOrNull()
+        val fromProfile = if (currentUser != null) {
+            currentUser.id.equals("u_ahmed_1986", ignoreCase = true) ||
+                currentUser.username.equals("ahmed", ignoreCase = true) ||
+                currentUser.email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                currentUser.role.equals("مدير التطبيق", ignoreCase = true)
+        } else {
+            false
+        }
+        val fromSession = if (!fromProfile) {
+            runCatching {
+                val sp = context.getSharedPreferences("ps1_cloudflare_session", Context.MODE_PRIVATE)
+                val uid = sp.getString("user_id", "")?.trim().orEmpty()
+                val uname = sp.getString("username", "")?.trim().orEmpty()
+                val role = sp.getString("role", "")?.trim().orEmpty()
+                val email = sp.getString("email", "")?.trim().orEmpty()
+                uid.equals("u_ahmed_1986", ignoreCase = true) ||
+                    uname.equals("ahmed", ignoreCase = true) ||
+                    email.equals("ahmed1986y5@gmail.com", ignoreCase = true) ||
+                    role.equals("مدير التطبيق", ignoreCase = true)
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        return fromProfile || fromSession
+    }
+
     fun shouldBlockCurrentScreen(context: Context, activity: Activity? = null): Boolean {
         initIfNeeded(context)
         if (isCurrentUserAdminOrManager(context)) {

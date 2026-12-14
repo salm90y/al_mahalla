@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS users (
     status TEXT DEFAULT 'offline',
     created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000),
     last_seen INTEGER DEFAULT (strftime('%s', 'now') * 1000),
-    livekit_identity TEXT
+    livekit_identity TEXT,
+    room_permissions TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

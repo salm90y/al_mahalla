@@ -146,6 +146,10 @@ fun MoviesRoomScreen(
     val currentUserName = remember {
         if (isStealthMode) "مجهول" else CloudflareClient.getCurrentUsername(context).ifBlank { "أحمد" }
     }
+    val currentUserEmail = remember { UserManager.getCurrentUser(context)?.email.orEmpty() }
+    val userAliases = remember(currentUserId, currentUserName, currentUserEmail) {
+        listOf(currentUserId, currentUserName, currentUserEmail).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    }
     val currentUserAvatar = remember(currentUserId, currentUserName) {
         UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
             ?: CloudflareClient.getCachedUserAvatar(context, currentUserId, currentUserName)
@@ -293,6 +297,9 @@ fun MoviesRoomScreen(
     var isLoadingInviteFriends by remember { mutableStateOf(false) }
     val invitedFriendIds = remember(roomId) { mutableStateListOf<String>() }
 
+    var grantedVideoControl by remember(roomId) { mutableStateOf(false) }
+    var grantedModerator by remember(roomId) { mutableStateOf(false) }
+
     val roomUsers = remember(roomId) {
         mutableStateListOf<YouTubeRoomUser>().apply {
             if (!isStealthMode) {
@@ -315,8 +322,8 @@ fun MoviesRoomScreen(
         }
     }
 
-    val myMemberRecord = roomUsers.find { it.id == currentUserId }
-    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true))
+    val myMemberRecord = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }
+    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || grantedVideoControl || grantedModerator || (myMemberRecord?.canChangeVideo == true))
 
     val chatMessages = remember(roomId) {
         mutableStateListOf(
@@ -345,7 +352,7 @@ fun MoviesRoomScreen(
 
     LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking, micSensitivity) {
         val currentVoiceLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
-        val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+        val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
         if (idx >= 0) {
             roomUsers[idx] = roomUsers[idx].copy(
                 hasCameraActive = isCameraActive,
@@ -372,7 +379,8 @@ fun MoviesRoomScreen(
         isFront: Boolean? = null,
         isTalking: Boolean? = null,
         voiceLevel: Float? = null,
-        avatarUrl: String = ""
+        avatarUrl: String = "",
+        canChangeVideo: Boolean? = null
     ) {
         if (uId.isBlank() || uId.equals(currentUserId, ignoreCase = true) || uId == "server" || uId.startsWith("stealth_")) return
         val safeName = uName.ifBlank { "مشاهد" }
@@ -393,6 +401,7 @@ fun MoviesRoomScreen(
                 hasCameraActive = hasCam ?: prev.hasCameraActive,
                 isFrontCamera = isFront ?: prev.isFrontCamera,
                 isSpeaking = isTalking ?: prev.isSpeaking,
+                canChangeVideo = canChangeVideo ?: (prev.canChangeVideo || role.contains("مضيف") || role.contains("مشرف")),
                 voiceLevel = voiceLevel ?: prev.voiceLevel,
                 avatarUrl = resolvedAvatar.ifBlank { prev.avatarUrl }
             )
@@ -408,7 +417,7 @@ fun MoviesRoomScreen(
                     hasCameraActive = hasCam ?: false,
                     isFrontCamera = isFront ?: true,
                     avatarBg = avatarColor,
-                    canChangeVideo = role.contains("مضيف") || role.contains("مشرف"),
+                    canChangeVideo = canChangeVideo ?: (role.contains("مضيف") || role.contains("مشرف")),
                     voiceLevel = voiceLevel ?: 0.8f,
                     avatarUrl = resolvedAvatar
                 )
@@ -425,6 +434,9 @@ fun MoviesRoomScreen(
         try { roomMediaRecorder?.release() } catch (_: Throwable) {}
         roomMediaRecorder = null
         MediaStreamPlaybackHolder.releaseRoom(context.applicationContext, roomId)
+        if (RoomNavState.activeRoomId == roomId) {
+            RoomNavState.clear()
+        }
         onBack()
     }
 
@@ -477,7 +489,7 @@ fun MoviesRoomScreen(
             },
             onStateRequested = { client ->
                 if (!isStealthMode) {
-                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                    val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
                     val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
                     client.broadcastMemberHello(
                         role = myRole,
@@ -485,7 +497,8 @@ fun MoviesRoomScreen(
                         isFrontCamera = isFrontCamera,
                         isTalking = isIntercomTalking,
                         voiceLevel = curLevel,
-                        avatarUrl = currentUserAvatar
+                        avatarUrl = currentUserAvatar,
+                        canChangeVideo = hasPlaybackPermission
                     )
                     client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
                     if (isHost) {
@@ -505,7 +518,10 @@ fun MoviesRoomScreen(
                 }
             },
             onMemberActionReceived = { targetId, action ->
-                if (targetId == currentUserId) {
+                val matchesMe = targetId.equals(currentUserId, ignoreCase = true) ||
+                    userAliases.any { it.equals(targetId.trim(), ignoreCase = true) }
+                if (matchesMe) {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                     when (action) {
                         "KICK" -> {
                             Toast.makeText(context, "تم إخراجك من الغرفة بواسطة المشرف", Toast.LENGTH_LONG).show()
@@ -516,36 +532,53 @@ fun MoviesRoomScreen(
                             ZegoCallManager.stopPublishingAudio()
                             ZegoCallManager.setMicrophoneMute(true)
                             RealVoipEngine.setMute(true)
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
                         }
                         "UNMUTE_VOICE" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
                         }
                         "MUTE_CHAT" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
                         }
                         "UNMUTE_CHAT" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
                         }
                         "ALLOW_VIDEO" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            grantedVideoControl = true
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                            Toast.makeText(context, "تم منحك صلاحية تغيير الفيلم والتحكم بالبث 🎬", Toast.LENGTH_SHORT).show()
                         }
                         "RESTRICT_VIDEO" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            grantedVideoControl = false
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                            Toast.makeText(context, "تم إيقاف صلاحية التحكم بالبث 🔒", Toast.LENGTH_SHORT).show()
                         }
                         "SET_MODERATOR" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            grantedModerator = true
+                            grantedVideoControl = true
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                            Toast.makeText(context, "تمت ترقيتك لمشرف داخل هذه الغرفة 🛡️", Toast.LENGTH_SHORT).show()
                         }
                         "DEMOTE" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            grantedModerator = false
+                            grantedVideoControl = false
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false)
+                            Toast.makeText(context, "تم إلغاء صلاحية الإشراف والتحكم", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(targetId, ignoreCase = true) }
+                    if (idx >= 0) {
+                        when (action) {
+                            "KICK" -> roomUsers.removeAll { it.id.equals(targetId, ignoreCase = true) }
+                            "MUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
+                            "UNMUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
+                            "MUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
+                            "UNMUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
+                            "ALLOW_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                            "RESTRICT_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                            "SET_MODERATOR" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                            "DEMOTE" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false)
                         }
                     }
                 }
@@ -559,6 +592,10 @@ fun MoviesRoomScreen(
             },
             onMemberHelloReceived = { uId, uName, role, camOn, front, talking ->
                 upsertRemoteUser(uId, uName, role = role, hasCam = camOn, isFront = front, isTalking = talking)
+            },
+            onMemberPermissionHelloReceived = { uId, canChange ->
+                val idx = roomUsers.indexOfFirst { it.id.equals(uId, ignoreCase = true) }
+                if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = canChange || roomUsers[idx].canChangeVideo)
             },
             onMemberAvatarHelloReceived = { uId, avatarUrl ->
                 upsertRemoteUser(uId, "مشاهد", avatarUrl = avatarUrl)
@@ -824,8 +861,8 @@ fun MoviesRoomScreen(
         }
         if (!isStealthMode && !isRoomDisposed) {
             delay(350)
-            val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
-            syncSocket.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, avatarUrl = currentUserAvatar)
+            val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+            syncSocket.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, avatarUrl = currentUserAvatar, canChangeVideo = hasPlaybackPermission)
             syncSocket.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
         }
     }
@@ -1138,7 +1175,7 @@ fun MoviesRoomScreen(
                         }
 
                         MoviesRoomSubTab.CHAT -> {
-                            val isChatMuted = isStealthMode || (roomUsers.find { it.id == currentUserId }?.isMutedChat == true)
+                            val isChatMuted = isStealthMode || (roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.isMutedChat == true)
                             SharedMediaChatPanel(
                                 messages = chatMessages,
                                 chatListState = chatListState,
@@ -1173,7 +1210,7 @@ fun MoviesRoomScreen(
                         }
 
                         MoviesRoomSubTab.CAMERAS -> {
-                            val meUser = roomUsers.find { it.id == currentUserId } ?: YouTubeRoomUser(currentUserId, currentUserName, if (isHost) "مضيف الغرفة 👑" else "مشاهد", isHost = isHost, avatarUrl = currentUserAvatar)
+                            val meUser = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) } ?: YouTubeRoomUser(currentUserId, currentUserName, if (isHost) "مضيف الغرفة 👑" else "مشاهد", isHost = isHost, avatarUrl = currentUserAvatar)
                             val camEntries = remember(roomUsers.toList(), isStealthMode) {
                                 val list = mutableListOf<YouTubeRoomUser>()
                                 if (!isStealthMode) list.add(meUser)
@@ -1267,9 +1304,9 @@ fun MoviesRoomScreen(
                                 selectedUserId = selectedUserId,
                                 onSelectUserId = { selectedUserId = it },
                                 onAction = { target, action ->
-                                    val idx = roomUsers.indexOfFirst { it.id == target.id }
+                                    val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
                                     when (action) {
-                                        "KICK" -> roomUsers.removeAll { it.id == target.id }
+                                        "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
                                         "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
                                         "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشاهد", canChangeVideo = false)
                                         "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)

@@ -48,7 +48,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -288,7 +291,7 @@ fun M3uLobbyScreen(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) || MoviesRoomManager.isAppOwner(context) }
+    val isAdmin = remember { AppSettingsManager.isCurrentUserManagerOnly(context) }
 
     val isDark = isAppInDarkTheme()
     val screenBg = if (isDark) DarkBg else getAppScreenBackground()
@@ -322,7 +325,17 @@ fun M3uLobbyScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(Unit) { refreshRooms() }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshRooms()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val filteredRooms = remember(rooms.toList(), searchQuery) {
         val q = searchQuery.trim()
@@ -472,7 +485,7 @@ fun M3uLobbyScreen(
                         ) {
                             Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "🛡️ مالك التطبيق (تظهر كافة غرف M3U مع إدارة الأعضاء المصرحة والحذف)",
+                                text = "🛡️ حساب المدير (تظهر كافة غرف M3U الخاصة مع إدارة الأعضاء المصرحة والحذف)",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
@@ -1164,7 +1177,7 @@ fun M3uRoomScreen(
         UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
             ?: CloudflareClient.getCachedUserAvatar(context, currentUserId, currentUserName)
     }
-    val isAppOwner = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) || MoviesRoomManager.isAppOwner(context) }
+    val isAppOwner = remember { AppSettingsManager.isCurrentUserManagerOnly(context) }
     val isAdmin = isAppOwner
     val isStealthMode = remember { RoomNavState.isStealthMode }
     val zegoRoomId = remember(roomId) { roomId.trim().ifBlank { "m3u_default_room" } }
@@ -1176,12 +1189,12 @@ fun M3uRoomScreen(
     val isHost = remember(roomId, isAppOwner, serverHostId, currentUserId, isStealthMode) {
         !isStealthMode && (isAppOwner || (serverHostId.isNotBlank() && serverHostId.equals(currentUserId, true)))
     }
-    val hasInitialTrustedAccess = remember(roomId, isAppOwner, initialInvitedIds, initialStreamUrl, initialM3uContent) {
+    val hasInitialTrustedAccess = remember(roomId, isAppOwner, initialInvitedIds) {
         isAppOwner ||
-            initialInvitedIds.contains("*") ||
-            initialInvitedIds.any { id -> userAliases.contains(id.trim().lowercase()) } ||
-            initialStreamUrl.isNotBlank() ||
-            initialM3uContent.isNotBlank()
+            initialInvitedIds.any { id ->
+                val clean = id.trim()
+                clean.isNotEmpty() && clean != "*" && userAliases.contains(clean.lowercase())
+            }
     }
     var accessVerified by remember(roomId) { mutableStateOf(hasInitialTrustedAccess) }
 
@@ -1221,16 +1234,39 @@ fun M3uRoomScreen(
     var isScrubbingVideoSlider by remember { mutableStateOf(false) }
     var sliderScrubSec by remember { mutableFloatStateOf(0f) }
     val displayPositionSec = if (isScrubbingVideoSlider) sliderScrubSec else currentPositionSec
+    var lastServerStreamUrl by remember(roomId) { mutableStateOf(initialStreamUrl.trim()) }
+    var lastLocalChannelSwitchAt by remember(roomId) { mutableLongStateOf(0L) }
+    var roomMediaRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
+
+    fun exitRoomCleanly() {
+        if (isRoomDisposed) return
+        isRoomDisposed = true
+        remoteProtectedRoomUsers.clear()
+        AppSettingsManager.setRemoteRoomProtection(context, false)
+        try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
+        try { roomMediaRecorder?.release() } catch (_: Throwable) {}
+        roomMediaRecorder = null
+        MediaStreamPlaybackHolder.releaseRoom(context.applicationContext, zegoRoomId)
+        if (RoomNavState.activeRoomId == zegoRoomId || RoomNavState.activeRoomId == roomId) {
+            RoomNavState.clear()
+        }
+        onBack()
+    }
 
     fun applyParsedPlaylistOrDirect(streamUrl: String, m3uContent: String, fallbackTitle: String) {
+        val activeUrl = MediaStreamPlaybackHolder.currentStreamUrl.trim()
         if (m3uContent.isNotBlank()) {
             m3uRawInput = m3uContent
             val chs = parseM3uContent(m3uContent)
             if (chs.isNotEmpty()) {
                 parsedChannels.clear()
                 parsedChannels.addAll(chs)
-                val target = chs.find { it.streamUrl == streamUrl } ?: chs.first()
-                MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, target.streamUrl, target.name, target.logoUrl, autoPlay = true)
+                val target = chs.find { it.streamUrl == streamUrl }
+                    ?: chs.find { it.streamUrl == activeUrl }
+                    ?: chs.first()
+                if (MediaStreamPlaybackHolder.currentStreamUrl != target.streamUrl) {
+                    MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, target.streamUrl, target.name, target.logoUrl, autoPlay = true)
+                }
                 return
             }
         }
@@ -1239,26 +1275,32 @@ fun M3uRoomScreen(
             if (looksLikeDirectVideoStream(cleanUrl)) {
                 val single = ParsedM3uChannel("live_${cleanUrl.hashCode()}", fallbackTitle.ifBlank { "بث مباشر" }, cleanUrl, groupTitle = "بث مباشر")
                 if (parsedChannels.none { it.streamUrl == cleanUrl }) parsedChannels.add(0, single)
-                MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, cleanUrl, single.name, autoPlay = true)
+                if (MediaStreamPlaybackHolder.currentStreamUrl != cleanUrl) {
+                    MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, cleanUrl, single.name, autoPlay = true)
+                }
             } else {
                 CloudflareClient.fetchAdminM3uRemoteContent(context, cleanUrl) { ok, content ->
                     if (ok && content.startsWith("__DIRECT_STREAM__:")) {
                         val resolved = content.removePrefix("__DIRECT_STREAM__:").trim().ifBlank { cleanUrl }
                         val single = ParsedM3uChannel("live_${resolved.hashCode()}", fallbackTitle.ifBlank { "بث مباشر" }, resolved)
                         if (parsedChannels.none { it.streamUrl == resolved }) parsedChannels.add(0, single)
-                        MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, resolved, single.name, autoPlay = true)
+                        if (MediaStreamPlaybackHolder.currentStreamUrl != resolved) {
+                            MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, resolved, single.name, autoPlay = true)
+                        }
                     } else if (ok && content.isNotBlank()) {
                         val chs = parseM3uContent(content)
                         if (chs.isNotEmpty()) {
                             m3uRawInput = content
                             parsedChannels.clear()
                             parsedChannels.addAll(chs)
-                            val first = chs.first()
-                            MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, first.streamUrl, first.name, first.logoUrl, autoPlay = true)
-                        } else {
+                            val target = chs.find { it.streamUrl == MediaStreamPlaybackHolder.currentStreamUrl } ?: chs.first()
+                            if (MediaStreamPlaybackHolder.currentStreamUrl != target.streamUrl) {
+                                MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, target.streamUrl, target.name, target.logoUrl, autoPlay = true)
+                            }
+                        } else if (MediaStreamPlaybackHolder.currentStreamUrl != cleanUrl) {
                             MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, cleanUrl, fallbackTitle, autoPlay = true)
                         }
-                    } else {
+                    } else if (MediaStreamPlaybackHolder.currentStreamUrl != cleanUrl) {
                         MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, cleanUrl, fallbackTitle, autoPlay = true)
                     }
                 }
@@ -1266,20 +1308,36 @@ fun M3uRoomScreen(
         }
     }
 
-    // Verify access & load latest room payload reliably (zero false kicks for invited/public members)
+    // Verify access & load latest room payload reliably (strict private access & instant expiry on delete)
     LaunchedEffect(roomId) {
         delay(150)
         if (!isRoomDisposed) isWebViewMounted = true
         if (hasInitialTrustedAccess && (initialM3uContent.isNotBlank() || initialStreamUrl.isNotBlank())) {
             applyParsedPlaylistOrDirect(initialStreamUrl, initialM3uContent, roomTitle)
         }
-        CloudflareClient.fetchM3uRoomLatest(context, zegoRoomId) { latest ->
-            if (isRoomDisposed) return@fetchM3uRoomLatest
+        CloudflareClient.fetchM3uRoomLatestWithStatus(context, zegoRoomId) { latest, httpCode ->
+            if (isRoomDisposed) return@fetchM3uRoomLatestWithStatus
+            if (httpCode == 403 || httpCode == 404) {
+                Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                exitRoomCleanly()
+                return@fetchM3uRoomLatestWithStatus
+            }
             if (latest != null) {
+                val isServerHost = latest.hostId.isNotBlank() && userAliases.contains(latest.hostId.trim().lowercase())
+                val hasExplicitInvite = latest.invitedUserIds.any { id ->
+                    val clean = id.trim()
+                    clean.isNotEmpty() && clean != "*" && userAliases.contains(clean.lowercase())
+                }
+                if (!isAppOwner && !isServerHost && !hasExplicitInvite) {
+                    Toast.makeText(context, "ليس لديك صلاحية دخول هذه الغرفة الخاصة", Toast.LENGTH_SHORT).show()
+                    exitRoomCleanly()
+                    return@fetchM3uRoomLatestWithStatus
+                }
                 accessVerified = true
                 if (latest.hostId.isNotBlank()) serverHostId = latest.hostId
                 roomInvitedIds.clear()
                 roomInvitedIds.addAll(latest.invitedUserIds)
+                if (latest.streamUrl.isNotBlank()) lastServerStreamUrl = latest.streamUrl.trim()
                 if (latest.m3uContent.isNotBlank() || latest.streamUrl.isNotBlank()) {
                     val targetUrl = latest.streamUrl.ifBlank { initialStreamUrl }
                     val targetContent = latest.m3uContent.ifBlank { initialM3uContent }
@@ -1296,23 +1354,42 @@ fun M3uRoomScreen(
                         if (matched.hostId.isNotBlank()) serverHostId = matched.hostId
                         roomInvitedIds.clear()
                         roomInvitedIds.addAll(matched.invitedUserIds)
+                        if (matched.streamUrl.isNotBlank()) lastServerStreamUrl = matched.streamUrl.trim()
                         applyParsedPlaylistOrDirect(matched.streamUrl.ifBlank { initialStreamUrl }, matched.m3uContent.ifBlank { initialM3uContent }, matched.currentChannelTitle.ifBlank { matched.title })
                     } else if (!hasInitialTrustedAccess && !isAppOwner) {
-                        Toast.makeText(context, "هذه الغرفة متاحة للحسابات المدعوة أو المدير فقط", Toast.LENGTH_SHORT).show()
-                        onBack()
+                        Toast.makeText(context, "هذه الغرفة متاحة للحسابات المصرح لها أو المدير فقط", Toast.LENGTH_SHORT).show()
+                        exitRoomCleanly()
                     }
                 }
             }
         }
     }
 
-    // Live polling sync for M3U rooms (catches Admin-pushed playlist/channel/file updates)
+    // Live polling sync for M3U rooms (catches Admin-pushed updates + kicks if room ended/deleted or access revoked)
     LaunchedEffect(accessVerified, zegoRoomId) {
         if (!accessVerified || zegoRoomId.isBlank()) return@LaunchedEffect
         while (!isRoomDisposed) {
             delay(6000)
-            CloudflareClient.fetchM3uRoomLatest(context, zegoRoomId) { updated ->
-                if (updated != null && !isRoomDisposed) {
+            CloudflareClient.fetchM3uRoomLatestWithStatus(context, zegoRoomId) { updated, httpCode ->
+                if (isRoomDisposed) return@fetchM3uRoomLatestWithStatus
+                if (httpCode == 403 || httpCode == 404) {
+                    Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                    exitRoomCleanly()
+                    return@fetchM3uRoomLatestWithStatus
+                }
+                if (updated != null) {
+                    val isServerHost = updated.hostId.isNotBlank() && userAliases.contains(updated.hostId.trim().lowercase())
+                    val hasExplicitInvite = updated.invitedUserIds.any { id ->
+                        val clean = id.trim()
+                        clean.isNotEmpty() && clean != "*" && userAliases.contains(clean.lowercase())
+                    }
+                    if (!isAppOwner && !isServerHost && !hasExplicitInvite) {
+                        Toast.makeText(context, "تم إلغاء صلاحية دخولك إلى هذه الغرفة", Toast.LENGTH_SHORT).show()
+                        exitRoomCleanly()
+                        return@fetchM3uRoomLatestWithStatus
+                    }
+                    roomInvitedIds.clear()
+                    roomInvitedIds.addAll(updated.invitedUserIds)
                     val newStream = updated.streamUrl.trim()
                     if (updated.m3uContent.isNotBlank() && updated.m3uContent != m3uRawInput) {
                         m3uRawInput = updated.m3uContent
@@ -1322,9 +1399,13 @@ fun M3uRoomScreen(
                             parsedChannels.addAll(chs)
                         }
                     }
-                    if (newStream.isNotBlank() && newStream != MediaStreamPlaybackHolder.currentStreamUrl) {
-                        val title = updated.currentChannelTitle.ifBlank { parsedChannels.find { it.streamUrl == newStream }?.name ?: updated.title }
-                        MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, newStream, title, autoPlay = true)
+                    val recentlySwitchedLocally = System.currentTimeMillis() - lastLocalChannelSwitchAt <= 10_000L
+                    if (newStream.isNotBlank() && newStream != lastServerStreamUrl) {
+                        lastServerStreamUrl = newStream
+                        if (!recentlySwitchedLocally && newStream != MediaStreamPlaybackHolder.currentStreamUrl) {
+                            val title = updated.currentChannelTitle.ifBlank { parsedChannels.find { it.streamUrl == newStream }?.name ?: updated.title }
+                            MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, newStream, title, autoPlay = true)
+                        }
                     }
                 }
             }
@@ -1354,7 +1435,6 @@ fun M3uRoomScreen(
     var isSendingAudioNote by remember { mutableStateOf(false) }
     var isRecordingAudioNote by remember { mutableStateOf(false) }
     var audioRecordSeconds by remember { mutableIntStateOf(0) }
-    var roomMediaRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var roomAudioFile by remember { mutableStateOf<File?>(null) }
     var isSendingImage by remember { mutableStateOf(false) }
 
@@ -1364,6 +1444,8 @@ fun M3uRoomScreen(
     var isLoadingInviteFriends by remember { mutableStateOf(false) }
     val invitedFriendIds = remember(roomId) { mutableStateListOf<String>() }
 
+    var grantedVideoControl by remember(roomId) { mutableStateOf(false) }
+    var grantedModerator by remember(roomId) { mutableStateOf(false) }
     val roomUsers = remember(roomId) {
         mutableStateListOf<YouTubeRoomUser>().apply {
             if (!isStealthMode) {
@@ -1371,8 +1453,8 @@ fun M3uRoomScreen(
             }
         }
     }
-    val myMemberRecord = roomUsers.find { it.id == currentUserId }
-    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true))
+    val myMemberRecord = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }
+    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || grantedVideoControl || grantedModerator || (myMemberRecord?.canChangeVideo == true))
 
     val chatMessages = remember(roomId) {
         mutableStateListOf(YouTubeChatMessage("sys_${roomId}", "النظام", "مرحباً بك في ${roomTitle.ifBlank { "غرفة M3U" }}! البث والدردشة متزامنان ⚡", "الآن", false, Color(0xFF2563EB)))
@@ -1388,14 +1470,14 @@ fun M3uRoomScreen(
     }
     LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking, micSensitivity) {
         val level = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
-        val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+        val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
         if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isSpeaking = isIntercomTalking, voiceLevel = level)
     }
     LaunchedEffect(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled) {
         ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled)
     }
 
-    fun upsertRemoteUser(uId: String, uName: String, role: String = "مشاهد", hasCam: Boolean? = null, isFront: Boolean? = null, isTalking: Boolean? = null, voiceLevel: Float? = null, avatarUrl: String = "") {
+    fun upsertRemoteUser(uId: String, uName: String, role: String = "مشاهد", hasCam: Boolean? = null, isFront: Boolean? = null, isTalking: Boolean? = null, voiceLevel: Float? = null, avatarUrl: String = "", canChangeVideo: Boolean? = null) {
         if (uId.isBlank() || uId.equals(currentUserId, true) || uId == "server" || uId.startsWith("stealth_")) return
         val safeName = uName.ifBlank { "مشاهد" }
         if (avatarUrl.isNotBlank()) CloudflareClient.cacheUserAvatar(context, uId, safeName, avatarUrl)
@@ -1406,22 +1488,20 @@ fun M3uRoomScreen(
         val avatarColor = palette[kotlin.math.abs(uId.lowercase().hashCode()) % palette.size]
         if (idx >= 0) {
             val prev = roomUsers[idx]
-            roomUsers[idx] = prev.copy(name = if (safeName != "مشاهد") safeName else prev.name, role = if (role != "مشاهد") role else prev.role, isOnline = true, hasCameraActive = hasCam ?: prev.hasCameraActive, isFrontCamera = isFront ?: prev.isFrontCamera, isSpeaking = isTalking ?: prev.isSpeaking, voiceLevel = voiceLevel ?: prev.voiceLevel, avatarUrl = resolvedAvatar.ifBlank { prev.avatarUrl })
+            roomUsers[idx] = prev.copy(
+                name = if (safeName != "مشاهد") safeName else prev.name,
+                role = if (role != "مشاهد") role else prev.role,
+                isOnline = true,
+                hasCameraActive = hasCam ?: prev.hasCameraActive,
+                isFrontCamera = isFront ?: prev.isFrontCamera,
+                isSpeaking = isTalking ?: prev.isSpeaking,
+                canChangeVideo = canChangeVideo ?: (prev.canChangeVideo || role.contains("مضيف") || role.contains("مشرف")),
+                voiceLevel = voiceLevel ?: prev.voiceLevel,
+                avatarUrl = resolvedAvatar.ifBlank { prev.avatarUrl }
+            )
         } else {
-            roomUsers.add(YouTubeRoomUser(uId, safeName, role, role.contains("مضيف"), true, isTalking ?: false, hasCam ?: false, isFront ?: true, avatarColor, role.contains("مضيف") || role.contains("مشرف"), voiceLevel = voiceLevel ?: 0.8f, avatarUrl = resolvedAvatar))
+            roomUsers.add(YouTubeRoomUser(uId, safeName, role, role.contains("مضيف"), true, isTalking ?: false, hasCam ?: false, isFront ?: true, avatarColor, canChangeVideo ?: (role.contains("مضيف") || role.contains("مشرف")), voiceLevel = voiceLevel ?: 0.8f, avatarUrl = resolvedAvatar))
         }
-    }
-
-    fun exitRoomCleanly() {
-        if (isRoomDisposed) return
-        isRoomDisposed = true
-        remoteProtectedRoomUsers.clear()
-        AppSettingsManager.setRemoteRoomProtection(context, false)
-        try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
-        try { roomMediaRecorder?.release() } catch (_: Throwable) {}
-        roomMediaRecorder = null
-        MediaStreamPlaybackHolder.releaseRoom(context.applicationContext, zegoRoomId)
-        onBack()
     }
 
     val syncSocket = remember(zegoRoomId) {
@@ -1430,7 +1510,12 @@ fun M3uRoomScreen(
             roomId = zegoRoomId,
             isStealthMode = isStealthMode,
             onMovieChangeReceived = { streamUrl, title, posterUrl ->
-                if (streamUrl.isNotBlank()) MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, streamUrl.trim(), title.ifBlank { "بث M3U متزامن" }, posterUrl, autoPlay = true)
+                val cleanUrl = streamUrl.trim()
+                if (cleanUrl.isNotBlank()) {
+                    lastLocalChannelSwitchAt = System.currentTimeMillis()
+                    lastServerStreamUrl = cleanUrl
+                    MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, cleanUrl, title.ifBlank { "بث M3U متزامن" }, posterUrl, autoPlay = true)
+                }
             },
             onPlaybackStateReceived = { playState, pos ->
                 if (!MediaStreamPlaybackHolder.isLiveStream && pos >= 0f && kotlin.math.abs(MediaStreamPlaybackHolder.currentPositionSec - pos) > 1.8f) MediaStreamPlaybackHolder.seekTo(pos)
@@ -1458,9 +1543,9 @@ fun M3uRoomScreen(
             },
             onStateRequested = { client ->
                 if (!isStealthMode) {
-                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                    val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
                     val level = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
-                    client.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, voiceLevel = level, avatarUrl = currentUserAvatar)
+                    client.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, voiceLevel = level, avatarUrl = currentUserAvatar, canChangeVideo = hasPlaybackPermission)
                     client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
                     if (isHost) {
                         client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
@@ -1472,20 +1557,56 @@ fun M3uRoomScreen(
                 }
             },
             onMemberActionReceived = { targetId, action ->
-                if (targetId == currentUserId) {
+                val matchesMe = targetId.equals(currentUserId, ignoreCase = true) ||
+                    userAliases.any { it.equals(targetId.trim(), ignoreCase = true) }
+                if (matchesMe) {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                     when (action) {
                         "KICK" -> { Toast.makeText(context, "تم إخراجك من الغرفة", Toast.LENGTH_LONG).show(); exitRoomCleanly() }
                         "MUTE_VOICE" -> {
                             isIntercomTalking = false; ZegoCallManager.stopPublishingAudio(); ZegoCallManager.setMicrophoneMute(true); RealVoipEngine.setMute(true)
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
                         }
-                        "UNMUTE_VOICE" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false) }
-                        "MUTE_CHAT" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true) }
-                        "UNMUTE_CHAT" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false) }
-                        "ALLOW_VIDEO" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true) }
-                        "RESTRICT_VIDEO" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false) }
-                        "SET_MODERATOR" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true) }
-                        "DEMOTE" -> { val idx = roomUsers.indexOfFirst { it.id == currentUserId }; if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false) }
+                        "UNMUTE_VOICE" -> { if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false) }
+                        "MUTE_CHAT" -> { if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true) }
+                        "UNMUTE_CHAT" -> { if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false) }
+                        "ALLOW_VIDEO" -> {
+                            grantedVideoControl = true
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                            Toast.makeText(context, "تم منحك صلاحية تغيير القنوات والتحكم بالبث 🎬", Toast.LENGTH_SHORT).show()
+                        }
+                        "RESTRICT_VIDEO" -> {
+                            grantedVideoControl = false
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                            Toast.makeText(context, "تم إيقاف صلاحية التحكم بالبث 🔒", Toast.LENGTH_SHORT).show()
+                        }
+                        "SET_MODERATOR" -> {
+                            grantedModerator = true
+                            grantedVideoControl = true
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                            Toast.makeText(context, "تمت ترقيتك لمشرف داخل هذه الغرفة 🛡️", Toast.LENGTH_SHORT).show()
+                        }
+                        "DEMOTE" -> {
+                            grantedModerator = false
+                            grantedVideoControl = false
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false)
+                            Toast.makeText(context, "تم إلغاء صلاحية الإشراف والتحكم", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(targetId, ignoreCase = true) }
+                    if (idx >= 0) {
+                        when (action) {
+                            "KICK" -> roomUsers.removeAll { it.id.equals(targetId, ignoreCase = true) }
+                            "MUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
+                            "UNMUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
+                            "MUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
+                            "UNMUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
+                            "ALLOW_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                            "RESTRICT_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                            "SET_MODERATOR" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                            "DEMOTE" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false)
+                        }
                     }
                 }
             },
@@ -1494,6 +1615,10 @@ fun M3uRoomScreen(
             onCameraStateReceived = { uId, uName, camOn, front -> upsertRemoteUser(uId, uName, hasCam = camOn, isFront = front) },
             onPresenceReceived = { uId, uName, status -> if (status == "offline") roomUsers.removeAll { it.id.equals(uId, true) } else upsertRemoteUser(uId, uName) },
             onMemberHelloReceived = { uId, uName, role, camOn, front, talking -> upsertRemoteUser(uId, uName, role = role, hasCam = camOn, isFront = front, isTalking = talking) },
+            onMemberPermissionHelloReceived = { uId, canChange ->
+                val idx = roomUsers.indexOfFirst { it.id.equals(uId, ignoreCase = true) }
+                if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = canChange || roomUsers[idx].canChangeVideo)
+            },
             onMemberAvatarHelloReceived = { uId, avatarUrl -> upsertRemoteUser(uId, "مشاهد", avatarUrl = avatarUrl) },
             onRoomPrivacyReceived = { uId, preventShot ->
                 if (preventShot) remoteProtectedRoomUsers[uId] = true else remoteProtectedRoomUsers.remove(uId)
@@ -1637,8 +1762,8 @@ fun M3uRoomScreen(
         syncSocket.connect()
         if (!isStealthMode) {
             delay(350)
-            val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
-            syncSocket.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, avatarUrl = currentUserAvatar)
+            val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+            syncSocket.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, avatarUrl = currentUserAvatar, canChangeVideo = hasPlaybackPermission)
         }
     }
     LaunchedEffect(zegoRoomId, accessVerified, roomPermissionsReady) {
@@ -1681,10 +1806,10 @@ fun M3uRoomScreen(
             return
         }
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        lastLocalChannelSwitchAt = System.currentTimeMillis()
+        lastServerStreamUrl = ch.streamUrl.trim()
         MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, ch.streamUrl, ch.name, ch.logoUrl, autoPlay = true)
-        if (isAdmin || isHost) {
-            CloudflareClient.updateM3uRoomStream(context, zegoRoomId, ch.streamUrl, ch.name)
-        }
+        CloudflareClient.updateM3uRoomStream(context, zegoRoomId, ch.streamUrl, ch.name)
         syncSocket.broadcastMovieChange(ch.streamUrl, ch.name, ch.logoUrl)
     }
 
@@ -1925,7 +2050,7 @@ fun M3uRoomScreen(
                         }
 
                         M3uRoomSubTab.CHAT -> {
-                            val isChatMuted = isStealthMode || (roomUsers.find { it.id == currentUserId }?.isMutedChat == true)
+                            val isChatMuted = isStealthMode || (roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.isMutedChat == true)
                             SharedMediaChatPanel(
                                 messages = chatMessages,
                                 chatListState = chatListState,
@@ -1960,7 +2085,7 @@ fun M3uRoomScreen(
                         }
 
                         M3uRoomSubTab.CAMERAS -> {
-                            val meUser = roomUsers.find { it.id == currentUserId } ?: YouTubeRoomUser(currentUserId, currentUserName, if (isHost) "مضيف الغرفة 👑" else "مشاهد", isHost = isHost, avatarUrl = currentUserAvatar)
+                            val meUser = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) } ?: YouTubeRoomUser(currentUserId, currentUserName, if (isHost) "مضيف الغرفة 👑" else "مشاهد", isHost = isHost, avatarUrl = currentUserAvatar)
                             val camEntries = remember(roomUsers.toList(), isStealthMode) {
                                 val list = mutableListOf<YouTubeRoomUser>()
                                 if (!isStealthMode) list.add(meUser)
@@ -2043,9 +2168,9 @@ fun M3uRoomScreen(
                                 selectedUserId = selectedUserId,
                                 onSelectUserId = { selectedUserId = it },
                                 onAction = { target, action ->
-                                    val idx = roomUsers.indexOfFirst { it.id == target.id }
+                                    val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
                                     when (action) {
-                                        "KICK" -> roomUsers.removeAll { it.id == target.id }
+                                        "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
                                         "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
                                         "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشاهد", canChangeVideo = false)
                                         "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)
@@ -2284,7 +2409,22 @@ fun M3uRoomScreen(
     }
 
     if (isExitConfirmDialogOpen) {
-        SharedMediaExitConfirmDialog(onDismiss = { isExitConfirmDialogOpen = false }, onConfirmExit = { isExitConfirmDialogOpen = false; exitRoomCleanly() })
+        SharedMediaExitConfirmDialog(
+            onDismiss = { isExitConfirmDialogOpen = false },
+            onConfirmExit = { isExitConfirmDialogOpen = false; exitRoomCleanly() },
+            isHostOrOwner = isAdmin || isHost,
+            onConfirmEndAndDeleteRoom = {
+                isExitConfirmDialogOpen = false
+                CloudflareClient.deleteM3uRoom(context, zegoRoomId) { ok ->
+                    if (ok) {
+                        Toast.makeText(context, "تم حذف وإنهاء الغرفة نهائياً", Toast.LENGTH_SHORT).show()
+                        exitRoomCleanly()
+                    } else {
+                        Toast.makeText(context, "تعذر حذف الغرفة", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
     }
 
     if (isInviteFriendsDialogOpen) {
@@ -2292,12 +2432,18 @@ fun M3uRoomScreen(
             roomId = zegoRoomId,
             roomTitle = roomTitle.ifBlank { "غرفة M3U" },
             roomCode = roomCode,
-            privacyMode = if (roomInvitedIds.contains("*")) RoomPrivacyMode.PUBLIC else RoomPrivacyMode.INVITE_ONLY,
+            privacyMode = RoomPrivacyMode.INVITE_ONLY,
             currentUserId = currentUserId,
             friendsForInvite = friendsForInvite,
             isLoadingInviteFriends = isLoadingInviteFriends,
             invitedFriendIds = invitedFriendIds,
-            onDismiss = { isInviteFriendsDialogOpen = false }
+            onDismiss = { isInviteFriendsDialogOpen = false },
+            onInviteSucceeded = { friendId ->
+                if (roomInvitedIds.none { it.equals(friendId, ignoreCase = true) }) {
+                    roomInvitedIds.add(friendId)
+                    RoomNavState.activeM3uInvitedIds = roomInvitedIds.toList()
+                }
+            }
         )
     }
 }

@@ -43,6 +43,8 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PlayCircleFilled
+import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -51,7 +53,11 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Theaters
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -74,6 +80,7 @@ import coil.request.ImageRequest
 import com.almahala.admin.model.AdminBroadcast
 import com.almahala.admin.model.AdminCallActivity
 import com.almahala.admin.model.AdminCategorizedContent
+import com.almahala.admin.model.AdminRoomPermissions
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.AppUpdateRelease
@@ -1106,6 +1113,27 @@ private fun AccountsConsoleTab(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
+                                            if (!user.isSuperManager) {
+                                                val rp = user.roomPermissions
+                                                val visibleLabels = buildList {
+                                                    if (rp.youtube) add("يوتيوب")
+                                                    if (rp.movies) add("أفلام")
+                                                    if (rp.tv) add("قنوات")
+                                                    if (rp.m3u) add("M3U")
+                                                }
+                                                Text(
+                                                    text = if (visibleLabels.isEmpty()) {
+                                                        "الغرف: الكل مخفي"
+                                                    } else {
+                                                        "الغرف الظاهرة: ${visibleLabels.joinToString(" • ")}"
+                                                    },
+                                                    fontSize = 10.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (visibleLabels.isEmpty()) CommandRose else CommandCyan,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                         ConsoleRoleBadge(user.roleArabic, user.role)
                                     }
@@ -1368,6 +1396,7 @@ private fun CreateUserDialog(
     var email by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
     var selectedRole by remember { mutableStateOf("member") }
+    var roomPermissions by remember { mutableStateOf(AdminRoomPermissions()) }
     var isSaving by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -1418,6 +1447,11 @@ private fun CreateUserDialog(
                 )
                 Text("الصلاحية:", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 RoleSelectorRow(selectedRole = selectedRole, onSelectRole = { selectedRole = it })
+                RoomPermissionsSection(
+                    roomPermissions = roomPermissions,
+                    isSuperManagerTarget = false,
+                    onChange = { roomPermissions = it }
+                )
             }
         },
         confirmButton = {
@@ -1429,7 +1463,16 @@ private fun CreateUserDialog(
                         return@Button
                     }
                     isSaving = true
-                    AdminApiClient.createUser(context, username, displayName, password, email, phone, selectedRole) { ok, _, err ->
+                    AdminApiClient.createUser(
+                        context = context,
+                        username = username,
+                        displayName = displayName,
+                        password = password,
+                        email = email,
+                        phone = phone,
+                        role = selectedRole,
+                        roomPermissions = roomPermissions
+                    ) { ok, _, err ->
                         isSaving = false
                         if (ok) {
                             Toast.makeText(context, "تم إنشاء الحساب بنجاح", Toast.LENGTH_SHORT).show()
@@ -1462,6 +1505,7 @@ private fun EditUserDialog(
     var newPassword by remember { mutableStateOf("") }
     var selectedRole by remember { mutableStateOf(user.role) }
     var hiddenFromSearch by remember { mutableStateOf(user.hiddenFromSearch) }
+    var roomPermissions by remember(user.id) { mutableStateOf(user.roomPermissions) }
     var isSaving by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -1542,6 +1586,11 @@ private fun EditUserDialog(
                         )
                     }
                 }
+                RoomPermissionsSection(
+                    roomPermissions = roomPermissions,
+                    isSuperManagerTarget = user.isSuperManager,
+                    onChange = { roomPermissions = it }
+                )
             }
         },
         confirmButton = {
@@ -1559,7 +1608,8 @@ private fun EditUserDialog(
                         role = selectedRole,
                         isBanned = null,
                         banReason = null,
-                        hiddenFromSearch = hiddenFromSearch
+                        hiddenFromSearch = hiddenFromSearch,
+                        roomPermissions = if (user.isSuperManager) null else roomPermissions
                     ) { ok, err ->
                         isSaving = false
                         if (ok) {
@@ -1578,6 +1628,211 @@ private fun EditUserDialog(
             TextButton(onClick = onDismiss) { Text("إلغاء", fontFamily = TajawalFontFamily) }
         }
     )
+}
+
+@Composable
+private fun RoomPermissionsSection(
+    roomPermissions: AdminRoomPermissions,
+    isSuperManagerTarget: Boolean,
+    onChange: (AdminRoomPermissions) -> Unit
+) {
+    val allShown = roomPermissions.youtube && roomPermissions.movies && roomPermissions.tv && roomPermissions.m3u
+    val othersShown = roomPermissions.movies && roomPermissions.tv && roomPermissions.m3u
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = CommandCyan.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, CommandCyan.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "صلاحيات إظهار الغرف",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    )
+                    Text(
+                        text = "الافتراضي: اليوتيوب ظاهر وبقية الغرف مخفية",
+                        fontFamily = TajawalFontFamily,
+                        fontSize = 10.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+            }
+
+            if (isSuperManagerTarget) {
+                Text(
+                    text = "حساب مدير التطبيق يمتلك صلاحية إظهار جميع الغرف بشكل دائم.",
+                    fontFamily = TajawalFontFamily,
+                    fontSize = 11.sp,
+                    color = CommandEmerald
+                )
+            } else {
+                // Quick Master Show/Hide All & Show/Hide Other Rooms
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (allShown) CommandEmerald.copy(alpha = 0.22f) else CommandCyan.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, if (allShown) CommandEmerald else CommandCyan),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (allShown) {
+                                    onChange(AdminRoomPermissions(youtube = true, movies = false, tv = false, m3u = false))
+                                } else {
+                                    onChange(AdminRoomPermissions(youtube = true, movies = true, tv = true, m3u = true))
+                                }
+                            }
+                    ) {
+                        Text(
+                            text = if (allShown) "إخفاء بقية الغرف" else "إظهار جميع الغرف",
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = if (allShown) CommandEmerald else CommandCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (!othersShown && !roomPermissions.youtube) CommandRose.copy(alpha = 0.2f) else Color(0xFF334155).copy(alpha = 0.25f),
+                        border = BorderStroke(1.dp, if (!othersShown && !roomPermissions.youtube) CommandRose else Color(0xFF64748B).copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (!roomPermissions.youtube && !othersShown) {
+                                    onChange(AdminRoomPermissions(youtube = true, movies = false, tv = false, m3u = false))
+                                } else {
+                                    onChange(AdminRoomPermissions(youtube = false, movies = false, tv = false, m3u = false))
+                                }
+                            }
+                    ) {
+                        Text(
+                            text = if (!roomPermissions.youtube && !othersShown) "إظهار اليوتيوب" else "إخفاء الكل",
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = if (!roomPermissions.youtube && !othersShown) CommandEmerald else CommandRose,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                RoomVisibilityToggleRow(
+                    title = "غرف اليوتيوب",
+                    icon = Icons.Default.PlayCircleFilled,
+                    isVisible = roomPermissions.youtube,
+                    onToggle = { onChange(roomPermissions.copy(youtube = !roomPermissions.youtube)) }
+                )
+                RoomVisibilityToggleRow(
+                    title = "غرفة الأفلام والمسلسلات",
+                    icon = Icons.Default.Theaters,
+                    isVisible = roomPermissions.movies,
+                    onToggle = { onChange(roomPermissions.copy(movies = !roomPermissions.movies)) }
+                )
+                RoomVisibilityToggleRow(
+                    title = "غرفة القنوات التلفزيونية",
+                    icon = Icons.Default.Tv,
+                    isVisible = roomPermissions.tv,
+                    onToggle = { onChange(roomPermissions.copy(tv = !roomPermissions.tv)) }
+                )
+                RoomVisibilityToggleRow(
+                    title = "غرفة المشاهدة الخاصة (M3U)",
+                    icon = Icons.Default.PlaylistPlay,
+                    isVisible = roomPermissions.m3u,
+                    onToggle = { onChange(roomPermissions.copy(m3u = !roomPermissions.m3u)) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomVisibilityToggleRow(
+    title: String,
+    icon: ImageVector,
+    isVisible: Boolean,
+    onToggle: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF0F172A).copy(alpha = 0.08f))
+            .clickable { onToggle() }
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (isVisible) CommandEmerald else Color(0xFF94A3B8),
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = title,
+                fontFamily = TajawalFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (isVisible) CommandEmerald.copy(alpha = 0.2f) else CommandRose.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, if (isVisible) CommandEmerald else CommandRose.copy(alpha = 0.7f)),
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onToggle() }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = if (isVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                    contentDescription = null,
+                    tint = if (isVisible) CommandEmerald else CommandRose,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = if (isVisible) "ظاهر" else "مخفي",
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.5.sp,
+                    color = if (isVisible) CommandEmerald else CommandRose
+                )
+            }
+        }
+    }
 }
 
 @Composable

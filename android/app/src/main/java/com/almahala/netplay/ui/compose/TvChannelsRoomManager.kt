@@ -566,9 +566,39 @@ object TvChannelsRoomManager {
                 mainHandler.post { onComplete(localFallback) }
             }
             override fun onResponse(call: Call, response: Response) {
+                val statusCode = response.code
                 val body = response.body?.string().orEmpty()
                 mainHandler.post {
                     try {
+                        if (statusCode == 403 || statusCode == 404) {
+                            activeRealRooms.removeAll { it.roomId == roomId }
+                            try {
+                                val filtered = loadRoomsLocally(context).filterNot { it.roomId == roomId }
+                                val arr = JSONArray()
+                                filtered.take(20).forEach { r ->
+                                    val o = JSONObject().apply {
+                                        put("roomId", r.roomId)
+                                        put("roomCode", r.roomCode)
+                                        put("title", r.title)
+                                        put("hostName", r.hostName)
+                                        put("hostId", r.hostId)
+                                        put("currentChannelTitle", r.currentChannelTitle)
+                                        put("streamUrl", r.streamUrl)
+                                        put("logoUrl", r.logoUrl)
+                                        put("viewersCount", r.viewersCount)
+                                        put("privacyMode", r.privacyMode.name)
+                                        put("createdAt", r.createdAt)
+                                        put("isInvited", r.isInvited)
+                                        put("invitedByName", r.invitedByName)
+                                        put("isFriendRoom", r.isFriendRoom)
+                                    }
+                                    arr.put(o)
+                                }
+                                getPrefs(context).edit().putString(KEY_LOCAL_ROOMS, arr.toString()).apply()
+                            } catch (_: Exception) {}
+                            onComplete(null)
+                            return@post
+                        }
                         if (response.isSuccessful && body.isNotBlank()) {
                             val json = JSONObject(body)
                             val roomObj = json.optJSONObject("room") ?: if (json.has("roomId")) json else null

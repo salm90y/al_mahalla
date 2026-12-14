@@ -64,32 +64,78 @@ fun RoomsScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val isDark = isAppInDarkTheme()
-    val isAdmin = remember { AppSettingsManager.isCurrentUserAdminOrManager(context) }
+    val isAdmin = remember { AppSettingsManager.isCurrentUserManagerOnly(context) }
+    var currentUserProfile by remember { mutableStateOf(com.almahala.netplay.UserManager.getCurrentUser(context)) }
+    val isManager = isAdmin || (currentUserProfile?.let {
+        it.id.equals("u_ahmed_1986", ignoreCase = true) ||
+            it.username.equals("ahmed", ignoreCase = true) ||
+            it.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+    } == true)
+    val allowYoutube = isManager || (currentUserProfile?.allowYoutubeRoom ?: true)
+    val allowMovies = isManager || (currentUserProfile?.allowMoviesRoom ?: false)
+    val allowTv = isManager || (currentUserProfile?.allowTvRoom ?: false)
+    val allowM3u = isManager || (currentUserProfile?.allowM3uRoom ?: false)
     val accessibleM3uRooms = remember { mutableStateListOf<CloudflareClient.M3uRoomItem>() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    fun refreshM3uRooms() {
+    fun refreshM3uRooms(canAccessM3u: Boolean) {
+        if (!canAccessM3u) {
+            accessibleM3uRooms.clear()
+            return
+        }
         CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
             accessibleM3uRooms.clear()
             accessibleM3uRooms.addAll(list)
         }
     }
 
-    LaunchedEffect(isAdmin) {
-        refreshM3uRooms()
+    fun refreshRoomsAccess() {
+        val localProfile = com.almahala.netplay.UserManager.getCurrentUser(context)
+        if (localProfile != null) {
+            currentUserProfile = localProfile
+        }
+        val localIsManager = isAdmin || (localProfile?.let {
+            it.id.equals("u_ahmed_1986", ignoreCase = true) ||
+                it.username.equals("ahmed", ignoreCase = true) ||
+                it.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+        } == true)
+        refreshM3uRooms(localIsManager || (localProfile?.allowM3uRoom ?: false))
+        CloudflareClient.refreshCurrentUserFlags(context) { updated ->
+            if (updated != null) {
+                currentUserProfile = updated
+                val nextIsManager = isAdmin ||
+                    updated.id.equals("u_ahmed_1986", ignoreCase = true) ||
+                    updated.username.equals("ahmed", ignoreCase = true) ||
+                    updated.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+                refreshM3uRooms(nextIsManager || updated.allowM3uRoom)
+            }
+        }
     }
 
-    DisposableEffect(lifecycleOwner) {
+    LaunchedEffect(isAdmin) {
+        refreshRoomsAccess()
+    }
+
+    DisposableEffect(lifecycleOwner, navController) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                refreshM3uRooms()
+                refreshRoomsAccess()
+            }
+        }
+        val destListener = NavController.OnDestinationChangedListener { _, destination, _ ->
+            if (destination.route == BottomTab.Rooms.route) {
+                refreshRoomsAccess()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        navController.addOnDestinationChangedListener(destListener)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            navController.removeOnDestinationChangedListener(destListener)
+        }
     }
 
-    val hasM3uAccess = isAdmin || accessibleM3uRooms.isNotEmpty()
+    val hasM3uAccess = isManager || allowM3u
 
     val titleColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
     val subtitleColor = if (isDark) DarkTextSecondary else Color(0xFF64748B)
@@ -101,49 +147,53 @@ fun RoomsScreen(
 
     var searchQuery by remember { mutableStateOf("") }
 
-    val allContentRooms = remember(isAdmin, accessibleM3uRooms.size) {
+    val allContentRooms = remember(isManager, allowYoutube, allowMovies, allowTv, allowM3u, accessibleM3uRooms.size) {
         buildList {
-            add(
-                RoomItemData(
-                    type = RoomType.YOUTUBE,
-                    title = "غرفة اليوتيوب والسينما",
-                    subtitle = "مشاهدة جماعية متزامنة بجودة عالية",
-                    icon = Icons.Default.PlayCircleFilled,
-                    badgeText = "YouTube"
-                )
-            )
-            add(
-                RoomItemData(
-                    type = RoomType.MOVIES_SERIES,
-                    title = "أفلام ومسلسلات",
-                    subtitle = "صالة سينما وبث مشترك مع الأصدقاء",
-                    icon = Icons.Default.Theaters,
-                    badgeText = "HD"
-                )
-            )
-            add(
-                RoomType.TV_CHANNELS.let {
+            if (allowYoutube) {
+                add(
                     RoomItemData(
-                        type = it,
+                        type = RoomType.YOUTUBE,
+                        title = "غرفة اليوتيوب والسينما",
+                        subtitle = "مشاهدة جماعية متزامنة بجودة عالية",
+                        icon = Icons.Default.PlayCircleFilled,
+                        badgeText = "YouTube"
+                    )
+                )
+            }
+            if (allowMovies) {
+                add(
+                    RoomItemData(
+                        type = RoomType.MOVIES_SERIES,
+                        title = "أفلام ومسلسلات",
+                        subtitle = "صالة سينما وبث مشترك مع الأصدقاء",
+                        icon = Icons.Default.Theaters,
+                        badgeText = "HD"
+                    )
+                )
+            }
+            if (allowTv) {
+                add(
+                    RoomItemData(
+                        type = RoomType.TV_CHANNELS,
                         title = "قنوات تلفزيونية",
                         subtitle = "بث القنوات الفضائية والرياضية",
                         icon = Icons.Default.Tv,
                         badgeText = "مباشر"
                     )
-                }
-            )
+                )
+            }
             if (hasM3uAccess) {
                 add(
                     RoomItemData(
                         type = RoomType.M3U_ADMIN,
                         title = "غرفة M3U",
-                        subtitle = if (isAdmin) {
+                        subtitle = if (isManager) {
                             "غرف المشاهدة الخاصة (M3U / TS / MP4) من الإدارة (${accessibleM3uRooms.size})"
                         } else {
                             "غرف البث المخصصة لك (${accessibleM3uRooms.size})"
                         },
                         icon = Icons.Default.PlaylistPlay,
-                        badgeText = if (isAdmin) "أدمن" else "مضاف"
+                        badgeText = if (isManager) "أدمن" else "متاح"
                     )
                 )
             }
@@ -152,9 +202,9 @@ fun RoomsScreen(
 
     fun openRoom(room: RoomItemData) {
         when (room.type) {
-            RoomType.YOUTUBE -> navController.navigate("youtube_lobby")
-            RoomType.MOVIES_SERIES -> navController.navigate("movies_lobby")
-            RoomType.TV_CHANNELS -> navController.navigate("tv_lobby")
+            RoomType.YOUTUBE -> if (allowYoutube) navController.navigate("youtube_lobby")
+            RoomType.MOVIES_SERIES -> if (allowMovies) navController.navigate("movies_lobby")
+            RoomType.TV_CHANNELS -> if (allowTv) navController.navigate("tv_lobby")
             RoomType.M3U_ADMIN -> if (hasM3uAccess) navController.navigate("m3u_lobby")
         }
     }
@@ -318,12 +368,23 @@ fun RoomsScreen(
                         }
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = "لا توجد غرف مطابقة",
+                            text = if (allContentRooms.isEmpty()) "لا توجد غرف متاحة لحسابك حالياً" else "لا توجد غرف مطابقة",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
-                            color = titleColor
+                            color = titleColor,
+                            textAlign = TextAlign.Center
                         )
+                        if (allContentRooms.isEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "يمكن لمدير التطبيق إظهار الغرف المسموحة لحسابك من لوحة الإدارة",
+                                fontSize = 12.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = subtitleColor,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             } else {

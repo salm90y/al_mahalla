@@ -55,7 +55,7 @@ fun AdminRoomMediaTab(
     var m3uContentInput by remember { mutableStateOf("") }
     var privateFileType by remember { mutableStateOf("m3u") } // "m3u" | "ts" | "m3u8" | "mp4"
 
-    var targetAllUsers by remember { mutableStateOf(true) }
+    var targetAllUsers by remember { mutableStateOf(false) }
     var selectedUserIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var userSearchQuery by remember { mutableStateOf("") }
 
@@ -80,11 +80,11 @@ fun AdminRoomMediaTab(
         reloadMedia()
     }
 
-    val invitedListForSubmit: List<String> = remember(selectedTarget, targetAllUsers, selectedUserIds) {
-        if (selectedTarget != "m3u_private" || targetAllUsers || selectedUserIds.isEmpty()) {
-            listOf("*")
+    val invitedListForSubmit: List<String> = remember(selectedTarget, selectedUserIds) {
+        if (selectedTarget == "m3u_private") {
+            selectedUserIds.map { it.trim() }.filter { it.isNotEmpty() && it != "*" }.distinct()
         } else {
-            selectedUserIds.toList()
+            emptyList()
         }
     }
 
@@ -309,27 +309,22 @@ fun AdminRoomMediaTab(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (targetAllUsers) "متاح لجميع الحسابات (*)" else "مخصص لحسابات محددة (${selectedUserIds.size})",
+                                            text = if (selectedUserIds.isEmpty()) "مخفية — لحساب المدير فقط 🔒" else "حسابات مصرحة مبدئياً (${selectedUserIds.size})",
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
                                             color = textPrimary
                                         )
                                         Text(
-                                            text = "تحديد من يمكنه مشاهدة هذه الغرفة الخاصة",
+                                            text = "لا تظهر الغرفة الخاصة لأي حساب ما عدا المدير والحسابات المضافة فقط",
                                             fontSize = 10.sp,
                                             fontFamily = TajawalFontFamily,
                                             color = textMuted
                                         )
                                     }
-                                    Switch(
-                                        checked = targetAllUsers,
-                                        onCheckedChange = { targetAllUsers = it },
-                                        colors = SwitchDefaults.colors(checkedTrackColor = primaryAccent)
-                                    )
                                 }
 
-                                if (!targetAllUsers) {
+                                if (true) {
                                     OutlinedTextField(
                                         value = userSearchQuery,
                                         onValueChange = { userSearchQuery = it },

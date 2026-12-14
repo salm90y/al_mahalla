@@ -152,6 +152,8 @@ object YouTubeRoomPlaybackHolder {
     @Volatile private var pcmEncoding = C.ENCODING_PCM_16BIT
     @Volatile private var fallbackProxyAttemptedForId = ""
     @Volatile private var isReleasedExplicitly = false
+    private var lastPendingSeekRetryMs = 0L
+    private var pendingSeekRetryCount = 0
 
     private val voipHookInstalled = AtomicBoolean(false)
 
@@ -344,6 +346,8 @@ object YouTubeRoomPlaybackHolder {
         isPlaying = autoPlay
         currentPositionSec = seekSec.coerceAtLeast(0f)
         pendingSeekSec = seekSec.coerceAtLeast(0f)
+        lastPendingSeekRetryMs = if (seekSec > 0f) System.currentTimeMillis() else 0L
+        pendingSeekRetryCount = 0
         isResolvingStream = true
 
         resolveJob = scope.launch {
@@ -370,6 +374,7 @@ object YouTubeRoomPlaybackHolder {
                 onStreamResolved?.invoke(true)
             } else {
                 useWebViewFallback = true
+                abandonMediaAudioFocus(appCtx)
                 if (shareVideoAudioEnabled) {
                     setShareVideoAudio(false)
                 }
@@ -509,6 +514,7 @@ object YouTubeRoomPlaybackHolder {
                         releaseExoPlayerOnly()
                         resolvedDirectStream = null
                         useWebViewFallback = true
+                        abandonMediaAudioFocus(appCtx)
                         if (shareVideoAudioEnabled) {
                             setShareVideoAudio(false)
                         }
@@ -549,6 +555,7 @@ object YouTubeRoomPlaybackHolder {
             } else {
                 resolvedDirectStream = null
                 useWebViewFallback = true
+                abandonMediaAudioFocus(appCtx)
                 if (shareVideoAudioEnabled) {
                     setShareVideoAudio(false)
                 }
@@ -613,11 +620,27 @@ object YouTubeRoomPlaybackHolder {
                     }
                     if (posMs >= 0L) {
                         val posSec = posMs / 1000f
-                        if (pendingSeekSec > 1.5f && posSec < pendingSeekSec - 3f && isMediaPrepared) {
-                            player.seekTo((pendingSeekSec * 1000f).toLong())
+                        if (pendingSeekSec > 0.5f && kotlin.math.abs(posSec - pendingSeekSec) > 3.5f && isMediaPrepared) {
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastPendingSeekRetryMs >= 2200L) {
+                                if (pendingSeekRetryCount < 2) {
+                                    pendingSeekRetryCount++
+                                    lastPendingSeekRetryMs = nowMs
+                                    player.seekTo((pendingSeekSec * 1000f).toLong())
+                                } else {
+                                    pendingSeekSec = 0f
+                                    pendingSeekRetryCount = 0
+                                    currentPositionSec = if (totalDurationSec > 0f) {
+                                        posSec.coerceIn(0f, totalDurationSec)
+                                    } else {
+                                        posSec.coerceAtLeast(0f)
+                                    }
+                                }
+                            }
                         } else {
-                            if (pendingSeekSec > 0f && kotlin.math.abs(posSec - pendingSeekSec) <= 3f) {
+                            if (pendingSeekSec > 0f && kotlin.math.abs(posSec - pendingSeekSec) <= 3.5f) {
                                 pendingSeekSec = 0f
+                                pendingSeekRetryCount = 0
                             }
                             currentPositionSec = if (totalDurationSec > 0f) {
                                 posSec.coerceIn(0f, totalDurationSec)
@@ -774,11 +797,23 @@ object YouTubeRoomPlaybackHolder {
     }
 
     fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
-        if (pendingSeekSec > 2f && currSec < pendingSeekSec - 3f) {
-            evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }")
+        if (pendingSeekSec > 0.5f && kotlin.math.abs(currSec - pendingSeekSec) > 3.5f) {
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastPendingSeekRetryMs >= 2200L) {
+                if (pendingSeekRetryCount < 2) {
+                    pendingSeekRetryCount++
+                    lastPendingSeekRetryMs = nowMs
+                    evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }")
+                } else {
+                    pendingSeekSec = 0f
+                    pendingSeekRetryCount = 0
+                    currentPositionSec = currSec.coerceAtLeast(0f)
+                }
+            }
         } else {
-            if (pendingSeekSec > 0f && kotlin.math.abs(currSec - pendingSeekSec) <= 3f) {
+            if (pendingSeekSec > 0f && kotlin.math.abs(currSec - pendingSeekSec) <= 3.5f) {
                 pendingSeekSec = 0f
+                pendingSeekRetryCount = 0
             }
             currentPositionSec = currSec.coerceAtLeast(0f)
         }
@@ -792,8 +827,14 @@ object YouTubeRoomPlaybackHolder {
             wasPlayingBeforeVoipCall = false
         }
         isPlaying = play
+        val useNativeExo = !useWebViewFallback && exoPlayer != null
         if (play) {
-            requestMediaAudioFocus(appCtx)
+            if (useNativeExo) {
+                requestMediaAudioFocus(appCtx)
+            } else {
+                // Chromium WebView manages its own HTML5 media audio focus; requesting native focus causes AUDIOFOCUS_LOSS pause in WebView
+                abandonMediaAudioFocus(appCtx)
+            }
             if (currentVideo.id.isNotBlank()) {
                 YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
             }
@@ -822,6 +863,8 @@ object YouTubeRoomPlaybackHolder {
         val safeSec = targetSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
         currentPositionSec = safeSec
         pendingSeekSec = safeSec
+        pendingSeekRetryCount = 0
+        lastPendingSeekRetryMs = System.currentTimeMillis()
         val player = exoPlayer
         if (player != null && !useWebViewFallback) {
             if (isMediaPrepared) {
@@ -830,7 +873,7 @@ object YouTubeRoomPlaybackHolder {
                     pendingSeekSec = 0f
                 } catch (_: Throwable) {}
             }
-        } else {
+        } else if (useWebViewFallback) {
             evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($safeSec); }")
         }
     }
@@ -905,5 +948,7 @@ object YouTubeRoomPlaybackHolder {
         currentPositionSec = 0f
         totalDurationSec = 100f
         pendingSeekSec = 0f
+        lastPendingSeekRetryMs = 0L
+        pendingSeekRetryCount = 0
     }
 }

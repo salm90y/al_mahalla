@@ -16,6 +16,7 @@ import com.almahala.admin.model.AdminCallRecordItem
 import com.almahala.admin.model.AdminCategorizedContent
 import com.almahala.admin.model.AdminMediaContentItem
 import com.almahala.admin.model.AdminMessageItem
+import com.almahala.admin.model.AdminRoomPermissions
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.AppUpdateRelease
@@ -120,6 +121,12 @@ object AdminApiClient {
             put("email_verified", user.emailVerified)
             put("created_at", user.createdAt)
             put("last_seen", user.lastSeen)
+            put("room_permissions", JSONObject().apply {
+                put("youtube", user.roomPermissions.youtube)
+                put("movies", user.roomPermissions.movies)
+                put("tv", user.roomPermissions.tv)
+                put("m3u", user.roomPermissions.m3u)
+            })
         }
         getPrefs(context).edit()
             .putString(KEY_AUTH_TOKEN, token)
@@ -320,6 +327,7 @@ object AdminApiClient {
         email: String,
         phone: String,
         role: String,
+        roomPermissions: AdminRoomPermissions? = null,
         callback: (Boolean, AdminUser?, String?) -> Unit
     ) {
         val body = JSONObject().apply {
@@ -329,6 +337,14 @@ object AdminApiClient {
             if (email.isNotBlank()) put("email", email.trim())
             if (phone.isNotBlank()) put("phone", phone.trim())
             put("role", role)
+            if (roomPermissions != null) {
+                put("room_permissions", JSONObject().apply {
+                    put("youtube", roomPermissions.youtube)
+                    put("movies", roomPermissions.movies)
+                    put("tv", roomPermissions.tv)
+                    put("m3u", roomPermissions.m3u)
+                })
+            }
         }
         executeWithFallback(context, "/api/admin/users", "POST", body.toString()) { ok, resp, err ->
             if (!ok) {
@@ -356,6 +372,7 @@ object AdminApiClient {
         isBanned: Boolean?,
         banReason: String?,
         hiddenFromSearch: Boolean? = null,
+        roomPermissions: AdminRoomPermissions? = null,
         callback: (Boolean, String?) -> Unit
     ) {
         val body = JSONObject().apply {
@@ -370,6 +387,14 @@ object AdminApiClient {
             }
             if (hiddenFromSearch != null) {
                 put("hidden_from_search", if (hiddenFromSearch) 1 else 0)
+            }
+            if (roomPermissions != null) {
+                put("room_permissions", JSONObject().apply {
+                    put("youtube", roomPermissions.youtube)
+                    put("movies", roomPermissions.movies)
+                    put("tv", roomPermissions.tv)
+                    put("m3u", roomPermissions.m3u)
+                })
             }
         }
         val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
@@ -1979,8 +2004,26 @@ object AdminApiClient {
             rawProvider.isNotBlank() -> rawProvider.lowercase()
             else -> "local"
         }
+        val uid = u.optString("id", "")
+        val isSuperMgr = email.equals(ALLOWED_MANAGER_EMAIL, ignoreCase = true) ||
+            uname.equals("ahmed", ignoreCase = true) ||
+            uid == "u_ahmed_1986"
+        val permsObj = u.optJSONObject("room_permissions")
+            ?: u.optString("room_permissions", "").trim().takeIf { it.startsWith("{") }?.let {
+                runCatching { JSONObject(it) }.getOrNull()
+            }
+        val parsedRoomPerms = if (isSuperMgr) {
+            AdminRoomPermissions(youtube = true, movies = true, tv = true, m3u = true)
+        } else {
+            AdminRoomPermissions(
+                youtube = permsObj?.optBoolean("youtube", true) ?: true,
+                movies = permsObj?.optBoolean("movies", false) ?: false,
+                tv = permsObj?.optBoolean("tv", false) ?: false,
+                m3u = permsObj?.optBoolean("m3u", false) ?: false
+            )
+        }
         return AdminUser(
-            id = u.optString("id", ""),
+            id = uid,
             username = uname,
             displayName = u.optString("display_name", "").ifBlank { uname },
             email = email,
@@ -1994,7 +2037,8 @@ object AdminApiClient {
             emailVerified = u.optInt("email_verified", 0) == 1 || u.optBoolean("email_verified", false),
             createdAt = u.optLong("created_at", 0L),
             lastSeen = u.optLong("last_seen", 0L),
-            hiddenFromSearch = u.optInt("hidden_from_search", 0) == 1 || u.optBoolean("hidden_from_search", false)
+            hiddenFromSearch = u.optInt("hidden_from_search", 0) == 1 || u.optBoolean("hidden_from_search", false),
+            roomPermissions = parsedRoomPerms
         )
     }
 

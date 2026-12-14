@@ -1140,6 +1140,14 @@ fun clearAuthToken(context: Context) {
 
         val blockSearch = parseJsonBoolFlag(userObj, "block_friend_search")
         val exactOnly = parseJsonBoolFlagDefault(userObj, "exact_username_search_only", true)
+        val roomPermsObj = userObj.optJSONObject("room_permissions")
+            ?: userObj.optString("room_permissions", "").trim().takeIf { it.startsWith("{") }?.let { raw ->
+                try { JSONObject(raw) } catch (_: Exception) { null }
+            }
+        val allowYoutube = isSuperManager || parseJsonBoolFlagDefault(roomPermsObj, "youtube", true)
+        val allowMovies = isSuperManager || parseJsonBoolFlagDefault(roomPermsObj, "movies", false)
+        val allowTv = isSuperManager || parseJsonBoolFlagDefault(roomPermsObj, "tv", false)
+        val allowM3u = isSuperManager || parseJsonBoolFlagDefault(roomPermsObj, "m3u", false)
         cacheKnownAdminStatus(uid, uname, resolvedIsAdmin)
 
         return com.almahala.netplay.UserProfile(
@@ -1154,7 +1162,11 @@ fun clearAuthToken(context: Context) {
             preventChatScreenshot = parseJsonBoolFlag(userObj, "prevent_chat_screenshot"),
             preventRoomScreenshot = parseJsonBoolFlag(userObj, "prevent_room_screenshot"),
             blockFriendSearch = blockSearch,
-            exactUsernameSearchOnly = exactOnly
+            exactUsernameSearchOnly = exactOnly,
+            allowYoutubeRoom = allowYoutube,
+            allowMoviesRoom = allowMovies,
+            allowTvRoom = allowTv,
+            allowM3uRoom = allowM3u
         )
     }
 
@@ -5242,7 +5254,7 @@ override fun onResponse(call: Call, response: Response) {
         if (invitedArr != null) {
             for (i in 0 until invitedArr.length()) {
                 val v = invitedArr.optString(i, "").trim()
-                if (v.isNotEmpty()) invitedList.add(v)
+                if (v.isNotEmpty() && v != "*") invitedList.add(v)
             }
         }
         return M3uRoomItem(
@@ -5258,7 +5270,7 @@ override fun onResponse(call: Call, response: Response) {
             lastActive = obj.optLong("lastActive", 0L),
             fileType = obj.optString("fileType", obj.optString("file_type", "m3u")),
             currentChannelTitle = obj.optString("currentChannelTitle", obj.optString("channelTitle", "")),
-            privacyMode = obj.optString("privacyMode", if (invitedList.contains("*")) "PUBLIC" else "PRIVATE")
+            privacyMode = "PRIVATE"
         )
     }
 
@@ -5302,9 +5314,15 @@ override fun onResponse(call: Call, response: Response) {
     }
 
     fun fetchM3uRoomLatest(context: Context, roomId: String, callback: (M3uRoomItem?) -> Unit) {
+        fetchM3uRoomLatestWithStatus(context, roomId) { room, _ ->
+            callback(room)
+        }
+    }
+
+    fun fetchM3uRoomLatestWithStatus(context: Context, roomId: String, callback: (M3uRoomItem?, Int) -> Unit) {
         val token = getAuthToken(context)
         if (token.isNullOrEmpty() || roomId.isBlank()) {
-            mainHandler.post { callback(null) }
+            mainHandler.post { callback(null, 401) }
             return
         }
         val uid = getCurrentUserId(context)
@@ -5318,20 +5336,21 @@ override fun onResponse(call: Call, response: Response) {
         if (uname.isNotBlank()) reqBuilder.addHeader("X-User-Name", uname)
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(null) }
+                mainHandler.post { callback(null, 0) }
             }
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
+                    val statusCode = resp.code
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
                             val rObj = json.optJSONObject("room")
                             val room = rObj?.let { parseM3uRoomJson(it) }
-                            mainHandler.post { callback(room) }
+                            mainHandler.post { callback(room, statusCode) }
                             return
                         } catch (_: Exception) {}
                     }
-                    mainHandler.post { callback(null) }
+                    mainHandler.post { callback(null, statusCode) }
                 }
             }
         })

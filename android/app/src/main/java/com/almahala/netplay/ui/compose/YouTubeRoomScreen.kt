@@ -250,10 +250,10 @@ fun YouTubeRoomScreen(
     val myRoomScreenshotPref = AppSettingsManager.isRoomScreenshotBlockState.value
 
     // Sub-tab selection (PLAYER default)
-    var activeSubTab by remember { mutableStateOf<YouTubeRoomSubTab>(YouTubeRoomSubTab.PLAYER) }
-    var unreadChatCount by remember { mutableIntStateOf(0) }
-    var isSyncConnected by remember { mutableStateOf(false) }
-    var isPlayerExpanded by remember { mutableStateOf(false) }
+    var activeSubTab by remember(roomId) { mutableStateOf<YouTubeRoomSubTab>(YouTubeRoomSubTab.PLAYER) }
+    var unreadChatCount by remember(roomId) { mutableIntStateOf(0) }
+    var isSyncConnected by remember(roomId) { mutableStateOf(false) }
+    var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
     var isSendingImage by remember { mutableStateOf(false) }
     var isSendingAudioNote by remember { mutableStateOf(false) }
     var isRecordingAudioNote by remember { mutableStateOf(false) }
@@ -268,7 +268,7 @@ fun YouTubeRoomScreen(
     }
 
     // Video Catalog state (starts empty until user searches)
-    val videoCatalog = remember {
+    val videoCatalog = remember(roomId) {
         mutableStateListOf<YouTubeVideoItem>()
     }
 
@@ -297,11 +297,16 @@ fun YouTubeRoomScreen(
     var lastVolumeBeforeMute by remember { mutableFloatStateOf(1.0f) }
     val webViewRefHolder = remember { java.util.concurrent.atomic.AtomicReference<WebView?>(null) }
     val textureViewRefHolder = remember { java.util.concurrent.atomic.AtomicReference<TextureView?>(null) }
-    var isWebViewInteractive by remember { mutableStateOf(false) }
-    var isRoomDisposed by remember { mutableStateOf(false) }
-    var isWebViewMounted by remember { mutableStateOf(false) }
-    var hasJoinedZegoAudio by remember { mutableStateOf(false) }
-    var lastRemoteSyncAppliedAt by remember { mutableLongStateOf(0L) }
+    var isWebViewInteractive by remember(roomId) { mutableStateOf(false) }
+    var isRoomDisposed by remember(roomId) { mutableStateOf(false) }
+    var isWebViewMounted by remember(roomId) { mutableStateOf(false) }
+    var hasJoinedZegoAudio by remember(roomId) { mutableStateOf(false) }
+    var lastRemoteSyncAppliedAt by remember(roomId) { mutableLongStateOf(0L) }
+    var hasWebViewPlayedForCurrentVideo by remember(roomId) { mutableStateOf(false) }
+
+    LaunchedEffect(roomId, currentVideo.id) {
+        hasWebViewPlayedForCurrentVideo = false
+    }
 
     fun updateTextureAspectRatio(tv: TextureView, videoWidth: Int, videoHeight: Int) {
         if (videoWidth <= 0 || videoHeight <= 0) return
@@ -349,13 +354,13 @@ fun YouTubeRoomScreen(
     }
 
     // Search Bar & Exit Dialog States
-    var searchQuery by remember { mutableStateOf("") }
-    var isDropdownOpen by remember { mutableStateOf(false) }
-    var isSearchModalOpen by remember { mutableStateOf(false) }
-    var isSearchingRealYouTube by remember { mutableStateOf(false) }
-    val liveSearchSuggestions = remember { mutableStateListOf<String>() }
-    val realSearchResults = remember { mutableStateListOf<YouTubeVideoItem>() }
-    var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember(roomId) { mutableStateOf("") }
+    var isDropdownOpen by remember(roomId) { mutableStateOf(false) }
+    var isSearchModalOpen by remember(roomId) { mutableStateOf(false) }
+    var isSearchingRealYouTube by remember(roomId) { mutableStateOf(false) }
+    val liveSearchSuggestions = remember(roomId) { mutableStateListOf<String>() }
+    val realSearchResults = remember(roomId) { mutableStateListOf<YouTubeVideoItem>() }
+    var isExitConfirmDialogOpen by remember(roomId) { mutableStateOf(false) }
 
     // Walkie-Talkie Intercom State (Real Zego Engine + Loudspeaker)
     var isIntercomTalking by remember { mutableStateOf(false) }
@@ -378,16 +383,16 @@ fun YouTubeRoomScreen(
     val locallyMutedAudioIds = remember { mutableStateMapOf<String, Boolean>() }
 
     // Dialog & Permission States
-    var selectedUserForPermissions by remember { mutableStateOf<YouTubeRoomUser?>(null) }
-    var isInviteFriendsDialogOpen by remember { mutableStateOf(false) }
+    var selectedUserForPermissions by remember(roomId) { mutableStateOf<YouTubeRoomUser?>(null) }
+    var isInviteFriendsDialogOpen by remember(roomId) { mutableStateOf(false) }
     var friendsForInvite by remember { mutableStateOf<List<FriendItem>>(CloudflareClient.getLocalFriends(context).filter { !it.isBlocked }) }
     var isLoadingInviteFriends by remember { mutableStateOf(false) }
-    var inviteSearchQuery by remember { mutableStateOf("") }
+    var inviteSearchQuery by remember(roomId) { mutableStateOf("") }
     val invitedFriendIds = remember(roomId) { mutableStateListOf<String>() }
     var sendingInviteFriendId by remember { mutableStateOf<String?>(null) }
 
-    // Room Participants state (Real authentic users only)
-    val roomUsers = remember {
+    // Room Participants state (Real authentic users only, strictly scoped per roomId)
+    val roomUsers = remember(roomId) {
         mutableStateListOf<YouTubeRoomUser>().apply {
             if (!isStealthMode) {
                 add(
@@ -410,7 +415,55 @@ fun YouTubeRoomScreen(
     }
 
     val myMemberRecord = roomUsers.find { it.id == currentUserId }
-    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || (myMemberRecord?.canChangeVideo == true))
+    val isRoomModerator = !isStealthMode && (myMemberRecord?.role?.contains("مشرف") == true)
+    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || isRoomModerator || (myMemberRecord?.canChangeVideo == true))
+    val canUseRoomSearch = !isStealthMode && (isHost || isAppOwner || isRoomModerator)
+
+    val currentIsHost by rememberUpdatedState(isHost)
+    val currentHasPlaybackPermission by rememberUpdatedState(hasPlaybackPermission)
+
+    fun isAuthorizedRemoteController(senderId: String): Boolean {
+        if (senderId.isBlank() || senderId == "server" || senderId.startsWith("stealth_")) return false
+        val sender = roomUsers.find { it.id.equals(senderId, ignoreCase = true) } ?: return false
+        return sender.isHost ||
+            sender.canChangeVideo ||
+            sender.role.contains("مضيف") ||
+            sender.role.contains("مشرف") ||
+            sender.role.contains("مالك")
+    }
+
+    // Keep local user's room-scoped host/role synced if serverRoomHostId resolves after initial frame
+    LaunchedEffect(roomId, isHost, isStealthMode) {
+        YouTubeRoomPlaybackHolder.updateHostRole(isHost)
+        if (!isStealthMode) {
+            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+            if (idx >= 0) {
+                val prev = roomUsers[idx]
+                val nextRole = when {
+                    isHost -> "مضيف الغرفة 👑"
+                    prev.role.contains("مشرف") -> prev.role
+                    isAppOwner -> "مالك التطبيق 🛡️"
+                    else -> "مشاهد"
+                }
+                val nextCanChange = isHost || isAppOwner || prev.canChangeVideo || nextRole.contains("مشرف")
+                if (prev.isHost != isHost || prev.role != nextRole || prev.canChangeVideo != nextCanChange) {
+                    roomUsers[idx] = prev.copy(
+                        role = nextRole,
+                        isHost = isHost,
+                        canChangeVideo = nextCanChange
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(canUseRoomSearch) {
+        if (!canUseRoomSearch) {
+            isSearchModalOpen = false
+            isDropdownOpen = false
+            liveSearchSuggestions.clear()
+        }
+    }
 
     // Keep local user's voice/camera flags synced in roomUsers
     LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking, micSensitivity) {
@@ -435,7 +488,7 @@ fun YouTubeRoomScreen(
     }
 
     // Live Room Chat Messages State
-    val chatMessages = remember {
+    val chatMessages = remember(roomId) {
         mutableStateListOf(
             YouTubeChatMessage("1", "النظام", "مرحباً بك في غرفة $roomTitle! المشاهدة والدردشة متزامنة بالكامل ⚡", "الآن", false, Color(0xFF2563EB))
         )
@@ -469,7 +522,7 @@ fun YouTubeRoomScreen(
     fun upsertRemoteUser(
         uId: String,
         uName: String,
-        role: String = "مشاهد",
+        role: String? = null,
         hasCam: Boolean? = null,
         isFront: Boolean? = null,
         isTalking: Boolean? = null,
@@ -493,9 +546,18 @@ fun YouTubeRoomScreen(
         val avatarColor = palette[kotlin.math.abs(uId.lowercase().hashCode()) % palette.size]
         if (idx >= 0) {
             val prev = roomUsers[idx]
+            val nextRole = role?.takeIf { it.isNotBlank() } ?: prev.role
+            val nextIsHost = if (role != null) role.contains("مضيف") else prev.isHost
+            val nextCanChange = if (role != null) {
+                role.contains("مضيف") || role.contains("مشرف") || role.contains("مالك") || (prev.canChangeVideo && !role.equals("مشاهد"))
+            } else {
+                prev.canChangeVideo
+            }
             roomUsers[idx] = prev.copy(
                 name = if (safeName != "مشاهد") safeName else prev.name,
-                role = if (role != "مشاهد") role else prev.role,
+                role = nextRole,
+                isHost = nextIsHost,
+                canChangeVideo = nextCanChange,
                 isOnline = true,
                 hasCameraActive = hasCam ?: prev.hasCameraActive,
                 isFrontCamera = isFront ?: prev.isFrontCamera,
@@ -504,18 +566,19 @@ fun YouTubeRoomScreen(
                 avatarUrl = resolvedAvatar.ifBlank { prev.avatarUrl }
             )
         } else {
+            val initialRole = role?.takeIf { it.isNotBlank() } ?: "مشاهد"
             roomUsers.add(
                 YouTubeRoomUser(
                     id = uId,
                     name = safeName,
-                    role = role,
-                    isHost = role.contains("مضيف"),
+                    role = initialRole,
+                    isHost = initialRole.contains("مضيف"),
                     isOnline = true,
                     isSpeaking = isTalking ?: false,
                     hasCameraActive = hasCam ?: false,
                     isFrontCamera = isFront ?: true,
                     avatarBg = avatarColor,
-                    canChangeVideo = role.contains("مضيف") || role.contains("مشرف"),
+                    canChangeVideo = initialRole.contains("مضيف") || initialRole.contains("مشرف") || initialRole.contains("مالك"),
                     voiceLevel = voiceLevel ?: 0.8f,
                     avatarUrl = resolvedAvatar
                 )
@@ -539,9 +602,20 @@ fun YouTubeRoomScreen(
             context = context,
             roomId = roomId,
             isStealthMode = isStealthMode,
-            onVideoChangeReceived = { vId, vTitle ->
+            onVideoChangeReceived = { _, _ -> },
+            onPlaybackStateReceived = { _, _ -> },
+            onVideoChangeDetailed = { vId, vTitle, senderId, explicitControl ->
                 val cleanVid = vId.trim()
                 if (cleanVid.isBlank()) return@YouTubeSyncWebSocket
+                val isServerInit = senderId == "server"
+                if (currentIsHost) {
+                    if (isServerInit && YouTubeRoomPlaybackHolder.currentVideo.id.isNotBlank()) {
+                        return@YouTubeSyncWebSocket
+                    }
+                    if (!isServerInit && (!explicitControl || !isAuthorizedRemoteController(senderId))) {
+                        return@YouTubeSyncWebSocket
+                    }
+                }
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
                 val alreadyLoaded = YouTubeRoomPlaybackHolder.currentVideo.id == cleanVid
                 val item = YouTubeVideoItem(
@@ -557,9 +631,20 @@ fun YouTubeRoomScreen(
                     YouTubeRoomPlaybackHolder.selectAndLoadVideo(context, roomId, item, autoPlay = true, seekSec = 0f)
                 }
             },
-            onPlaybackStateReceived = { playState, pos ->
+            onPlaybackStateDetailed = { playState, pos, senderId, explicitControl ->
+                val isServerInit = senderId == "server"
+                if (currentIsHost) {
+                    if (isServerInit) {
+                        if (YouTubeRoomPlaybackHolder.currentVideo.id.isNotBlank()) return@YouTubeSyncWebSocket
+                    } else {
+                        if (!explicitControl || !isAuthorizedRemoteController(senderId)) {
+                            return@YouTubeSyncWebSocket
+                        }
+                    }
+                }
                 lastRemoteSyncAppliedAt = System.currentTimeMillis()
-                if (pos >= 0f && kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - pos) > 1.8f) {
+                val driftThreshold = if (explicitControl) 1.5f else 4.0f
+                if (pos >= 0f && kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - pos) > driftThreshold) {
                     YouTubeRoomPlaybackHolder.seekTo(pos)
                 }
                 if (playState != YouTubeRoomPlaybackHolder.isPlaying) {
@@ -595,23 +680,23 @@ fun YouTubeRoomScreen(
             },
             onStateRequested = { client ->
                 if (!isStealthMode) {
-                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (currentIsHost) "مضيف الغرفة 👑" else "مشاهد"
                     val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
                     client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel, currentUserAvatar)
                     client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
-                    if (isHost) {
+                    if (currentIsHost) {
                         client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
                         client.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
                         val activeV = YouTubeRoomPlaybackHolder.currentVideo
                         if (activeV.id.isNotBlank()) {
-                            client.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying)
-                            client.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec)
+                            client.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying, explicitControl = true)
+                            client.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec, explicitControl = true)
                         }
                     }
                 }
             },
             onMemberActionReceived = { targetId, action ->
-                if (targetId == currentUserId) {
+                if (targetId.equals(currentUserId, ignoreCase = true)) {
                     when (action) {
                         "KICK" -> {
                             Toast.makeText(context, "تم إخراجك من الغرفة بواسطة المشرف", Toast.LENGTH_LONG).show()
@@ -624,43 +709,58 @@ fun YouTubeRoomScreen(
                             ZegoCallManager.stopPublishingAudio()
                             ZegoCallManager.setMicrophoneMute(true)
                             RealVoipEngine.setMute(true)
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
                             Toast.makeText(context, "تم كتم صوت المايكروفون الخاص بك من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
                         }
                         "UNMUTE_VOICE" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
                             Toast.makeText(context, "تم رفع الكتم عن المايكروفون الخاص بك 🎙️", Toast.LENGTH_SHORT).show()
                         }
                         "MUTE_CHAT" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
                             Toast.makeText(context, "تم تقييد الدردشة لك من قبل المشرف 🚫", Toast.LENGTH_SHORT).show()
                         }
                         "UNMUTE_CHAT" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
                             Toast.makeText(context, "تم السماح لك بالدردشة مرة أخرى 💬", Toast.LENGTH_SHORT).show()
                         }
                         "ALLOW_VIDEO" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
                             Toast.makeText(context, "منحك المشرف صلاحية التحكم في الفيديو 🎬", Toast.LENGTH_SHORT).show()
                         }
                         "RESTRICT_VIDEO" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
                             Toast.makeText(context, "تم تقييد صلاحية التحكم في الفيديو 🔒", Toast.LENGTH_SHORT).show()
                         }
                         "SET_MODERATOR" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
                             Toast.makeText(context, "تمت ترقيتك إلى مشرف الغرفة 🛡️", Toast.LENGTH_SHORT).show()
                         }
                         "DEMOTE" -> {
-                            val idx = roomUsers.indexOfFirst { it.id == currentUserId }
+                            val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
                             if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false)
+                        }
+                    }
+                } else {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(targetId, ignoreCase = true) }
+                    if (idx >= 0) {
+                        when (action) {
+                            "KICK" -> roomUsers.removeAll { it.id.equals(targetId, ignoreCase = true) }
+                            "MUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
+                            "UNMUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
+                            "MUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
+                            "UNMUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
+                            "ALLOW_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                            "RESTRICT_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                            "SET_MODERATOR" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                            "DEMOTE" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشاهد", canChangeVideo = false)
                         }
                     }
                 }
@@ -709,7 +809,7 @@ fun YouTubeRoomScreen(
                 }
             },
             onCameraLayoutReceived = { layoutModeStr, boxSizeStr, boxShapeStr ->
-                if (!isHost) {
+                if (!currentIsHost) {
                     runCatching { YouTubeCameraLayoutMode.valueOf(layoutModeStr) }.getOrNull()?.let { cameraLayoutMode = it }
                     runCatching { CameraBoxSize.valueOf(boxSizeStr) }.getOrNull()?.let { cameraBoxSize = it }
                     runCatching { CameraBoxShape.valueOf(boxShapeStr) }.getOrNull()?.let { cameraBoxShape = it }
@@ -740,7 +840,7 @@ fun YouTubeRoomScreen(
                 }
             },
             onVideoAudioShareStateReceived = { isShared, _ ->
-                if (!isHost) {
+                if (!currentIsHost) {
                     YouTubeRoomPlaybackHolder.applyRemoteVideoAudioShared(isShared)
                 }
             }
@@ -1184,16 +1284,16 @@ fun YouTubeRoomScreen(
             }
             if (!isStealthMode && !isRoomDisposed) {
                 delay(350)
-                val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (isHost) "مضيف الغرفة 👑" else "مشاهد"
+                val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (currentIsHost) "مضيف الغرفة 👑" else "مشاهد"
                 syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, avatarUrl = currentUserAvatar)
                 syncSocket.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
-                if (isHost) {
+                if (currentIsHost) {
                     syncSocket.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
                     syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
                     val activeV = YouTubeRoomPlaybackHolder.currentVideo
                     if (activeV.id.isNotBlank() && (YouTubeRoomPlaybackHolder.isMediaPrepared || YouTubeRoomPlaybackHolder.currentPositionSec > 0f)) {
-                        syncSocket.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying)
-                        syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec)
+                        syncSocket.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying, explicitControl = true)
+                        syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec, explicitControl = true)
                     }
                 }
             }
@@ -1201,11 +1301,13 @@ fun YouTubeRoomScreen(
     }
 
     // Periodic Heartbeat Sync: Only active room Host synchronizes playhead every 5 seconds to prevent drift
-    LaunchedEffect(isPlaying, isHost, isStealthMode) {
+    LaunchedEffect(roomId, isPlaying, isHost, isStealthMode) {
         if (isHost && !isStealthMode && isPlaying) {
             while (true) {
                 delay(5000)
-                if (YouTubeRoomPlaybackHolder.isPlaying && !isRoomDisposed &&
+                if (YouTubeRoomPlaybackHolder.isPlaying &&
+                    YouTubeRoomPlaybackHolder.currentVideo.id.isNotBlank() &&
+                    !isRoomDisposed &&
                     (YouTubeRoomPlaybackHolder.isMediaPrepared || YouTubeRoomPlaybackHolder.useWebViewFallback)
                 ) {
                     syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec)
@@ -1267,7 +1369,7 @@ fun YouTubeRoomScreen(
         val safeTarget = targetSeconds.coerceIn(0f, YouTubeRoomPlaybackHolder.totalDurationSec.coerceAtLeast(1f))
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         YouTubeRoomPlaybackHolder.seekTo(safeTarget)
-        syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, safeTarget)
+        syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, safeTarget, explicitControl = true)
     }
 
     fun togglePlayback() {
@@ -1278,7 +1380,7 @@ fun YouTubeRoomScreen(
         val nextPlay = !YouTubeRoomPlaybackHolder.isPlaying
         lastRemoteSyncAppliedAt = System.currentTimeMillis()
         YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, nextPlay)
-        syncSocket.broadcastPlaybackState(nextPlay, YouTubeRoomPlaybackHolder.currentPositionSec)
+        syncSocket.broadcastPlaybackState(nextPlay, YouTubeRoomPlaybackHolder.currentPositionSec, explicitControl = true)
     }
 
     fun resyncRoomNow() {
@@ -1289,8 +1391,8 @@ fun YouTubeRoomScreen(
                 Toast.makeText(context, "ابحث عن فيديو أولاً لبدء المشاهدة", Toast.LENGTH_SHORT).show()
                 return
             }
-            syncSocket.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying)
-            syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec)
+            syncSocket.broadcastVideoChange(activeV.id, activeV.title, YouTubeRoomPlaybackHolder.currentPositionSec, YouTubeRoomPlaybackHolder.isPlaying, explicitControl = true)
+            syncSocket.broadcastPlaybackState(YouTubeRoomPlaybackHolder.isPlaying, YouTubeRoomPlaybackHolder.currentPositionSec, explicitControl = true)
             syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
         } else {
@@ -1339,13 +1441,17 @@ fun YouTubeRoomScreen(
 
         // Broadcast to room owner and all participants
         YouTubeRoomManager.updateRoomVideo(context, roomId, cleanId, video.title)
-        syncSocket.broadcastVideoChange(cleanId, video.title, 0f, true)
-        syncSocket.broadcastPlaybackState(true, 0f)
+        syncSocket.broadcastVideoChange(cleanId, video.title, 0f, true, explicitControl = true)
+        syncSocket.broadcastPlaybackState(true, 0f, explicitControl = true)
         Toast.makeText(context, "جاري تشغيل: ${video.title.take(35)}... 🎬", Toast.LENGTH_SHORT).show()
     }
 
-    // Live search suggestions
-    LaunchedEffect(searchQuery) {
+    // Live search suggestions (strictly for Host, App Owner, or Room Moderator)
+    LaunchedEffect(searchQuery, canUseRoomSearch) {
+        if (!canUseRoomSearch) {
+            liveSearchSuggestions.clear()
+            return@LaunchedEffect
+        }
         val q = searchQuery.trim()
         if (q.length >= 2) {
             delay(200)
@@ -1362,6 +1468,7 @@ fun YouTubeRoomScreen(
     }
 
     fun executeSearch(query: String) {
+        if (!canUseRoomSearch) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val cleanQuery = query.trim()
         searchQuery = cleanQuery
@@ -1559,7 +1666,7 @@ fun YouTubeRoomScreen(
                                 color = Color.White
                             )
                             Text(
-                                text = if (hasPlaybackPermission) "ابحث عن أي فيديو في الأسفل لبدء المشاهدة مع أصدقائك" else "بانتظار قيام صاحب الغرفة باختيار فيديو...",
+                                text = if (canUseRoomSearch) "ابحث عن أي فيديو في الأسفل لبدء المشاهدة مع أصدقائك" else "بانتظار قيام صاحب الغرفة باختيار فيديو...",
                                 fontSize = 11.5.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = Color(0xFF94A3B8),
@@ -1679,14 +1786,14 @@ fun YouTubeRoomScreen(
 </head><body><div id="wrap"><div id="player"></div></div>
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
-var player=null,isPlayerReady=false,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=${if (safeStart > 0) safeStart else "null"},pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v;
+var player=null,isPlayerReady=false,hasStartedPlaying=false,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=${if (safeStart > 0) safeStart else "null"},pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v;
 function onYouTubeIframeAPIReady(){
   try{
     var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
     if(!initId)return;
     player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
       onReady:function(e){isPlayerReady=true;try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){e.target.seekTo(pendingSeek,true);pendingSeek=null;}if(pendingPlayState)e.target.playVideo();else e.target.pauseVideo();}}catch(err){}},
-      onStateChange:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);},
+      onStateChange:function(e){if(e.data===1)hasStartedPlaying=true;if(e.data===2&&!hasStartedPlaying)return;if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);},
       onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}
     }});
     setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0;if(d>0&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d);}}catch(e){}},350);
@@ -1696,7 +1803,7 @@ function playVideo(){pendingPlayState=true;try{if(player&&isPlayerReady)player.p
 function pauseVideo(){pendingPlayState=false;try{if(player&&isPlayerReady)player.pauseVideo();}catch(e){}}
 function seekTo(sec){pendingSeek=sec;try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
 function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
-function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
+function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
 </script></body></html>"""
                         }
                         fun configureAndAttachWebView(container: FrameLayout, ctx: Context) {
@@ -1796,20 +1903,37 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                             window.setPlayerVolume = function(pct){ var v=getV(); if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); } };
                                                             window.loadVideoById = function(vid){ if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m'); };
                                                             var targetInitSec = $syncSeekOnWatch;
+                                                            function bindWatchVideoEvents(v){
+                                                              if(!v || v.__almahalaBound) return;
+                                                              v.__almahalaBound = true;
+                                                              v.__almahalaHasPlayedOnce = false;
+                                                              v.addEventListener('play', function(){
+                                                                v.__almahalaHasPlayedOnce = true;
+                                                                if(window.AndroidBridge && window.AndroidBridge.reportState) window.AndroidBridge.reportState(1);
+                                                              });
+                                                              v.addEventListener('pause', function(){
+                                                                if(v.__almahalaHasPlayedOnce && !v.seeking && !v.ended && v.readyState >= 2 && window.AndroidBridge && window.AndroidBridge.reportState){
+                                                                  window.AndroidBridge.reportState(2);
+                                                                }
+                                                              });
+                                                            }
                                                             if(!window.__almahalaTimer){
                                                               window.__almahalaTimer = setInterval(function(){
                                                                 var v = getV();
                                                                 if(v){
+                                                                  bindWatchVideoEvents(v);
                                                                   if(targetInitSec > 2 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) > 3){ v.currentTime = targetInitSec; targetInitSec = 0; }
-                                                                  if(window.AndroidBridge){
-                                                                    if(v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime) window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
-                                                                    if(window.AndroidBridge.reportState) window.AndroidBridge.reportState(v.paused ? 2 : 1);
+                                                                  if(window.AndroidBridge && v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime){
+                                                                    window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
                                                                   }
                                                                 }
                                                               }, 350);
                                                             }
                                                             var v = getV();
-                                                            if(v && ${if (YouTubeRoomPlaybackHolder.isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
+                                                            if(v){
+                                                              bindWatchVideoEvents(v);
+                                                              if(${if (YouTubeRoomPlaybackHolder.isPlaying) "true" else "false"}){ v.play().catch(function(){}); }
+                                                            }
                                                           } catch(e){}
                                                         })();
                                                     """.trimIndent()
@@ -1837,8 +1961,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 @JavascriptInterface
                                                 fun reportState(state: Int) {
                                                     mainHandler.post {
-                                                        if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 900L) return@post
-                                                        if (!hasPlaybackPermission) {
+                                                        if (state == 1) {
+                                                            hasWebViewPlayedForCurrentVideo = true
+                                                        }
+                                                        if (System.currentTimeMillis() - lastRemoteSyncAppliedAt < 2500L) return@post
+                                                        if (!currentHasPlaybackPermission || !currentIsHost) {
                                                             if (YouTubeRoomPlaybackHolder.isPlaying && state == 2) {
                                                                 safeEvaluateJs("if (typeof playVideo === 'function') { playVideo(); }")
                                                             } else if (!YouTubeRoomPlaybackHolder.isPlaying && state == 1) {
@@ -1848,10 +1975,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                         }
                                                         if (state == 1 && !YouTubeRoomPlaybackHolder.isPlaying) {
                                                             YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, true)
-                                                            syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec)
-                                                        } else if (state == 2 && YouTubeRoomPlaybackHolder.isPlaying) {
+                                                            syncSocket.broadcastPlaybackState(true, YouTubeRoomPlaybackHolder.currentPositionSec, explicitControl = true)
+                                                        } else if (state == 2 && YouTubeRoomPlaybackHolder.isPlaying && hasWebViewPlayedForCurrentVideo) {
                                                             YouTubeRoomPlaybackHolder.setPlaybackPlaying(context, false)
-                                                            syncSocket.broadcastPlaybackState(false, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                                            syncSocket.broadcastPlaybackState(false, YouTubeRoomPlaybackHolder.currentPositionSec, explicitControl = true)
                                                         }
                                                     }
                                                 }
@@ -1907,13 +2034,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                             configureAndAttachWebView(container, container.context)
                                         } else {
                                             webViewRefHolder.set(child)
-                                            try {
-                                                child.onResume()
-                                                child.resumeTimers()
-                                            } catch (_: Throwable) {}
                                             val latestVid = currentVideo.id.trim()
                                             if (latestVid.isNotBlank() && lastWebViewSyncedVideoId != latestVid) {
                                                 lastWebViewSyncedVideoId = latestVid
+                                                hasWebViewPlayedForCurrentVideo = false
                                                 val seekSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
                                                 YouTubeRoomPlaybackHolder.evaluateJsInRetainedWebView(
                                                     "if (typeof loadVideoById === 'function') { loadVideoById('${latestVid.replace("'", "")}', ${YouTubeRoomPlaybackHolder.isPlaying}, $seekSec); }"
@@ -2059,148 +2183,150 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                 modifier = Modifier.fillMaxSize(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                // Modern Sleek Search Bar
-                                Surface(
-                                    shape = RoundedCornerShape(18.dp),
-                                    color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                                    shadowElevation = 1.5.dp,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                if (canUseRoomSearch) {
+                                    // Modern Sleek Search Bar (visible ONLY to Host, App Owner, or Room Moderator)
+                                    Surface(
+                                        shape = RoundedCornerShape(18.dp),
+                                        color = if (isDark) DarkSurface else Color.White,
+                                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                        shadowElevation = 1.5.dp,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Box(
+                                        Row(
                                             modifier = Modifier
-                                                .size(30.dp)
-                                                .background(
-                                                    if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF),
-                                                    CircleShape
-                                                ),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Search,
-                                                contentDescription = null,
-                                                tint = Color(0xFF2563EB),
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-
-                                        BasicTextField(
-                                            value = searchQuery,
-                                            onValueChange = { searchQuery = it },
-                                            singleLine = true,
-                                            textStyle = TextStyle(
-                                                fontSize = 12.5.sp,
-                                                fontFamily = TajawalFontFamily,
-                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
-                                                fontWeight = FontWeight.Medium
-                                            ),
-                                            cursorBrush = SolidColor(Color(0xFF2563EB)),
-                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                            keyboardActions = KeyboardActions(onSearch = { executeSearch(searchQuery) }),
-                                            modifier = Modifier.weight(1f),
-                                            decorationBox = { innerTextField ->
-                                                if (searchQuery.isEmpty()) {
-                                                    Text(
-                                                        text = "ابحث عن أي فيديو في يوتيوب...",
-                                                        fontSize = 12.sp,
-                                                        fontFamily = TajawalFontFamily,
-                                                        color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8)
-                                                    )
-                                                }
-                                                innerTextField()
-                                            }
-                                        )
-
-                                        if (searchQuery.isNotEmpty()) {
-                                            IconButton(
-                                                onClick = { searchQuery = "" },
-                                                modifier = Modifier.size(24.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Close,
-                                                    contentDescription = "مسح",
-                                                    tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B),
-                                                    modifier = Modifier.size(15.dp)
-                                                )
-                                            }
-                                        }
-
-                                        // Modern Gradient Search Capsule
-                                        Surface(
-                                            onClick = { executeSearch(searchQuery) },
-                                            shape = RoundedCornerShape(50),
-                                            color = Color.Transparent,
-                                            shadowElevation = 2.dp,
-                                            modifier = Modifier.height(33.dp)
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Box(
                                                 modifier = Modifier
+                                                    .size(30.dp)
                                                     .background(
-                                                        Brush.horizontalGradient(
-                                                            listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
-                                                        ),
-                                                        RoundedCornerShape(50)
-                                                    )
-                                                    .padding(horizontal = 14.dp),
+                                                        if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF),
+                                                        CircleShape
+                                                    ),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Text(
-                                                    text = "بحث",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = Color.White
+                                                Icon(
+                                                    imageVector = Icons.Default.Search,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFF2563EB),
+                                                    modifier = Modifier.size(16.dp)
                                                 )
                                             }
-                                        }
-                                    }
-                                }
 
-                                // Live Suggestions Chips (only while user is typing)
-                                if (liveSearchSuggestions.isNotEmpty()) {
-                                    LazyRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        items(liveSearchSuggestions) { suggestion ->
+                                            BasicTextField(
+                                                value = searchQuery,
+                                                onValueChange = { searchQuery = it },
+                                                singleLine = true,
+                                                textStyle = TextStyle(
+                                                    fontSize = 12.5.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                cursorBrush = SolidColor(Color(0xFF2563EB)),
+                                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                                keyboardActions = KeyboardActions(onSearch = { executeSearch(searchQuery) }),
+                                                modifier = Modifier.weight(1f),
+                                                decorationBox = { innerTextField ->
+                                                    if (searchQuery.isEmpty()) {
+                                                        Text(
+                                                            text = "ابحث عن أي فيديو في يوتيوب...",
+                                                            fontSize = 12.sp,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8)
+                                                        )
+                                                    }
+                                                    innerTextField()
+                                                }
+                                            )
+
+                                            if (searchQuery.isNotEmpty()) {
+                                                IconButton(
+                                                    onClick = { searchQuery = "" },
+                                                    modifier = Modifier.size(24.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Close,
+                                                        contentDescription = "مسح",
+                                                        tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B),
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            // Modern Gradient Search Capsule
                                             Surface(
-                                                onClick = { executeSearch(suggestion) },
+                                                onClick = { executeSearch(searchQuery) },
                                                 shape = RoundedCornerShape(50),
-                                                color = if (isDark) Color(0xFF1E293B) else Color(0xFFEFF6FF),
-                                                border = BorderStroke(0.5.dp, if (isDark) DarkBorder else Color(0xFFBFDBFE))
+                                                color = Color.Transparent,
+                                                shadowElevation = 2.dp,
+                                                modifier = Modifier.height(33.dp)
                                             ) {
-                                                Text(
-                                                    text = suggestion,
-                                                    fontSize = 10.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8),
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(
+                                                            Brush.horizontalGradient(
+                                                                listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+                                                            ),
+                                                            RoundedCornerShape(50)
+                                                        )
+                                                        .padding(horizontal = 14.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = "بحث",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = Color.White
+                                                    )
+                                                }
                                             }
                                         }
                                     }
+
+                                    // Live Suggestions Chips (only while authorized user is typing)
+                                    if (liveSearchSuggestions.isNotEmpty()) {
+                                        LazyRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            items(liveSearchSuggestions) { suggestion ->
+                                                Surface(
+                                                    onClick = { executeSearch(suggestion) },
+                                                    shape = RoundedCornerShape(50),
+                                                    color = if (isDark) Color(0xFF1E293B) else Color(0xFFEFF6FF),
+                                                    border = BorderStroke(0.5.dp, if (isDark) DarkBorder else Color(0xFFBFDBFE))
+                                                ) {
+                                                    Text(
+                                                        text = suggestion,
+                                                        fontSize = 10.sp,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8),
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Search Loading Indicator
+                                    if (isSearchingRealYouTube) {
+                                        LinearProgressIndicator(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(3.dp)
+                                                .clip(RoundedCornerShape(2.dp)),
+                                            color = Color(0xFF2563EB),
+                                            trackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                        )
+                                    }
                                 }
 
-                                // Search Loading Indicator
-                                if (isSearchingRealYouTube) {
-                                    LinearProgressIndicator(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(3.dp)
-                                            .clip(RoundedCornerShape(2.dp)),
-                                        color = Color(0xFF2563EB),
-                                        trackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
-                                    )
-                                }
-
-                                if (videoCatalog.isEmpty() && !isSearchingRealYouTube) {
+                                if (videoCatalog.isEmpty() && (!isSearchingRealYouTube || !canUseRoomSearch)) {
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -2222,14 +2348,14 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Default.Search,
+                                                    imageVector = if (canUseRoomSearch) Icons.Default.Search else Icons.Default.SmartDisplay,
                                                     contentDescription = null,
                                                     tint = Color(0xFF2563EB),
                                                     modifier = Modifier.size(26.dp)
                                                 )
                                             }
                                             Text(
-                                                text = "بانتظار البحث عن فيديو",
+                                                text = if (canUseRoomSearch) "بانتظار البحث عن فيديو" else "بانتظار تشغيل الفيديو",
                                                 fontSize = 15.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 fontFamily = TajawalFontFamily,
@@ -2237,7 +2363,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                 textAlign = TextAlign.Center
                                             )
                                             Text(
-                                                text = if (hasPlaybackPermission) "اكتب اسم الفيديو أو الصق رابط يوتيوب في شريط البحث أعلاه للبدء" else "سيظهر الفيديو هنا فور اختياره من قبل صاحب الغرفة",
+                                                text = if (canUseRoomSearch) "اكتب اسم الفيديو أو الصق رابط يوتيوب في شريط البحث أعلاه للبدء" else "سيظهر الفيديو هنا فور اختياره من قبل صاحب الغرفة أو المشرف",
                                                 fontSize = 12.sp,
                                                 fontFamily = TajawalFontFamily,
                                                 color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
@@ -4015,10 +4141,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                                                             modifier = Modifier.weight(1f),
                                                             onClick = {
                                                                 val newRole = if (user.role.contains("مشرف")) "مشاهد" else "مشرف 🛡️"
-                                                                val updated = user.copy(role = newRole)
+                                                                val isNowMod = newRole.contains("مشرف")
+                                                                val updated = user.copy(role = newRole, canChangeVideo = isNowMod)
                                                                 val idx = roomUsers.indexOfFirst { it.id == user.id }
                                                                 if (idx >= 0) roomUsers[idx] = updated
-                                                                syncSocket.broadcastMemberAction(user.id, if (newRole.contains("مشرف")) "SET_MODERATOR" else "DEMOTE")
+                                                                syncSocket.broadcastMemberAction(user.id, if (isNowMod) "SET_MODERATOR" else "DEMOTE")
                                                                 Toast.makeText(context, "تم تعديل رتبة ${user.name}", Toast.LENGTH_SHORT).show()
                                                             }
                                                         )
@@ -4550,8 +4677,8 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
                 }
             }
 
-            // Real YouTube Search Results Modal
-            if (isSearchModalOpen) {
+            // Real YouTube Search Results Modal (strictly for Host, App Owner, or Room Moderator)
+            if (isSearchModalOpen && canUseRoomSearch) {
                 val isModalDark = isAppInDarkTheme()
                 Dialog(
                     onDismissRequest = { isSearchModalOpen = false },

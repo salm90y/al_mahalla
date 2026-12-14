@@ -79,7 +79,12 @@ fun RootAppShell() {
     LaunchedEffect(activeUserId) {
         val appCtx = context.applicationContext ?: context
         if (activeUserId.isBlank() || activeUserId == "user_me") return@LaunchedEffect
+        var flagRefreshTick = 0
         while (true) {
+            if (flagRefreshTick % 3 == 0) {
+                CloudflareClient.refreshCurrentUserFlags(appCtx)
+            }
+            flagRefreshTick++
             YouTubeRoomManager.fetchPendingRoomInvites(appCtx) { fetchedInvites ->
                 val liveRoute = navController.currentBackStackEntry?.destination?.route.orEmpty()
                 val activeInRoom = liveRoute.startsWith("youtube_room") ||
@@ -87,7 +92,16 @@ fun RootAppShell() {
                     liveRoute.startsWith("tv_room") ||
                     liveRoute.startsWith("m3u_room")
                 val filtered = fetchedInvites.filter { inv ->
-                    !dismissedRoomInviteIds.contains(inv.id) &&
+                    val resolvedType = inv.roomType.ifBlank {
+                        when {
+                            inv.roomId.startsWith("mov_", ignoreCase = true) || inv.roomCode.startsWith("#MOV", ignoreCase = true) -> "movies"
+                            inv.roomId.startsWith("tv_", ignoreCase = true) || inv.roomCode.startsWith("#TV", ignoreCase = true) -> "tv"
+                            inv.roomId.startsWith("m3u_", ignoreCase = true) || inv.roomCode.startsWith("#M3U", ignoreCase = true) -> "m3u"
+                            else -> "youtube"
+                        }
+                    }
+                    isRoomCategoryAllowed(appCtx, resolvedType) &&
+                        !dismissedRoomInviteIds.contains(inv.id) &&
                         !(activeInRoom && RoomNavState.activeRoomId == inv.roomId)
                 }
                 pendingRoomInvites.clear()
@@ -289,6 +303,9 @@ fun RootAppShell() {
                     )
                 }
                 composable("youtube_lobby") {
+                    RoomVisibilityGuard(category = "youtube") {
+                        navController.popBackStack()
+                    }
                     YouTubeLobbyScreen(
                         onBack = { navController.popBackStack() },
                         onOpenCreateRoom = {
@@ -326,6 +343,9 @@ fun RootAppShell() {
                     )
                 }
                 composable("youtube_create_room") {
+                    RoomVisibilityGuard(category = "youtube") {
+                        navController.popBackStack()
+                    }
                     YouTubeCreateRoomScreen(
                         onBack = { navController.popBackStack() },
                         onRoomCreated = { createdRoom, isStealth ->
@@ -412,6 +432,9 @@ fun RootAppShell() {
                     )
                 }
                 composable("movies_lobby") {
+                    RoomVisibilityGuard(category = "movies") {
+                        navController.popBackStack()
+                    }
                     MoviesLobbyScreen(
                         onBack = { navController.popBackStack() },
                         onEnterRoom = { roomId, streamUrl, roomTitle, roomCode, isStealth ->
@@ -496,6 +519,9 @@ fun RootAppShell() {
                     )
                 }
                 composable("tv_lobby") {
+                    RoomVisibilityGuard(category = "tv") {
+                        navController.popBackStack()
+                    }
                     TvChannelsLobbyScreen(
                         onBack = { navController.popBackStack() },
                         onEnterRoom = { roomId, streamUrl, roomTitle, roomCode, isStealth ->
@@ -580,6 +606,9 @@ fun RootAppShell() {
                     )
                 }
                 composable("m3u_lobby") {
+                    RoomVisibilityGuard(category = "m3u") {
+                        navController.popBackStack()
+                    }
                     M3uLobbyScreen(
                         onBack = { navController.popBackStack() },
                         onEnterRoom = { room ->
@@ -865,14 +894,22 @@ fun RootAppShell() {
                                                     else -> "youtube"
                                                 }
                                             }
+                                            if (!isRoomCategoryAllowed(context, resolvedType)) {
+                                                Toast.makeText(context, "هذه الغرفة مخفية عن حسابك من قبل الإدارة", Toast.LENGTH_SHORT).show()
+                                                return@Button
+                                            }
                                             when (resolvedType) {
                                                 "movies" -> {
                                                     MoviesRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                                                        if (latest == null) {
+                                                            Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                                                            return@getRoomLatest
+                                                        }
                                                         RoomNavState.setRoom(
                                                             roomId = inv.roomId,
-                                                            streamUrl = latest?.streamUrl.orEmpty(),
-                                                            roomTitle = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle,
-                                                            roomCode = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode,
+                                                            streamUrl = latest.streamUrl,
+                                                            roomTitle = latest.title.ifBlank { inv.roomTitle },
+                                                            roomCode = latest.roomCode.ifBlank { inv.roomCode },
                                                             isStealth = false
                                                         )
                                                         try {
@@ -882,11 +919,15 @@ fun RootAppShell() {
                                                 }
                                                 "tv" -> {
                                                     TvChannelsRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                                                        if (latest == null) {
+                                                            Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                                                            return@getRoomLatest
+                                                        }
                                                         RoomNavState.setRoom(
                                                             roomId = inv.roomId,
-                                                            streamUrl = latest?.streamUrl.orEmpty(),
-                                                            roomTitle = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle,
-                                                            roomCode = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode,
+                                                            streamUrl = latest.streamUrl,
+                                                            roomTitle = latest.title.ifBlank { inv.roomTitle },
+                                                            roomCode = latest.roomCode.ifBlank { inv.roomCode },
                                                             isStealth = false
                                                         )
                                                         try {
@@ -895,15 +936,19 @@ fun RootAppShell() {
                                                     }
                                                 }
                                                 "m3u" -> {
-                                                    CloudflareClient.fetchM3uRoomLatest(context, inv.roomId) { latest ->
+                                                    CloudflareClient.fetchM3uRoomLatestWithStatus(context, inv.roomId) { latest, httpCode ->
+                                                        if (latest == null || httpCode == 403 || httpCode == 404) {
+                                                            Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق هذه الغرفة", Toast.LENGTH_SHORT).show()
+                                                            return@fetchM3uRoomLatestWithStatus
+                                                        }
                                                         RoomNavState.setRoom(
                                                             roomId = inv.roomId,
-                                                            streamUrl = latest?.streamUrl.orEmpty(),
-                                                            roomTitle = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle,
-                                                            roomCode = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode,
+                                                            streamUrl = latest.streamUrl,
+                                                            roomTitle = latest.title.ifBlank { inv.roomTitle },
+                                                            roomCode = latest.roomCode.ifBlank { inv.roomCode },
                                                             isStealth = false,
-                                                            m3uContent = latest?.m3uContent.orEmpty(),
-                                                            m3uInvitedIds = latest?.invitedUserIds ?: emptyList()
+                                                            m3uContent = latest.m3uContent,
+                                                            m3uInvitedIds = latest.invitedUserIds
                                                         )
                                                         try {
                                                             navController.navigate("m3u_room") { launchSingleTop = true }
@@ -912,19 +957,23 @@ fun RootAppShell() {
                                                 }
                                                 else -> {
                                                     YouTubeRoomManager.getRoomLatest(context, inv.roomId) { latest ->
-                                                        val vId = latest?.videoId.orEmpty()
-                                                        val title = latest?.title?.ifBlank { inv.roomTitle } ?: inv.roomTitle
-                                                        val code = latest?.roomCode?.ifBlank { inv.roomCode } ?: inv.roomCode
+                                                        if (latest == null) {
+                                                            Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                                                            return@getRoomLatest
+                                                        }
+                                                        val vId = latest.videoId
+                                                        val title = latest.title.ifBlank { inv.roomTitle }
+                                                        val code = latest.roomCode.ifBlank { inv.roomCode }
                                                         YouTubeRoomManager.recordVisitedRoom(
                                                             context = context.applicationContext,
                                                             roomId = inv.roomId,
                                                             roomCode = code,
                                                             title = title,
-                                                            hostName = latest?.hostName ?: inv.inviterName,
-                                                            hostId = latest?.hostId ?: inv.inviterId,
+                                                            hostName = latest.hostName.ifBlank { inv.inviterName },
+                                                            hostId = latest.hostId.ifBlank { inv.inviterId },
                                                             videoId = vId,
-                                                            currentVideoTitle = latest?.currentVideoTitle.orEmpty(),
-                                                            privacyMode = latest?.privacyMode ?: inv.privacyMode
+                                                            currentVideoTitle = latest.currentVideoTitle,
+                                                            privacyMode = latest.privacyMode
                                                         )
                                                         RoomNavState.setRoom(
                                                             roomId = inv.roomId,
@@ -1129,6 +1178,47 @@ fun RootAppShell() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+private fun isRoomCategoryAllowed(context: Context, category: String): Boolean {
+    if (AppSettingsManager.isCurrentUserManagerOnly(context)) return true
+    val user = com.almahala.netplay.UserManager.getCurrentUser(context)
+    if (user != null && (
+            user.id.equals("u_ahmed_1986", ignoreCase = true) ||
+                user.username.equals("ahmed", ignoreCase = true) ||
+                user.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
+            )
+    ) {
+        return true
+    }
+    return when (category.lowercase()) {
+        "youtube" -> user?.allowYoutubeRoom ?: true
+        "movies" -> user?.allowMoviesRoom ?: false
+        "tv" -> user?.allowTvRoom ?: false
+        "m3u" -> user?.allowM3uRoom ?: false
+        else -> false
+    }
+}
+
+@Composable
+private fun RoomVisibilityGuard(
+    category: String,
+    onDenied: () -> Unit
+) {
+    val context = LocalContext.current
+    LaunchedEffect(category) {
+        if (!isRoomCategoryAllowed(context, category)) {
+            Toast.makeText(context, "هذه الغرفة مخفية عن حسابك من قبل الإدارة", Toast.LENGTH_SHORT).show()
+            onDenied()
+            return@LaunchedEffect
+        }
+        CloudflareClient.refreshCurrentUserFlags(context) {
+            if (!isRoomCategoryAllowed(context, category)) {
+                Toast.makeText(context, "هذه الغرفة مخفية عن حسابك من قبل الإدارة", Toast.LENGTH_SHORT).show()
+                onDenied()
             }
         }
     }
