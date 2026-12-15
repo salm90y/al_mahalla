@@ -8,8 +8,17 @@ import android.content.pm.PackageManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.TextureView
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,6 +29,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -60,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
@@ -1218,6 +1229,11 @@ fun M3uRoomScreen(
     var showAdminPlaylistBox by remember { mutableStateOf(false) }
     var showRoomMembersDialog by remember { mutableStateOf(false) }
     var showSavedPlaylistsDialog by remember { mutableStateOf(false) }
+    var showGoogleWebBrowser by remember(roomId) { mutableStateOf(false) }
+    var isBrowserCaptureActive by remember(roomId) { mutableStateOf(true) }
+    var browserLastUrl by remember(roomId) { mutableStateOf("https://www.google.com") }
+    val browserCapturedStreams = remember(roomId) { mutableStateListOf<M3uCapturedStreamItem>() }
+    val browserRejectedUrls = remember(roomId) { mutableStateListOf<String>() }
     val savedPlaylists = remember { mutableStateListOf<CloudflareClient.AdminM3uPlaylistItem>() }
 
     // Playback State (Retained)
@@ -2210,18 +2226,39 @@ fun M3uRoomScreen(
                                                 Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
                                                 Text(roomTitle.ifBlank { "غرفة M3U الخاصة" }, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
-                                            Surface(
-                                                shape = RoundedCornerShape(8.dp),
-                                                color = if (isHost) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.5f) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Text(
-                                                    text = if (isHost) "مضيف الغرفة 👑" else "عضو متصل 👤",
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = if (isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                )
+                                                Surface(
+                                                    onClick = { showGoogleWebBrowser = true },
+                                                    shape = CircleShape,
+                                                    color = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF),
+                                                    border = BorderStroke(1.dp, Color(0xFF2563EB).copy(alpha = 0.35f)),
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Public,
+                                                            contentDescription = "متصفح جوجل",
+                                                            tint = Color(0xFF2563EB),
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = if (isHost) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.5f) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
+                                                ) {
+                                                    Text(
+                                                        text = if (isHost) "مضيف الغرفة 👑" else "عضو متصل 👤",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = if (isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                         Text("معرّف الغرفة: $zegoRoomId • كود الانضمام: $roomCode", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF64748B))
@@ -2445,5 +2482,754 @@ fun M3uRoomScreen(
                 }
             }
         )
+    }
+
+    if (showGoogleWebBrowser) {
+        M3uWebBrowserSnifferDialog(
+            initialUrl = browserLastUrl,
+            isCaptureActive = isBrowserCaptureActive,
+            capturedStreams = browserCapturedStreams,
+            rejectedUrls = browserRejectedUrls,
+            isDark = isDark,
+            onToggleCapture = { isBrowserCaptureActive = it },
+            onUrlChanged = { if (it.startsWith("http", true)) browserLastUrl = it },
+            onStreamCaptured = { item ->
+                if (browserCapturedStreams.none { it.url == item.url }) {
+                    browserCapturedStreams.add(0, item)
+                }
+            },
+            onRejectStream = { url ->
+                if (!browserRejectedUrls.contains(url)) {
+                    browserRejectedUrls.add(url)
+                }
+            },
+            onConfirmConvertToPlayer = { item ->
+                val cleanUrl = item.url.trim()
+                if (cleanUrl.isNotBlank()) {
+                    m3uUrlInput = cleanUrl
+                    val streamTitle = item.title.ifBlank { "بث ${item.formatLabel}" }
+                    val newChannel = ParsedM3uChannel(
+                        id = "web_${cleanUrl.hashCode()}",
+                        name = streamTitle,
+                        streamUrl = cleanUrl,
+                        groupTitle = "ملتقط من الويب"
+                    )
+                    if (parsedChannels.none { it.streamUrl == cleanUrl }) {
+                        parsedChannels.add(0, newChannel)
+                    }
+                    lastLocalChannelSwitchAt = System.currentTimeMillis()
+                    lastServerStreamUrl = cleanUrl
+                    MediaStreamPlaybackHolder.selectAndLoadStream(
+                        context = context,
+                        roomId = zegoRoomId,
+                        streamUrl = cleanUrl,
+                        title = streamTitle,
+                        autoPlay = true,
+                        forceReload = true
+                    )
+                    if (hasPlaybackPermission) {
+                        CloudflareClient.updateM3uRoomStream(context, zegoRoomId, cleanUrl, streamTitle)
+                        syncSocket.broadcastMovieChange(cleanUrl, streamTitle, "")
+                    }
+                    activeSubTab = M3uRoomSubTab.PLAYER
+                    showGoogleWebBrowser = false
+                    Toast.makeText(context, "تم تحويل الفيديو إلى المشغل (${item.formatLabel})", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { showGoogleWebBrowser = false }
+        )
+    }
+}
+
+private data class M3uCapturedStreamItem(
+    val url: String,
+    val formatLabel: String,
+    val title: String,
+    val capturedAt: Long = System.currentTimeMillis()
+)
+
+private class M3uWebSnifferJsBridge(
+    private val onUrlFound: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun onMediaFound(rawUrl: String?) {
+        val u = rawUrl?.trim().orEmpty()
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            onUrlFound(u)
+        }
+    }
+}
+
+private fun detectCapturedMediaFormat(url: String): String? {
+    val trimmed = url.trim()
+    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+        return null
+    }
+    val lower = trimmed.lowercase()
+    if (lower.contains("google-analytics.com") ||
+        lower.contains("doubleclick.net") ||
+        lower.contains("googlesyndication.com") ||
+        lower.contains("googletagmanager.com")
+    ) {
+        return null
+    }
+    val pathOnly = lower.substringBefore('?').substringBefore('#')
+    if (pathOnly.endsWith(".js") || pathOnly.endsWith(".mjs") || pathOnly.endsWith(".css") ||
+        pathOnly.endsWith(".png") || pathOnly.endsWith(".jpg") || pathOnly.endsWith(".jpeg") ||
+        pathOnly.endsWith(".gif") || pathOnly.endsWith(".webp") || pathOnly.endsWith(".svg") ||
+        pathOnly.endsWith(".woff") || pathOnly.endsWith(".woff2") || pathOnly.endsWith(".ttf") ||
+        pathOnly.endsWith(".ico")
+    ) {
+        return null
+    }
+    return when {
+        pathOnly.endsWith(".m3u8") || lower.contains(".m3u8?") || lower.contains(".m3u8&") || lower.contains("format=m3u8") || lower.contains("output=hls") -> "M3U8"
+        pathOnly.endsWith(".mp4") || lower.contains(".mp4?") || lower.contains(".mp4&") || lower.contains("mime=video/mp4") || lower.contains("mime=video%2fmp4") -> "MP4"
+        pathOnly.endsWith(".ts") || lower.contains(".ts?") || lower.contains(".ts&") || lower.contains("output=mpegts") -> "TS"
+        else -> null
+    }
+}
+
+private fun isLikelyHlsSegmentChunk(url: String): Boolean {
+    val pathLast = url.trim().lowercase().substringBefore('?').substringBefore('#').substringAfterLast('/')
+    if (!pathLast.endsWith(".ts")) return false
+    return pathLast.startsWith("seg") ||
+        pathLast.startsWith("chunk") ||
+        pathLast.startsWith("frag") ||
+        pathLast.startsWith("part") ||
+        pathLast.startsWith("media_") ||
+        Regex(""".*[-_]\d{2,}\.ts$""").matches(pathLast) ||
+        Regex("""^\d+\.ts$""").matches(pathLast)
+}
+
+private fun resolveBrowserInputToUrl(rawInput: String): String {
+    val q = rawInput.trim()
+    if (q.isEmpty()) return "https://www.google.com"
+    if (q.startsWith("http://", ignoreCase = true) || q.startsWith("https://", ignoreCase = true)) {
+        return q
+    }
+    if (!q.contains(" ") && q.contains(".") && !q.startsWith(".")) {
+        return "https://$q"
+    }
+    return "https://www.google.com/search?q=${Uri.encode(q)}"
+}
+
+private val M3U_BROWSER_SNIFFER_JS = """
+(function() {
+  try {
+    function reportUrl(u) {
+      if (!u || typeof u !== 'string') return;
+      try {
+        var abs = new URL(u, window.location.href).href;
+        if (window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onMediaFound === 'function') {
+          window.AlmahalaSniffer.onMediaFound(abs);
+        }
+      } catch (e) {}
+    }
+    function scanDom() {
+      try {
+        var vids = document.querySelectorAll('video, source');
+        for (var i = 0; i < vids.length; i++) {
+          var el = vids[i];
+          if (el.currentSrc) reportUrl(el.currentSrc);
+          if (el.src) reportUrl(el.src);
+          var attrSrc = el.getAttribute && el.getAttribute('src');
+          if (attrSrc) reportUrl(attrSrc);
+        }
+        if (window.performance && performance.getEntriesByType) {
+          var res = performance.getEntriesByType('resource') || [];
+          for (var j = 0; j < res.length; j++) {
+            if (res[j] && res[j].name) reportUrl(res[j].name);
+          }
+        }
+      } catch (e) {}
+    }
+    if (!window.__almahalaSnifferInstalled) {
+      window.__almahalaSnifferInstalled = true;
+      var origFetch = window.fetch;
+      if (typeof origFetch === 'function') {
+        window.fetch = function(input) {
+          try {
+            var u = typeof input === 'string' ? input : (input && input.url);
+            if (u) reportUrl(u);
+          } catch (e) {}
+          return origFetch.apply(this, arguments);
+        };
+      }
+      var origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        try { if (url) reportUrl(url); } catch (e) {}
+        return origOpen.apply(this, arguments);
+      };
+    }
+    scanDom();
+  } catch (e) {}
+})();
+""".trimIndent()
+
+@Composable
+private fun M3uWebBrowserSnifferDialog(
+    initialUrl: String,
+    isCaptureActive: Boolean,
+    capturedStreams: List<M3uCapturedStreamItem>,
+    rejectedUrls: List<String>,
+    isDark: Boolean,
+    onToggleCapture: (Boolean) -> Unit,
+    onUrlChanged: (String) -> Unit,
+    onStreamCaptured: (M3uCapturedStreamItem) -> Unit,
+    onRejectStream: (String) -> Unit,
+    onConfirmConvertToPlayer: (M3uCapturedStreamItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val surfaceBg = if (isDark) DarkSurface else Color.White
+    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
+    val inputBg = if (isDark) DarkBg else Color(0xFFF1F5F9)
+    val borderColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+    val primaryBlue = if (isDark) DarkPrimaryBlue else Color(0xFF2563EB)
+    val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+    val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+
+    var addressText by remember { mutableStateOf(initialUrl.ifBlank { "https://www.google.com" }) }
+    var currentPageTitle by remember { mutableStateOf("Google") }
+    var loadProgress by remember { mutableIntStateOf(0) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var showCapturedDrawer by remember { mutableStateOf(false) }
+    var pendingConfirmStream by remember { mutableStateOf<M3uCapturedStreamItem?>(null) }
+    val confirmQueue = remember { mutableStateListOf<M3uCapturedStreamItem>() }
+
+    val webViewRef = remember { AtomicReference<WebView?>(null) }
+    val captureActiveState by rememberUpdatedState(isCaptureActive)
+    val pageTitleState by rememberUpdatedState(currentPageTitle)
+    val capturedRef by rememberUpdatedState(capturedStreams)
+    val rejectedRef by rememberUpdatedState(rejectedUrls)
+
+    fun handleDetectedUrl(rawUrl: String) {
+        if (!captureActiveState) return
+        val format = detectCapturedMediaFormat(rawUrl) ?: return
+        val cleanUrl = rawUrl.trim()
+        val hostLower = runCatching { Uri.parse(cleanUrl).host.orEmpty().lowercase() }.getOrDefault("")
+        if (format == "TS" && isLikelyHlsSegmentChunk(cleanUrl)) {
+            val hasM3u8OnSameHost = capturedRef.any {
+                it.formatLabel == "M3U8" &&
+                    (hostLower.isEmpty() || it.url.contains(hostLower, ignoreCase = true))
+            }
+            if (hasM3u8OnSameHost) return
+        }
+
+        val item = M3uCapturedStreamItem(
+            url = cleanUrl,
+            formatLabel = format,
+            title = pageTitleState.ifBlank { "فيديو $format" }.take(64)
+        )
+        val alreadySeen = capturedRef.any { it.url == cleanUrl }
+        onStreamCaptured(item)
+        if (!alreadySeen && !rejectedRef.contains(cleanUrl)) {
+            if (pendingConfirmStream == null) {
+                pendingConfirmStream = item
+            } else if (pendingConfirmStream?.url != cleanUrl && confirmQueue.none { it.url == cleanUrl }) {
+                confirmQueue.add(item)
+            }
+        }
+    }
+
+    fun navigateToInput() {
+        val target = resolveBrowserInputToUrl(addressText)
+        addressText = target
+        onUrlChanged(target)
+        webViewRef.get()?.loadUrl(target)
+    }
+
+    fun triggerManualScanAndCapture() {
+        if (!isCaptureActive) {
+            onToggleCapture(true)
+        }
+        webViewRef.get()?.evaluateJavascript(M3U_BROWSER_SNIFFER_JS, null)
+        val latest = capturedStreams.firstOrNull()
+        if (latest != null && pendingConfirmStream == null) {
+            pendingConfirmStream = latest
+        } else if (latest == null) {
+            Toast.makeText(context, "الالتقاط المستمر نشط — شغّل الفيديو بالموقع وسيتم التقاطه تلقائياً", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                webViewRef.get()?.apply {
+                    stopLoading()
+                    removeJavascriptInterface("AlmahalaSniffer")
+                    destroy()
+                }
+            } catch (_: Throwable) {}
+            webViewRef.set(null)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = {
+            when {
+                pendingConfirmStream != null -> {
+                    pendingConfirmStream?.let { onRejectStream(it.url) }
+                    pendingConfirmStream = if (confirmQueue.isNotEmpty()) confirmQueue.removeAt(0) else null
+                }
+                showCapturedDrawer -> showCapturedDrawer = false
+                webViewRef.get()?.canGoBack() == true -> webViewRef.get()?.goBack()
+                else -> onDismiss()
+            }
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            securePolicy = AppSettingsManager.composeSecurePolicy()
+        )
+    ) {
+        AppSettingsManager.EnforceSecureDialogWindow()
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.58f))
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = surfaceBg,
+                    border = BorderStroke(1.dp, borderColor),
+                    shadowElevation = 14.dp,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // 1. Top Web Search & Navigation Bar (Default Google)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(subtleBg)
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                IconButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .background(surfaceBg, CircleShape)
+                                        .border(1.dp, borderColor, CircleShape)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color(0xFFDC2626), modifier = Modifier.size(17.dp))
+                                }
+
+                                IconButton(
+                                    onClick = { webViewRef.get()?.goBack() },
+                                    enabled = canGoBack,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .background(surfaceBg, CircleShape)
+                                        .border(1.dp, borderColor, CircleShape)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowForward,
+                                        contentDescription = "رجوع",
+                                        tint = if (canGoBack) primaryBlue else textSecondary.copy(alpha = 0.4f),
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(19.dp))
+                                        .background(inputBg)
+                                        .border(1.dp, borderColor, RoundedCornerShape(19.dp))
+                                        .padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Default.Public, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(16.dp))
+                                    BasicTextField(
+                                        value = addressText,
+                                        onValueChange = { addressText = it },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                        keyboardActions = KeyboardActions(onSearch = { navigateToInput() }),
+                                        textStyle = TextStyle(fontSize = 12.sp, color = textPrimary, fontWeight = FontWeight.Medium),
+                                        cursorBrush = SolidColor(primaryBlue),
+                                        modifier = Modifier.weight(1f),
+                                        decorationBox = { inner ->
+                                            if (addressText.isEmpty()) {
+                                                Text("ابحث في جوجل أو أدخل رابط الموقع...", fontSize = 11.5.sp, fontFamily = TajawalFontFamily, color = textSecondary, maxLines = 1)
+                                            }
+                                            inner()
+                                        }
+                                    )
+                                    if (addressText.isNotEmpty()) {
+                                        IconButton(onClick = { addressText = "" }, modifier = Modifier.size(20.dp)) {
+                                            Icon(Icons.Default.Clear, contentDescription = "مسح", tint = textSecondary, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = { navigateToInput() },
+                                        shape = CircleShape,
+                                        color = primaryBlue,
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color.White, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = { webViewRef.get()?.reload() },
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .background(surfaceBg, CircleShape)
+                                        .border(1.dp, borderColor, CircleShape)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryBlue, modifier = Modifier.size(17.dp))
+                                }
+                            }
+
+                            // 2. Capture Bar below Search Bar (m3u8 / ts / mp4 Continuous Capture)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(surfaceBg)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    onClick = { triggerManualScanAndCapture() },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isCaptureActive) Color(0xFF10B981).copy(alpha = 0.14f) else primaryBlue.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, if (isCaptureActive) Color(0xFF10B981) else primaryBlue),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isCaptureActive) Color(0xFF10B981) else Color(0xFF94A3B8))
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.VideoCall,
+                                            contentDescription = null,
+                                            tint = if (isCaptureActive) Color(0xFF059669) else primaryBlue,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Text(
+                                            text = if (isCaptureActive) "التقاط مستمر (M3U8 / TS / MP4)" else "تشغيل التقاط M3U8 / TS / MP4",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (isCaptureActive) (if (isDark) Color(0xFF6EE7B7) else Color(0xFF047857)) else primaryBlue,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    onClick = { onToggleCapture(!isCaptureActive) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = subtleBg,
+                                    border = BorderStroke(1.dp, borderColor)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isCaptureActive) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = if (isCaptureActive) "إيقاف مؤقت" else "استئناف",
+                                        tint = if (isCaptureActive) Color(0xFFD97706) else Color(0xFF10B981),
+                                        modifier = Modifier.padding(7.dp).size(18.dp)
+                                    )
+                                }
+
+                                if (capturedStreams.isNotEmpty()) {
+                                    Surface(
+                                        onClick = { showCapturedDrawer = !showCapturedDrawer },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = primaryBlue,
+                                        modifier = Modifier.height(34.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                            Text(
+                                                text = "${capturedStreams.size}",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (loadProgress in 1..99) {
+                                LinearProgressIndicator(
+                                    progress = { loadProgress / 100f },
+                                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                                    color = primaryBlue,
+                                    trackColor = borderColor
+                                )
+                            } else {
+                                HorizontalDivider(color = borderColor, thickness = 0.8.dp)
+                            }
+
+                            // 3. Embedded WebView displaying website below bar
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    factory = { ctx ->
+                                        WebView(ctx).apply {
+                                            webViewRef.set(this)
+                                            CookieManager.getInstance().setAcceptCookie(true)
+                                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                            settings.apply {
+                                                javaScriptEnabled = true
+                                                domStorageEnabled = true
+                                                databaseEnabled = true
+                                                mediaPlaybackRequiresUserGesture = false
+                                                loadsImagesAutomatically = true
+                                                useWideViewPort = true
+                                                loadWithOverviewMode = true
+                                                builtInZoomControls = true
+                                                displayZoomControls = false
+                                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                                userAgentString = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                                            }
+                                            addJavascriptInterface(
+                                                M3uWebSnifferJsBridge { foundUrl ->
+                                                    mainHandler.post { handleDetectedUrl(foundUrl) }
+                                                },
+                                                "AlmahalaSniffer"
+                                            )
+                                            webChromeClient = object : WebChromeClient() {
+                                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                                    loadProgress = newProgress
+                                                }
+                                                override fun onReceivedTitle(view: WebView?, title: String?) {
+                                                    if (!title.isNullOrBlank()) currentPageTitle = title.trim()
+                                                }
+                                            }
+                                            webViewClient = object : WebViewClient() {
+                                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                                    val u = request?.url?.toString().orEmpty()
+                                                    if (detectCapturedMediaFormat(u) != null) {
+                                                        mainHandler.post { handleDetectedUrl(u) }
+                                                        return true
+                                                    }
+                                                    if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+                                                        return true
+                                                    }
+                                                    return false
+                                                }
+
+                                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                                    val u = request?.url?.toString().orEmpty()
+                                                    if (detectCapturedMediaFormat(u) != null) {
+                                                        mainHandler.post { handleDetectedUrl(u) }
+                                                    }
+                                                    return super.shouldInterceptRequest(view, request)
+                                                }
+
+                                                override fun onPageFinished(view: WebView?, url: String?) {
+                                                    super.onPageFinished(view, url)
+                                                    if (!url.isNullOrBlank()) {
+                                                        addressText = url
+                                                        onUrlChanged(url)
+                                                    }
+                                                    canGoBack = view?.canGoBack() == true
+                                                    view?.evaluateJavascript(M3U_BROWSER_SNIFFER_JS, null)
+                                                }
+                                            }
+                                            loadUrl(addressText)
+                                        }
+                                    }
+                                )
+
+                                // Expandable captured links drawer when user taps counter badge
+                                if (showCapturedDrawer && capturedStreams.isNotEmpty()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp),
+                                        color = surfaceBg.copy(alpha = 0.97f),
+                                        border = BorderStroke(1.dp, borderColor),
+                                        shadowElevation = 8.dp,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 260.dp)
+                                            .align(Alignment.TopCenter)
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                Text("الروابط الملتقطة (${capturedStreams.size})", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                                                IconButton(onClick = { showCapturedDrawer = false }, modifier = Modifier.size(24.dp)) {
+                                                    Icon(Icons.Default.Close, contentDescription = null, tint = textSecondary, modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                items(capturedStreams, key = { it.url }) { stream ->
+                                                    Surface(
+                                                        onClick = {
+                                                            showCapturedDrawer = false
+                                                            pendingConfirmStream = stream
+                                                        },
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        color = subtleBg,
+                                                        border = BorderStroke(1.dp, borderColor),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            Surface(shape = RoundedCornerShape(6.dp), color = primaryBlue.copy(alpha = 0.14f)) {
+                                                                Text(
+                                                                    text = stream.formatLabel,
+                                                                    fontSize = 9.5.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = primaryBlue,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                            Text(
+                                                                text = stream.url,
+                                                                fontSize = 11.sp,
+                                                                color = textPrimary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f)
+                                                            )
+                                                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(16.dp))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Confirmation Card Overlay: "هل تريد تحويل الفيديو هذا للمشغل؟ نعم / لا"
+                        pendingConfirmStream?.let { targetStream ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.5f))
+                                    .clickable(enabled = true) {},
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = surfaceBg,
+                                    border = BorderStroke(1.dp, borderColor),
+                                    shadowElevation = 12.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.88f)
+                                        .padding(12.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .background(primaryBlue.copy(alpha = 0.14f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Default.OndemandVideo, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(25.dp))
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = Color(0xFF10B981).copy(alpha = 0.15f),
+                                            border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.4f))
+                                        ) {
+                                            Text(
+                                                text = "تم التقاط رابط ${targetStream.formatLabel}",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) Color(0xFF6EE7B7) else Color(0xFF047857),
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "هل تريد تحويل هذا الفيديو إلى المشغل؟",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = textPrimary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = subtleBg,
+                                            border = BorderStroke(1.dp, borderColor),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = targetStream.url,
+                                                fontSize = 10.5.sp,
+                                                color = textSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Button(
+                                                onClick = {
+                                                    pendingConfirmStream = null
+                                                    confirmQueue.clear()
+                                                    onConfirmConvertToPlayer(targetStream)
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
+                                                modifier = Modifier.weight(1f).height(42.dp)
+                                            ) {
+                                                Text("نعم", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    onRejectStream(targetStream.url)
+                                                    pendingConfirmStream = if (confirmQueue.isNotEmpty()) confirmQueue.removeAt(0) else null
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                border = BorderStroke(1.dp, borderColor),
+                                                modifier = Modifier.weight(1f).height(42.dp)
+                                            ) {
+                                                Text("لا", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textSecondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
