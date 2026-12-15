@@ -276,8 +276,8 @@ object MoviesRoomManager {
                         }
                     } catch (_: Exception) {}
                     if (statusCode == 403 || statusCode == 404) {
-                        activeRealRooms.removeAll { it.roomId == codeOrId || it.roomCode.equals(codeOrId, true) }
-                        saveAllRoomsLocally(context, loadRoomsLocally(context).filter { it.roomId != codeOrId && !it.roomCode.equals(codeOrId, true) })
+                        activeRealRooms.removeAll { it.roomId.equals(trimmedQuery, true) || it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, true) }
+                        saveAllRoomsLocally(context, loadRoomsLocally(context).filter { !it.roomId.equals(trimmedQuery, true) && !it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, true) })
                         mainHandler.post { onResult(null) }
                         return
                     }
