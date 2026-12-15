@@ -12256,15 +12256,20 @@ export default {
       }
 
       // ----------------- M3U Rooms & Registered Accounts Invitations APIs (/api/m3u/rooms/*) -----------------
-      // Strict Admin-App-only creation for Private M3U Watch Rooms
+      // Private M3U Watch Room creation (Admin/Manager OR authenticated user with M3U room permission)
       if (url.pathname === "/api/m3u/rooms/create" && method === "POST") {
         try {
           if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
           const auth = await getAuthUser();
+          if (!auth) {
+            return json({ success: false, error: "يرجى تسجيل الدخول أولاً" }, 401);
+          }
           const adminCheck = await checkAdminAuthorized(auth);
-          const isAdminAppHeader = request.headers.get("X-Admin-App") === "true";
-          if (!adminCheck.allowed || !auth || !isAdminAppHeader) {
-            return json({ success: false, error: "إنشاء غرف المشاهدة الخاصة M3U متاح من تطبيق الإدارة فقط" }, 403);
+          if (!adminCheck.isManager) {
+            const perms = await getUserRoomPermissions(auth);
+            if (!perms.m3u) {
+              return json({ success: false, error: "غرف المشاهدة الخاصة M3U مخفية عن حسابك حالياً" }, 403);
+            }
           }
           const body = await request.json<any>().catch(() => ({}));
           const title = String(body.title || "غرفة M3U").trim().slice(0, 120) || "غرفة M3U";
@@ -12287,7 +12292,7 @@ export default {
             m3uContent,
             fileType: String(body.fileType || "m3u").trim().toLowerCase(),
             hostId: auth.id,
-            hostName: auth.username || "المدير",
+            hostName: auth.username || (adminCheck.isManager ? "المدير" : "مضيف"),
             invitedUserIds,
             privacyMode: "PRIVATE",
             isLive: true,
@@ -12487,10 +12492,11 @@ export default {
       if (url.pathname === "/api/m3u/rooms/members" && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
         const auth = await getAuthUser();
-        const adminCheck = await checkAdminAuthorized(auth);
-        if ((!adminCheck.isManager && !adminCheck.allowed) || !auth) {
-          return json({ success: false, error: "غير مصرح" }, 403);
+        if (!auth) {
+          return json({ success: false, error: "Unauthorized" }, 401);
         }
+        const adminCheck = await checkAdminAuthorized(auth);
+        const aliasesLower = new Set(getIdentityAliases(auth).map(a => a.toLowerCase()));
         const body = await request.json<any>().catch(() => ({}));
         const roomId = String(body.roomId || "").trim();
         if (!roomId) return json({ success: false, error: "Missing roomId" }, 400);
@@ -12512,6 +12518,12 @@ export default {
           } catch (_) {}
         }
         if (!existing) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+
+        const hostLower = String(existing.hostId || "").trim().toLowerCase();
+        const isRoomHost = hostLower !== "" && aliasesLower.has(hostLower);
+        if (!adminCheck.isManager && !adminCheck.allowed && !isRoomHost) {
+          return json({ success: false, error: "غير مصرح" }, 403);
+        }
 
         const now = Date.now();
         existing.invitedUserIds = invitedUserIds;
@@ -12571,9 +12583,10 @@ export default {
         }
 
         const now = Date.now();
+        const isHostOwner = hostLower !== "" && aliasesLower.has(hostLower);
         if (typeof body.streamUrl === "string") existing.streamUrl = body.streamUrl.trim();
         if (typeof body.channelTitle === "string" && body.channelTitle.trim()) existing.currentChannelTitle = body.channelTitle.trim();
-        if (isManagerOrAdmin) {
+        if (isManagerOrAdmin || isHostOwner) {
           if (typeof body.title === "string" && body.title.trim()) existing.title = body.title.trim();
           if (typeof body.m3uContent === "string") existing.m3uContent = body.m3uContent.slice(0, 200000);
         }
@@ -12594,27 +12607,50 @@ export default {
       if (url.pathname === "/api/m3u/rooms/delete" && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
-        const adminCheck = await checkAdminAuthorized(auth);
-        if ((!adminCheck.isManager && !adminCheck.allowed) || !auth) {
-          return json({ success: false, error: "غير مصرح" }, 403);
+        if (!auth) {
+          return json({ success: false, error: "Unauthorized" }, 401);
         }
+        const adminCheck = await checkAdminAuthorized(auth);
+        const aliasesLower = new Set(getIdentityAliases(auth).map(a => a.toLowerCase()));
         const body = await request.json<any>().catch(() => ({}));
         const roomId = String(body.roomId || "").trim();
         if (!roomId) return json({ success: false, error: "Missing roomId" }, 400);
 
+        let roomHostId = "";
         let roomCodeToClean = "";
         const inviteesToClean = new Set<string>();
         if (env.DB) {
           try {
-            const row = await env.DB.prepare(`SELECT room_code, payload_json FROM media_rooms WHERE room_type = 'm3u' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            const row = await env.DB.prepare(`SELECT host_id, room_code, payload_json FROM media_rooms WHERE room_type = 'm3u' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            if (row?.host_id) roomHostId = String(row.host_id);
             if (row?.room_code) roomCodeToClean = String(row.room_code);
             if (row?.payload_json) {
               const p = JSON.parse(row.payload_json);
+              if (!roomHostId && p?.hostId) roomHostId = String(p.hostId);
               for (const uid of (Array.isArray(p?.invitedUserIds) ? p.invitedUserIds : [])) {
                 const norm = String(uid || "").trim().toLowerCase();
                 if (norm && norm !== "*") inviteesToClean.add(norm);
               }
             }
+          } catch (_) {}
+        }
+        if (!roomHostId && env.SESSIONS) {
+          try {
+            const rRaw = await env.SESSIONS.get(`m3u_room:${roomId}`);
+            if (rRaw) {
+              const rObj = JSON.parse(rRaw);
+              if (rObj?.hostId) roomHostId = String(rObj.hostId);
+              if (!roomCodeToClean && rObj?.roomCode) roomCodeToClean = String(rObj.roomCode);
+            }
+          } catch (_) {}
+        }
+        const isRoomHost = roomHostId.trim() !== "" && aliasesLower.has(roomHostId.trim().toLowerCase());
+        if (!adminCheck.isManager && !adminCheck.allowed && !isRoomHost) {
+          return json({ success: false, error: "غير مصرح" }, 403);
+        }
+
+        if (env.DB) {
+          try {
             const invRows = await env.DB.prepare(`SELECT DISTINCT invitee_id FROM room_invites WHERE room_id = ?`).bind(roomId).all();
             for (const ir of (invRows.results || []) as any[]) {
               if (ir?.invitee_id) inviteesToClean.add(String(ir.invitee_id).trim().toLowerCase());

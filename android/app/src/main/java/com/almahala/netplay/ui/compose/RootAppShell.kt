@@ -611,6 +611,15 @@ fun RootAppShell() {
                     }
                     M3uLobbyScreen(
                         onBack = { navController.popBackStack() },
+                        onOpenCreateRoom = {
+                            try {
+                                navController.navigate("m3u_create_room") {
+                                    launchSingleTop = true
+                                }
+                            } catch (e: Exception) {
+                                android.util.Log.e("RootAppShell", "Nav error: ${e.message}", e)
+                            }
+                        },
                         onEnterRoom = { room ->
                             RoomNavState.setRoom(
                                 roomId = room.roomId,
@@ -624,6 +633,33 @@ fun RootAppShell() {
                             try {
                                 navController.navigate("m3u_room") {
                                     launchSingleTop = true
+                                }
+                            } catch (e: Exception) {
+                                android.util.Log.e("RootAppShell", "Nav error: ${e.message}", e)
+                            }
+                        }
+                    )
+                }
+                composable("m3u_create_room") {
+                    RoomVisibilityGuard(category = "m3u") {
+                        navController.popBackStack()
+                    }
+                    M3uCreateRoomScreen(
+                        onBack = { navController.popBackStack() },
+                        onRoomCreated = { createdRoom ->
+                            RoomNavState.setRoom(
+                                roomId = createdRoom.roomId,
+                                streamUrl = createdRoom.streamUrl,
+                                roomTitle = createdRoom.title,
+                                roomCode = createdRoom.roomCode,
+                                isStealth = false,
+                                m3uContent = createdRoom.m3uContent,
+                                m3uInvitedIds = createdRoom.invitedUserIds
+                            )
+                            try {
+                                navController.navigate("m3u_room") {
+                                    launchSingleTop = true
+                                    popUpTo("m3u_create_room") { inclusive = true }
                                 }
                             } catch (e: Exception) {
                                 android.util.Log.e("RootAppShell", "Nav error: ${e.message}", e)

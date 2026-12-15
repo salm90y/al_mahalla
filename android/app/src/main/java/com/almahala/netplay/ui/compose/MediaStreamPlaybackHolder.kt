@@ -567,6 +567,17 @@ object MediaStreamPlaybackHolder {
                             if (durMs > 0L && durMs != C.TIME_UNSET) {
                                 totalDurationSec = durMs / 1000f
                             }
+                            if (activeKind != MediaStreamRoomKind.TV) {
+                                val isVodSeekable = !player.isCurrentMediaItemLive &&
+                                    player.isCurrentMediaItemSeekable &&
+                                    durMs > 1000L &&
+                                    durMs != C.TIME_UNSET
+                                if (isVodSeekable) {
+                                    isLiveStream = false
+                                } else if (player.isCurrentMediaItemLive) {
+                                    isLiveStream = true
+                                }
+                            }
                             if (!isLiveStream && pendingSeekSec > 1.2f) {
                                 val targetMs = (pendingSeekSec * 1000f).toLong()
                                 player.seekTo(targetMs)
@@ -717,6 +728,13 @@ object MediaStreamPlaybackHolder {
                     val posMs = player.currentPosition
                     if (durMs > 0L && durMs != C.TIME_UNSET) {
                         totalDurationSec = durMs / 1000f
+                        if (activeKind != MediaStreamRoomKind.TV &&
+                            !player.isCurrentMediaItemLive &&
+                            player.isCurrentMediaItemSeekable &&
+                            durMs > 1000L
+                        ) {
+                            isLiveStream = false
+                        }
                     }
                     if (!isLiveStream && posMs >= 0L) {
                         val posSec = posMs / 1000f
@@ -874,6 +892,10 @@ object MediaStreamPlaybackHolder {
     }
 
     fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
+        if (durSec > 5f && durSec.isFinite() && activeKind != MediaStreamRoomKind.TV) {
+            isLiveStream = false
+            totalDurationSec = durSec
+        }
         if (isLiveStream) return
         if (pendingSeekSec > 2f && currSec < pendingSeekSec - 3f) {
             evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }")
