@@ -152,6 +152,9 @@ object YouTubeRoomPlaybackHolder {
     @Volatile private var pcmEncoding = C.ENCODING_PCM_16BIT
     @Volatile private var fallbackProxyAttemptedForId = ""
     @Volatile private var isReleasedExplicitly = false
+    @Volatile var lastLocalControlAtMs: Long = 0L
+        private set
+    @Volatile private var hasHeldNativeAudioFocus = false
     private var lastPendingSeekRetryMs = 0L
     private var pendingSeekRetryCount = 0
 
@@ -275,10 +278,12 @@ object YouTubeRoomPlaybackHolder {
                     }
                     .build()
                 audioFocusRequest = req
-                am.requestAudioFocus(req)
+                val res = am.requestAudioFocus(req)
+                hasHeldNativeAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
             } else {
                 @Suppress("DEPRECATION")
-                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+                val res = am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+                hasHeldNativeAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
             }
         } catch (e: Throwable) {
             Log.w(TAG, "requestMediaAudioFocus warning: ${e.message}")
@@ -286,6 +291,7 @@ object YouTubeRoomPlaybackHolder {
     }
 
     private fun abandonMediaAudioFocus(context: Context) {
+        if (!hasHeldNativeAudioFocus && audioFocusRequest == null) return
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -295,7 +301,10 @@ object YouTubeRoomPlaybackHolder {
                 @Suppress("DEPRECATION")
                 am.abandonAudioFocus(null)
             }
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+        } finally {
+            hasHeldNativeAudioFocus = false
+        }
     }
 
     fun selectAndLoadVideo(
@@ -344,6 +353,7 @@ object YouTubeRoomPlaybackHolder {
         webViewCrashFallback = false
         isMediaPrepared = false
         isPlaying = autoPlay
+        lastLocalControlAtMs = System.currentTimeMillis()
         currentPositionSec = seekSec.coerceAtLeast(0f)
         pendingSeekSec = seekSec.coerceAtLeast(0f)
         lastPendingSeekRetryMs = if (seekSec > 0f) System.currentTimeMillis() else 0L
@@ -825,14 +835,15 @@ object YouTubeRoomPlaybackHolder {
         appContextRef = appCtx
         if (!fromSystemInterrupt) {
             wasPlayingBeforeVoipCall = false
+            lastLocalControlAtMs = System.currentTimeMillis()
         }
         isPlaying = play
         val useNativeExo = !useWebViewFallback && exoPlayer != null
         if (play) {
             if (useNativeExo) {
                 requestMediaAudioFocus(appCtx)
-            } else {
-                // Chromium WebView manages its own HTML5 media audio focus; requesting native focus causes AUDIOFOCUS_LOSS pause in WebView
+            } else if (hasHeldNativeAudioFocus || audioFocusRequest != null) {
+                // Chromium WebView manages its own HTML5 media audio focus; only release if native Exo held it
                 abandonMediaAudioFocus(appCtx)
             }
             if (currentVideo.id.isNotBlank()) {
@@ -860,6 +871,7 @@ object YouTubeRoomPlaybackHolder {
     }
 
     fun seekTo(targetSec: Float) {
+        lastLocalControlAtMs = System.currentTimeMillis()
         val safeSec = targetSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
         currentPositionSec = safeSec
         pendingSeekSec = safeSec

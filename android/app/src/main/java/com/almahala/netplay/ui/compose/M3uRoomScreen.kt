@@ -92,6 +92,7 @@ import okhttp3.Request
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 data class ParsedM3uChannel(
@@ -3102,6 +3103,20 @@ private fun M3uWebBrowserSnifferDialog(
     var lastDiscoveryAtMs by remember { mutableLongStateOf(0L) }
 
     val webViewRef = remember { AtomicReference<WebView?>(null) }
+    var isProxyEnabled by remember { mutableStateOf(false) }
+    val proxyEnabledRef = remember { AtomicBoolean(false) }
+    LaunchedEffect(isProxyEnabled) {
+        proxyEnabledRef.set(isProxyEnabled)
+    }
+    val workerBaseUrl = remember { CloudflareClient.getBaseUrl(context).trimEnd('/') }
+    val proxyHttpClient = remember {
+        OkHttpClient.Builder()
+            .connectTimeout(18, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
     val captureActiveState by rememberUpdatedState(isCaptureActive)
     val pageTitleState by rememberUpdatedState(currentPageTitle)
     val pageUrlState by rememberUpdatedState(addressText)
@@ -3387,6 +3402,33 @@ private fun M3uWebBrowserSnifferDialog(
                                 ) {
                                     Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryBlue, modifier = Modifier.size(17.dp))
                                 }
+
+                                IconButton(
+                                    onClick = {
+                                        val next = !isProxyEnabled
+                                        isProxyEnabled = next
+                                        proxyEnabledRef.set(next)
+                                        webViewRef.get()?.reload()
+                                    },
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .background(
+                                            if (isProxyEnabled) Color(0xFF10B981).copy(alpha = 0.18f) else surfaceBg,
+                                            CircleShape
+                                        )
+                                        .border(
+                                            1.2.dp,
+                                            if (isProxyEnabled) Color(0xFF10B981) else borderColor,
+                                            CircleShape
+                                        )
+                                ) {
+                                    Icon(
+                                        imageVector = if (isProxyEnabled) Icons.Default.Shield else Icons.Default.Security,
+                                        contentDescription = null,
+                                        tint = if (isProxyEnabled) Color(0xFF10B981) else textSecondary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
                             }
 
                             // 2. Capture Bar below Search Bar (m3u8 / ts / mp4 Smart Capture: Audio+Video & >10m filter)
@@ -3548,6 +3590,58 @@ private fun M3uWebBrowserSnifferDialog(
                                                     val u = request?.url?.toString().orEmpty()
                                                     if (detectCapturedMediaFormat(u) != null) {
                                                         mainHandler.post { handleDetectedUrl(u) }
+                                                    }
+                                                    val reqMethod = request?.method ?: "GET"
+                                                    if (
+                                                        proxyEnabledRef.get() &&
+                                                        (reqMethod.equals("GET", ignoreCase = true) || reqMethod.equals("HEAD", ignoreCase = true)) &&
+                                                        (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) &&
+                                                        !u.startsWith(workerBaseUrl, ignoreCase = true)
+                                                    ) {
+                                                        try {
+                                                            val proxiedUrl = "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}"
+                                                            val reqBuilder = Request.Builder().url(proxiedUrl)
+                                                            if (reqMethod.equals("HEAD", ignoreCase = true)) {
+                                                                reqBuilder.head()
+                                                            }
+                                                            request?.requestHeaders?.forEach { (k, v) ->
+                                                                val kl = k.lowercase()
+                                                                if (kl == "accept" || kl == "range" || kl == "referer" || kl == "accept-language" || kl == "user-agent") {
+                                                                    reqBuilder.addHeader(k, v)
+                                                                }
+                                                            }
+                                                            val resp = proxyHttpClient.newCall(reqBuilder.build()).execute()
+                                                            val body = resp.body
+                                                            if (body != null && resp.code in 200..599) {
+                                                                val rawCt = resp.header("Content-Type") ?: "application/octet-stream"
+                                                                val mime = rawCt.substringBefore(';').trim().ifBlank { "text/html" }
+                                                                val charset = rawCt.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { "UTF-8" }
+                                                                val headersMap = HashMap<String, String>()
+                                                                resp.headers.forEach { (hk, hv) ->
+                                                                    val hkl = hk.lowercase()
+                                                                    if (
+                                                                        hkl != "x-frame-options" &&
+                                                                        hkl != "content-security-policy" &&
+                                                                        hkl != "content-security-policy-report-only" &&
+                                                                        hkl != "content-encoding" &&
+                                                                        hkl != "transfer-encoding"
+                                                                    ) {
+                                                                        headersMap[hk] = hv
+                                                                    }
+                                                                }
+                                                                headersMap["Access-Control-Allow-Origin"] = "*"
+                                                                return WebResourceResponse(
+                                                                    mime,
+                                                                    charset,
+                                                                    resp.code,
+                                                                    resp.message.ifBlank { "OK" },
+                                                                    headersMap,
+                                                                    body.byteStream()
+                                                                )
+                                                            } else {
+                                                                resp.close()
+                                                            }
+                                                        } catch (_: Throwable) {}
                                                     }
                                                     return super.shouldInterceptRequest(view, request)
                                                 }

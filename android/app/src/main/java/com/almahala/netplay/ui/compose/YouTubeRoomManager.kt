@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.graphics.Color
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.network.CloudflareClient
@@ -118,6 +119,9 @@ object YouTubeRoomManager {
 
     // In-memory list of genuine real active rooms (Thread-safe for UI & background updates)
     val activeRealRooms = CopyOnWriteArrayList<PublicYouTubeRoom>()
+
+    // Reactive pending room invitations shared across RootAppShell & RoomsScreen
+    val pendingInvitesState = mutableStateListOf<RoomInviteItem>()
 
     private fun removeMatchingActiveRooms(predicate: (PublicYouTubeRoom) -> Boolean) {
         synchronized(roomsLock) {
@@ -979,7 +983,13 @@ object YouTubeRoomManager {
                             }
                         }
                     } catch (_: Exception) {}
-                    mainHandler.post { onComplete(list) }
+                    mainHandler.post {
+                        if (resp.isSuccessful) {
+                            pendingInvitesState.clear()
+                            pendingInvitesState.addAll(list)
+                        }
+                        onComplete(list)
+                    }
                 }
             }
         })
@@ -991,6 +1001,9 @@ object YouTubeRoomManager {
         action: String,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
+        mainHandler.post {
+            pendingInvitesState.removeAll { it.id == inviteId }
+        }
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonBody = JSONObject().apply {
             put("inviteId", inviteId)
@@ -1451,13 +1464,17 @@ class YouTubeSyncWebSocket(
     fun broadcastPlaybackState(
         isPlaying: Boolean,
         positionSec: Float,
-        explicitControl: Boolean = false
+        explicitControl: Boolean = false,
+        videoId: String = "",
+        videoTitle: String = ""
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "yt_playback_state")
             put("isPlaying", isPlaying)
             put("positionSec", positionSec.toDouble())
+            if (videoId.isNotBlank()) put("videoId", videoId)
+            if (videoTitle.isNotBlank()) put("videoTitle", videoTitle)
             if (explicitControl) {
                 put("explicitControl", true)
             }

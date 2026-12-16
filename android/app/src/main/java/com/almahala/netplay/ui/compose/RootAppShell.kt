@@ -92,16 +92,7 @@ fun RootAppShell() {
                     liveRoute.startsWith("tv_room") ||
                     liveRoute.startsWith("m3u_room")
                 val filtered = fetchedInvites.filter { inv ->
-                    val resolvedType = inv.roomType.ifBlank {
-                        when {
-                            inv.roomId.startsWith("mov_", ignoreCase = true) || inv.roomCode.startsWith("#MOV", ignoreCase = true) -> "movies"
-                            inv.roomId.startsWith("tv_", ignoreCase = true) || inv.roomCode.startsWith("#TV", ignoreCase = true) -> "tv"
-                            inv.roomId.startsWith("m3u_", ignoreCase = true) || inv.roomCode.startsWith("#M3U", ignoreCase = true) -> "m3u"
-                            else -> "youtube"
-                        }
-                    }
-                    isRoomCategoryAllowed(appCtx, resolvedType) &&
-                        !dismissedRoomInviteIds.contains(inv.id) &&
+                    !dismissedRoomInviteIds.contains(inv.id) &&
                         !(activeInRoom && RoomNavState.activeRoomId == inv.roomId)
                 }
                 pendingRoomInvites.clear()
@@ -929,10 +920,6 @@ fun RootAppShell() {
                                                     inv.roomId.startsWith("m3u_", ignoreCase = true) || inv.roomCode.startsWith("#M3U", ignoreCase = true) -> "m3u"
                                                     else -> "youtube"
                                                 }
-                                            }
-                                            if (!isRoomCategoryAllowed(context, resolvedType)) {
-                                                Toast.makeText(context, "هذه الغرفة مخفية عن حسابك من قبل الإدارة", Toast.LENGTH_SHORT).show()
-                                                return@Button
                                             }
                                             when (resolvedType) {
                                                 "movies" -> {

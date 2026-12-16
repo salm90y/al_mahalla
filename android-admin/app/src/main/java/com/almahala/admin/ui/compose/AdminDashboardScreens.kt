@@ -118,10 +118,16 @@ fun AdminDashboardRoot(
     var appUpdates by remember { mutableStateOf<List<AppUpdateRelease>>(emptyList()) }
     var contentFilterUser by remember { mutableStateOf<AdminUser?>(null) }
     var isLoadingContent by remember { mutableStateOf(false) }
+    var syncEpoch by remember { mutableIntStateOf(0) }
 
     fun syncAllData(showSpinner: Boolean = true, forceDeepSync: Boolean = false) {
+        val requestEpoch = ++syncEpoch
         if (showSpinner) isRefreshing = true
         AdminApiClient.fetchStats(context) { ok, s, rec, err ->
+            if (requestEpoch != syncEpoch) {
+                if (showSpinner) isRefreshing = false
+                return@fetchStats
+            }
             if (ok && s != null) {
                 stats = s
                 recentUsers = rec
@@ -134,6 +140,7 @@ fun AdminDashboardRoot(
             if (showSpinner) isRefreshing = false
         }
         val onUsersLoaded: (Boolean, List<AdminUser>, String?) -> Unit = { ok, list, err ->
+            if (requestEpoch != syncEpoch) return@onUsersLoaded
             if (ok) {
                 allUsers = list
             } else if (showSpinner && !err.isNullOrBlank()) {
@@ -397,6 +404,20 @@ fun AdminDashboardRoot(
                         onInspectUserContent = { u ->
                             contentFilterUser = u
                             selectedTab = 3
+                        },
+                        onUserUpdated = { updated ->
+                            syncEpoch++
+                            fun matchesUpdated(u: AdminUser): Boolean {
+                                val uId = updated.id.trim()
+                                val uName = updated.username.trim()
+                                return (uId.isNotBlank() && u.id.trim().equals(uId, ignoreCase = true)) ||
+                                    (uName.isNotBlank() && u.username.trim().equals(uName, ignoreCase = true))
+                            }
+                            allUsers = allUsers.map { if (matchesUpdated(it)) updated else it }
+                            recentUsers = recentUsers.map { if (matchesUpdated(it)) updated else it }
+                            if (contentFilterUser != null && matchesUpdated(contentFilterUser!!)) {
+                                contentFilterUser = updated
+                            }
                         },
                         onUserDeleted = { deleted ->
                             val dId = deleted.id.trim().lowercase()
@@ -875,6 +896,7 @@ private fun AccountsConsoleTab(
     users: List<AdminUser>,
     isDark: Boolean,
     onInspectUserContent: (AdminUser) -> Unit,
+    onUserUpdated: (AdminUser) -> Unit = {},
     onUserDeleted: (AdminUser) -> Unit,
     onRefresh: () -> Unit
 ) {
@@ -1284,8 +1306,11 @@ private fun AccountsConsoleTab(
         EditUserDialog(
             user = target,
             onDismiss = { editingUser = null },
-            onSaved = {
+            onSaved = { updated ->
                 editingUser = null
+                if (updated != null) {
+                    onUserUpdated(updated)
+                }
                 onRefresh()
             }
         )
@@ -1496,16 +1521,16 @@ private fun CreateUserDialog(
 private fun EditUserDialog(
     user: AdminUser,
     onDismiss: () -> Unit,
-    onSaved: () -> Unit
+    onSaved: (AdminUser?) -> Unit
 ) {
     val context = LocalContext.current
-    var displayName by remember { mutableStateOf(user.displayName) }
-    var email by remember { mutableStateOf(user.email) }
-    var phone by remember { mutableStateOf(user.phone) }
-    var newPassword by remember { mutableStateOf("") }
-    var selectedRole by remember { mutableStateOf(user.role) }
-    var hiddenFromSearch by remember { mutableStateOf(user.hiddenFromSearch) }
-    var roomPermissions by remember(user.id) { mutableStateOf(user.roomPermissions) }
+    var displayName by remember(user.id) { mutableStateOf(user.displayName) }
+    var email by remember(user.id) { mutableStateOf(user.email) }
+    var phone by remember(user.id) { mutableStateOf(user.phone) }
+    var newPassword by remember(user.id) { mutableStateOf("") }
+    var selectedRole by remember(user.id, user.role) { mutableStateOf(user.role) }
+    var hiddenFromSearch by remember(user.id, user.hiddenFromSearch) { mutableStateOf(user.hiddenFromSearch) }
+    var roomPermissions by remember(user.id, user.roomPermissions) { mutableStateOf(user.roomPermissions) }
     var isSaving by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -1598,11 +1623,13 @@ private fun EditUserDialog(
                 enabled = !isSaving,
                 onClick = {
                     isSaving = true
-                    AdminApiClient.updateUser(
+                    val targetPerms = if (user.isSuperManager) user.roomPermissions else roomPermissions
+                    val targetEmail = if (user.isSuperManager) null else email
+                    AdminApiClient.updateUserWithResult(
                         context = context,
                         targetIdOrUsername = user.id.ifBlank { user.username },
                         displayName = displayName,
-                        email = if (user.isSuperManager) null else email,
+                        email = targetEmail,
                         phone = phone,
                         newPassword = newPassword.ifBlank { null },
                         role = selectedRole,
@@ -1610,11 +1637,19 @@ private fun EditUserDialog(
                         banReason = null,
                         hiddenFromSearch = hiddenFromSearch,
                         roomPermissions = if (user.isSuperManager) null else roomPermissions
-                    ) { ok, err ->
+                    ) { ok, serverUser, err ->
                         isSaving = false
                         if (ok) {
+                            val optimistic = serverUser ?: user.copy(
+                                displayName = displayName.trim().ifBlank { user.displayName },
+                                email = targetEmail?.trim() ?: user.email,
+                                phone = phone.trim(),
+                                role = selectedRole,
+                                hiddenFromSearch = hiddenFromSearch,
+                                roomPermissions = targetPerms
+                            )
                             Toast.makeText(context, "تم حفظ التغييرات", Toast.LENGTH_SHORT).show()
-                            onSaved()
+                            onSaved(optimistic)
                         } else {
                             Toast.makeText(context, err ?: "فشل التعديل", Toast.LENGTH_LONG).show()
                         }

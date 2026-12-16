@@ -1842,7 +1842,11 @@ object ZegoCallManager {
         syncDiagnosticStates("joinWatchParty initializing channel=$cleanRoomId")
         pushTelemetry(forceImmediate = true)
 
-        RealVoipEngine.ensureWatchPartyAudioReady(appCtx, true)
+        val alreadyActiveForRoom = (activeLoginTargetRoomId == cleanRoomId || loggedInRoomId == cleanRoomId) &&
+            roomLoginState != RoomLoginState.IDLE
+        if (!alreadyActiveForRoom) {
+            RealVoipEngine.ensureWatchPartyAudioReady(appCtx, true)
+        }
         agoraEngine?.let { eg ->
             switchOutOfCurrentRoomIfNeeded(eg, cleanRoomId)
         }
@@ -1873,8 +1877,10 @@ object ZegoCallManager {
                         (roomLoginState == RoomLoginState.LOGGED_IN || roomLoginState == RoomLoginState.LOGGING_IN)
 
                     currentRoomId = cleanRoomId
-                    isSpeakerOn.set(true)
-                    applyVoiceAudioSettings(engine, speaker = true)
+                    if (!alreadyJoiningOrJoined) {
+                        isSpeakerOn.set(true)
+                        applyVoiceAudioSettings(engine, speaker = true)
+                    }
 
                     if (!alreadyJoiningOrJoined) {
                         val wantAudio = !isStealthMode && isWatchPartyAudioOn.get() && hasRecordAudioPermission(appCtx)

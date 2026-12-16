@@ -375,6 +375,37 @@ object AdminApiClient {
         roomPermissions: AdminRoomPermissions? = null,
         callback: (Boolean, String?) -> Unit
     ) {
+        updateUserWithResult(
+            context = context,
+            targetIdOrUsername = targetIdOrUsername,
+            displayName = displayName,
+            email = email,
+            phone = phone,
+            newPassword = newPassword,
+            role = role,
+            isBanned = isBanned,
+            banReason = banReason,
+            hiddenFromSearch = hiddenFromSearch,
+            roomPermissions = roomPermissions
+        ) { ok, _, err ->
+            callback(ok, err)
+        }
+    }
+
+    fun updateUserWithResult(
+        context: Context,
+        targetIdOrUsername: String,
+        displayName: String?,
+        email: String?,
+        phone: String?,
+        newPassword: String?,
+        role: String?,
+        isBanned: Boolean?,
+        banReason: String?,
+        hiddenFromSearch: Boolean? = null,
+        roomPermissions: AdminRoomPermissions? = null,
+        callback: (Boolean, AdminUser?, String?) -> Unit
+    ) {
         val body = JSONObject().apply {
             if (displayName != null) put("display_name", displayName.trim())
             if (email != null) put("email", email.trim())
@@ -398,8 +429,20 @@ object AdminApiClient {
             }
         }
         val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
-        executeWithFallback(context, "/api/admin/users/$encoded", "PUT", body.toString()) { ok, _, err ->
-            callback(ok, err)
+        executeWithFallback(context, "/api/admin/users/$encoded", "PUT", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, null, err)
+                return@executeWithFallback
+            }
+            var parsedUser: AdminUser? = null
+            try {
+                val json = JSONObject(resp)
+                val uObj = json.optJSONObject("user")
+                if (uObj != null) {
+                    parsedUser = parseUser(uObj)
+                }
+            } catch (_: Exception) {}
+            callback(true, parsedUser, err)
         }
     }
 

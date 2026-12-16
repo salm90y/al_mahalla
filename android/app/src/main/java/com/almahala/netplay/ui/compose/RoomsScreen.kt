@@ -1,5 +1,6 @@
 package com.almahala.netplay.ui.compose
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -76,13 +77,10 @@ fun RoomsScreen(
     val allowTv = isManager || (currentUserProfile?.allowTvRoom ?: false)
     val allowM3u = isManager || (currentUserProfile?.allowM3uRoom ?: false)
     val accessibleM3uRooms = remember { mutableStateListOf<CloudflareClient.M3uRoomItem>() }
+    val pendingInvites = YouTubeRoomManager.pendingInvitesState
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    fun refreshM3uRooms(canAccessM3u: Boolean) {
-        if (!canAccessM3u) {
-            accessibleM3uRooms.clear()
-            return
-        }
+    fun refreshM3uRooms() {
         CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
             accessibleM3uRooms.clear()
             accessibleM3uRooms.addAll(list)
@@ -94,20 +92,12 @@ fun RoomsScreen(
         if (localProfile != null) {
             currentUserProfile = localProfile
         }
-        val localIsManager = isAdmin || (localProfile?.let {
-            it.id.equals("u_ahmed_1986", ignoreCase = true) ||
-                it.username.equals("ahmed", ignoreCase = true) ||
-                it.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
-        } == true)
-        refreshM3uRooms(localIsManager || (localProfile?.allowM3uRoom ?: false))
+        refreshM3uRooms()
+        YouTubeRoomManager.fetchPendingRoomInvites(context) {}
         CloudflareClient.refreshCurrentUserFlags(context) { updated ->
             if (updated != null) {
                 currentUserProfile = updated
-                val nextIsManager = isAdmin ||
-                    updated.id.equals("u_ahmed_1986", ignoreCase = true) ||
-                    updated.username.equals("ahmed", ignoreCase = true) ||
-                    updated.email.equals("ahmed1986y5@gmail.com", ignoreCase = true)
-                refreshM3uRooms(nextIsManager || updated.allowM3uRoom)
+                refreshM3uRooms()
             }
         }
     }
@@ -216,6 +206,131 @@ fun RoomsScreen(
                 room.title.contains(trimmedQuery, ignoreCase = true) ||
                 room.subtitle.contains(trimmedQuery, ignoreCase = true) ||
                 room.badgeText.contains(trimmedQuery, ignoreCase = true)
+        }
+    }
+    val filteredInvites = remember(trimmedQuery, pendingInvites.toList()) {
+        pendingInvites.filter { inv ->
+            trimmedQuery.isEmpty() ||
+                inv.roomTitle.contains(trimmedQuery, ignoreCase = true) ||
+                inv.inviterName.contains(trimmedQuery, ignoreCase = true) ||
+                inv.roomCode.contains(trimmedQuery, ignoreCase = true)
+        }
+    }
+    val invitedOnlyM3uRooms = remember(hasM3uAccess, trimmedQuery, accessibleM3uRooms.toList(), filteredInvites) {
+        if (hasM3uAccess) {
+            emptyList()
+        } else {
+            val inviteRoomIds = filteredInvites.map { it.roomId }.toSet()
+            accessibleM3uRooms.filter { m ->
+                !inviteRoomIds.contains(m.roomId) && (
+                    trimmedQuery.isEmpty() ||
+                        m.title.contains(trimmedQuery, ignoreCase = true) ||
+                        m.roomCode.contains(trimmedQuery, ignoreCase = true) ||
+                        m.hostName.contains(trimmedQuery, ignoreCase = true)
+                    )
+            }
+        }
+    }
+
+    fun openInvitedRoom(inv: RoomInviteItem) {
+        YouTubeRoomManager.respondToRoomInvite(context, inv.id, "accepted")
+        val resolvedType = inv.roomType.ifBlank {
+            when {
+                inv.roomId.startsWith("mov_", ignoreCase = true) || inv.roomCode.startsWith("#MOV", ignoreCase = true) -> "movies"
+                inv.roomId.startsWith("tv_", ignoreCase = true) || inv.roomCode.startsWith("#TV", ignoreCase = true) -> "tv"
+                inv.roomId.startsWith("m3u_", ignoreCase = true) || inv.roomCode.startsWith("#M3U", ignoreCase = true) -> "m3u"
+                else -> "youtube"
+            }
+        }
+        when (resolvedType) {
+            "movies" -> {
+                MoviesRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                    if (latest == null) {
+                        Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                        return@getRoomLatest
+                    }
+                    RoomNavState.setRoom(
+                        roomId = inv.roomId,
+                        streamUrl = latest.streamUrl,
+                        roomTitle = latest.title.ifBlank { inv.roomTitle },
+                        roomCode = latest.roomCode.ifBlank { inv.roomCode },
+                        isStealth = false
+                    )
+                    try {
+                        navController.navigate("movies_room") { launchSingleTop = true }
+                    } catch (_: Throwable) {}
+                }
+            }
+            "tv" -> {
+                TvChannelsRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                    if (latest == null) {
+                        Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                        return@getRoomLatest
+                    }
+                    RoomNavState.setRoom(
+                        roomId = inv.roomId,
+                        streamUrl = latest.streamUrl,
+                        roomTitle = latest.title.ifBlank { inv.roomTitle },
+                        roomCode = latest.roomCode.ifBlank { inv.roomCode },
+                        isStealth = false
+                    )
+                    try {
+                        navController.navigate("tv_room") { launchSingleTop = true }
+                    } catch (_: Throwable) {}
+                }
+            }
+            "m3u" -> {
+                CloudflareClient.fetchM3uRoomLatestWithStatus(context, inv.roomId) { latest, httpCode ->
+                    if (latest == null || httpCode == 403 || httpCode == 404) {
+                        Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق هذه الغرفة", Toast.LENGTH_SHORT).show()
+                        return@fetchM3uRoomLatestWithStatus
+                    }
+                    RoomNavState.setRoom(
+                        roomId = inv.roomId,
+                        streamUrl = latest.streamUrl,
+                        roomTitle = latest.title.ifBlank { inv.roomTitle },
+                        roomCode = latest.roomCode.ifBlank { inv.roomCode },
+                        isStealth = false,
+                        m3uContent = latest.m3uContent,
+                        m3uInvitedIds = latest.invitedUserIds
+                    )
+                    try {
+                        navController.navigate("m3u_room") { launchSingleTop = true }
+                    } catch (_: Throwable) {}
+                }
+            }
+            else -> {
+                YouTubeRoomManager.getRoomLatest(context, inv.roomId) { latest ->
+                    if (latest == null) {
+                        Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                        return@getRoomLatest
+                    }
+                    val vId = latest.videoId
+                    val title = latest.title.ifBlank { inv.roomTitle }
+                    val code = latest.roomCode.ifBlank { inv.roomCode }
+                    YouTubeRoomManager.recordVisitedRoom(
+                        context = context.applicationContext,
+                        roomId = inv.roomId,
+                        roomCode = code,
+                        title = title,
+                        hostName = latest.hostName.ifBlank { inv.inviterName },
+                        hostId = latest.hostId.ifBlank { inv.inviterId },
+                        videoId = vId,
+                        currentVideoTitle = latest.currentVideoTitle,
+                        privacyMode = latest.privacyMode
+                    )
+                    RoomNavState.setRoom(
+                        roomId = inv.roomId,
+                        videoId = vId,
+                        roomTitle = title,
+                        roomCode = code,
+                        isStealth = false
+                    )
+                    try {
+                        navController.navigate("youtube_room") { launchSingleTop = true }
+                    } catch (_: Throwable) {}
+                }
+            }
         }
     }
 
@@ -340,8 +455,8 @@ fun RoomsScreen(
                 }
             }
 
-            // 3. Rooms Cards
-            if (filteredRooms.isEmpty()) {
+            // 3. Rooms & Invitations Cards
+            if (filteredRooms.isEmpty() && filteredInvites.isEmpty() && invitedOnlyM3uRooms.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -395,24 +510,199 @@ fun RoomsScreen(
                     verticalArrangement = Arrangement.spacedBy(11.dp),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 92.dp)
                 ) {
-                    item {
-                        RoomSectionHeader(
-                            title = "الغرف التفاعلية والبث المباشر",
-                            titleColor = titleColor
-                        )
+                    if (filteredInvites.isNotEmpty()) {
+                        item {
+                            RoomSectionHeader(
+                                title = "الدعوات الواردة (${filteredInvites.size})",
+                                titleColor = titleColor
+                            )
+                        }
+                        items(filteredInvites, key = { "inv_${it.id}" }) { inv ->
+                            val typeLabel = when (inv.roomType.lowercase()) {
+                                "movies" -> "أفلام"
+                                "tv" -> "قنوات"
+                                "m3u" -> "M3U"
+                                else -> "يوتيوب"
+                            }
+                            Surface(
+                                onClick = { openInvitedRoom(inv) },
+                                shape = RoundedCornerShape(18.dp),
+                                color = surfaceBg,
+                                shadowElevation = 2.dp,
+                                border = BorderStroke(1.3.dp, primaryBlue.copy(alpha = 0.5f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(
+                                                Brush.linearGradient(
+                                                    listOf(Color(0xFF2563EB), Color(0xFF0EA5E9))
+                                                )
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MarkEmailUnread,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = inv.roomTitle.ifBlank { "دعوة غرفة مشاهدة" },
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = titleColor,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            Surface(shape = RoundedCornerShape(7.dp), color = primarySoft) {
+                                                Text(
+                                                    text = typeLabel,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = primaryBlue,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = "دعوة من ${inv.inviterName} • ${inv.roomCode}",
+                                            fontSize = 11.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            color = subtitleColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    IconButton(
+                                        onClick = { YouTubeRoomManager.respondToRoomInvite(context, inv.id, "declined") },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "رفض",
+                                            tint = Color(0xFFEF4444),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Surface(
+                                        onClick = { openInvitedRoom(inv) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = primaryBlue,
+                                        modifier = Modifier.height(32.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = "دخول",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color.White
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Default.ChevronLeft,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    items(filteredRooms, key = { it.type.name }) { room ->
-                        FeaturedRoomCard(
-                            room = room,
-                            surfaceBg = surfaceBg,
-                            borderColor = borderColor,
-                            titleColor = titleColor,
-                            subtitleColor = subtitleColor,
-                            primaryBlue = primaryBlue,
-                            primarySoft = primarySoft,
-                            onClick = { openRoom(room) }
-                        )
+                    if (invitedOnlyM3uRooms.isNotEmpty()) {
+                        item {
+                            RoomSectionHeader(
+                                title = "غرف خاصة مدعو لها",
+                                titleColor = titleColor
+                            )
+                        }
+                        items(invitedOnlyM3uRooms, key = { "m3u_inv_${it.roomId}" }) { mRoom ->
+                            FeaturedRoomCard(
+                                room = RoomItemData(
+                                    type = RoomType.M3U_ADMIN,
+                                    title = mRoom.title.ifBlank { "غرفة مشاهدة خاصة" },
+                                    subtitle = "غرفة M3U • ${mRoom.roomCode}",
+                                    icon = Icons.Default.PlaylistPlay,
+                                    badgeText = "مدعو"
+                                ),
+                                surfaceBg = surfaceBg,
+                                borderColor = borderColor,
+                                titleColor = titleColor,
+                                subtitleColor = subtitleColor,
+                                primaryBlue = primaryBlue,
+                                primarySoft = primarySoft,
+                                onClick = {
+                                    CloudflareClient.fetchM3uRoomLatestWithStatus(context, mRoom.roomId) { latest, httpCode ->
+                                        if (latest == null || httpCode == 403 || httpCode == 404) {
+                                            Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق هذه الغرفة", Toast.LENGTH_SHORT).show()
+                                            return@fetchM3uRoomLatestWithStatus
+                                        }
+                                        RoomNavState.setRoom(
+                                            roomId = mRoom.roomId,
+                                            streamUrl = latest.streamUrl,
+                                            roomTitle = latest.title.ifBlank { mRoom.title },
+                                            roomCode = latest.roomCode.ifBlank { mRoom.roomCode },
+                                            isStealth = false,
+                                            m3uContent = latest.m3uContent,
+                                            m3uInvitedIds = latest.invitedUserIds
+                                        )
+                                        try {
+                                            navController.navigate("m3u_room") { launchSingleTop = true }
+                                        } catch (_: Throwable) {}
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (filteredRooms.isNotEmpty()) {
+                        item {
+                            RoomSectionHeader(
+                                title = "الغرف التفاعلية والبث المباشر",
+                                titleColor = titleColor
+                            )
+                        }
+
+                        items(filteredRooms, key = { it.type.name }) { room ->
+                            FeaturedRoomCard(
+                                room = room,
+                                surfaceBg = surfaceBg,
+                                borderColor = borderColor,
+                                titleColor = titleColor,
+                                subtitleColor = subtitleColor,
+                                primaryBlue = primaryBlue,
+                                primarySoft = primarySoft,
+                                onClick = { openRoom(room) }
+                            )
+                        }
                     }
                 }
             }
