@@ -140,11 +140,12 @@ fun AdminDashboardRoot(
             if (showSpinner) isRefreshing = false
         }
         val onUsersLoaded: (Boolean, List<AdminUser>, String?) -> Unit = { ok, list, err ->
-            if (requestEpoch != syncEpoch) return@onUsersLoaded
-            if (ok) {
-                allUsers = list
-            } else if (showSpinner && !err.isNullOrBlank()) {
-                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+            if (requestEpoch == syncEpoch) {
+                if (ok) {
+                    allUsers = list
+                } else if (showSpinner && !err.isNullOrBlank()) {
+                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                }
             }
         }
         if (forceDeepSync) {

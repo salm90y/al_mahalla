@@ -1278,6 +1278,7 @@ fun M3uRoomScreen(
     var browserLastUrl by remember(roomId) { mutableStateOf("https://www.google.com") }
     val browserCapturedStreams = remember(roomId) { mutableStateListOf<M3uCapturedStreamItem>() }
     val browserRejectedUrls = remember(roomId) { mutableStateListOf<String>() }
+    var settingsShowShortCaptured by remember(roomId) { mutableStateOf(false) }
     val savedPlaylists = remember { mutableStateListOf<CloudflareClient.AdminM3uPlaylistItem>() }
 
     // Playback State (Retained)
@@ -1729,6 +1730,40 @@ fun M3uRoomScreen(
                 }
             } catch (_: Exception) { withContext(Dispatchers.Main) { isSendingImage = false } }
         }
+    }
+
+    fun applyCapturedStreamToRoomPlayer(item: M3uCapturedStreamItem) {
+        val cleanUrl = item.url.trim()
+        if (cleanUrl.isBlank()) return
+        m3uUrlInput = cleanUrl
+        val streamTitle = item.title.ifBlank { "بث ${item.formatLabel}" }
+        val newChannel = ParsedM3uChannel(
+            id = "web_${cleanUrl.hashCode()}",
+            name = streamTitle,
+            streamUrl = cleanUrl,
+            groupTitle = "ملتقط من الويب"
+        )
+        if (parsedChannels.none { it.streamUrl == cleanUrl }) {
+            parsedChannels.add(0, newChannel)
+        }
+        lastLocalChannelSwitchAt = System.currentTimeMillis()
+        lastServerStreamUrl = cleanUrl
+        MediaStreamPlaybackHolder.selectAndLoadStream(
+            context = context,
+            roomId = zegoRoomId,
+            streamUrl = cleanUrl,
+            title = streamTitle,
+            autoPlay = true,
+            forceReload = true,
+            liveHint = if (item.isLive) true else if (item.durationSec != null && item.durationSec > 0L) false else null
+        )
+        if (hasPlaybackPermission) {
+            CloudflareClient.updateM3uRoomStream(context, zegoRoomId, cleanUrl, streamTitle)
+            syncSocket.broadcastMovieChange(cleanUrl, streamTitle, "")
+        }
+        activeSubTab = M3uRoomSubTab.PLAYER
+        showGoogleWebBrowser = false
+        Toast.makeText(context, "تم تحويل الفيديو إلى المشغل (${item.formatLabel})", Toast.LENGTH_SHORT).show()
     }
 
     fun stopAudioNote(send: Boolean) {
@@ -2329,6 +2364,257 @@ fun M3uRoomScreen(
                                     }
                                 }
 
+                                // 1.5 Captured Video Links from Web Browser Sniffer
+                                val settingsValidCaptured = browserCapturedStreams.filter { isCapturedAudioAndVideoValid(it) }
+                                val settingsShortCapturedCount = settingsValidCaptured.count {
+                                    !it.isLive && it.durationSec != null && it.durationSec > 0L && it.durationSec < 600L
+                                }
+                                val settingsDisplayCaptured = settingsValidCaptured
+                                    .filter { settingsShowShortCaptured || it.isLive || it.durationSec == null || it.durationSec >= 600L }
+                                    .sortedWith(
+                                        compareByDescending<M3uCapturedStreamItem> { (it.durationSec ?: 0L) >= 600L || it.isLive }
+                                            .thenByDescending { it.heightPx }
+                                            .thenByDescending { it.durationSec ?: 0L }
+                                    )
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isDark) DarkSurface else Color.White,
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(Icons.Default.Link, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(19.dp))
+                                                Text(
+                                                    text = "الروابط الملتقطة (${settingsDisplayCaptured.size})",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                if (settingsShortCapturedCount > 0 || settingsShowShortCaptured) {
+                                                    Surface(
+                                                        onClick = { settingsShowShortCaptured = !settingsShowShortCaptured },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = if (!settingsShowShortCaptured) Color(0xFF2563EB).copy(alpha = 0.12f) else Color(0xFFF59E0B).copy(alpha = 0.16f),
+                                                        border = BorderStroke(1.dp, if (!settingsShowShortCaptured) Color(0xFF2563EB).copy(alpha = 0.35f) else Color(0xFFF59E0B))
+                                                    ) {
+                                                        Text(
+                                                            text = if (!settingsShowShortCaptured) "عرض <10د ($settingsShortCapturedCount)" else "فوق 10د فقط",
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = if (!settingsShowShortCaptured) Color(0xFF2563EB) else Color(0xFFD97706),
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                                if (browserCapturedStreams.isNotEmpty()) {
+                                                    Surface(
+                                                        onClick = {
+                                                            browserCapturedStreams.clear()
+                                                            browserRejectedUrls.clear()
+                                                        },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = Color(0xFFEF4444).copy(alpha = 0.12f),
+                                                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.3f))
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Delete,
+                                                            contentDescription = "مسح الروابط",
+                                                            tint = Color(0xFFDC2626),
+                                                            modifier = Modifier.padding(5.dp).size(15.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Surface(
+                                                    onClick = { showGoogleWebBrowser = true },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = Color(0xFF2563EB).copy(alpha = 0.12f),
+                                                    border = BorderStroke(1.dp, Color(0xFF2563EB).copy(alpha = 0.35f))
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.Public, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(13.dp))
+                                                        Text("المتصفح", fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (settingsDisplayCaptured.isEmpty()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
+                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = if (settingsShortCapturedCount > 0) {
+                                                        "توجد $settingsShortCapturedCount روابط أقل من 10 دقائق — اضغط «عرض <10د» لإظهارها"
+                                                    } else {
+                                                        "لا توجد روابط ملتقطة بعد. افتح متصفح الويب وشغّل الفيديو لالتقاط الروابط وعرضها هنا."
+                                                    },
+                                                    fontSize = 11.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                                )
+                                            }
+                                        } else {
+                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                settingsDisplayCaptured.take(25).forEach { stream ->
+                                                    val isActiveCaptured = currentStreamUrl.equals(stream.url, ignoreCase = true)
+                                                    Surface(
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        color = if (isActiveCaptured) {
+                                                            if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.32f) else Color(0xFFEFF6FF)
+                                                        } else {
+                                                            if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
+                                                        },
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (isActiveCaptured) Color(0xFF2563EB) else if (isDark) DarkBorder else Color(0xFFE2E8F0)
+                                                        ),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Column(
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                            ) {
+                                                                Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF2563EB).copy(alpha = 0.14f)) {
+                                                                    Text(
+                                                                        text = stream.formatLabel,
+                                                                        fontSize = 9.5.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        color = Color(0xFF2563EB),
+                                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                    )
+                                                                }
+                                                                if (stream.resolutionLabel.isNotBlank()) {
+                                                                    Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF7C3AED).copy(alpha = 0.14f)) {
+                                                                        Text(
+                                                                            text = stream.resolutionLabel,
+                                                                            fontSize = 9.5.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = if (isDark) Color(0xFFC4B5FD) else Color(0xFF6D28D9),
+                                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                        )
+                                                                    }
+                                                                }
+                                                                Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF0EA5E9).copy(alpha = 0.14f)) {
+                                                                    Text(
+                                                                        text = if (!stream.probeCompleted) "جاري الفحص..." else formatCapturedDuration(stream.durationSec, stream.isLive),
+                                                                        fontSize = 9.5.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        fontFamily = TajawalFontFamily,
+                                                                        color = if (isDark) Color(0xFF7DD3FC) else Color(0xFF0369A1),
+                                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                    )
+                                                                }
+                                                                Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF10B981).copy(alpha = 0.14f)) {
+                                                                    Text(
+                                                                        text = if (stream.hasAudio == true && stream.hasVideo == true) "صوت وصورة ✓" else "صوت وصورة",
+                                                                        fontSize = 9.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        fontFamily = TajawalFontFamily,
+                                                                        color = if (isDark) Color(0xFF6EE7B7) else Color(0xFF047857),
+                                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                            if (stream.title.isNotBlank()) {
+                                                                Text(
+                                                                    text = stream.title,
+                                                                    fontSize = 11.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    fontFamily = TajawalFontFamily,
+                                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis
+                                                                )
+                                                            }
+                                                            Text(
+                                                                text = stream.url,
+                                                                fontSize = 10.sp,
+                                                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.End,
+                                                                verticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                Surface(
+                                                                    onClick = { copyCapturedStreamUrl(context, stream.url) },
+                                                                    shape = RoundedCornerShape(8.dp),
+                                                                    color = if (isDark) DarkSurface else Color.White,
+                                                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFCBD5E1))
+                                                                ) {
+                                                                    Row(
+                                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                                        verticalAlignment = Alignment.CenterVertically,
+                                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                                    ) {
+                                                                        Icon(Icons.Default.ContentCopy, contentDescription = "نسخ الرابط", tint = Color(0xFF2563EB), modifier = Modifier.size(13.dp))
+                                                                        Text("نسخ الرابط", fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
+                                                                    }
+                                                                }
+                                                                Spacer(modifier = Modifier.width(6.dp))
+                                                                Surface(
+                                                                    onClick = { applyCapturedStreamToRoomPlayer(stream) },
+                                                                    shape = RoundedCornerShape(8.dp),
+                                                                    color = if (isActiveCaptured) Color(0xFF10B981) else Color(0xFF2563EB)
+                                                                ) {
+                                                                    Row(
+                                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                                        verticalAlignment = Alignment.CenterVertically,
+                                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                                    ) {
+                                                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                                                        Text(
+                                                                            text = if (isActiveCaptured) "يعمل الآن" else "تشغيل بالمشغل",
+                                                                            fontSize = 10.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            fontFamily = TajawalFontFamily,
+                                                                            color = Color.White
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // 2. Playback Controls & Sleek Seek Bar above Pause Button
                                 Surface(shape = RoundedCornerShape(16.dp), color = if (isDark) DarkSurface else Color.White, border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)), modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2654,38 +2940,7 @@ fun M3uRoomScreen(
                 }
             },
             onConfirmConvertToPlayer = { item ->
-                val cleanUrl = item.url.trim()
-                if (cleanUrl.isNotBlank()) {
-                    m3uUrlInput = cleanUrl
-                    val streamTitle = item.title.ifBlank { "بث ${item.formatLabel}" }
-                    val newChannel = ParsedM3uChannel(
-                        id = "web_${cleanUrl.hashCode()}",
-                        name = streamTitle,
-                        streamUrl = cleanUrl,
-                        groupTitle = "ملتقط من الويب"
-                    )
-                    if (parsedChannels.none { it.streamUrl == cleanUrl }) {
-                        parsedChannels.add(0, newChannel)
-                    }
-                    lastLocalChannelSwitchAt = System.currentTimeMillis()
-                    lastServerStreamUrl = cleanUrl
-                    MediaStreamPlaybackHolder.selectAndLoadStream(
-                        context = context,
-                        roomId = zegoRoomId,
-                        streamUrl = cleanUrl,
-                        title = streamTitle,
-                        autoPlay = true,
-                        forceReload = true,
-                        liveHint = if (item.isLive) true else if (item.durationSec != null && item.durationSec > 0L) false else null
-                    )
-                    if (hasPlaybackPermission) {
-                        CloudflareClient.updateM3uRoomStream(context, zegoRoomId, cleanUrl, streamTitle)
-                        syncSocket.broadcastMovieChange(cleanUrl, streamTitle, "")
-                    }
-                    activeSubTab = M3uRoomSubTab.PLAYER
-                    showGoogleWebBrowser = false
-                    Toast.makeText(context, "تم تحويل الفيديو إلى المشغل (${item.formatLabel})", Toast.LENGTH_SHORT).show()
-                }
+                applyCapturedStreamToRoomPlayer(item)
             },
             onDismiss = { showGoogleWebBrowser = false }
         )
@@ -2749,6 +3004,13 @@ private fun copyCapturedStreamUrl(context: Context, url: String) {
         cm.setPrimaryClip(ClipData.newPlainText("رابط الفيديو", url))
         Toast.makeText(context, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
     } catch (_: Throwable) {}
+}
+
+private fun isCapturedAudioAndVideoValid(item: M3uCapturedStreamItem): Boolean {
+    val lower = item.url.lowercase()
+    if (lower.contains("audio_only") || lower.contains("mime=audio") || lower.contains("type=audio")) return false
+    if (item.hasVideo == false || item.hasAudio == false) return false
+    return true
 }
 
 private fun resolveRelativeHlsUrl(baseUrl: String, line: String): String {
