@@ -124,7 +124,10 @@ fun AdminDashboardRoot(
 
     fun mergeProtectedUsers(incoming: List<AdminUser>): List<AdminUser> {
         val nowMs = System.currentTimeMillis()
-        recentlyEditedUsers.entries.removeAll { (_, pair) -> nowMs - pair.second > 15_000L }
+        val expiredKeys = recentlyEditedUsers.entries
+            .filter { nowMs - it.value.second > 15_000L }
+            .map { it.key }
+        expiredKeys.forEach { recentlyEditedUsers.remove(it) }
         if (recentlyEditedUsers.isEmpty()) return incoming
         return incoming.map { item ->
             val keys = listOf(item.id, item.username, item.email)

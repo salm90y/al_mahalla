@@ -3521,7 +3521,7 @@ export default {
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Range, X-File-Name, X-Admin-App, X-User-Id, X-User-Name, X-Target-Room, X-Item-Title, X-Media-Title, X-Invited-Users, X-R2-Key, X-Upload-Id, X-Part-Number, X-Version-Code, X-Version-Name, X-Release-Notes",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Range, Cache-Control, X-Proxy-Cookie, X-Proxy-Referer, X-File-Name, X-Admin-App, X-User-Id, X-User-Name, X-Target-Room, X-Item-Title, X-Media-Title, X-Invited-Users, X-R2-Key, X-Upload-Id, X-Part-Number, X-Version-Code, X-Version-Name, X-Release-Notes",
     };
 
     if (method === "OPTIONS") {

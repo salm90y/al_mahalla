@@ -3923,54 +3923,70 @@ private fun M3uWebBrowserSnifferDialog(
                                                     isUserGesture: Boolean,
                                                     resultMsg: Message?
                                                 ): Boolean {
-                                                    val hitUrl = view?.hitTestResult?.extra?.trim().orEmpty()
-                                                    val directResolved = resolveWebNavigationUrl(hitUrl)
-                                                    if (directResolved != null) {
-                                                        mainHandler.post {
-                                                            if (detectCapturedMediaFormat(directResolved) != null) {
-                                                                handleDetectedUrl(directResolved)
-                                                            } else {
-                                                                webViewRef.get()?.loadUrl(directResolved)
-                                                            }
-                                                        }
-                                                        return true
-                                                    }
-                                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                                    val tempWebView = WebView(view?.context ?: ctx)
-                                                    tempWebView.settings.javaScriptEnabled = true
-                                                    tempWebView.webViewClient = object : WebViewClient() {
-                                                        private var handled = false
-                                                        private fun forwardUrl(raw: String): Boolean {
-                                                            if (handled) return true
-                                                            handled = true
-                                                            val resolved = resolveWebNavigationUrl(raw)
-                                                            mainHandler.post {
-                                                                if (resolved != null) {
-                                                                    if (detectCapturedMediaFormat(resolved) != null) {
-                                                                        handleDetectedUrl(resolved)
-                                                                    } else {
-                                                                        webViewRef.get()?.loadUrl(resolved)
-                                                                    }
-                                                                }
+                                                    val transport = resultMsg?.obj as? WebView.WebViewTransport
+                                                    if (transport != null) {
+                                                        val tempWebView = WebView(view?.context ?: ctx)
+                                                        tempWebView.settings.javaScriptEnabled = true
+                                                        var handled = false
+                                                        val cleanupTask = Runnable {
+                                                            if (!handled) {
+                                                                handled = true
                                                                 runCatching {
                                                                     tempWebView.stopLoading()
                                                                     tempWebView.destroy()
                                                                 }
                                                             }
-                                                            return true
                                                         }
-                                                        override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
-                                                            return forwardUrl(req?.url?.toString().orEmpty())
-                                                        }
-                                                        override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                                                            if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
-                                                                forwardUrl(url)
+                                                        mainHandler.postDelayed(cleanupTask, 8000L)
+                                                        tempWebView.webViewClient = object : WebViewClient() {
+                                                            private fun forwardUrl(raw: String): Boolean {
+                                                                if (handled) return true
+                                                                handled = true
+                                                                mainHandler.removeCallbacks(cleanupTask)
+                                                                val resolved = resolveWebNavigationUrl(raw)
+                                                                mainHandler.post {
+                                                                    if (resolved != null) {
+                                                                        if (detectCapturedMediaFormat(resolved) != null) {
+                                                                            handleDetectedUrl(resolved)
+                                                                        } else {
+                                                                            webViewRef.get()?.loadUrl(resolved)
+                                                                        }
+                                                                    }
+                                                                    runCatching {
+                                                                        tempWebView.stopLoading()
+                                                                        tempWebView.destroy()
+                                                                    }
+                                                                }
+                                                                return true
+                                                            }
+                                                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                                                return forwardUrl(req?.url?.toString().orEmpty())
+                                                            }
+                                                            override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                                                if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
+                                                                    forwardUrl(url)
+                                                                }
                                                             }
                                                         }
+                                                        transport.webView = tempWebView
+                                                        resultMsg.sendToTarget()
+                                                        return true
                                                     }
-                                                    transport.webView = tempWebView
-                                                    resultMsg.sendToTarget()
-                                                    return true
+                                                    val hit = view?.hitTestResult
+                                                    if (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE) {
+                                                        val directResolved = resolveWebNavigationUrl(hit.extra.orEmpty())
+                                                        if (directResolved != null) {
+                                                            mainHandler.post {
+                                                                if (detectCapturedMediaFormat(directResolved) != null) {
+                                                                    handleDetectedUrl(directResolved)
+                                                                } else {
+                                                                    webViewRef.get()?.loadUrl(directResolved)
+                                                                }
+                                                            }
+                                                            return true
+                                                        }
+                                                    }
+                                                    return false
                                                 }
                                             }
                                             webViewClient = object : WebViewClient() {
