@@ -121,6 +121,7 @@ object YouTubeRoomPlaybackHolder {
         private set
     var totalDurationSec by mutableFloatStateOf(100f)
         private set
+    @Volatile private var hasMeasuredDuration = false
     var pendingSeekSec by mutableFloatStateOf(0f)
     var lastVideoSizeWidth by mutableIntStateOf(0)
         private set
@@ -328,7 +329,7 @@ object YouTubeRoomPlaybackHolder {
             if (video.title.isNotBlank() && currentVideo.title != video.title) {
                 currentVideo = currentVideo.copy(title = video.title)
             }
-            if (seekSec > 0f) {
+            if (seekSec > 0f && kotlin.math.abs(currentPositionSec - seekSec) > 1.5f) {
                 seekTo(seekSec)
             }
             if (autoPlay != isPlaying) {
@@ -352,6 +353,8 @@ object YouTubeRoomPlaybackHolder {
         useWebViewFallback = false
         webViewCrashFallback = false
         isMediaPrepared = false
+        hasMeasuredDuration = false
+        totalDurationSec = 100f
         isPlaying = autoPlay
         lastLocalControlAtMs = System.currentTimeMillis()
         currentPositionSec = seekSec.coerceAtLeast(0f)
@@ -485,6 +488,7 @@ object YouTubeRoomPlaybackHolder {
                             val durMs = player.duration
                             if (durMs > 0L && durMs != C.TIME_UNSET) {
                                 totalDurationSec = durMs / 1000f
+                                hasMeasuredDuration = true
                             }
                             if (pendingSeekSec > 1.2f) {
                                 val targetMs = (pendingSeekSec * 1000f).toLong()
@@ -627,6 +631,7 @@ object YouTubeRoomPlaybackHolder {
                     val posMs = player.currentPosition
                     if (durMs > 0L && durMs != C.TIME_UNSET) {
                         totalDurationSec = durMs / 1000f
+                        hasMeasuredDuration = true
                     }
                     if (posMs >= 0L) {
                         val posSec = posMs / 1000f
@@ -827,7 +832,10 @@ object YouTubeRoomPlaybackHolder {
             }
             currentPositionSec = currSec.coerceAtLeast(0f)
         }
-        if (durSec > 0f) totalDurationSec = durSec
+        if (durSec > 0f) {
+            totalDurationSec = durSec
+            hasMeasuredDuration = true
+        }
     }
 
     fun setPlaybackPlaying(context: Context, play: Boolean, fromSystemInterrupt: Boolean = false) {
@@ -872,7 +880,14 @@ object YouTubeRoomPlaybackHolder {
 
     fun seekTo(targetSec: Float) {
         lastLocalControlAtMs = System.currentTimeMillis()
-        val safeSec = targetSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
+        val safeSec = if (hasMeasuredDuration && totalDurationSec > 1f) {
+            targetSec.coerceIn(0f, totalDurationSec)
+        } else {
+            targetSec.coerceAtLeast(0f)
+        }
+        if (kotlin.math.abs(currentPositionSec - safeSec) < 1.0f && pendingSeekSec <= 0.5f && (isMediaPrepared || useWebViewFallback)) {
+            return
+        }
         currentPositionSec = safeSec
         pendingSeekSec = safeSec
         pendingSeekRetryCount = 0
@@ -959,6 +974,7 @@ object YouTubeRoomPlaybackHolder {
         )
         currentPositionSec = 0f
         totalDurationSec = 100f
+        hasMeasuredDuration = false
         pendingSeekSec = 0f
         lastPendingSeekRetryMs = 0L
         pendingSeekRetryCount = 0

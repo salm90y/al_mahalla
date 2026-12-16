@@ -431,18 +431,22 @@ object AdminApiClient {
         val encoded = URLEncoder.encode(targetIdOrUsername, "UTF-8")
         executeWithFallback(context, "/api/admin/users/$encoded", "PUT", body.toString()) { ok, resp, err ->
             if (!ok) {
-                callback(false, null, err)
+                callback(false, null, err ?: "تعذر حفظ التعديلات على السيرفر")
                 return@executeWithFallback
             }
-            var parsedUser: AdminUser? = null
             try {
                 val json = JSONObject(resp)
+                val successFlag = json.optBoolean("success", false)
                 val uObj = json.optJSONObject("user")
-                if (uObj != null) {
-                    parsedUser = parseUser(uObj)
+                if (!successFlag || uObj == null) {
+                    val serverErr = json.optString("error", "").ifBlank { err ?: "لم يؤكد السيرفر حفظ التعديلات" }
+                    callback(false, null, serverErr)
+                    return@executeWithFallback
                 }
-            } catch (_: Exception) {}
-            callback(true, parsedUser, err)
+                callback(true, parseUser(uObj), null)
+            } catch (_: Exception) {
+                callback(false, null, "استجابة غير صالحة من السيرفر أثناء الحفظ")
+            }
         }
     }
 
@@ -1991,7 +1995,9 @@ object AdminApiClient {
         val token = tokenOverride ?: getAuthToken(context)
         val reqBuilder = Request.Builder()
             .url("$baseUrl$path")
+            .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
             .addHeader("X-Admin-App", "true")
+            .addHeader("Cache-Control", "no-cache")
         if (!token.isNullOrBlank()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
         }

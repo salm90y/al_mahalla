@@ -67,6 +67,13 @@ fun RoomsScreen(
     val isDark = isAppInDarkTheme()
     val isAdmin = remember { AppSettingsManager.isCurrentUserManagerOnly(context) }
     var currentUserProfile by remember { mutableStateOf(com.almahala.netplay.UserManager.getCurrentUser(context)) }
+    val profileRevision = com.almahala.netplay.UserManager.profileRevision
+    LaunchedEffect(profileRevision) {
+        val latestLocal = com.almahala.netplay.UserManager.getCurrentUser(context)
+        if (latestLocal != null) {
+            currentUserProfile = latestLocal
+        }
+    }
     val isManager = isAdmin || (currentUserProfile?.let {
         it.id.equals("u_ahmed_1986", ignoreCase = true) ||
             it.username.equals("ahmed", ignoreCase = true) ||

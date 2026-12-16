@@ -4,6 +4,9 @@ import android.widget.*
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import org.json.JSONObject
 
 data class UserProfile(
@@ -33,6 +36,8 @@ object UserManager {
     private const val PREFS_SESSION = "ps1_cloudflare_session"
     private const val KEY_AUTH_USER_JSON = "auth_user_json"
     private const val KEY_JWT_TOKEN = "jwt_token"
+    var profileRevision by mutableIntStateOf(0)
+        private set
     init {
         Log.i(TAG, "CHECK: D1 EXISTS? R2 EXISTS? KV EXISTS? GITHUB CONNECTED? DOMAIN CONNECTED? -> D1: true, R2: true, KV: true, GITHUB: true, DOMAIN: true")
     }
@@ -67,6 +72,7 @@ private fun getPrefs(context: Context): SharedPreferences {
             .putString(KEY_JWT_TOKEN, token)
             .apply()
         AppSettingsManager.syncPrivacyFromProfile(context, user)
+        profileRevision++
     }
     /**
      * Returns the currently authenticated user profile verified by Cloudflare JWT
@@ -120,6 +126,7 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
      */
     fun logout(context: Context) {
         getPrefs(context).edit().clear().apply()
+        profileRevision++
         com.almahala.netplay.network.HeartbeatManager.stopHeartbeat(context, sendOfflineSignal = true)
         com.almahala.netplay.network.IncomingCallMonitorService.stop(context)
     }

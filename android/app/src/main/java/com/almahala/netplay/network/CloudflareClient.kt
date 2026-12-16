@@ -1901,9 +1901,11 @@ clearAuthToken(context)
             mainHandler.post { callback(null) }
             return
         }
-        val url = "${effectiveApiBaseUrl(context)}/auth/me"
+        val url = "${effectiveApiBaseUrl(context)}/auth/me?t=${System.currentTimeMillis()}"
         val request = Request.Builder()
             .url(url)
+            .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+            .addHeader("Cache-Control", "no-cache")
             .addHeader("Authorization", "Bearer $token")
             .build()
         httpClient.newCall(request).enqueue(object : Callback {

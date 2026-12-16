@@ -119,6 +119,25 @@ fun AdminDashboardRoot(
     var contentFilterUser by remember { mutableStateOf<AdminUser?>(null) }
     var isLoadingContent by remember { mutableStateOf(false) }
     var syncEpoch by remember { mutableIntStateOf(0) }
+    val recentlyEditedUsers = remember { mutableStateMapOf<String, Pair<AdminUser, Long>>() }
+    val adminScope = rememberCoroutineScope()
+
+    fun mergeProtectedUsers(incoming: List<AdminUser>): List<AdminUser> {
+        val nowMs = System.currentTimeMillis()
+        recentlyEditedUsers.entries.removeAll { (_, pair) -> nowMs - pair.second > 15_000L }
+        if (recentlyEditedUsers.isEmpty()) return incoming
+        return incoming.map { item ->
+            val keys = listOf(item.id, item.username, item.email)
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+            val protectedEntry = keys.firstNotNullOfOrNull { k -> recentlyEditedUsers[k] }
+            if (protectedEntry != null && nowMs - protectedEntry.second <= 15_000L) {
+                protectedEntry.first
+            } else {
+                item
+            }
+        }
+    }
 
     fun syncAllData(showSpinner: Boolean = true, forceDeepSync: Boolean = false) {
         val requestEpoch = ++syncEpoch
@@ -129,10 +148,11 @@ fun AdminDashboardRoot(
                 return@fetchStats
             }
             if (ok && s != null) {
+                val protectedRec = mergeProtectedUsers(rec)
                 stats = s
-                recentUsers = rec
-                if (allUsers.isEmpty() && rec.isNotEmpty()) {
-                    allUsers = rec
+                recentUsers = protectedRec
+                if (allUsers.isEmpty() && protectedRec.isNotEmpty()) {
+                    allUsers = protectedRec
                 }
             } else if (showSpinner && !err.isNullOrBlank()) {
                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
@@ -142,7 +162,7 @@ fun AdminDashboardRoot(
         val onUsersLoaded: (Boolean, List<AdminUser>, String?) -> Unit = { ok, list, err ->
             if (requestEpoch == syncEpoch) {
                 if (ok) {
-                    allUsers = list
+                    allUsers = mergeProtectedUsers(list)
                 } else if (showSpinner && !err.isNullOrBlank()) {
                     Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                 }
@@ -408,6 +428,11 @@ fun AdminDashboardRoot(
                         },
                         onUserUpdated = { updated ->
                             syncEpoch++
+                            val savedAt = System.currentTimeMillis()
+                            listOf(updated.id, updated.username, updated.email)
+                                .map { it.trim().lowercase() }
+                                .filter { it.isNotBlank() }
+                                .forEach { k -> recentlyEditedUsers[k] = updated to savedAt }
                             fun matchesUpdated(u: AdminUser): Boolean {
                                 val uId = updated.id.trim()
                                 val uName = updated.username.trim()
@@ -418,6 +443,10 @@ fun AdminDashboardRoot(
                             recentUsers = recentUsers.map { if (matchesUpdated(it)) updated else it }
                             if (contentFilterUser != null && matchesUpdated(contentFilterUser!!)) {
                                 contentFilterUser = updated
+                            }
+                            adminScope.launch {
+                                delay(1200L)
+                                syncAllData(showSpinner = false, forceDeepSync = false)
                             }
                         },
                         onUserDeleted = { deleted ->
@@ -1308,11 +1337,10 @@ private fun AccountsConsoleTab(
             user = target,
             onDismiss = { editingUser = null },
             onSaved = { updated ->
-                editingUser = null
                 if (updated != null) {
+                    editingUser = null
                     onUserUpdated(updated)
                 }
-                onRefresh()
             }
         )
     }
@@ -1624,7 +1652,6 @@ private fun EditUserDialog(
                 enabled = !isSaving,
                 onClick = {
                     isSaving = true
-                    val targetPerms = if (user.isSuperManager) user.roomPermissions else roomPermissions
                     val targetEmail = if (user.isSuperManager) null else email
                     AdminApiClient.updateUserWithResult(
                         context = context,
@@ -1640,19 +1667,11 @@ private fun EditUserDialog(
                         roomPermissions = if (user.isSuperManager) null else roomPermissions
                     ) { ok, serverUser, err ->
                         isSaving = false
-                        if (ok) {
-                            val optimistic = serverUser ?: user.copy(
-                                displayName = displayName.trim().ifBlank { user.displayName },
-                                email = targetEmail?.trim() ?: user.email,
-                                phone = phone.trim(),
-                                role = selectedRole,
-                                hiddenFromSearch = hiddenFromSearch,
-                                roomPermissions = targetPerms
-                            )
-                            Toast.makeText(context, "تم حفظ التغييرات", Toast.LENGTH_SHORT).show()
-                            onSaved(optimistic)
+                        if (ok && serverUser != null) {
+                            Toast.makeText(context, "تم حفظ التغييرات وتأكيدها من السيرفر", Toast.LENGTH_SHORT).show()
+                            onSaved(serverUser)
                         } else {
-                            Toast.makeText(context, err ?: "فشل التعديل", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, err ?: "فشل تأكيد حفظ التعديلات على السيرفر", Toast.LENGTH_LONG).show()
                         }
                     }
                 }

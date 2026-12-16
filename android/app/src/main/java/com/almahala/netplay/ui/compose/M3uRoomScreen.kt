@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.view.TextureView
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -2436,7 +2437,7 @@ fun M3uRoomScreen(
                                                         border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.3f))
                                                     ) {
                                                         Icon(
-                                                            imageVector = Icons.Default.Delete,
+                                                            imageVector = Icons.Default.DeleteSweep,
                                                             contentDescription = "مسح الروابط",
                                                             tint = Color(0xFFDC2626),
                                                             modifier = Modifier.padding(5.dp).size(15.dp)
@@ -2942,6 +2943,10 @@ fun M3uRoomScreen(
             onConfirmConvertToPlayer = { item ->
                 applyCapturedStreamToRoomPlayer(item)
             },
+            onClearCaptured = {
+                browserCapturedStreams.clear()
+                browserRejectedUrls.clear()
+            },
             onDismiss = { showGoogleWebBrowser = false }
         )
     }
@@ -3274,6 +3279,73 @@ private fun resolveBrowserInputToUrl(rawInput: String): String {
     return "https://www.google.com/search?q=${Uri.encode(q)}"
 }
 
+private fun shouldBypassWebProxyForHost(rawUrl: String): Boolean {
+    val host = runCatching { Uri.parse(rawUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+    if (host.isBlank()) return true
+    if (
+        host == "google.com" ||
+        host.endsWith(".google.com") ||
+        Regex("""^(www\.)?google\.[a-z.]{2,}$""").matches(host) ||
+        host == "gstatic.com" ||
+        host.endsWith(".gstatic.com") ||
+        host == "googleapis.com" ||
+        host.endsWith(".googleapis.com") ||
+        host == "googleusercontent.com" ||
+        host.endsWith(".googleusercontent.com") ||
+        host == "googlevideo.com" ||
+        host.endsWith(".googlevideo.com") ||
+        host == "youtube.com" ||
+        host.endsWith(".youtube.com") ||
+        host == "youtu.be" ||
+        host.endsWith(".ytimg.com")
+    ) {
+        return true
+    }
+    return false
+}
+
+private fun resolveWebNavigationUrl(rawUrl: String, depth: Int = 0): String? {
+    if (depth > 3) return null
+    val u = rawUrl.trim()
+    if (
+        u.isEmpty() ||
+        u.startsWith("javascript:", ignoreCase = true) ||
+        u.startsWith("about:blank", ignoreCase = true) ||
+        u.startsWith("data:", ignoreCase = true) ||
+        u.startsWith("blob:", ignoreCase = true)
+    ) {
+        return null
+    }
+    if (u.startsWith("intent://", ignoreCase = true)) {
+        val fallbackMatch = Regex(""";S\.browser_fallback_url=([^;]+)""").find(u)
+        if (fallbackMatch != null) {
+            val decoded = Uri.decode(fallbackMatch.groupValues[1])
+            val resolvedFallback = resolveWebNavigationUrl(decoded, depth + 1)
+            if (resolvedFallback != null) return resolvedFallback
+        }
+        val schemeMatch = Regex(""";scheme=([a-zA-Z0-9+.-]+)""").find(u)
+        val scheme = schemeMatch?.groupValues?.getOrNull(1)?.lowercase()?.takeIf { it == "http" || it == "https" } ?: "https"
+        val stripped = "$scheme://" + u.substring("intent://".length).substringBefore("#Intent;")
+        return resolveWebNavigationUrl(stripped, depth + 1)
+    }
+    if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+        return null
+    }
+    val parsed = runCatching { Uri.parse(u) }.getOrNull() ?: return u
+    val host = parsed.host?.lowercase().orEmpty()
+    val path = parsed.path?.lowercase().orEmpty()
+    if ((host == "google.com" || host.endsWith(".google.com") || host.startsWith("www.google.")) && path == "/url") {
+        val candidate = parsed.getQueryParameter("q")
+            ?: parsed.getQueryParameter("url")
+            ?: parsed.getQueryParameter("u")
+        if (!candidate.isNullOrBlank()) {
+            val unwrapped = resolveWebNavigationUrl(candidate, depth + 1)
+            if (unwrapped != null) return unwrapped
+        }
+    }
+    return u
+}
+
 private val M3U_BROWSER_SNIFFER_JS = """
 (function() {
   try {
@@ -3339,6 +3411,7 @@ private fun M3uWebBrowserSnifferDialog(
     onStreamCaptured: (M3uCapturedStreamItem) -> Unit,
     onRejectStream: (String) -> Unit,
     onConfirmConvertToPlayer: (M3uCapturedStreamItem) -> Unit,
+    onClearCaptured: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -3377,6 +3450,14 @@ private fun M3uWebBrowserSnifferDialog(
             .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .build()
+    }
+    val noRedirectProxyHttpClient = remember {
+        OkHttpClient.Builder()
+            .connectTimeout(18, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
     val captureActiveState by rememberUpdatedState(isCaptureActive)
@@ -3818,6 +3899,8 @@ private fun M3uWebBrowserSnifferDialog(
                                                 loadWithOverviewMode = true
                                                 builtInZoomControls = true
                                                 displayZoomControls = false
+                                                setSupportMultipleWindows(true)
+                                                javaScriptCanOpenWindowsAutomatically = true
                                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                                 userAgentString = M3U_SNIFFER_USER_AGENT
                                             }
@@ -3834,15 +3917,75 @@ private fun M3uWebBrowserSnifferDialog(
                                                 override fun onReceivedTitle(view: WebView?, title: String?) {
                                                     if (!title.isNullOrBlank()) currentPageTitle = title.trim()
                                                 }
+                                                override fun onCreateWindow(
+                                                    view: WebView?,
+                                                    isDialog: Boolean,
+                                                    isUserGesture: Boolean,
+                                                    resultMsg: Message?
+                                                ): Boolean {
+                                                    val hitUrl = view?.hitTestResult?.extra?.trim().orEmpty()
+                                                    val directResolved = resolveWebNavigationUrl(hitUrl)
+                                                    if (directResolved != null) {
+                                                        mainHandler.post {
+                                                            if (detectCapturedMediaFormat(directResolved) != null) {
+                                                                handleDetectedUrl(directResolved)
+                                                            } else {
+                                                                webViewRef.get()?.loadUrl(directResolved)
+                                                            }
+                                                        }
+                                                        return true
+                                                    }
+                                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                                    val tempWebView = WebView(view?.context ?: ctx)
+                                                    tempWebView.settings.javaScriptEnabled = true
+                                                    tempWebView.webViewClient = object : WebViewClient() {
+                                                        private var handled = false
+                                                        private fun forwardUrl(raw: String): Boolean {
+                                                            if (handled) return true
+                                                            handled = true
+                                                            val resolved = resolveWebNavigationUrl(raw)
+                                                            mainHandler.post {
+                                                                if (resolved != null) {
+                                                                    if (detectCapturedMediaFormat(resolved) != null) {
+                                                                        handleDetectedUrl(resolved)
+                                                                    } else {
+                                                                        webViewRef.get()?.loadUrl(resolved)
+                                                                    }
+                                                                }
+                                                                runCatching {
+                                                                    tempWebView.stopLoading()
+                                                                    tempWebView.destroy()
+                                                                }
+                                                            }
+                                                            return true
+                                                        }
+                                                        override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                                            return forwardUrl(req?.url?.toString().orEmpty())
+                                                        }
+                                                        override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                                            if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
+                                                                forwardUrl(url)
+                                                            }
+                                                        }
+                                                    }
+                                                    transport.webView = tempWebView
+                                                    resultMsg.sendToTarget()
+                                                    return true
+                                                }
                                             }
                                             webViewClient = object : WebViewClient() {
                                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                                    val u = request?.url?.toString().orEmpty()
-                                                    if (detectCapturedMediaFormat(u) != null) {
-                                                        mainHandler.post { handleDetectedUrl(u) }
+                                                    val raw = request?.url?.toString().orEmpty()
+                                                    if (detectCapturedMediaFormat(raw) != null) {
+                                                        mainHandler.post { handleDetectedUrl(raw) }
                                                         return true
                                                     }
-                                                    if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+                                                    val resolved = resolveWebNavigationUrl(raw)
+                                                    if (resolved == null) {
+                                                        return true
+                                                    }
+                                                    if (!resolved.equals(raw, ignoreCase = false)) {
+                                                        view?.loadUrl(resolved)
                                                         return true
                                                     }
                                                     return false
@@ -3858,21 +4001,62 @@ private fun M3uWebBrowserSnifferDialog(
                                                         proxyEnabledRef.get() &&
                                                         (reqMethod.equals("GET", ignoreCase = true) || reqMethod.equals("HEAD", ignoreCase = true)) &&
                                                         (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) &&
-                                                        !u.startsWith(workerBaseUrl, ignoreCase = true)
+                                                        !u.startsWith(workerBaseUrl, ignoreCase = true) &&
+                                                        !shouldBypassWebProxyForHost(u)
                                                     ) {
+                                                        val isMainFrame = request?.isForMainFrame == true
                                                         try {
-                                                            val proxiedUrl = "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}"
+                                                            val manualParam = if (isMainFrame) "&manual_redirect=1" else ""
+                                                            val proxiedUrl = "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}$manualParam"
                                                             val reqBuilder = Request.Builder().url(proxiedUrl)
                                                             if (reqMethod.equals("HEAD", ignoreCase = true)) {
                                                                 reqBuilder.head()
                                                             }
                                                             request?.requestHeaders?.forEach { (k, v) ->
                                                                 val kl = k.lowercase()
-                                                                if (kl == "accept" || kl == "range" || kl == "referer" || kl == "accept-language" || kl == "user-agent") {
+                                                                if (kl == "accept" || kl == "range" || kl == "accept-language" || kl == "user-agent") {
                                                                     reqBuilder.addHeader(k, v)
+                                                                } else if (kl == "referer") {
+                                                                    reqBuilder.addHeader("X-Proxy-Referer", v)
                                                                 }
                                                             }
-                                                            val resp = proxyHttpClient.newCall(reqBuilder.build()).execute()
+                                                            val cookieStr = runCatching { CookieManager.getInstance().getCookie(u).orEmpty() }.getOrDefault("")
+                                                            if (cookieStr.isNotBlank()) {
+                                                                reqBuilder.addHeader("X-Proxy-Cookie", cookieStr)
+                                                            }
+                                                            val client = if (isMainFrame) noRedirectProxyHttpClient else proxyHttpClient
+                                                            val resp = client.newCall(reqBuilder.build()).execute()
+                                                            val setCookies = resp.headers("X-Proxy-Set-Cookie")
+                                                            if (setCookies.isNotEmpty()) {
+                                                                runCatching {
+                                                                    val cm = CookieManager.getInstance()
+                                                                    for (sc in setCookies) {
+                                                                        cm.setCookie(u, sc)
+                                                                    }
+                                                                }
+                                                            }
+                                                            if (isMainFrame && resp.code in 300..399) {
+                                                                val loc = resp.header("Location")?.trim().orEmpty()
+                                                                resp.close()
+                                                                val resolvedLoc = resolveWebNavigationUrl(loc) ?: loc
+                                                                if (resolvedLoc.startsWith("http://", ignoreCase = true) || resolvedLoc.startsWith("https://", ignoreCase = true)) {
+                                                                    val safeJsUrl = org.json.JSONObject.quote(resolvedLoc)
+                                                                    val redirectHtml = "<!doctype html><html><head><meta charset='utf-8'><script>window.location.replace($safeJsUrl);</script></head><body></body></html>"
+                                                                    return WebResourceResponse(
+                                                                        "text/html",
+                                                                        "UTF-8",
+                                                                        200,
+                                                                        "OK",
+                                                                        mapOf("Cache-Control" to "no-store"),
+                                                                        redirectHtml.byteInputStream(Charsets.UTF_8)
+                                                                    )
+                                                                }
+                                                                return null
+                                                            }
+                                                            if (resp.code == 502 || resp.code == 504) {
+                                                                resp.close()
+                                                                return super.shouldInterceptRequest(view, request)
+                                                            }
                                                             val body = resp.body
                                                             if (body != null && resp.code in 200..599) {
                                                                 val rawCt = resp.header("Content-Type") ?: "application/octet-stream"
@@ -3886,7 +4070,9 @@ private fun M3uWebBrowserSnifferDialog(
                                                                         hkl != "content-security-policy" &&
                                                                         hkl != "content-security-policy-report-only" &&
                                                                         hkl != "content-encoding" &&
-                                                                        hkl != "transfer-encoding"
+                                                                        hkl != "transfer-encoding" &&
+                                                                        hkl != "x-proxy-set-cookie" &&
+                                                                        hkl != "x-proxy-final-url"
                                                                     ) {
                                                                         headersMap[hk] = hv
                                                                     }
@@ -3970,6 +4156,31 @@ private fun M3uWebBrowserSnifferDialog(
                                                                 color = if (onlyOver10Min) primaryBlue else Color(0xFFD97706),
                                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                                             )
+                                                        }
+                                                    }
+                                                    if (capturedStreams.isNotEmpty()) {
+                                                        Surface(
+                                                            onClick = {
+                                                                onClearCaptured()
+                                                                promptedUrls.clear()
+                                                                confirmQueue.clear()
+                                                                pendingConfirmStream = null
+                                                                showCapturedDrawer = false
+                                                                Toast.makeText(context, "تم تنظيف القائمة", Toast.LENGTH_SHORT).show()
+                                                            },
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = Color(0xFFEF4444).copy(alpha = 0.12f),
+                                                            border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.30f)),
+                                                            modifier = Modifier.size(26.dp)
+                                                        ) {
+                                                            Box(contentAlignment = Alignment.Center) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.DeleteSweep,
+                                                                    contentDescription = "تنظيف القائمة",
+                                                                    tint = Color(0xFFDC2626),
+                                                                    modifier = Modifier.size(15.dp)
+                                                                )
+                                                            }
                                                         }
                                                     }
                                                     IconButton(onClick = { showCapturedDrawer = false }, modifier = Modifier.size(26.dp)) {
