@@ -1086,16 +1086,39 @@ object YouTubeRoomManager {
 }
 
 // ----------------------------------------------------
-// ADVANCED REAL-TIME WEBSOCKET SYNC CLIENT
+// CLEAN-SLATE V2 REAL-TIME WEBSOCKET SYNC ENGINE
 // ----------------------------------------------------
+enum class YouTubeSyncAction {
+    CHANGE_VIDEO,
+    PLAY,
+    PAUSE,
+    SEEK,
+    HEARTBEAT,
+    SNAPSHOT
+}
+
+data class YouTubeSyncSnapshot(
+    val seq: Long,
+    val action: YouTubeSyncAction,
+    val videoId: String,
+    val videoTitle: String,
+    val isPlaying: Boolean,
+    val positionSec: Float,
+    val masterPositionSec: Float,
+    val lastUpdatedServerMs: Long,
+    val serverTimeMs: Long,
+    val playbackRate: Float,
+    val senderId: String,
+    val explicitControl: Boolean
+)
+
 class YouTubeSyncWebSocket(
     private val context: Context,
     private val roomId: String,
     private val isStealthMode: Boolean = false,
-    private val onVideoChangeReceived: (videoId: String, videoTitle: String) -> Unit,
-    private val onPlaybackStateReceived: (isPlaying: Boolean, positionSec: Float) -> Unit,
+    private val onSyncSnapshotReceived: (snapshot: YouTubeSyncSnapshot) -> Unit,
     private val onChatMessageReceived: (YouTubeChatMessage) -> Unit,
-    private val onStateRequested: ((client: YouTubeSyncWebSocket) -> Unit)? = null,
+    private val onClockCalibrated: ((serverClockOffsetMs: Long, halfRttMs: Long) -> Unit)? = null,
     private val onVideoChangeRequested: ((requesterId: String, requesterName: String, videoId: String, videoTitle: String) -> Unit)? = null,
     private val onVideoChangeRequestRejected: (() -> Unit)? = null,
     private val onMemberActionReceived: ((targetUserId: String, actionType: String) -> Unit)? = null,
@@ -1109,23 +1132,8 @@ class YouTubeSyncWebSocket(
     private val onRoomClosed: (() -> Unit)? = null,
     private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null,
     private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null,
-    private val onVideoChangeDetailed: ((videoId: String, videoTitle: String, senderId: String, explicitControl: Boolean) -> Unit)? = null,
-    private val onPlaybackStateDetailed: ((isPlaying: Boolean, positionSec: Float, senderId: String, explicitControl: Boolean) -> Unit)? = null,
     private val onStateRequestedDetailed: ((client: YouTubeSyncWebSocket, requesterId: String) -> Unit)? = null,
-    private val onVideoChangeWithState: ((videoId: String, videoTitle: String, senderId: String, explicitControl: Boolean, isPlaying: Boolean?, positionSec: Float?) -> Unit)? = null,
-    private val isHostControllerProvider: (() -> Boolean)? = null,
-    private val onMasterSyncReceived: ((
-        videoId: String,
-        videoTitle: String,
-        senderId: String,
-        explicitControl: Boolean,
-        isPlaying: Boolean?,
-        positionSec: Float?,
-        masterPositionSec: Float?,
-        lastUpdatedServerMs: Long?,
-        serverTimeMs: Long?,
-        playbackRate: Float?
-    ) -> Unit)? = null
+    private val isHostControllerProvider: (() -> Boolean)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1148,6 +1156,7 @@ class YouTubeSyncWebSocket(
         val expected = !isStealthMode && isHostController
         val prev = connectedAsHost
         if (prev != null && prev != expected) {
+            Log.d("YTSyncDebug", "Upgrading WS role connection prev=$prev -> expected=$expected")
             try {
                 webSocket?.close(1000, "Role Sync")
                 webSocket = null
@@ -1169,6 +1178,7 @@ class YouTubeSyncWebSocket(
         connectedAsHost = isHostNow
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode&isHost=$isHostNow"
+        Log.d("YTSyncDebug", "Opening V2 WebSocket room=$cleanRoomId isHost=$isHostNow stealth=$isStealthMode")
 
         val request = Request.Builder().url(wsUrl).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -1176,7 +1186,7 @@ class YouTubeSyncWebSocket(
                 if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 isSocketOpen = true
                 reconnectAttempt = 0
-                Log.i("YTSync", "Connected to watch-party room: $cleanRoomId (Stealth: $isStealthMode)")
+                Log.i("YTSyncDebug", "Connected V2 sync room=$cleanRoomId (Stealth=$isStealthMode isHost=$isHostNow)")
                 mainHandler.post { onConnectionStateChanged?.invoke(true) }
 
                 while (true) {
@@ -1184,6 +1194,8 @@ class YouTubeSyncWebSocket(
                     webSocket.send(queued)
                 }
 
+                // Calibrate server clock + RTT immediately on connect
+                sendSyncPing()
                 requestCurrentState(allowStealth = true)
             }
 
@@ -1201,6 +1213,18 @@ class YouTubeSyncWebSocket(
                     }
 
                     when (obj.optString("type")) {
+                        "sync_pong" -> {
+                            val clientSentAt = obj.optLong("clientSentAt", 0L)
+                            val serverTime = obj.optLong("serverTime", 0L)
+                            if (clientSentAt > 0L && serverTime > 0L) {
+                                val nowMs = System.currentTimeMillis()
+                                val rttMs = (nowMs - clientSentAt).coerceIn(0L, 4000L)
+                                val halfRttMs = rttMs / 2L
+                                val offsetMs = serverTime - (clientSentAt + halfRttMs)
+                                Log.d("YTSyncDebug", "Clock calibrated rtt=${rttMs}ms offset=${offsetMs}ms")
+                                mainHandler.post { onClockCalibrated?.invoke(offsetMs, halfRttMs) }
+                            }
+                        }
                         "presence" -> {
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
@@ -1227,7 +1251,7 @@ class YouTubeSyncWebSocket(
                                 }
                             }
                         }
-                        "yt_video_change" -> {
+                        "yt_sync_v2", "yt_video_change", "yt_playback_state" -> {
                             val targetUserId = obj.optString("targetUserId", "").trim()
                             if (targetUserId.isNotEmpty() &&
                                 myId.isNotBlank() &&
@@ -1237,110 +1261,58 @@ class YouTubeSyncWebSocket(
                             ) {
                                 return
                             }
-                            val vId = obj.optString("videoId")
-                            val vTitle = obj.optString("videoTitle")
-                            val hasPos = obj.has("positionSec")
-                            val hasPlaying = obj.has("isPlaying")
-                            val pos = obj.optDouble("positionSec", 0.0).toFloat()
-                            val playing = obj.optBoolean("isPlaying", true)
-                            val explicit = obj.optBoolean("explicitControl", false)
-                            val masterPos = if (obj.has("masterPosition")) obj.optDouble("masterPosition", pos.toDouble()).toFloat() else (if (hasPos) pos else null)
-                            val lastUpdatedServerMs = if (obj.has("lastUpdatedServerTime")) obj.optLong("lastUpdatedServerTime", 0L).takeIf { it > 0L } else null
-                            val serverTimeMs = if (obj.has("serverTime")) obj.optLong("serverTime", 0L).takeIf { it > 0L } else null
-                            val playbackRate = if (obj.has("playbackRate")) obj.optDouble("playbackRate", if (playing) 1.0 else 0.0).toFloat() else null
-                            if (vId.isNotEmpty()) {
-                                mainHandler.post {
-                                    if (onMasterSyncReceived != null) {
-                                        onMasterSyncReceived.invoke(
-                                            vId,
-                                            vTitle,
-                                            senderId,
-                                            explicit,
-                                            if (hasPlaying) playing else null,
-                                            if (hasPos) pos else null,
-                                            masterPos,
-                                            lastUpdatedServerMs,
-                                            serverTimeMs,
-                                            playbackRate
-                                        )
-                                    } else if (onVideoChangeWithState != null) {
-                                        onVideoChangeWithState.invoke(
-                                            vId,
-                                            vTitle,
-                                            senderId,
-                                            explicit,
-                                            if (hasPlaying) playing else null,
-                                            if (hasPos) pos else null
-                                        )
-                                    } else {
-                                        if (onVideoChangeDetailed != null) {
-                                            onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
-                                        } else {
-                                            onVideoChangeReceived(vId, vTitle)
-                                        }
-                                        if (hasPos || hasPlaying) {
-                                            if (onPlaybackStateDetailed != null) {
-                                                onPlaybackStateDetailed.invoke(playing, pos, senderId, explicit)
-                                            } else {
-                                                onPlaybackStateReceived(playing, pos)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "yt_playback_state" -> {
-                            val targetUserId = obj.optString("targetUserId", "").trim()
-                            if (targetUserId.isNotEmpty() &&
-                                myId.isNotBlank() &&
-                                myId != "user_me" &&
-                                !targetUserId.equals(myId, ignoreCase = true) &&
-                                !(isStealthMode && targetUserId.startsWith("stealth_"))
-                            ) {
-                                return
-                            }
-                            val vId = obj.optString("videoId", "")
+                            val vId = obj.optString("videoId", "").trim()
                             val vTitle = obj.optString("videoTitle", "")
-                            val isPlaying = obj.optBoolean("isPlaying", true)
-                            val pos = obj.optDouble("positionSec", 0.0).toFloat()
-                            val explicit = obj.optBoolean("explicitControl", false)
-                            val masterPos = if (obj.has("masterPosition")) obj.optDouble("masterPosition", pos.toDouble()).toFloat() else pos
-                            val lastUpdatedServerMs = if (obj.has("lastUpdatedServerTime")) obj.optLong("lastUpdatedServerTime", 0L).takeIf { it > 0L } else null
-                            val serverTimeMs = if (obj.has("serverTime")) obj.optLong("serverTime", 0L).takeIf { it > 0L } else null
-                            val playbackRate = if (obj.has("playbackRate")) obj.optDouble("playbackRate", if (isPlaying) 1.0 else 0.0).toFloat() else null
-                            mainHandler.post {
-                                if (onMasterSyncReceived != null) {
-                                    onMasterSyncReceived.invoke(
-                                        vId,
-                                        vTitle,
-                                        senderId,
-                                        explicit,
-                                        isPlaying,
-                                        pos,
-                                        masterPos,
-                                        lastUpdatedServerMs,
-                                        serverTimeMs,
-                                        playbackRate
-                                    )
-                                    return@post
-                                }
-                                if (vId.isNotEmpty()) {
-                                    if (onVideoChangeWithState != null) {
-                                        onVideoChangeWithState.invoke(vId, vTitle, senderId, explicit, isPlaying, pos)
-                                        return@post
-                                    }
-                                    if (onVideoChangeDetailed != null) {
-                                        onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
-                                    } else {
-                                        onVideoChangeReceived(vId, vTitle)
-                                    }
-                                }
-                                if (onPlaybackStateDetailed != null) {
-                                    onPlaybackStateDetailed.invoke(isPlaying, pos, senderId, explicit)
-                                } else {
-                                    onPlaybackStateReceived(isPlaying, pos)
+                            val playing = obj.optBoolean("isPlaying", true)
+                            val pos = obj.optDouble("positionSec", 0.0).toFloat().coerceAtLeast(0f)
+                            val masterPos = (if (obj.has("masterPosition")) obj.optDouble("masterPosition", pos.toDouble()).toFloat() else pos).coerceAtLeast(0f)
+                            val nowLocal = System.currentTimeMillis()
+                            val serverTimeMs = obj.optLong("serverTime", nowLocal).let { if (it > 0L) it else nowLocal }
+                            val lastUpdatedServerMs = obj.optLong("lastUpdatedServerTime", serverTimeMs).let { if (it > 0L) it else serverTimeMs }
+                            val rate = if (obj.has("playbackRate")) {
+                                obj.optDouble("playbackRate", if (playing) 1.0 else 0.0).toFloat()
+                            } else {
+                                if (playing) 1.0f else 0.0f
+                            }
+                            val seq = obj.optLong("seq", 0L)
+                            val rawAction = obj.optString("action", "").uppercase().ifBlank {
+                                when {
+                                    obj.optString("type") == "yt_video_change" -> "CHANGE_VIDEO"
+                                    obj.optBoolean("explicitControl", false) -> if (playing) "PLAY" else "PAUSE"
+                                    else -> "HEARTBEAT"
                                 }
                             }
+                            val action = try {
+                                YouTubeSyncAction.valueOf(rawAction)
+                            } catch (_: Exception) {
+                                YouTubeSyncAction.HEARTBEAT
+                            }
+                            val explicit = obj.optBoolean(
+                                "explicitControl",
+                                action == YouTubeSyncAction.CHANGE_VIDEO ||
+                                    action == YouTubeSyncAction.PLAY ||
+                                    action == YouTubeSyncAction.PAUSE ||
+                                    action == YouTubeSyncAction.SEEK
+                            )
+                            val snapshot = YouTubeSyncSnapshot(
+                                seq = seq,
+                                action = action,
+                                videoId = vId,
+                                videoTitle = vTitle,
+                                isPlaying = playing,
+                                positionSec = pos,
+                                masterPositionSec = masterPos,
+                                lastUpdatedServerMs = lastUpdatedServerMs,
+                                serverTimeMs = serverTimeMs,
+                                playbackRate = rate,
+                                senderId = senderId,
+                                explicitControl = explicit
+                            )
+                            Log.d(
+                                "YTSyncDebug",
+                                "RX sync action=${snapshot.action} seq=${snapshot.seq} vid=${snapshot.videoId} play=${snapshot.isPlaying} masterPos=${snapshot.masterPositionSec} sender=$senderId"
+                            )
+                            mainHandler.post { onSyncSnapshotReceived(snapshot) }
                         }
                         "yt_chat_message" -> {
                             val msgText = obj.optString("text", "")
@@ -1364,11 +1336,7 @@ class YouTubeSyncWebSocket(
                                 if (reqId.isNotEmpty() && reqId != myId && !reqId.startsWith("stealth_")) {
                                     onPresenceReceived?.invoke(reqId, reqName, "online")
                                 }
-                                if (onStateRequestedDetailed != null) {
-                                    onStateRequestedDetailed.invoke(this@YouTubeSyncWebSocket, reqId)
-                                } else {
-                                    onStateRequested?.invoke(this@YouTubeSyncWebSocket)
-                                }
+                                onStateRequestedDetailed?.invoke(this@YouTubeSyncWebSocket, reqId)
                             }
                         }
                         "yt_video_request" -> {
@@ -1439,13 +1407,14 @@ class YouTubeSyncWebSocket(
                         }
                     }
                 } catch (e: Exception) {
-                    Log.w("YTSync", "Failed parsing sync event: ${e.message}")
+                    Log.w("YTSyncDebug", "Failed parsing sync event: ${e.message}")
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 isSocketOpen = false
+                Log.w("YTSyncDebug", "WebSocket closed code=$code reason=$reason")
                 mainHandler.post { onConnectionStateChanged?.invoke(false) }
                 scheduleReconnect()
             }
@@ -1453,7 +1422,7 @@ class YouTubeSyncWebSocket(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 isSocketOpen = false
-                Log.w("YTSync", "WebSocket error: ${t.message}")
+                Log.w("YTSyncDebug", "WebSocket failure: ${t.message}")
                 mainHandler.post { onConnectionStateChanged?.invoke(false) }
                 scheduleReconnect()
             }
@@ -1462,7 +1431,7 @@ class YouTubeSyncWebSocket(
 
     private fun scheduleReconnect() {
         if (isManuallyClosed) return
-        val delayMs = (1500L * (1 shl reconnectAttempt.coerceAtMost(3))).coerceAtMost(8000L)
+        val delayMs = (1200L * (1 shl reconnectAttempt.coerceAtMost(3))).coerceAtMost(6000L)
         reconnectAttempt++
         mainHandler.postDelayed({
             if (!isManuallyClosed) {
@@ -1486,6 +1455,19 @@ class YouTubeSyncWebSocket(
             if (!sent) {
                 if (outgoingQueue.size > 40) outgoingQueue.poll()
                 outgoingQueue.offer(msgStr)
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun sendSyncPing() {
+        try {
+            val payload = JSONObject().apply {
+                put("type", "sync_ping")
+                put("clientSentAt", System.currentTimeMillis())
+                put("clientToken", clientToken)
+            }
+            if (isSocketOpen) {
+                webSocket?.send(payload.toString())
             }
         } catch (_: Exception) {}
     }
@@ -1547,57 +1529,41 @@ class YouTubeSyncWebSocket(
         safeSend(payload)
     }
 
-    fun broadcastVideoChange(
+    /**
+     * Canonical V2 Host-Only Sync Transmitter.
+     * Viewers NEVER transmit playback state under any circumstance.
+     */
+    fun sendHostSyncEvent(
+        action: YouTubeSyncAction,
         videoId: String,
         videoTitle: String,
-        positionSec: Float = 0f,
-        isPlaying: Boolean = true,
-        explicitControl: Boolean = false,
+        positionSec: Float,
+        isPlaying: Boolean,
         targetUserId: String = ""
     ) {
         if (isStealthMode) return
-        if (isHostControllerProvider != null && !isHostControllerProvider.invoke()) return
+        if (isHostControllerProvider != null && !isHostControllerProvider.invoke()) {
+            Log.w("YTSyncDebug", "Blocked non-host attempt to emit sync action=$action")
+            return
+        }
+        val explicit = action == YouTubeSyncAction.CHANGE_VIDEO ||
+            action == YouTubeSyncAction.PLAY ||
+            action == YouTubeSyncAction.PAUSE ||
+            action == YouTubeSyncAction.SEEK
+        val safePos = positionSec.coerceAtLeast(0f).toDouble()
         val payload = JSONObject().apply {
-            put("type", "yt_video_change")
+            put("type", "yt_sync_v2")
+            put("action", action.name)
             put("videoId", videoId)
             put("videoTitle", videoTitle)
-            if (positionSec >= 0f) {
-                put("positionSec", positionSec.toDouble())
-                put("isPlaying", isPlaying)
-            }
-            if (explicitControl) {
-                put("explicitControl", true)
-            }
-            if (targetUserId.isNotBlank()) {
-                put("targetUserId", targetUserId)
-            }
-        }
-        safeSend(payload)
-    }
-
-    fun broadcastPlaybackState(
-        isPlaying: Boolean,
-        positionSec: Float,
-        explicitControl: Boolean = false,
-        videoId: String = "",
-        videoTitle: String = "",
-        targetUserId: String = ""
-    ) {
-        if (isStealthMode) return
-        if (isHostControllerProvider != null && !isHostControllerProvider.invoke()) return
-        val payload = JSONObject().apply {
-            put("type", "yt_playback_state")
+            put("positionSec", safePos)
             put("isPlaying", isPlaying)
-            put("positionSec", positionSec.toDouble())
-            if (videoId.isNotBlank()) put("videoId", videoId)
-            if (videoTitle.isNotBlank()) put("videoTitle", videoTitle)
-            if (explicitControl) {
-                put("explicitControl", true)
-            }
+            put("explicitControl", explicit)
             if (targetUserId.isNotBlank()) {
                 put("targetUserId", targetUserId)
             }
         }
+        Log.d("YTSyncDebug", "TX host sync action=${action.name} vid=$videoId play=$isPlaying pos=$safePos target='$targetUserId'")
         safeSend(payload)
     }
 

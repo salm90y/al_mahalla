@@ -309,6 +309,9 @@ fun YouTubeRoomScreen(
     var webViewRecoveryAttempts by remember(roomId) { mutableIntStateOf(0) }
     var hasWebViewPlayedForCurrentVideo by remember(roomId) { mutableStateOf(false) }
     var serverClockOffsetMs by remember(roomId) { mutableLongStateOf(0L) }
+    var halfRttLatencyMs by remember(roomId) { mutableLongStateOf(0L) }
+    var hasCalibratedClock by remember(roomId) { mutableStateOf(false) }
+    var lastAppliedSyncSeq by remember(roomId) { mutableLongStateOf(0L) }
     var hasReceivedMasterState by remember(roomId) { mutableStateOf(false) }
     var masterVideoId by remember(roomId) { mutableStateOf("") }
     var masterPositionSec by remember(roomId) { mutableFloatStateOf(0f) }
@@ -323,7 +326,8 @@ fun YouTubeRoomScreen(
         }
         val nowServerTimeMs = System.currentTimeMillis() + serverClockOffsetMs
         val elapsedSec = ((nowServerTimeMs - masterUpdatedAtServerMs).coerceAtLeast(0L) / 1000f)
-        return (masterPositionSec + elapsedSec * masterPlaybackRate).coerceAtLeast(0f)
+        val transitCompSec = (halfRttLatencyMs.coerceIn(0L, 1000L) / 1000f)
+        return (masterPositionSec + (elapsedSec + transitCompSec) * masterPlaybackRate).coerceAtLeast(0f)
     }
 
     LaunchedEffect(roomId, currentVideo.id) {
@@ -631,44 +635,62 @@ fun YouTubeRoomScreen(
         )
     }
 
-    // REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
+    // CLEAN-SLATE V2 REAL-TIME WEBSOCKET SYNCHRONIZATION CLIENT
     val syncSocket = remember(roomId) {
         YouTubeSyncWebSocket(
             context = context,
             roomId = roomId,
             isStealthMode = isStealthMode,
             isHostControllerProvider = { currentHasPlaybackPermission },
-            onVideoChangeReceived = { _, _ -> },
-            onPlaybackStateReceived = { _, _ -> },
-            onMasterSyncReceived = { vId, vTitle, senderId, explicitControl, remotePlaying, remotePosSec, remoteMasterPosSec, remoteLastUpdatedMs, remoteServerTimeMs, remotePlaybackRate ->
-                val isServerInit = senderId == "server"
+            onClockCalibrated = { offsetMs, halfRttMs ->
+                serverClockOffsetMs = offsetMs
+                halfRttLatencyMs = halfRttMs
+                hasCalibratedClock = true
+            },
+            onSyncSnapshotReceived = { snapshot ->
+                val isServerInit = snapshot.senderId == "server"
                 val isServerValidatedMaster = !isServerInit && !currentIsHost &&
-                    remoteServerTimeMs != null && remoteServerTimeMs > 0L &&
-                    senderId.isNotBlank() && !senderId.equals(currentUserId, ignoreCase = true)
+                    snapshot.serverTimeMs > 0L &&
+                    snapshot.senderId.isNotBlank() &&
+                    !snapshot.senderId.equals(currentUserId, ignoreCase = true)
+
                 if (currentIsHost) {
+                    // Host Isolation Rule: Host NEVER stops, pauses, or resets on guest joins or heartbeats
                     if (isServerInit && YouTubeRoomPlaybackHolder.currentVideo.id.isNotBlank()) {
+                        Log.d("YTSyncDebug", "Host ignored server init snapshot because video is active")
                         return@YouTubeSyncWebSocket
                     }
-                    if (!isServerInit && (!explicitControl || !isAuthorizedRemoteController(senderId))) {
+                    if (!isServerInit && (!snapshot.explicitControl || !isAuthorizedRemoteController(snapshot.senderId))) {
+                        Log.d("YTSyncDebug", "Host ignored non-authoritative packet from=${snapshot.senderId} action=${snapshot.action}")
                         return@YouTubeSyncWebSocket
                     }
-                } else if (!isServerInit && !isAuthorizedRemoteController(senderId) && !isServerValidatedMaster) {
-                    // Single Source of Truth: completely ignore any command from ordinary members
+                } else if (!isServerInit && !isAuthorizedRemoteController(snapshot.senderId) && !isServerValidatedMaster) {
+                    Log.w("YTSyncDebug", "Viewer dropped unauthorized sync packet from=${snapshot.senderId}")
                     return@YouTubeSyncWebSocket
                 }
 
-                val nowLocalMs = System.currentTimeMillis()
-                if (remoteServerTimeMs != null && remoteServerTimeMs > 0L) {
-                    serverClockOffsetMs = remoteServerTimeMs - nowLocalMs
+                // Drop stale out-of-order sequence numbers unless switching videos explicitly
+                if (snapshot.seq > 0L && snapshot.seq < lastAppliedSyncSeq && snapshot.action != YouTubeSyncAction.CHANGE_VIDEO) {
+                    Log.d("YTSyncDebug", "Dropped stale seq=${snapshot.seq} < last=$lastAppliedSyncSeq")
+                    return@YouTubeSyncWebSocket
+                }
+                if (snapshot.seq > 0L) {
+                    lastAppliedSyncSeq = snapshot.seq
                 }
 
-                val activeVid = vId.trim().ifBlank { YouTubeRoomPlaybackHolder.currentVideo.id.trim() }
+                val nowLocalMs = System.currentTimeMillis()
+                if (!hasCalibratedClock && snapshot.serverTimeMs > 0L) {
+                    serverClockOffsetMs = snapshot.serverTimeMs - nowLocalMs
+                }
+
+                val activeVid = snapshot.videoId.ifBlank { YouTubeRoomPlaybackHolder.currentVideo.id.trim() }
                 if (activeVid.isBlank()) return@YouTubeSyncWebSocket
 
-                val effIsPlaying = remotePlaying ?: masterIsPlaying
-                val effPlaybackRate = remotePlaybackRate ?: if (effIsPlaying) 1f else 0f
-                val effMasterPos = (remoteMasterPosSec ?: remotePosSec ?: 0f).coerceAtLeast(0f)
-                val effLastUpdatedServerMs = remoteLastUpdatedMs ?: remoteServerTimeMs ?: (nowLocalMs + serverClockOffsetMs)
+                val effIsPlaying = snapshot.isPlaying
+                val effPlaybackRate = if (effIsPlaying) snapshot.playbackRate.coerceAtLeast(0.5f) else 0f
+                val effMasterPos = snapshot.masterPositionSec.coerceAtLeast(0f)
+                val effLastUpdatedServerMs = snapshot.lastUpdatedServerMs.takeIf { it > 0L }
+                    ?: (nowLocalMs + serverClockOffsetMs)
 
                 hasReceivedMasterState = true
                 masterVideoId = activeVid
@@ -681,17 +703,21 @@ fun YouTubeRoomScreen(
                 lastRemoteSyncAppliedAt = nowLocalMs
 
                 val alreadyLoaded = YouTubeRoomPlaybackHolder.currentVideo.id == activeVid
+                Log.d(
+                    "YTSyncDebug",
+                    "Apply snapshot action=${snapshot.action} seq=${snapshot.seq} vid=$activeVid loaded=$alreadyLoaded target=${"%.2f".format(targetTime)} play=$effIsPlaying"
+                )
                 if (!alreadyLoaded) {
                     val item = YouTubeVideoItem(
                         id = activeVid,
-                        title = vTitle.ifBlank { YouTubeRoomPlaybackHolder.currentVideo.title.ifBlank { "فيديو يوتيوب متزامن" } },
+                        title = snapshot.videoTitle.ifBlank { YouTubeRoomPlaybackHolder.currentVideo.title.ifBlank { "فيديو يوتيوب متزامن" } },
                         channelTitle = "مشاهدة متزامنة",
                         duration = "مباشر",
                         viewCount = "متزامن",
                         publishedTime = "الآن",
                         thumbnailUrl = "https://img.youtube.com/vi/$activeVid/hqdefault.jpg"
                     )
-                    YouTubeRoomPlaybackHolder.applyRemoteState {
+                    YouTubeRoomPlaybackHolder.applyRemoteState(holdDurationMs = 1100L) {
                         YouTubeRoomPlaybackHolder.selectAndLoadVideo(
                             context = context,
                             roomId = roomId,
@@ -703,16 +729,16 @@ fun YouTubeRoomScreen(
                     }
                 } else {
                     val drift = kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - targetTime)
-                    val shouldSeek = if (explicitControl || isServerInit) {
-                        drift >= 0.8f
-                    } else {
-                        // Periodic drift correction: ignore < 0.8s; seek only when >= 1.5s
-                        drift >= 1.5f
-                    }
+                    val isExplicitJump = snapshot.action == YouTubeSyncAction.SEEK ||
+                        snapshot.action == YouTubeSyncAction.CHANGE_VIDEO ||
+                        snapshot.action == YouTubeSyncAction.SNAPSHOT ||
+                        snapshot.explicitControl ||
+                        isServerInit
+                    val shouldSeek = if (isExplicitJump) drift >= 0.8f else drift >= 1.5f
                     val alreadyPendingSameSeek = YouTubeRoomPlaybackHolder.pendingSeekSec > 0.5f &&
                         kotlin.math.abs(YouTubeRoomPlaybackHolder.pendingSeekSec - targetTime) <= 1.2f
 
-                    YouTubeRoomPlaybackHolder.applyRemoteState {
+                    YouTubeRoomPlaybackHolder.applyRemoteState(holdDurationMs = 1100L) {
                         if (shouldSeek && !alreadyPendingSameSeek) {
                             YouTubeRoomPlaybackHolder.seekTo(targetTime, fromRemoteSync = true)
                         }
@@ -755,30 +781,6 @@ fun YouTubeRoomScreen(
                     unreadChatCount++
                 }
             },
-            onStateRequested = { client ->
-                if (!isStealthMode) {
-                    val nowMs = System.currentTimeMillis()
-                    val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (currentIsHost) "مضيف الغرفة 👑" else "مشاهد"
-                    val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
-                    client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel, currentUserAvatar)
-                    client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
-                    if (currentIsHost && (nowMs - lastStateReplyAtMs >= 800L)) {
-                        lastStateReplyAtMs = nowMs
-                        client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
-                        client.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
-                        val activeV = YouTubeRoomPlaybackHolder.currentVideo
-                        if (activeV.id.isNotBlank()) {
-                            client.broadcastVideoChange(
-                                videoId = activeV.id,
-                                videoTitle = activeV.title,
-                                positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
-                                isPlaying = YouTubeRoomPlaybackHolder.isPlaying,
-                                explicitControl = false
-                            )
-                        }
-                    }
-                }
-            },
             onStateRequestedDetailed = { client, requesterId ->
                 if (!isStealthMode) {
                     val nowMs = System.currentTimeMillis()
@@ -786,18 +788,18 @@ fun YouTubeRoomScreen(
                     val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
                     client.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, curLevel, currentUserAvatar)
                     client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
-                    if (currentIsHost && (nowMs - lastStateReplyAtMs >= 800L)) {
+                    if (currentIsHost && (nowMs - lastStateReplyAtMs >= 500L)) {
                         lastStateReplyAtMs = nowMs
                         client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
                         client.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
                         val activeV = YouTubeRoomPlaybackHolder.currentVideo
                         if (activeV.id.isNotBlank()) {
-                            client.broadcastVideoChange(
+                            client.sendHostSyncEvent(
+                                action = YouTubeSyncAction.SNAPSHOT,
                                 videoId = activeV.id,
                                 videoTitle = activeV.title,
                                 positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
                                 isPlaying = YouTubeRoomPlaybackHolder.isPlaying,
-                                explicitControl = requesterId.isNotBlank(),
                                 targetUserId = requesterId
                             )
                         }
@@ -1340,13 +1342,14 @@ fun YouTubeRoomScreen(
         } catch (_: Throwable) {}
     }
 
-    // Connect WebSocket, mount player, and fetch authoritative initial state
+    // Connect WebSocket immediately, mount WebView early, and fetch authoritative initial state
     LaunchedEffect(roomId) {
         try {
-            // Allow NavHost route transition to finish settling before attaching WebView surface
-            delay(180)
             if (!isRoomDisposed) {
                 isWebViewMounted = true
+            }
+            if (initialVideoId.isNotBlank()) {
+                YouTubeRoomPlaybackHolder.prewarmVideo(context, initialVideoId.trim())
             }
             syncSocket.connect()
             YouTubeRoomManager.recordVisitedRoom(
@@ -1368,6 +1371,7 @@ fun YouTubeRoomScreen(
                     serverRoomPrivacyMode = latestRoom.privacyMode
                     YouTubeRoomManager.recordVisitedRoom(context.applicationContext, latestRoom)
                     if (latestRoom.videoId.isNotBlank()) {
+                        YouTubeRoomPlaybackHolder.prewarmVideo(context, latestRoom.videoId)
                         val changed = latestRoom.videoId != YouTubeRoomPlaybackHolder.currentVideo.id
                         if (changed && !hasReceivedMasterState && (YouTubeRoomPlaybackHolder.currentVideo.id.isBlank() || lastRemoteSyncAppliedAt == 0L)) {
                             lastRemoteSyncAppliedAt = System.currentTimeMillis()
@@ -1393,7 +1397,7 @@ fun YouTubeRoomScreen(
                 }
             }
             if (!isStealthMode && !isRoomDisposed) {
-                delay(350)
+                delay(250)
                 val myRole = roomUsers.find { it.id == currentUserId }?.role ?: if (currentIsHost) "مضيف الغرفة 👑" else "مشاهد"
                 syncSocket.broadcastMemberHello(myRole, isCameraActive, isFrontCamera, isIntercomTalking, avatarUrl = currentUserAvatar)
                 syncSocket.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
@@ -1402,12 +1406,12 @@ fun YouTubeRoomScreen(
                     syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
                     val activeV = YouTubeRoomPlaybackHolder.currentVideo
                     if (activeV.id.isNotBlank() && (YouTubeRoomPlaybackHolder.isMediaPrepared || YouTubeRoomPlaybackHolder.currentPositionSec > 0f)) {
-                        syncSocket.broadcastVideoChange(
+                        syncSocket.sendHostSyncEvent(
+                            action = YouTubeSyncAction.SNAPSHOT,
                             videoId = activeV.id,
                             videoTitle = activeV.title,
                             positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
-                            isPlaying = YouTubeRoomPlaybackHolder.isPlaying,
-                            explicitControl = false
+                            isPlaying = YouTubeRoomPlaybackHolder.isPlaying
                         )
                     }
                 }
@@ -1437,7 +1441,8 @@ fun YouTubeRoomScreen(
                 lastUnbufferedReconcileAtMs = nowMs
                 val expectedTime = computeExpectedMasterTime()
                 val drift = kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - expectedTime)
-                YouTubeRoomPlaybackHolder.applyRemoteState {
+                Log.d("YTSyncDebug", "Viewer silent reconcile drift=${"%.2f".format(drift)}s masterPlay=$masterIsPlaying localPlay=${YouTubeRoomPlaybackHolder.isPlaying}")
+                YouTubeRoomPlaybackHolder.applyRemoteState(holdDurationMs = 1100L) {
                     if (drift >= 1.5f) {
                         YouTubeRoomPlaybackHolder.seekTo(expectedTime, fromRemoteSync = true)
                     }
@@ -1455,22 +1460,22 @@ fun YouTubeRoomScreen(
         }
     }
 
-    // Periodic Heartbeat Sync: Only active room Host synchronizes playhead every 2.5 seconds to prevent drift
+    // Periodic Heartbeat Sync: Only active room Host broadcasts light drift-correction heartbeats every 2 seconds
     LaunchedEffect(roomId, isHost, isStealthMode) {
         if (isHost && !isStealthMode) {
             while (true) {
-                delay(2500)
+                delay(2000)
                 val activeV = YouTubeRoomPlaybackHolder.currentVideo
                 if (activeV.id.isNotBlank() &&
                     !isRoomDisposed &&
                     (YouTubeRoomPlaybackHolder.isMediaPrepared || YouTubeRoomPlaybackHolder.useWebViewFallback)
                 ) {
-                    syncSocket.broadcastPlaybackState(
-                        isPlaying = YouTubeRoomPlaybackHolder.isPlaying,
-                        positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
-                        explicitControl = false,
+                    syncSocket.sendHostSyncEvent(
+                        action = YouTubeSyncAction.HEARTBEAT,
                         videoId = activeV.id,
-                        videoTitle = activeV.title
+                        videoTitle = activeV.title,
+                        positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
+                        isPlaying = YouTubeRoomPlaybackHolder.isPlaying
                     )
                 }
             }
@@ -1523,7 +1528,7 @@ fun YouTubeRoomScreen(
         }
     }
 
-    // Seeking & Playback Control Functions with TRUE ROOM SYNCHRONIZATION
+    // Seeking & Playback Control Functions (exclusively invoked from Room Settings / Controls)
     fun performSeek(targetSeconds: Float) {
         if (!hasPlaybackPermission) {
             Toast.makeText(context, "تقديم وتأخير الفيديو متاح لصاحب الغرفة أو من لديه الإذن 🔒", Toast.LENGTH_SHORT).show()
@@ -1539,12 +1544,12 @@ fun YouTubeRoomScreen(
         masterUpdatedAtServerMs = System.currentTimeMillis() + serverClockOffsetMs
         masterIsPlaying = YouTubeRoomPlaybackHolder.isPlaying
         masterPlaybackRate = if (masterIsPlaying) 1f else 0f
-        syncSocket.broadcastPlaybackState(
-            isPlaying = YouTubeRoomPlaybackHolder.isPlaying,
-            positionSec = safeTarget,
-            explicitControl = true,
+        syncSocket.sendHostSyncEvent(
+            action = YouTubeSyncAction.SEEK,
             videoId = activeV.id,
-            videoTitle = activeV.title
+            videoTitle = activeV.title,
+            positionSec = safeTarget,
+            isPlaying = YouTubeRoomPlaybackHolder.isPlaying
         )
     }
 
@@ -1563,12 +1568,12 @@ fun YouTubeRoomScreen(
         masterUpdatedAtServerMs = System.currentTimeMillis() + serverClockOffsetMs
         masterIsPlaying = nextPlay
         masterPlaybackRate = if (nextPlay) 1f else 0f
-        syncSocket.broadcastPlaybackState(
-            isPlaying = nextPlay,
-            positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
-            explicitControl = true,
+        syncSocket.sendHostSyncEvent(
+            action = if (nextPlay) YouTubeSyncAction.PLAY else YouTubeSyncAction.PAUSE,
             videoId = activeV.id,
-            videoTitle = activeV.title
+            videoTitle = activeV.title,
+            positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
+            isPlaying = nextPlay
         )
     }
 
@@ -1580,16 +1585,17 @@ fun YouTubeRoomScreen(
                 Toast.makeText(context, "ابحث عن فيديو أولاً لبدء المشاهدة", Toast.LENGTH_SHORT).show()
                 return
             }
-            syncSocket.broadcastVideoChange(
+            syncSocket.sendHostSyncEvent(
+                action = YouTubeSyncAction.SNAPSHOT,
                 videoId = activeV.id,
                 videoTitle = activeV.title,
                 positionSec = YouTubeRoomPlaybackHolder.currentPositionSec,
-                isPlaying = YouTubeRoomPlaybackHolder.isPlaying,
-                explicitControl = true
+                isPlaying = YouTubeRoomPlaybackHolder.isPlaying
             )
             syncSocket.broadcastVideoAudioShareState(YouTubeRoomPlaybackHolder.shareVideoAudioEnabled)
             Toast.makeText(context, "تم إرسال نبضة مزامنة لجميع الأعضاء ⚡", Toast.LENGTH_SHORT).show()
         } else {
+            syncSocket.sendSyncPing()
             syncSocket.requestCurrentState(allowStealth = isStealthMode)
             Toast.makeText(context, "جاري المزامنة مع المضيف... ⚡", Toast.LENGTH_SHORT).show()
         }
@@ -1605,7 +1611,7 @@ fun YouTubeRoomScreen(
         return pattern.find(trimmed)?.groupValues?.get(1)
     }
 
-    // Direct, Instant Video Change that IMMEDIATELY updates on Room Owner & All Users
+    // Direct, Instant Video Change that IMMEDIATELY broadcasts V2 event and plays locally
     fun playSelectedVideo(video: YouTubeVideoItem) {
         if (!hasPlaybackPermission) {
             syncSocket.requestVideoChange(video.id, video.title)
@@ -1626,6 +1632,16 @@ fun YouTubeRoomScreen(
         masterIsPlaying = true
         masterPlaybackRate = 1f
 
+        // Broadcast immediately in real time before stream resolution finishes to eliminate guest delay
+        YouTubeRoomManager.updateRoomVideo(context, roomId, cleanId, video.title)
+        syncSocket.sendHostSyncEvent(
+            action = YouTubeSyncAction.CHANGE_VIDEO,
+            videoId = cleanId,
+            videoTitle = video.title,
+            positionSec = 0f,
+            isPlaying = true
+        )
+
         YouTubeRoomPlaybackHolder.selectAndLoadVideo(
             context = context,
             roomId = roomId,
@@ -1640,9 +1656,6 @@ fun YouTubeRoomScreen(
             }
         }
 
-        // Broadcast to room owner and all participants
-        YouTubeRoomManager.updateRoomVideo(context, roomId, cleanId, video.title)
-        syncSocket.broadcastVideoChange(cleanId, video.title, 0f, true, explicitControl = true)
         Toast.makeText(context, "جاري تشغيل: ${video.title.take(35)}... 🎬", Toast.LENGTH_SHORT).show()
     }
 
@@ -1982,7 +1995,7 @@ fun YouTubeRoomScreen(
                             val safeStart = startSec.coerceAtLeast(0)
                             return """<!DOCTYPE html>
 <html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe{width:100%;height:100%;background:#000!important;border:none;overflow:hidden;pointer-events:none!important}.ytp-chrome-top,.ytp-chrome-bottom,.ytp-chrome-controls,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,.ytp-endscreen-content,.ytp-watermark,.ytp-youtube-button,.ytp-title,.ytp-title-text,.ytp-title-channel,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-paid-content-overlay,.iv-branding{display:none!important;opacity:0!important;pointer-events:none!important}</style>
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe,video{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;background:#000!important;border:none!important;overflow:hidden!important;object-fit:cover!important;pointer-events:none!important}.ytp-chrome-top,.ytp-chrome-bottom,.ytp-chrome-controls,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,.ytp-pause-overlay-container,.ytp-endscreen-content,.ytp-watermark,.ytp-youtube-button,.ytp-title,.ytp-title-text,.ytp-title-channel,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-cued-thumbnail-overlay-image,.ytp-paid-content-overlay,.ytp-bezel,.ytp-bezel-text-wrapper,.ytp-spinner,.iv-branding{display:none!important;opacity:0!important;pointer-events:none!important}</style>
 </head><body><div id="wrap"><div id="player"></div></div>
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
@@ -2147,8 +2160,8 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                             s.id = 'almahala-yt-shim';
                                                             s.textContent = [
                                                               'html,body{background:#000!important;margin:0!important;padding:0!important;overflow:hidden!important;height:100%!important;width:100%!important}',
-                                                              'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar,ytm-watch-metadata,ytm-watch-below-the-player,ytm-item-section-renderer,ytm-slim-video-information-renderer,ytm-companion-slot-renderer,ytm-promoted-sparkles-web-renderer,#related,#comments,.player-controls-background,.player-controls-top,.player-controls-middle,.player-controls-bottom,ytm-player-controls,.ytm-player-controls-overlay,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-show-cards-title,.ytp-pause-overlay,.ytp-endscreen-content,ytm-endscreen-renderer,.ytp-ce-element,.ytp-watermark,.ytp-youtube-button,.ytp-watch-later-button,.ytp-share-button,.ytp-title,.ytp-title-text,.iv-branding,[class*="engagement-panel"],ytm-single-column-watch-next-results-renderer > :not(.player-container){display:none!important;opacity:0!important;pointer-events:none!important}',
-                                                              '#player-container-id,.player-container,#movie_player,.html5-video-player,video{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100%!important;height:100%!important;max-height:100%!important;z-index:9999!important;background:#000!important;object-fit:contain!important;pointer-events:none!important}'
+                                                              'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar,ytm-watch-metadata,ytm-watch-below-the-player,ytm-item-section-renderer,ytm-slim-video-information-renderer,ytm-companion-slot-renderer,ytm-promoted-sparkles-web-renderer,#related,#comments,.player-controls-background,.player-controls-top,.player-controls-middle,.player-controls-bottom,.player-controls-content,ytm-player-controls,.ytm-player-controls-overlay,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-show-cards-title,.ytp-pause-overlay,.ytp-pause-overlay-container,.ytp-endscreen-content,ytm-endscreen-renderer,.ytp-ce-element,.ytp-watermark,.ytp-youtube-button,.ytp-watch-later-button,.ytp-share-button,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-bezel,.ytp-bezel-text-wrapper,.ytp-spinner,.ytp-title,.ytp-title-text,.iv-branding,[class*="engagement-panel"],ytm-single-column-watch-next-results-renderer > :not(.player-container){display:none!important;opacity:0!important;pointer-events:none!important}',
+                                                              '#player-container-id,.player-container,#movie_player,.html5-video-player,video{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100%!important;height:100%!important;max-height:100%!important;z-index:9999!important;background:#000!important;object-fit:cover!important;pointer-events:none!important}'
                                                             ].join('');
                                                             if (!s.parentNode) document.head.appendChild(s);
                                                             function getV(){ return document.querySelector('video'); }
@@ -2477,23 +2490,18 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                         }
                     }
 
-                    // Clean touch-shield overlay: blocks YouTube embed chrome/popups for everyone; single-tap toggles playback for authorized controllers
+                    // Strict Passive Touch-Shield Overlay: blocks ALL direct touches/clicks on video surface
+                    // Play/Pause/Seek controls are exclusively available in the Room Settings tab
                     if (currentVideo.id.isNotBlank() && !webViewCrashFallback) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    if (hasPlaybackPermission) {
-                                        togglePlayback()
-                                    } else {
-                                        Toast.makeText(
-                                            context,
-                                            "المشاهدة متزامنة — التحكم بالفيديو لصاحب الغرفة أو من لديه الإذن 🔒",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            ev.changes.forEach { it.consume() }
+                                        }
                                     }
                                 }
                         )

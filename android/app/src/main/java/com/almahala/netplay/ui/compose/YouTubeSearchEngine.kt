@@ -535,13 +535,13 @@ object YouTubeSearchEngine {
             )
         }
 
-        val firstWinner = withTimeoutOrNull(6500L) { winner.await() }
+        val firstWinner = withTimeoutOrNull(2200L) { winner.await() }
         tasks.forEach { it.cancel() }
         if (firstWinner != null) {
             return@coroutineScope firstWinner
         }
 
-        // Tier 2 parallel fallback with refreshed visitorData
+        // Tier 2 fast parallel fallback with refreshed visitorData
         val freshVisitor = getOrFetchVisitorData(forceRefresh = true)
         val tier2Winner = CompletableDeferred<ResolvedYouTubeStream?>()
         val tier2Remaining = java.util.concurrent.atomic.AtomicInteger(tier2Clients.size)
@@ -559,7 +559,7 @@ object YouTubeSearchEngine {
                 }
             }
         }
-        val secondWinner = withTimeoutOrNull(5500L) { tier2Winner.await() }
+        val secondWinner = withTimeoutOrNull(1800L) { tier2Winner.await() }
         tier2Tasks.forEach { it.cancel() }
         return@coroutineScope secondWinner
     }

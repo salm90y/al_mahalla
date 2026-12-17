@@ -32,6 +32,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
@@ -327,6 +328,22 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
+    fun prewarmVideo(context: Context, videoId: String) {
+        val cleanId = videoId.trim()
+        if (cleanId.isEmpty()) return
+        val appCtx = context.applicationContext ?: context
+        scope.launch(Dispatchers.IO) {
+            try {
+                val ytCookies = try {
+                    CookieManager.getInstance().getCookie("https://www.youtube.com")
+                } catch (_: Throwable) {
+                    null
+                }
+                YouTubeSearchEngine.resolveDirectStreamUrl(appCtx, cleanId, ytCookies)
+            } catch (_: Throwable) {}
+        }
+    }
+
     fun selectAndLoadVideo(
         context: Context,
         roomId: String,
@@ -366,11 +383,15 @@ object YouTubeRoomPlaybackHolder {
             return
         }
 
+        Log.d(TAG, "[YTSyncDebug] selectAndLoadVideo id=$cleanId autoPlay=$autoPlay seekSec=$seekSec fromRemote=$fromRemoteSync")
         isReleasedExplicitly = false
         resolveJob?.cancel()
         resolveJob = null
+        val keepWarmWebView = useWebViewFallback && retainedWebView != null && retainedWebView?.tag != "wv_destroyed" && !webViewCrashFallback
         releaseExoPlayerOnly()
-        releaseRetainedWebViewOnly()
+        if (!keepWarmWebView) {
+            releaseRetainedWebViewOnly()
+        }
         fallbackProxyAttemptedForId = ""
 
         currentVideo = video.copy(
@@ -422,6 +443,9 @@ object YouTubeRoomPlaybackHolder {
             }
             isResolvingStream = false
             if (stream != null) {
+                if (keepWarmWebView) {
+                    releaseRetainedWebViewOnly()
+                }
                 resolvedDirectStream = stream
                 useWebViewFallback = false
                 prepareExoPlayer(appCtx, stream, cleanId)
@@ -431,6 +455,11 @@ object YouTubeRoomPlaybackHolder {
                 abandonMediaAudioFocus(appCtx)
                 if (shareVideoAudioEnabled) {
                     setShareVideoAudio(false)
+                }
+                if (keepWarmWebView) {
+                    val liveSeek = pendingSeekSec.coerceAtLeast(currentPositionSec).toInt().coerceAtLeast(0)
+                    val remotePrefix = "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1400); } "
+                    evaluateJsInRetainedWebView("${remotePrefix}if (typeof loadVideoById === 'function') { loadVideoById('${cleanId.replace("'", "")}', $isPlaying, $liveSeek); }")
                 }
                 if (isPlaying) {
                     YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
@@ -508,8 +537,19 @@ object YouTubeRoomPlaybackHolder {
                 DefaultMediaSourceFactory(httpFactory)
             }
 
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    5000,   // minBufferMs
+                    20000,  // maxBufferMs
+                    450,    // bufferForPlaybackMs (fast start)
+                    900     // bufferForPlaybackAfterRebufferMs
+                )
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build()
+
             val player = ExoPlayer.Builder(appCtx, renderersFactory)
                 .setMediaSourceFactory(mediaSourceFactory)
+                .setLoadControl(loadControl)
                 .build()
 
             val exoAudioAttrs = AudioAttributes.Builder()
@@ -557,7 +597,8 @@ object YouTubeRoomPlaybackHolder {
 
                 override fun onIsPlayingChanged(isPlayingNow: Boolean) {
                     if (exoPlayer !== player || !isMediaPrepared || isApplyingRemoteState) return
-                    if (isPlayingNow != isPlaying && !isHostForCurrentRoom) {
+                    Log.d(TAG, "[YTSyncDebug] Exo onIsPlayingChanged=$isPlayingNow expected=$isPlaying isHost=$isHostForCurrentRoom")
+                    if (!isHostForCurrentRoom && isPlayingNow != isPlaying) {
                         onPlayerReadyOrUnbuffered?.invoke()
                     }
                 }
@@ -759,12 +800,13 @@ object YouTubeRoomPlaybackHolder {
         val viewAspect = viewWidth / viewHeight
         val scaleX: Float
         val scaleY: Float
+        // Full-bleed centerCrop scaling so there are zero side/top/bottom black margins
         if (videoAspect > viewAspect) {
-            scaleX = 1f
-            scaleY = viewAspect / videoAspect
-        } else {
             scaleX = videoAspect / viewAspect
             scaleY = 1f
+        } else {
+            scaleX = 1f
+            scaleY = viewAspect / videoAspect
         }
         val matrix = Matrix()
         matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
