@@ -1110,7 +1110,9 @@ class YouTubeSyncWebSocket(
     private val onRoomPrivacyReceived: ((userId: String, preventRoomScreenshot: Boolean) -> Unit)? = null,
     private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null,
     private val onVideoChangeDetailed: ((videoId: String, videoTitle: String, senderId: String, explicitControl: Boolean) -> Unit)? = null,
-    private val onPlaybackStateDetailed: ((isPlaying: Boolean, positionSec: Float, senderId: String, explicitControl: Boolean) -> Unit)? = null
+    private val onPlaybackStateDetailed: ((isPlaying: Boolean, positionSec: Float, senderId: String, explicitControl: Boolean) -> Unit)? = null,
+    private val onStateRequestedDetailed: ((client: YouTubeSyncWebSocket, requesterId: String) -> Unit)? = null,
+    private val onVideoChangeWithState: ((videoId: String, videoTitle: String, senderId: String, explicitControl: Boolean, isPlaying: Boolean?, positionSec: Float?) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1194,6 +1196,15 @@ class YouTubeSyncWebSocket(
                             }
                         }
                         "yt_video_change" -> {
+                            val targetUserId = obj.optString("targetUserId", "").trim()
+                            if (targetUserId.isNotEmpty() &&
+                                myId.isNotBlank() &&
+                                myId != "user_me" &&
+                                !targetUserId.equals(myId, ignoreCase = true) &&
+                                !(isStealthMode && targetUserId.startsWith("stealth_"))
+                            ) {
+                                return
+                            }
                             val vId = obj.optString("videoId")
                             val vTitle = obj.optString("videoTitle")
                             val hasPos = obj.has("positionSec")
@@ -1203,22 +1214,42 @@ class YouTubeSyncWebSocket(
                             val explicit = obj.optBoolean("explicitControl", false)
                             if (vId.isNotEmpty()) {
                                 mainHandler.post {
-                                    if (onVideoChangeDetailed != null) {
-                                        onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
+                                    if (onVideoChangeWithState != null) {
+                                        onVideoChangeWithState.invoke(
+                                            vId,
+                                            vTitle,
+                                            senderId,
+                                            explicit,
+                                            if (hasPlaying) playing else null,
+                                            if (hasPos) pos else null
+                                        )
                                     } else {
-                                        onVideoChangeReceived(vId, vTitle)
-                                    }
-                                    if (hasPos || hasPlaying) {
-                                        if (onPlaybackStateDetailed != null) {
-                                            onPlaybackStateDetailed.invoke(playing, pos, senderId, explicit)
+                                        if (onVideoChangeDetailed != null) {
+                                            onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
                                         } else {
-                                            onPlaybackStateReceived(playing, pos)
+                                            onVideoChangeReceived(vId, vTitle)
+                                        }
+                                        if (hasPos || hasPlaying) {
+                                            if (onPlaybackStateDetailed != null) {
+                                                onPlaybackStateDetailed.invoke(playing, pos, senderId, explicit)
+                                            } else {
+                                                onPlaybackStateReceived(playing, pos)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                         "yt_playback_state" -> {
+                            val targetUserId = obj.optString("targetUserId", "").trim()
+                            if (targetUserId.isNotEmpty() &&
+                                myId.isNotBlank() &&
+                                myId != "user_me" &&
+                                !targetUserId.equals(myId, ignoreCase = true) &&
+                                !(isStealthMode && targetUserId.startsWith("stealth_"))
+                            ) {
+                                return
+                            }
                             val vId = obj.optString("videoId", "")
                             val vTitle = obj.optString("videoTitle", "")
                             val isPlaying = obj.optBoolean("isPlaying", true)
@@ -1226,6 +1257,10 @@ class YouTubeSyncWebSocket(
                             val explicit = obj.optBoolean("explicitControl", false)
                             mainHandler.post {
                                 if (vId.isNotEmpty()) {
+                                    if (onVideoChangeWithState != null) {
+                                        onVideoChangeWithState.invoke(vId, vTitle, senderId, explicit, isPlaying, pos)
+                                        return@post
+                                    }
                                     if (onVideoChangeDetailed != null) {
                                         onVideoChangeDetailed.invoke(vId, vTitle, senderId, explicit)
                                     } else {
@@ -1261,7 +1296,11 @@ class YouTubeSyncWebSocket(
                                 if (reqId.isNotEmpty() && reqId != myId && !reqId.startsWith("stealth_")) {
                                     onPresenceReceived?.invoke(reqId, reqName, "online")
                                 }
-                                onStateRequested?.invoke(this@YouTubeSyncWebSocket)
+                                if (onStateRequestedDetailed != null) {
+                                    onStateRequestedDetailed.invoke(this@YouTubeSyncWebSocket, reqId)
+                                } else {
+                                    onStateRequested?.invoke(this@YouTubeSyncWebSocket)
+                                }
                             }
                         }
                         "yt_video_request" -> {
@@ -1443,7 +1482,8 @@ class YouTubeSyncWebSocket(
         videoTitle: String,
         positionSec: Float = 0f,
         isPlaying: Boolean = true,
-        explicitControl: Boolean = false
+        explicitControl: Boolean = false,
+        targetUserId: String = ""
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -1457,6 +1497,9 @@ class YouTubeSyncWebSocket(
             if (explicitControl) {
                 put("explicitControl", true)
             }
+            if (targetUserId.isNotBlank()) {
+                put("targetUserId", targetUserId)
+            }
         }
         safeSend(payload)
     }
@@ -1466,7 +1509,8 @@ class YouTubeSyncWebSocket(
         positionSec: Float,
         explicitControl: Boolean = false,
         videoId: String = "",
-        videoTitle: String = ""
+        videoTitle: String = "",
+        targetUserId: String = ""
     ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
@@ -1477,6 +1521,9 @@ class YouTubeSyncWebSocket(
             if (videoTitle.isNotBlank()) put("videoTitle", videoTitle)
             if (explicitControl) {
                 put("explicitControl", true)
+            }
+            if (targetUserId.isNotBlank()) {
+                put("targetUserId", targetUserId)
             }
         }
         safeSend(payload)

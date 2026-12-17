@@ -107,8 +107,8 @@ fun AdminDashboardRoot(
     var isRefreshing by remember { mutableStateOf(false) }
 
     var stats by remember { mutableStateOf<AdminStats?>(null) }
-    var recentUsers by remember { mutableStateOf<List<AdminUser>>(emptyList()) }
-    var allUsers by remember { mutableStateOf<List<AdminUser>>(emptyList()) }
+    var recentUsers by remember { mutableStateOf(AdminApiClient.getCachedUsers(context).take(6)) }
+    var allUsers by remember { mutableStateOf(AdminApiClient.getCachedUsers(context)) }
     var broadcasts by remember { mutableStateOf<List<AdminBroadcast>>(emptyList()) }
     var mediaFiles by remember { mutableStateOf<List<R2MediaFile>>(emptyList()) }
     var mediaTotalBytes by remember { mutableStateOf(0L) }
@@ -153,9 +153,12 @@ fun AdminDashboardRoot(
             if (ok && s != null) {
                 val protectedRec = mergeProtectedUsers(rec)
                 stats = s
-                recentUsers = protectedRec
+                if (protectedRec.isNotEmpty() || recentUsers.isEmpty()) {
+                    recentUsers = protectedRec
+                }
                 if (allUsers.isEmpty() && protectedRec.isNotEmpty()) {
                     allUsers = protectedRec
+                    AdminApiClient.saveCachedUsers(context, protectedRec)
                 }
             } else if (showSpinner && !err.isNullOrBlank()) {
                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
@@ -165,8 +168,12 @@ fun AdminDashboardRoot(
         val onUsersLoaded: (Boolean, List<AdminUser>, String?) -> Unit = { ok, list, err ->
             if (requestEpoch == syncEpoch) {
                 if (ok) {
-                    allUsers = mergeProtectedUsers(list)
-                } else if (showSpinner && !err.isNullOrBlank()) {
+                    if (list.isNotEmpty() && (list.size > 1 || allUsers.size <= 1)) {
+                        val merged = mergeProtectedUsers(list)
+                        allUsers = merged
+                        AdminApiClient.saveCachedUsers(context, merged)
+                    }
+                } else if (showSpinner && !err.isNullOrBlank() && allUsers.isEmpty()) {
                     Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -443,12 +450,13 @@ fun AdminDashboardRoot(
                                     (uName.isNotBlank() && u.username.trim().equals(uName, ignoreCase = true))
                             }
                             allUsers = allUsers.map { if (matchesUpdated(it)) updated else it }
+                            AdminApiClient.saveCachedUsers(context, allUsers)
                             recentUsers = recentUsers.map { if (matchesUpdated(it)) updated else it }
                             if (contentFilterUser != null && matchesUpdated(contentFilterUser!!)) {
                                 contentFilterUser = updated
                             }
                             adminScope.launch {
-                                delay(1200L)
+                                delay(2500L)
                                 syncAllData(showSpinner = false, forceDeepSync = false)
                             }
                         },
@@ -462,6 +470,9 @@ fun AdminDashboardRoot(
                                     (dEm.isNotBlank() && u.email.trim().lowercase() == dEm)
                             }
                             allUsers = allUsers.filterNot(::sameUser)
+                            if (allUsers.isNotEmpty()) {
+                                AdminApiClient.saveCachedUsers(context, allUsers)
+                            }
                             recentUsers = recentUsers.filterNot(::sameUser)
                             if (contentFilterUser != null && sameUser(contentFilterUser!!)) {
                                 contentFilterUser = null

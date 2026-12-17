@@ -329,11 +329,11 @@ object YouTubeRoomPlaybackHolder {
             if (video.title.isNotBlank() && currentVideo.title != video.title) {
                 currentVideo = currentVideo.copy(title = video.title)
             }
-            if (seekSec > 0f && kotlin.math.abs(currentPositionSec - seekSec) > 1.5f) {
-                seekTo(seekSec)
+            if (seekSec > 0f && kotlin.math.abs(currentPositionSec - seekSec) > 3.0f) {
+                seekTo(seekSec, fromRemoteSync = true)
             }
             if (autoPlay != isPlaying) {
-                setPlaybackPlaying(appCtx, autoPlay)
+                setPlaybackPlaying(appCtx, autoPlay, fromSystemInterrupt = true)
             }
             return
         }
@@ -878,8 +878,10 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
-    fun seekTo(targetSec: Float) {
-        lastLocalControlAtMs = System.currentTimeMillis()
+    fun seekTo(targetSec: Float, fromRemoteSync: Boolean = false) {
+        if (!fromRemoteSync) {
+            lastLocalControlAtMs = System.currentTimeMillis()
+        }
         val safeSec = if (hasMeasuredDuration && totalDurationSec > 1f) {
             targetSec.coerceIn(0f, totalDurationSec)
         } else {

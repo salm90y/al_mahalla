@@ -63,6 +63,7 @@ object AdminApiClient {
     private const val KEY_AUTH_TOKEN = "admin_auth_token"
     private const val KEY_BASE_URL = "admin_base_url"
     private const val KEY_USER_JSON = "admin_user_json"
+    private const val KEY_CACHED_USERS_JSON = "admin_cached_users_json"
 
     const val DEFAULT_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
     const val FALLBACK_BASE_URL = "https://ooki-game.ahmed1986y5.workers.dev"
@@ -144,10 +145,53 @@ object AdminApiClient {
         }
     }
 
+    private fun userToJson(user: AdminUser): JSONObject = JSONObject().apply {
+        put("id", user.id)
+        put("username", user.username)
+        put("display_name", user.displayName)
+        put("email", user.email)
+        put("phone", user.phone)
+        put("avatar_url", user.avatarUrl)
+        put("status", user.status)
+        put("role", user.role)
+        put("is_banned", if (user.isBanned) 1 else 0)
+        put("ban_reason", user.banReason)
+        put("auth_provider", user.authProvider)
+        put("email_verified", user.emailVerified)
+        put("created_at", user.createdAt)
+        put("last_seen", user.lastSeen)
+        put("hidden_from_search", if (user.hiddenFromSearch) 1 else 0)
+        put("room_permissions", JSONObject().apply {
+            put("youtube", user.roomPermissions.youtube)
+            put("movies", user.roomPermissions.movies)
+            put("tv", user.roomPermissions.tv)
+            put("m3u", user.roomPermissions.m3u)
+        })
+    }
+
+    fun saveCachedUsers(context: Context, users: List<AdminUser>) {
+        if (users.isEmpty()) return
+        try {
+            val arr = JSONArray()
+            users.forEach { arr.put(userToJson(it)) }
+            getPrefs(context).edit().putString(KEY_CACHED_USERS_JSON, arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun getCachedUsers(context: Context): List<AdminUser> {
+        val raw = getPrefs(context).getString(KEY_CACHED_USERS_JSON, null) ?: return emptyList()
+        return try {
+            parseDedupedUsers(JSONArray(raw))
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun logout(context: Context) {
         getPrefs(context).edit()
             .remove(KEY_AUTH_TOKEN)
             .remove(KEY_USER_JSON)
+            .remove(KEY_CACHED_USERS_JSON)
             .apply()
     }
 
@@ -272,17 +316,36 @@ object AdminApiClient {
         callback: (Boolean, List<AdminUser>, String?) -> Unit
     ) {
         executeWithFallback(context, "/api/admin/users", "GET") { ok, body, err ->
+            val cached = getCachedUsers(context)
             if (!ok) {
-                callback(false, emptyList(), err)
+                if (cached.isNotEmpty()) {
+                    callback(true, cached, null)
+                } else {
+                    callback(false, emptyList(), err)
+                }
                 return@executeWithFallback
             }
             try {
                 val json = JSONObject(body)
+                val d1Healthy = json.optBoolean("d1_healthy", true)
                 val arr = json.optJSONArray("users") ?: JSONArray()
                 val list = parseDedupedUsers(arr)
-                callback(true, list, null)
+                if (list.isNotEmpty() && (list.size > 1 || cached.size <= 1 || d1Healthy)) {
+                    saveCachedUsers(context, list)
+                    callback(true, list, null)
+                } else if (cached.isNotEmpty()) {
+                    callback(true, cached, null)
+                } else if (!d1Healthy && list.isEmpty()) {
+                    callback(false, emptyList(), "قاعدة البيانات مشغولة مؤقتاً")
+                } else {
+                    callback(true, list, null)
+                }
             } catch (_: Exception) {
-                callback(false, emptyList(), "تعذر قراءة قائمة الحسابات")
+                if (cached.isNotEmpty()) {
+                    callback(true, cached, null)
+                } else {
+                    callback(false, emptyList(), "تعذر قراءة قائمة الحسابات")
+                }
             }
         }
     }
@@ -291,16 +354,25 @@ object AdminApiClient {
         context: Context,
         callback: (Boolean, List<AdminUser>, String?) -> Unit
     ) {
-        executeWithFallback(context, "/api/admin/sync", "POST", "{}") { ok, body, err ->
+        executeWithFallback(context, "/api/admin/sync", "POST", "{}") { ok, body, _ ->
             if (!ok) {
                 fetchUsers(context, callback)
                 return@executeWithFallback
             }
+            val cached = getCachedUsers(context)
             try {
                 val json = JSONObject(body)
+                val d1Healthy = json.optBoolean("d1_healthy", true)
                 val arr = json.optJSONArray("users") ?: JSONArray()
                 val list = parseDedupedUsers(arr)
-                callback(true, list, null)
+                if (list.isNotEmpty() && (list.size > 1 || cached.size <= 1)) {
+                    saveCachedUsers(context, list)
+                    callback(true, list, null)
+                } else if (cached.isNotEmpty() && (!d1Healthy || list.size <= 1)) {
+                    callback(true, cached, null)
+                } else {
+                    callback(true, list, null)
+                }
             } catch (_: Exception) {
                 fetchUsers(context, callback)
             }

@@ -251,6 +251,12 @@ const isolatePresenceCache = new Map<string, { data: any; ts: number }>();
 const isolateIncomingCallD1Check = new Map<string, number>();
 const isolatePersistedUserIds = new Set<string>();
 const isolateLastDirKvWrite = { ts: 0, sig: "" };
+let isolateUnifiedUsersCache: { ts: number; users: any[]; d1Healthy: boolean } | null = null;
+function invalidateUnifiedUsersCache() {
+  isolateUnifiedUsersCache = null;
+  isolateLastDirKvWrite.sig = "";
+  isolateLastDirKvWrite.ts = 0;
+}
 const isolateLastAdminBroadcastSig = { sig: "" };
 const isolateLastConvCacheSig = new Map<string, string>();
 const isolateLastFriendsCacheSig = new Map<string, string>();
@@ -533,7 +539,7 @@ function buildUserDirMetadata(cleanUser: any) {
   return candidate;
 }
 
-async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 60): Promise<Map<string, string>> {
+async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 8): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   if (!env?.SESSIONS || keys.length === 0) return result;
   const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
@@ -587,9 +593,8 @@ async function upsertDirectoryEntryKv(env: Env, cleanUser: any, writeDirKey = fa
     filtered.unshift(directoryEntry);
     const trimmed = filtered.slice(0, 5000);
     await env.SESSIONS.put("users_directory_v1", JSON.stringify(trimmed));
-    await env.SESSIONS.put("admin_users_cache", JSON.stringify(trimmed), { expirationTtl: 7 * 86400 }).catch(() => {});
-    isolateLastDirKvWrite.sig = "";
-    isolateLastDirKvWrite.ts = 0;
+    await env.SESSIONS.put("admin_users_cache", JSON.stringify(trimmed)).catch(() => {});
+    invalidateUnifiedUsersCache();
   } catch (_) {}
 }
 
@@ -625,13 +630,12 @@ async function removeDirectoryEntryKv(env: Env, userId: string, username?: strin
     const writes: Promise<any>[] = [];
     if (nextDir) {
       writes.push(env.SESSIONS.put("users_directory_v1", JSON.stringify(nextDir)).catch(() => {}));
-      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextDir), { expirationTtl: 7 * 86400 }).catch(() => {}));
+      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextDir)).catch(() => {}));
     } else if (nextCache) {
-      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextCache), { expirationTtl: 7 * 86400 }).catch(() => {}));
+      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextCache)).catch(() => {}));
     }
     await Promise.all(writes);
-    isolateLastDirKvWrite.sig = "";
-    isolateLastDirKvWrite.ts = 0;
+    invalidateUnifiedUsersCache();
   } catch (_) {}
 }
 
@@ -769,6 +773,7 @@ async function cacheUserProfileKv(
     if (writeDirEntry) {
       await upsertDirectoryEntryKv(env, cleanUser, false);
     }
+    invalidateUnifiedUsersCache();
     return coreWriteOk;
   } catch (_) {
     return false;
@@ -1067,7 +1072,12 @@ async function ensureAuthenticatedUserPersisted(
   await upsertUserRowInD1(env.DB, env, snap, undefined, false);
 }
 
-async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: boolean }> {
+async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean; forceFresh?: boolean }): Promise<{ users: any[]; d1Healthy: boolean }> {
+  const allowBackfill = options?.allowBackfill === true;
+  const forceFresh = options?.forceFresh === true;
+  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && (Date.now() - isolateUnifiedUsersCache.ts) < 5000 && isolateUnifiedUsersCache.users.length > 0) {
+    return { users: isolateUnifiedUsersCache.users, d1Healthy: isolateUnifiedUsersCache.d1Healthy };
+  }
   const byKey = new Map<string, any>();
   const emailToKey = new Map<string, string>();
   const oauthToKey = new Map<string, string>();
@@ -1419,9 +1429,9 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
       }
       const presKeyNames = ((presList?.keys || []) as any[]).map((k) => String(k?.name || "")).filter(Boolean);
 
-      const accountMap = accountKeysToFetch.length > 0 ? await kvBatchGetMap(env, accountKeysToFetch, 80) : new Map<string, string>();
+      const accountMap = accountKeysToFetch.length > 0 ? await kvBatchGetMap(env, accountKeysToFetch, 8) : new Map<string, string>();
       const volatileMap = (volatileKeysToFetch.length + presKeyNames.length) > 0
-        ? await kvBatchGetMap(env, [...presKeyNames, ...volatileKeysToFetch], 40)
+        ? await kvBatchGetMap(env, [...presKeyNames, ...volatileKeysToFetch], 6)
         : new Map<string, string>();
 
       const fetchedEntries = [...accountMap.entries(), ...volatileMap.entries()];
@@ -1503,6 +1513,11 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
     } catch (_) {}
   }
 
+  // Fallback recovery: if transient failure left <=1 user while previous isolate cache held more, retain previous isolate users
+  if (byKey.size <= 1 && isolateUnifiedUsersCache && isolateUnifiedUsersCache.users.length > byKey.size) {
+    mergeIntoMap(isolateUnifiedUsersCache.users, "kv_dir");
+  }
+
   // Ensure the primary manager account exists in unified registry
   if (!byKey.has("u_ahmed_1986")) {
     const defaultPassHash = await hashPassword("123456");
@@ -1521,7 +1536,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
       last_seen: Date.now(),
     });
     byKey.set("u_ahmed_1986", seededManager);
-    if (d1Healthy && env.DB) {
+    if (allowBackfill && d1Healthy && env.DB) {
       const seededRes = await upsertUserRowInD1(env.DB, env, seededManager, defaultPassHash, false);
       if (seededRes.ok) d1Ids.add("u_ahmed_1986");
     }
@@ -1557,11 +1572,11 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
     }
   }
 
-  // Bidirectional Real Sync: backfill KV/Session-only (including Google OAuth) users & explicit room permissions into D1 when D1 is healthy
+  // Bidirectional Real Sync: backfill KV/Session-only users into D1 ONLY on explicit sync (bounded <= 6 writes to stay well under Workers 50-subrequest limit)
   let didNewSync = false;
-  if (d1Healthy && env.DB) {
+  if (allowBackfill && d1Healthy && env.DB) {
     const kvMissingForD1 = finalList.filter((u) => u?.id && !d1Ids.has(String(u.id).toLowerCase()));
-    for (const u of kvMissingForD1.slice(0, 40)) {
+    for (const u of kvMissingForD1.slice(0, 6)) {
       const syncRes = await upsertUserRowInD1(env.DB, env, u, undefined, false);
       if (syncRes.quotaError) {
         d1Healthy = false;
@@ -1578,7 +1593,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
       const toHealPerms = finalList.filter((u) => {
         const lid = String(u?.id || "").toLowerCase();
         return lid && d1MissingExplicitRoomPerms.has(lid) && explicitRoomPermsMap.get(lid) === true;
-      }).slice(0, 20);
+      }).slice(0, 6);
       for (const u of toHealPerms) {
         try {
           await env.DB.prepare("UPDATE users SET room_permissions = ? WHERE id = ? COLLATE NOCASE")
@@ -1588,9 +1603,9 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
     }
   }
 
-  // Only write missing KV user_dir:* entries when truly absent (zero redundant KV writes during polling)
-  if (env.SESSIONS) {
-    const missingDir = finalList.filter((u) => u?.id && !kvDirIds.has(String(u.id).toLowerCase())).slice(0, 10);
+  // Only write missing KV user_dir:* entries on explicit sync, bounded strictly (<= 5 entries)
+  if (allowBackfill && env.SESSIONS) {
+    const missingDir = finalList.filter((u) => u?.id && !kvDirIds.has(String(u.id).toLowerCase())).slice(0, 5);
     if (missingDir.length > 0) {
       didNewSync = true;
       await Promise.all(
@@ -1607,7 +1622,7 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
 
   finalList.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
 
-  // Protect Cloudflare KV free-tier 1,000 writes/day limit and never overwrite directory with a shrunken partial snapshot
+  // Never overwrite directory with a shrunken partial snapshot
   if (env.SESSIONS && finalList.length > 0 && (d1Healthy || finalList.length >= previousCachedCount)) {
     const structSig = finalList
       .map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.hidden_from_search || 0}|${JSON.stringify(u.room_permissions || {})}|${u.auth_provider}`)
@@ -1624,9 +1639,13 @@ async function getAllUnifiedUsers(env: Env): Promise<{ users: any[]; d1Healthy: 
       const dirJson = JSON.stringify(finalList.slice(0, 5000));
       try {
         await env.SESSIONS.put("users_directory_v1", dirJson);
-        await env.SESSIONS.put("admin_users_cache", dirJson, { expirationTtl: 7 * 86400 });
+        await env.SESSIONS.put("admin_users_cache", dirJson);
       } catch (_) {}
     }
+  }
+
+  if (finalList.length > 0) {
+    isolateUnifiedUsersCache = { ts: Date.now(), users: finalList, d1Healthy };
   }
 
   return { users: finalList, d1Healthy };
@@ -3720,6 +3739,15 @@ export default {
       let email = String(auth.email || "").trim().toLowerCase();
       let role = String(auth.role || "").trim().toLowerCase();
 
+      const fastIsManager =
+        email === ADMIN_MANAGER_EMAIL ||
+        auth.id === "u_ahmed_1986" ||
+        String(auth.username || "").trim().toLowerCase() === "ahmed";
+
+      if (fastIsManager) {
+        return { allowed: true, isManager: true, resolvedEmail: email || ADMIN_MANAGER_EMAIL, resolvedRole: "admin" };
+      }
+
       if (!email || !role) {
         if (env.SESSIONS) {
           try {
@@ -5160,7 +5188,7 @@ export default {
               }
             }
             if (kvRoomKeysToFetch.length > 0) {
-              const kvDetails = await kvBatchGetMap(env, kvRoomKeysToFetch, 40);
+              const kvDetails = await kvBatchGetMap(env, kvRoomKeysToFetch, 6);
               for (const [rk, rawDetail] of kvDetails.entries()) {
                 try {
                   const r = JSON.parse(rawDetail);
@@ -5205,7 +5233,7 @@ export default {
         if (env.MEDIA_BUCKET) {
           try {
             let cursor: string | undefined = undefined;
-            for (let page = 0; page < 5; page++) {
+            for (let page = 0; page < 2; page++) {
               const listed: R2Objects = await env.MEDIA_BUCKET.list({ limit: 1000, cursor });
               for (const obj of listed.objects) {
                 const sz = Number(obj.size || 0);
@@ -5352,8 +5380,11 @@ export default {
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
 
-        const unified = await getAllUnifiedUsers(env);
-        return json({ success: true, users: unified.users, d1_healthy: unified.d1Healthy });
+        const unified = await getAllUnifiedUsers(env, { allowBackfill: false });
+        if (!unified.d1Healthy && unified.users.length === 0) {
+          return json({ error: "قاعدة البيانات مشغولة مؤقتاً، جاري إعادة المحاولة", users: [], d1_healthy: false }, 503);
+        }
+        return json({ success: true, total: unified.users.length, users: unified.users, d1_healthy: unified.d1Healthy });
       }
 
       // Admin: POST /api/admin/sync - Force full bidirectional D1 <-> KV user & presence synchronization
@@ -5362,7 +5393,10 @@ export default {
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
 
-        const unified = await getAllUnifiedUsers(env);
+        const unified = await getAllUnifiedUsers(env, { allowBackfill: true, forceFresh: true });
+        if (!unified.d1Healthy && unified.users.length === 0) {
+          return json({ error: "قاعدة البيانات مشغولة مؤقتاً", users: [], d1_healthy: false }, 503);
+        }
         return json({
           success: true,
           total: unified.users.length,
