@@ -43,13 +43,15 @@ export interface Env {
 // Durable Object for Real-Time Chat & Signaling
 export class ChatRoomDO {
   state: DurableObjectState;
-  sessions: Map<WebSocket, { userId: string; username: string; isStealth: boolean }>;
-  currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
+  sessions: Map<WebSocket, { userId: string; username: string; isStealth: boolean; isAdmin: boolean; hasExplicitRole: boolean }>;
+  authorizedUserIds: Set<string>;
+  currentVideo: { videoId: string; videoTitle: string; isPlaying: boolean; positionSec: number; updatedAt: number; playbackRate: number } | null = null;
   currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
 
   constructor(state: DurableObjectState) {
     this.state = state;
     this.sessions = new Map();
+    this.authorizedUserIds = new Set();
   }
 
   async fetch(request: Request) {
@@ -57,6 +59,7 @@ export class ChatRoomDO {
     if (url.pathname === "/room-closed") {
       this.currentVideo = null;
       this.currentMovie = null;
+      this.authorizedUserIds.clear();
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
         try { ws.close(1000, "Room closed"); } catch {}
@@ -73,30 +76,43 @@ export class ChatRoomDO {
       const userId = url.searchParams.get("userId") || "anonymous";
       const username = url.searchParams.get("username") || "Guest";
       const isStealth = url.searchParams.get("stealth") === "true" || userId.startsWith("stealth_") || username === "مجهول";
+      const hasExplicitRole = url.searchParams.has("isHost") || url.searchParams.has("isAdmin");
+      const isAdmin = !isStealth && (url.searchParams.get("isHost") === "true" || url.searchParams.get("isAdmin") === "true");
+      if (isAdmin && userId !== "anonymous") {
+        this.authorizedUserIds.add(userId);
+      }
 
       const webSocketPair = new WebSocketPair();
       const [client, server] = Object.values(webSocketPair);
 
       server.accept();
-      this.sessions.set(server, { userId, username, isStealth });
+      this.sessions.set(server, { userId, username, isStealth, isAdmin, hasExplicitRole });
 
       // Only broadcast presence if NOT in stealth mode
       if (!isStealth) {
         this.broadcast(JSON.stringify({ type: "presence", userId, username, status: "online" }), server);
       }
 
-      // Immediately send current playing video + elapsed live position to newly connected client
+      // Immediately send current playing video + authoritative server timing to newly connected client
       if (this.currentVideo) {
         try {
+          const nowMs = Date.now();
+          const lastUpdated = this.currentVideo.updatedAt || nowMs;
+          const rate = this.currentVideo.isPlaying ? (this.currentVideo.playbackRate || 1.0) : 0.0;
           const elapsedSec = this.currentVideo.isPlaying
-            ? Math.max(0, (Date.now() - (this.currentVideo.updatedAt || Date.now())) / 1000)
+            ? Math.max(0, (nowMs - lastUpdated) / 1000) * rate
             : 0;
-          const livePosSec = Number((this.currentVideo.positionSec + elapsedSec).toFixed(2));
+          const livePosSec = Number((this.currentVideo.positionSec + elapsedSec).toFixed(3));
+          const masterPosSec = Number(this.currentVideo.positionSec.toFixed(3));
           server.send(JSON.stringify({
             type: "yt_video_change",
             videoId: this.currentVideo.videoId,
             videoTitle: this.currentVideo.videoTitle,
             positionSec: livePosSec,
+            masterPosition: masterPosSec,
+            lastUpdatedServerTime: lastUpdated,
+            serverTime: nowMs,
+            playbackRate: rate,
             isPlaying: this.currentVideo.isPlaying,
             senderId: "server"
           }));
@@ -106,6 +122,10 @@ export class ChatRoomDO {
             videoTitle: this.currentVideo.videoTitle,
             isPlaying: this.currentVideo.isPlaying,
             positionSec: livePosSec,
+            masterPosition: masterPosSec,
+            lastUpdatedServerTime: lastUpdated,
+            serverTime: nowMs,
+            playbackRate: rate,
             senderId: "server"
           }));
         } catch (_) {}
@@ -143,41 +163,68 @@ export class ChatRoomDO {
           if (typeof event.data === "string") {
             try {
               const data = JSON.parse(event.data);
-              if (data.type === "yt_video_change" && data.videoId) {
+              const nowMs = Date.now();
+              const isAuthorizedController = session
+                ? (!session.isStealth && (session.isAdmin || this.authorizedUserIds.has(userId) || !session.hasExplicitRole))
+                : false;
+
+              if ((data.type === "yt_video_change" || data.type === "yt_playback_state") && !isAuthorizedController) {
+                return;
+              }
+
+              if (data.type === "yt_member_action") {
+                if (!isAuthorizedController) {
+                  return;
+                }
+                const targetId = typeof data.targetUserId === "string" ? data.targetUserId.trim() : "";
+                if (targetId) {
+                  if (data.actionType === "SET_MODERATOR" || data.actionType === "ALLOW_VIDEO") {
+                    this.authorizedUserIds.add(targetId);
+                  } else if (data.actionType === "DEMOTE" || data.actionType === "RESTRICT_VIDEO" || data.actionType === "KICK") {
+                    this.authorizedUserIds.delete(targetId);
+                  }
+                }
+              } else if (data.type === "yt_video_change" && data.videoId) {
                 const isSameVideo = this.currentVideo && this.currentVideo.videoId === data.videoId;
                 const incomingPos = typeof data.positionSec === "number" && Number.isFinite(data.positionSec) ? Math.max(0, data.positionSec) : null;
                 const preservedPos = isSameVideo
-                  ? (incomingPos !== null ? incomingPos : (this.currentVideo!.positionSec + (this.currentVideo!.isPlaying ? Math.max(0, (Date.now() - (this.currentVideo!.updatedAt || Date.now())) / 1000) : 0)))
+                  ? (incomingPos !== null ? incomingPos : (this.currentVideo!.positionSec + (this.currentVideo!.isPlaying ? Math.max(0, (nowMs - (this.currentVideo!.updatedAt || nowMs)) / 1000) : 0)))
                   : (incomingPos !== null ? incomingPos : 0);
+                const nextPlaying = data.isPlaying !== undefined ? !!data.isPlaying : (isSameVideo ? this.currentVideo!.isPlaying : true);
                 this.currentVideo = {
                   videoId: data.videoId,
                   videoTitle: data.videoTitle || this.currentVideo?.videoTitle || "فيديو متزامن",
-                  isPlaying: data.isPlaying !== undefined ? !!data.isPlaying : (isSameVideo ? this.currentVideo!.isPlaying : true),
-                  positionSec: Number(preservedPos.toFixed(2)),
-                  updatedAt: Date.now()
+                  isPlaying: nextPlaying,
+                  positionSec: Number(preservedPos.toFixed(3)),
+                  updatedAt: nowMs,
+                  playbackRate: nextPlaying ? 1.0 : 0.0
                 };
               } else if (data.type === "yt_playback_state") {
                 const incomingPos = typeof data.positionSec === "number" && Number.isFinite(data.positionSec) ? Math.max(0, data.positionSec) : 0;
                 if (!this.currentVideo && data.videoId) {
+                  const nextPlaying = !!data.isPlaying;
                   this.currentVideo = {
                     videoId: data.videoId,
                     videoTitle: data.videoTitle || "فيديو متزامن",
-                    isPlaying: !!data.isPlaying,
-                    positionSec: Number(incomingPos.toFixed(2)),
-                    updatedAt: Date.now()
+                    isPlaying: nextPlaying,
+                    positionSec: Number(incomingPos.toFixed(3)),
+                    updatedAt: nowMs,
+                    playbackRate: nextPlaying ? 1.0 : 0.0
                   };
                 } else if (this.currentVideo) {
-                  if (data.explicitControl === true || this.currentVideo.isPlaying === undefined) {
-                    this.currentVideo.isPlaying = !!data.isPlaying;
+                  const nextPlaying = (data.isPlaying !== undefined) ? !!data.isPlaying : this.currentVideo.isPlaying;
+                  if (data.explicitControl === true || this.currentVideo.isPlaying === undefined || data.isPlaying !== undefined) {
+                    this.currentVideo.isPlaying = nextPlaying;
                   }
-                  this.currentVideo.positionSec = Number(incomingPos.toFixed(2));
-                  this.currentVideo.updatedAt = Date.now();
+                  this.currentVideo.positionSec = Number(incomingPos.toFixed(3));
+                  this.currentVideo.updatedAt = nowMs;
+                  this.currentVideo.playbackRate = this.currentVideo.isPlaying ? 1.0 : 0.0;
                 }
               } else if (data.type === "movie_change" && data.streamUrl) {
                 const isSameMovie = this.currentMovie && this.currentMovie.streamUrl === data.streamUrl;
                 const incomingPos = typeof data.positionSec === "number" && Number.isFinite(data.positionSec) ? Math.max(0, data.positionSec) : null;
                 const preservedPos = isSameMovie
-                  ? (incomingPos !== null ? incomingPos : (this.currentMovie!.positionSec + (this.currentMovie!.isPlaying ? Math.max(0, (Date.now() - (this.currentMovie!.updatedAt || Date.now())) / 1000) : 0)))
+                  ? (incomingPos !== null ? incomingPos : (this.currentMovie!.positionSec + (this.currentMovie!.isPlaying ? Math.max(0, (nowMs - (this.currentMovie!.updatedAt || nowMs)) / 1000) : 0)))
                   : (incomingPos !== null ? incomingPos : 0);
                 this.currentMovie = {
                   streamUrl: data.streamUrl,
@@ -185,7 +232,7 @@ export class ChatRoomDO {
                   posterUrl: data.posterUrl || this.currentMovie?.posterUrl || "",
                   isPlaying: data.isPlaying !== undefined ? !!data.isPlaying : (isSameMovie ? this.currentMovie!.isPlaying : true),
                   positionSec: Number(preservedPos.toFixed(2)),
-                  updatedAt: Date.now()
+                  updatedAt: nowMs
                 };
               } else if (data.type === "movie_playback_state") {
                 if (!this.currentMovie && data.streamUrl) {
@@ -195,15 +242,23 @@ export class ChatRoomDO {
                     posterUrl: data.posterUrl || "",
                     isPlaying: !!data.isPlaying,
                     positionSec: Number(data.positionSec || 0),
-                    updatedAt: Date.now()
+                    updatedAt: nowMs
                   };
                 } else if (this.currentMovie) {
                   this.currentMovie.isPlaying = !!data.isPlaying;
                   this.currentMovie.positionSec = Number(data.positionSec || 0);
-                  this.currentMovie.updatedAt = Date.now();
+                  this.currentMovie.updatedAt = nowMs;
                 }
               }
-              this.broadcast(JSON.stringify({ ...data, senderId: userId, senderName: username }), server);
+
+              const outPayload: Record<string, any> = { ...data, senderId: userId, senderName: username };
+              if ((data.type === "yt_video_change" || data.type === "yt_playback_state") && this.currentVideo) {
+                outPayload.serverTime = nowMs;
+                outPayload.masterPosition = this.currentVideo.positionSec;
+                outPayload.lastUpdatedServerTime = this.currentVideo.updatedAt;
+                outPayload.playbackRate = this.currentVideo.isPlaying ? (this.currentVideo.playbackRate || 1.0) : 0.0;
+              }
+              this.broadcast(JSON.stringify(outPayload), server);
             } catch {
               this.broadcast(event.data, server);
             }

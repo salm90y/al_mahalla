@@ -155,11 +155,29 @@ object YouTubeRoomPlaybackHolder {
     @Volatile private var isReleasedExplicitly = false
     @Volatile var lastLocalControlAtMs: Long = 0L
         private set
+    @Volatile var isApplyingRemoteState: Boolean = false
+        private set
+    @Volatile private var remoteApplyGeneration: Long = 0L
+    @Volatile var onPlayerReadyOrUnbuffered: (() -> Unit)? = null
     @Volatile private var hasHeldNativeAudioFocus = false
     private var lastPendingSeekRetryMs = 0L
     private var pendingSeekRetryCount = 0
 
     private val voipHookInstalled = AtomicBoolean(false)
+
+    fun applyRemoteState(holdDurationMs: Long = 350L, block: () -> Unit) {
+        val gen = ++remoteApplyGeneration
+        isApplyingRemoteState = true
+        try {
+            block()
+        } finally {
+            mainHandler.postDelayed({
+                if (remoteApplyGeneration == gen) {
+                    isApplyingRemoteState = false
+                }
+            }, holdDurationMs.coerceIn(80L, 1200L))
+        }
+    }
 
     private fun installVoipCallHookIfNeeded() {
         if (!voipHookInstalled.compareAndSet(false, true)) return
@@ -314,6 +332,7 @@ object YouTubeRoomPlaybackHolder {
         video: YouTubeVideoItem,
         autoPlay: Boolean = true,
         seekSec: Float = 0f,
+        fromRemoteSync: Boolean = false,
         onStreamResolved: ((resolvedDirect: Boolean) -> Unit)? = null
     ) {
         val appCtx = context.applicationContext ?: context
@@ -329,11 +348,18 @@ object YouTubeRoomPlaybackHolder {
             if (video.title.isNotBlank() && currentVideo.title != video.title) {
                 currentVideo = currentVideo.copy(title = video.title)
             }
-            if (seekSec > 0f && kotlin.math.abs(currentPositionSec - seekSec) > 3.0f) {
-                seekTo(seekSec, fromRemoteSync = true)
+            val applyChanges = {
+                if (seekSec >= 0f && kotlin.math.abs(currentPositionSec - seekSec) >= 1.5f) {
+                    seekTo(seekSec, fromRemoteSync = true)
+                }
+                if (autoPlay != isPlaying) {
+                    setPlaybackPlaying(appCtx, autoPlay, fromSystemInterrupt = true, fromRemoteSync = true)
+                }
             }
-            if (autoPlay != isPlaying) {
-                setPlaybackPlaying(appCtx, autoPlay, fromSystemInterrupt = true)
+            if (fromRemoteSync) {
+                applyRemoteState { applyChanges() }
+            } else {
+                applyChanges()
             }
             return
         }
@@ -356,7 +382,9 @@ object YouTubeRoomPlaybackHolder {
         hasMeasuredDuration = false
         totalDurationSec = 100f
         isPlaying = autoPlay
-        lastLocalControlAtMs = System.currentTimeMillis()
+        if (!fromRemoteSync) {
+            lastLocalControlAtMs = System.currentTimeMillis()
+        }
         currentPositionSec = seekSec.coerceAtLeast(0f)
         pendingSeekSec = seekSec.coerceAtLeast(0f)
         lastPendingSeekRetryMs = if (seekSec > 0f) System.currentTimeMillis() else 0L
@@ -490,17 +518,29 @@ object YouTubeRoomPlaybackHolder {
                                 totalDurationSec = durMs / 1000f
                                 hasMeasuredDuration = true
                             }
-                            if (pendingSeekSec > 1.2f) {
+                            if (pendingSeekSec > 0.5f) {
                                 val targetMs = (pendingSeekSec * 1000f).toLong()
-                                player.seekTo(targetMs)
+                                applyRemoteState {
+                                    player.seekTo(targetMs)
+                                }
                                 currentPositionSec = pendingSeekSec
                                 pendingSeekSec = 0f
+                            }
+                            if (!isApplyingRemoteState) {
+                                onPlayerReadyOrUnbuffered?.invoke()
                             }
                         }
                         Player.STATE_ENDED -> {
                             isPlaying = false
                             YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, false)
                         }
+                    }
+                }
+
+                override fun onIsPlayingChanged(isPlayingNow: Boolean) {
+                    if (exoPlayer !== player || !isMediaPrepared || isApplyingRemoteState) return
+                    if (isPlayingNow != isPlaying && !isHostForCurrentRoom) {
+                        onPlayerReadyOrUnbuffered?.invoke()
                     }
                 }
 
@@ -838,43 +878,58 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
-    fun setPlaybackPlaying(context: Context, play: Boolean, fromSystemInterrupt: Boolean = false) {
+    fun setPlaybackPlaying(
+        context: Context,
+        play: Boolean,
+        fromSystemInterrupt: Boolean = false,
+        fromRemoteSync: Boolean = false
+    ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
-        if (!fromSystemInterrupt) {
+        if (!fromSystemInterrupt && !fromRemoteSync) {
             wasPlayingBeforeVoipCall = false
             lastLocalControlAtMs = System.currentTimeMillis()
         }
-        isPlaying = play
-        val useNativeExo = !useWebViewFallback && exoPlayer != null
-        if (play) {
-            if (useNativeExo) {
-                requestMediaAudioFocus(appCtx)
-            } else if (hasHeldNativeAudioFocus || audioFocusRequest != null) {
-                // Chromium WebView manages its own HTML5 media audio focus; only release if native Exo held it
-                abandonMediaAudioFocus(appCtx)
-            }
-            if (currentVideo.id.isNotBlank()) {
-                YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
-            }
-        } else {
-            if (currentVideo.id.isNotBlank()) {
-                YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, false)
-            }
-        }
-        val player = exoPlayer
-        if (player != null && !useWebViewFallback) {
-            try {
-                player.playWhenReady = play
-                if (play) player.play() else player.pause()
-            } catch (_: Throwable) {}
-        }
-        if (useWebViewFallback) {
+        val executeChange = {
+            isPlaying = play
+            val useNativeExo = !useWebViewFallback && exoPlayer != null
             if (play) {
-                evaluateJsInRetainedWebView("if (typeof playVideo === 'function') { playVideo(); }")
+                if (useNativeExo) {
+                    requestMediaAudioFocus(appCtx)
+                } else if (hasHeldNativeAudioFocus || audioFocusRequest != null) {
+                    // Chromium WebView manages its own HTML5 media audio focus; only release if native Exo held it
+                    abandonMediaAudioFocus(appCtx)
+                }
+                if (currentVideo.id.isNotBlank()) {
+                    YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
+                }
             } else {
-                evaluateJsInRetainedWebView("if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                if (currentVideo.id.isNotBlank()) {
+                    YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, false)
+                }
             }
+            val player = exoPlayer
+            if (player != null && !useWebViewFallback) {
+                try {
+                    player.playWhenReady = play
+                    if (play) player.play() else player.pause()
+                } catch (_: Throwable) {}
+            }
+            if (useWebViewFallback) {
+                val remotePrefix = if (fromRemoteSync || fromSystemInterrupt) {
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(350); } "
+                } else ""
+                if (play) {
+                    evaluateJsInRetainedWebView("${remotePrefix}if (typeof playVideo === 'function') { playVideo(); }")
+                } else {
+                    evaluateJsInRetainedWebView("${remotePrefix}if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                }
+            }
+        }
+        if (fromRemoteSync || fromSystemInterrupt) {
+            applyRemoteState { executeChange() }
+        } else {
+            executeChange()
         }
     }
 
@@ -887,23 +942,33 @@ object YouTubeRoomPlaybackHolder {
         } else {
             targetSec.coerceAtLeast(0f)
         }
-        if (kotlin.math.abs(currentPositionSec - safeSec) < 1.0f && pendingSeekSec <= 0.5f && (isMediaPrepared || useWebViewFallback)) {
+        if (kotlin.math.abs(currentPositionSec - safeSec) < 0.4f && pendingSeekSec <= 0.5f && (isMediaPrepared || useWebViewFallback)) {
             return
         }
-        currentPositionSec = safeSec
-        pendingSeekSec = safeSec
-        pendingSeekRetryCount = 0
-        lastPendingSeekRetryMs = System.currentTimeMillis()
-        val player = exoPlayer
-        if (player != null && !useWebViewFallback) {
-            if (isMediaPrepared) {
-                try {
-                    player.seekTo((safeSec * 1000f).toLong())
-                    pendingSeekSec = 0f
-                } catch (_: Throwable) {}
+        val executeSeek = {
+            currentPositionSec = safeSec
+            pendingSeekSec = safeSec
+            pendingSeekRetryCount = 0
+            lastPendingSeekRetryMs = System.currentTimeMillis()
+            val player = exoPlayer
+            if (player != null && !useWebViewFallback) {
+                if (isMediaPrepared) {
+                    try {
+                        player.seekTo((safeSec * 1000f).toLong())
+                        pendingSeekSec = 0f
+                    } catch (_: Throwable) {}
+                }
+            } else if (useWebViewFallback) {
+                val remotePrefix = if (fromRemoteSync) {
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(350); } "
+                } else ""
+                evaluateJsInRetainedWebView("${remotePrefix}if (typeof seekTo === 'function') { seekTo($safeSec); }")
             }
-        } else if (useWebViewFallback) {
-            evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($safeSec); }")
+        }
+        if (fromRemoteSync) {
+            applyRemoteState { executeSeek() }
+        } else {
+            executeSeek()
         }
     }
 
@@ -980,5 +1045,8 @@ object YouTubeRoomPlaybackHolder {
         pendingSeekSec = 0f
         lastPendingSeekRetryMs = 0L
         pendingSeekRetryCount = 0
+        lastLocalControlAtMs = 0L
+        isApplyingRemoteState = false
+        onPlayerReadyOrUnbuffered = null
     }
 }
