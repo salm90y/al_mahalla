@@ -492,22 +492,30 @@ object ZegoCallManager {
         }
     }
 
+    @Volatile private var appliedWatchPartyAudioConfig: Boolean? = null
+
     private fun applyVoiceAudioSettings(engine: RtcEngine, speaker: Boolean) {
-        try {
-            engine.enableAudio()
-        } catch (_: Throwable) {}
-        try {
-            if (isWatchPartyMode) {
-                engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
-                engine.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
-            } else {
-                engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
-                engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
-            }
-        } catch (_: Throwable) {}
-        try {
-            engine.setAINSMode(ansEnabled.get(), 0)
-        } catch (_: Throwable) {}
+        val watchPartyNow = isWatchPartyMode
+        val needsProfileUpdate = appliedWatchPartyAudioConfig != watchPartyNow
+        if (needsProfileUpdate) {
+            appliedWatchPartyAudioConfig = watchPartyNow
+            try {
+                engine.enableAudio()
+            } catch (_: Throwable) {}
+            try {
+                if (watchPartyNow) {
+                    engine.setParameters("{\"che.audio.keep.audiosession\":true}")
+                    engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
+                    engine.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
+                } else {
+                    engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
+                    engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
+                }
+            } catch (_: Throwable) {}
+            try {
+                engine.setAINSMode(ansEnabled.get(), 0)
+            } catch (_: Throwable) {}
+        }
         try {
             engine.setDefaultAudioRoutetoSpeakerphone(speaker)
             engine.setEnableSpeakerphone(speaker)
@@ -604,16 +612,17 @@ object ZegoCallManager {
         pubVideo: Boolean
     ): ChannelMediaOptions {
         val wantCustomAudio = isWatchParty && !stealth && isVideoAudioBroadcastEnabled.get() && customVideoAudioTrackId >= 0
+        val shouldBroadcast = !stealth && (!isWatchParty || pubAudio || pubVideo || wantCustomAudio)
         return ChannelMediaOptions().apply {
             channelProfile = if (isWatchParty) {
                 Constants.CHANNEL_PROFILE_LIVE_BROADCASTING
             } else {
                 Constants.CHANNEL_PROFILE_COMMUNICATION
             }
-            clientRoleType = if (isWatchParty && stealth) {
-                Constants.CLIENT_ROLE_AUDIENCE
-            } else {
+            clientRoleType = if (shouldBroadcast) {
                 Constants.CLIENT_ROLE_BROADCASTER
+            } else {
+                Constants.CLIENT_ROLE_AUDIENCE
             }
             publishMicrophoneTrack = !stealth && pubAudio
             publishCameraTrack = !stealth && pubVideo
@@ -1000,8 +1009,10 @@ object ZegoCallManager {
                             if (created != null) {
                                 activeEngineAppId = finalAppId
                                 try {
+                                    appliedWatchPartyAudioConfig = forWatchParty
                                     created.enableAudio()
                                     if (forWatchParty) {
+                                        created.setParameters("{\"che.audio.keep.audiosession\":true}")
                                         created.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
                                         created.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
                                     } else {
@@ -1065,6 +1076,7 @@ object ZegoCallManager {
                     isInitialized.set(false)
                     activeEngineAppId = ""
                     initializedForWatchParty = null
+                    appliedWatchPartyAudioConfig = null
                     watchPartyBoundViews.clear()
                     syncDiagnosticStates("Recreating Agora engine (appId=$lastAppIdPrefix)")
                     mainHandler.postDelayed({ performCreate() }, 250L)

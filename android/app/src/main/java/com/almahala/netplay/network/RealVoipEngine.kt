@@ -240,10 +240,18 @@ object RealVoipEngine {
             isSpeaker.set(speakerOn)
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (audioManager != null) {
-                audioManager.mode = AudioManager.MODE_NORMAL
-                audioManager.isMicrophoneMute = false
+                if (audioManager.mode != AudioManager.MODE_NORMAL) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                }
+                if (audioManager.isMicrophoneMute) {
+                    audioManager.isMicrophoneMute = false
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    try { audioManager.clearCommunicationDevice() } catch (_: Throwable) {}
+                    try {
+                        if (audioManager.communicationDevice != null) {
+                            audioManager.clearCommunicationDevice()
+                        }
+                    } catch (_: Throwable) {}
                 }
                 ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
             }

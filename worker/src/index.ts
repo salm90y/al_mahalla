@@ -78,7 +78,7 @@ export class ChatRoomDO {
       const isStealth = url.searchParams.get("stealth") === "true" || userId.startsWith("stealth_") || username === "مجهول";
       const hasExplicitRole = url.searchParams.has("isHost") || url.searchParams.has("isAdmin");
       const isAdmin = !isStealth && (url.searchParams.get("isHost") === "true" || url.searchParams.get("isAdmin") === "true");
-      if (isAdmin && userId !== "anonymous") {
+      if (isAdmin && userId !== "anonymous" && userId !== "user_me") {
         this.authorizedUserIds.add(userId);
       }
 
@@ -258,7 +258,17 @@ export class ChatRoomDO {
                 outPayload.lastUpdatedServerTime = this.currentVideo.updatedAt;
                 outPayload.playbackRate = this.currentVideo.isPlaying ? (this.currentVideo.playbackRate || 1.0) : 0.0;
               }
-              this.broadcast(JSON.stringify(outPayload), server);
+              const targetUid = typeof data.targetUserId === "string" ? data.targetUserId.trim() : "";
+              if ((data.type === "yt_video_change" || data.type === "yt_playback_state") && targetUid) {
+                const payloadStr = JSON.stringify(outPayload);
+                for (const [ws, sess] of this.sessions) {
+                  if (ws !== server && sess.userId.toLowerCase() === targetUid.toLowerCase()) {
+                    try { ws.send(payloadStr); } catch { this.sessions.delete(ws); }
+                  }
+                }
+              } else {
+                this.broadcast(JSON.stringify(outPayload), server);
+              }
             } catch {
               this.broadcast(event.data, server);
             }

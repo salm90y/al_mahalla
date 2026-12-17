@@ -224,12 +224,14 @@ fun YouTubeRoomScreen(
             ?: CloudflareClient.getCachedUserAvatar(context, currentUserId, currentUserName)
     }
     val isAppOwner = remember { YouTubeRoomManager.isAppOwner(context) }
-    var serverRoomHostId by remember(roomId) { mutableStateOf("") }
-    var serverRoomHostName by remember(roomId) { mutableStateOf("") }
-    var serverRoomPrivacyMode by remember(roomId) {
-        val localMatch = YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }
+    val initialMatchedRoom = remember(roomId) {
+        YouTubeRoomManager.getActiveRoomsSnapshot().find { it.roomId == roomId }
             ?: YouTubeRoomManager.loadRoomsLocally(context).find { it.roomId == roomId }
-        mutableStateOf(localMatch?.privacyMode ?: RoomPrivacyMode.PUBLIC)
+    }
+    var serverRoomHostId by remember(roomId) { mutableStateOf(initialMatchedRoom?.hostId.orEmpty()) }
+    var serverRoomHostName by remember(roomId) { mutableStateOf(initialMatchedRoom?.hostName.orEmpty()) }
+    var serverRoomPrivacyMode by remember(roomId) {
+        mutableStateOf(initialMatchedRoom?.privacyMode ?: RoomPrivacyMode.PUBLIC)
     }
     val isHost = remember(roomId, currentUserId, currentUserName, serverRoomHostId, serverRoomHostName, isStealthMode) {
         if (isStealthMode) {
@@ -640,6 +642,9 @@ fun YouTubeRoomScreen(
             onPlaybackStateReceived = { _, _ -> },
             onMasterSyncReceived = { vId, vTitle, senderId, explicitControl, remotePlaying, remotePosSec, remoteMasterPosSec, remoteLastUpdatedMs, remoteServerTimeMs, remotePlaybackRate ->
                 val isServerInit = senderId == "server"
+                val isServerValidatedMaster = !isServerInit && !currentIsHost &&
+                    remoteServerTimeMs != null && remoteServerTimeMs > 0L &&
+                    senderId.isNotBlank() && !senderId.equals(currentUserId, ignoreCase = true)
                 if (currentIsHost) {
                     if (isServerInit && YouTubeRoomPlaybackHolder.currentVideo.id.isNotBlank()) {
                         return@YouTubeSyncWebSocket
@@ -647,7 +652,7 @@ fun YouTubeRoomScreen(
                     if (!isServerInit && (!explicitControl || !isAuthorizedRemoteController(senderId))) {
                         return@YouTubeSyncWebSocket
                     }
-                } else if (!isServerInit && !isAuthorizedRemoteController(senderId)) {
+                } else if (!isServerInit && !isAuthorizedRemoteController(senderId) && !isServerValidatedMaster) {
                     // Single Source of Truth: completely ignore any command from ordinary members
                     return@YouTubeSyncWebSocket
                 }
@@ -1410,10 +1415,26 @@ fun YouTubeRoomScreen(
         } catch (_: Throwable) {}
     }
 
+    // Ensure WebSocket upgrades its role query param if host/moderator authority resolves after initial socket open
+    LaunchedEffect(roomId, hasPlaybackPermission) {
+        syncSocket.ensureRoleConnection(hasPlaybackPermission)
+    }
+
     // Reconcile ordinary members quietly after buffering or unexpected local player transitions without emitting anything
     LaunchedEffect(roomId) {
+        var lastUnbufferedReconcileAtMs = 0L
+        YouTubeRoomPlaybackHolder.liveMasterStateProvider = {
+            Triple(hasReceivedMasterState, computeExpectedMasterTime(), masterIsPlaying)
+        }
         YouTubeRoomPlaybackHolder.onPlayerReadyOrUnbuffered = {
-            if (!currentIsHost && !currentHasPlaybackPermission && hasReceivedMasterState && !isRoomDisposed) {
+            val nowMs = System.currentTimeMillis()
+            if (!currentIsHost &&
+                !currentHasPlaybackPermission &&
+                hasReceivedMasterState &&
+                !isRoomDisposed &&
+                (nowMs - lastUnbufferedReconcileAtMs >= 1200L)
+            ) {
+                lastUnbufferedReconcileAtMs = nowMs
                 val expectedTime = computeExpectedMasterTime()
                 val drift = kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - expectedTime)
                 YouTubeRoomPlaybackHolder.applyRemoteState {
@@ -1479,6 +1500,7 @@ fun YouTubeRoomScreen(
         onDispose {
             // Only detach view wrappers here; do NOT tear down playback/audio on backgrounding or rotation!
             YouTubeRoomPlaybackHolder.onPlayerReadyOrUnbuffered = null
+            YouTubeRoomPlaybackHolder.liveMasterStateProvider = null
             textureViewRefHolder.set(null)
             webViewRefHolder.set(null)
             val act = context as? android.app.Activity
@@ -1965,35 +1987,35 @@ fun YouTubeRoomScreen(
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
 var player=null,isPlayerReady=false,hasStartedPlaying=false,isApplyingRemoteState=false,remoteApplyTimer=null,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=${if (safeStart > 0) safeStart else "null"},pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v,lastAutoRetryAt=0,autoRetryCount=0,retryTimer=null,resetCounterTimer=null;
-function setApplyingRemote(ms){isApplyingRemoteState=true;if(remoteApplyTimer)clearTimeout(remoteApplyTimer);remoteApplyTimer=setTimeout(function(){isApplyingRemoteState=false;},ms||350);}
+function setApplyingRemote(ms){isApplyingRemoteState=true;if(remoteApplyTimer)clearTimeout(remoteApplyTimer);remoteApplyTimer=setTimeout(function(){isApplyingRemoteState=false;},ms||1000);}
 window.__setRemoteApplying=setApplyingRemote;
 function onYouTubeIframeAPIReady(){
   try{
     var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
     if(!initId)return;
     player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,modestbranding:1,cc_load_policy:0,showinfo:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
-      onReady:function(e){isPlayerReady=true;setApplyingRemote(400);try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});if(!pendingPlayState)e.target.pauseVideo();pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){var curT=0;try{curT=e.target.getCurrentTime()||0;}catch(_){}if(Math.abs(curT-pendingSeek)>=0.8){e.target.seekTo(pendingSeek,true);}pendingSeek=null;}if(!pendingPlayState){e.target.pauseVideo();}else{var pst=-1;try{pst=e.target.getPlayerState();}catch(_){}if(pst!==1&&pst!==3){e.target.playVideo();}}}}catch(err){}},
+      onReady:function(e){isPlayerReady=true;setApplyingRemote(1100);try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});if(!pendingPlayState)e.target.pauseVideo();pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){var curT=0;try{curT=e.target.getCurrentTime()||0;}catch(_){}if(Math.abs(curT-pendingSeek)>=0.8){e.target.seekTo(pendingSeek,true);}pendingSeek=null;}if(!pendingPlayState){e.target.pauseVideo();}else{var pst=-1;try{pst=e.target.getPlayerState();}catch(_){}if(pst!==1&&pst!==3){e.target.playVideo();}}}}catch(err){}},
       onStateChange:function(e){
         if(e.data===1){
           hasStartedPlaying=true;
           if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}
-          if(!pendingPlayState){try{setApplyingRemote(300);e.target.pauseVideo();}catch(err){}return;}
+          if(!pendingPlayState){try{setApplyingRemote(1000);e.target.pauseVideo();}catch(err){}return;}
           if(resetCounterTimer)clearTimeout(resetCounterTimer);
-          resetCounterTimer=setTimeout(function(){if(pendingPlayState&&player&&isPlayerReady&&player.getPlayerState&&player.getPlayerState()===1){autoRetryCount=0;}},4000);
+          resetCounterTimer=setTimeout(function(){if(pendingPlayState&&player&&isPlayerReady&&player.getPlayerState&&player.getPlayerState()===1){autoRetryCount=0;}},3000);
           if(!isApplyingRemoteState&&window.AndroidBridge&&window.AndroidBridge.reportUnbuffered){window.AndroidBridge.reportUnbuffered();}
         }
         if(e.data===2){
           if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}
           if(!hasStartedPlaying||isApplyingRemoteState)return;
           if(pendingPlayState){
-            if(autoRetryCount<2 && (Date.now()-lastAutoRetryAt)>=2000){
+            if(autoRetryCount<4 && (Date.now()-lastAutoRetryAt)>=1800){
               if(retryTimer)clearTimeout(retryTimer);
               retryTimer=setTimeout(function(){
                 retryTimer=null;
                 if(!pendingPlayState||!player||!isPlayerReady||isApplyingRemoteState)return;
                 var st=player.getPlayerState?player.getPlayerState():-1;
-                if(st===2||st===5){lastAutoRetryAt=Date.now();autoRetryCount++;try{setApplyingRemote(300);player.playVideo();}catch(err){}}
-              },900);
+                if(st===2||st===5){lastAutoRetryAt=Date.now();autoRetryCount++;try{setApplyingRemote(1000);player.playVideo();}catch(err){}}
+              },450);
             }
             return;
           }
@@ -2005,11 +2027,11 @@ function onYouTubeIframeAPIReady(){
     setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0;if(d>0&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d);}}catch(e){}},350);
   }catch(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(999);}
 }
-function playVideo(){pendingPlayState=true;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}setApplyingRemote(350);try{if(player&&isPlayerReady){player.playVideo();}}catch(e){}}
-function pauseVideo(){pendingPlayState=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}setApplyingRemote(350);try{if(player&&isPlayerReady){player.pauseVideo();}}catch(e){}}
-function seekTo(sec){pendingSeek=sec;setApplyingRemote(350);try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
+function playVideo(){pendingPlayState=true;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.playVideo();}}catch(e){}}
+function pauseVideo(){pendingPlayState=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.pauseVideo();}}catch(e){}}
+function seekTo(sec){pendingSeek=sec;setApplyingRemote(1400);try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
 function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
-function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;setApplyingRemote(450);try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
+function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;setApplyingRemote(1400);try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
 </script></body></html>"""
                         }
                         fun configureAndAttachWebView(container: FrameLayout, ctx: Context) {
@@ -2094,21 +2116,28 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                 try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
                                                 val lower = url?.lowercase() ?: ""
                                                 if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
-                                                    val syncSeekOnWatch = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
-                                                    val initialWantPlay = if (YouTubeRoomPlaybackHolder.isPlaying) "true" else "false"
+                                                    val liveTargetSec = if (!currentIsHost && hasReceivedMasterState) {
+                                                        computeExpectedMasterTime()
+                                                    } else {
+                                                        maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                                    }
+                                                    val syncSeekOnWatch = liveTargetSec.toInt().coerceAtLeast(0)
+                                                    val effectiveWantPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
+                                                    val initialWantPlay = if (effectiveWantPlay) "true" else "false"
                                                     val initialVolPct = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt().coerceIn(0, 100)
                                                     val watchShimJs = """
                                                         (function(){
                                                           try {
                                                             window.__almahalaWantPlay = $initialWantPlay;
                                                             window.__almahalaTargetVolPct = $initialVolPct;
+                                                            window.__almahalaTargetInitSec = $syncSeekOnWatch;
                                                             window.__almahalaRecoveryCount = 0;
                                                             window.__almahalaLastRecoveryAt = 0;
                                                             window.__almahalaApplyingRemote = false;
                                                             window.__setRemoteApplying = function(ms){
                                                               window.__almahalaApplyingRemote = true;
                                                               if (window.__almahalaRemoteTimer) clearTimeout(window.__almahalaRemoteTimer);
-                                                              window.__almahalaRemoteTimer = setTimeout(function(){ window.__almahalaApplyingRemote = false; }, ms || 350);
+                                                              window.__almahalaRemoteTimer = setTimeout(function(){ window.__almahalaApplyingRemote = false; }, ms || 1000);
                                                             };
                                                             if (window.__almahalaPauseRetryTimer) {
                                                               clearTimeout(window.__almahalaPauseRetryTimer);
@@ -2123,46 +2152,87 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                             ].join('');
                                                             if (!s.parentNode) document.head.appendChild(s);
                                                             function getV(){ return document.querySelector('video'); }
+                                                            function getMP(){
+                                                              var mp = document.getElementById('movie_player');
+                                                              return (mp && typeof mp.getPlayerState === 'function') ? mp : null;
+                                                            }
+                                                            function isAdActive(mp){
+                                                              if (!mp) return false;
+                                                              try {
+                                                                if (mp.classList && mp.classList.contains('ad-showing')) return true;
+                                                                if (typeof mp.getAdState === 'function' && mp.getAdState() === 1) return true;
+                                                              } catch(e){}
+                                                              return false;
+                                                            }
+                                                            function applyVol(pct){
+                                                              var mp = getMP();
+                                                              if (mp) {
+                                                                try {
+                                                                  if (typeof mp.setVolume === 'function') mp.setVolume(pct);
+                                                                  if (pct <= 0 && typeof mp.mute === 'function') mp.mute();
+                                                                  else if (pct > 0 && typeof mp.unMute === 'function') mp.unMute();
+                                                                } catch(e){}
+                                                              }
+                                                              var v = getV();
+                                                              if (v) {
+                                                                v.volume = Math.max(0, Math.min(1, pct/100));
+                                                                v.muted = (pct <= 0);
+                                                              }
+                                                            }
                                                             window.playVideo = function(){
                                                               window.__almahalaWantPlay = true;
                                                               window.__almahalaRecoveryCount = 0;
-                                                              window.__setRemoteApplying(350);
+                                                              window.__setRemoteApplying(1100);
                                                               if (window.__almahalaPauseRetryTimer) {
                                                                 clearTimeout(window.__almahalaPauseRetryTimer);
                                                                 window.__almahalaPauseRetryTimer = null;
                                                               }
+                                                              var pct = typeof window.__almahalaTargetVolPct==='number' ? window.__almahalaTargetVolPct : 100;
+                                                              applyVol(pct);
+                                                              var mp = getMP();
+                                                              if (mp && typeof mp.playVideo === 'function') {
+                                                                try { mp.playVideo(); } catch(e){}
+                                                              }
                                                               var v=getV();
-                                                              if(v){
-                                                                var pct = typeof window.__almahalaTargetVolPct==='number' ? window.__almahalaTargetVolPct : 100;
-                                                                v.volume = Math.max(0, Math.min(1, pct/100));
-                                                                v.muted = (pct <= 0);
+                                                              if(v && v.paused){
                                                                 v.play().catch(function(){});
                                                               }
                                                             };
                                                             window.pauseVideo = function(){
                                                               window.__almahalaWantPlay = false;
                                                               window.__almahalaRecoveryCount = 0;
-                                                              window.__setRemoteApplying(350);
+                                                              window.__setRemoteApplying(1100);
                                                               if (window.__almahalaPauseRetryTimer) {
                                                                 clearTimeout(window.__almahalaPauseRetryTimer);
                                                                 window.__almahalaPauseRetryTimer = null;
                                                               }
+                                                              var mp = getMP();
+                                                              if (mp && typeof mp.pauseVideo === 'function') {
+                                                                try { mp.pauseVideo(); } catch(e){}
+                                                              }
                                                               var v=getV();
-                                                              if(v) v.pause();
+                                                              if(v && !v.paused) v.pause();
                                                             };
-                                                            window.seekTo = function(sec){ window.__setRemoteApplying(350); var v=getV(); if(v && isFinite(sec)) v.currentTime=sec; };
+                                                            window.seekTo = function(sec){
+                                                              window.__setRemoteApplying(1400);
+                                                              var mp = getMP();
+                                                              if (mp && typeof mp.seekTo === 'function' && !isAdActive(mp)) {
+                                                                try { mp.seekTo(sec, true); return; } catch(e){}
+                                                              }
+                                                              var v=getV();
+                                                              if(v && isFinite(sec)) v.currentTime=sec;
+                                                            };
                                                             window.setPlayerVolume = function(pct){
                                                               window.__almahalaTargetVolPct = pct;
-                                                              var v=getV();
-                                                              if(v){ v.volume=Math.max(0,Math.min(1,pct/100)); v.muted=(pct<=0); }
+                                                              applyVol(pct);
                                                             };
-                                                            window.loadVideoById = function(vid, ap){
+                                                            window.loadVideoById = function(vid, ap, ss){
                                                               if(typeof ap === 'boolean') window.__almahalaWantPlay = ap;
+                                                              if(typeof ss === 'number') window.__almahalaTargetInitSec = ss;
                                                               window.__almahalaRecoveryCount = 0;
-                                                              window.__setRemoteApplying(450);
+                                                              window.__setRemoteApplying(1400);
                                                               if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m');
                                                             };
-                                                            var targetInitSec = $syncSeekOnWatch;
                                                             function bindWatchVideoEvents(v){
                                                               if(!v || v.__almahalaBound) return;
                                                               v.__almahalaBound = true;
@@ -2174,7 +2244,12 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                                   window.__almahalaPauseRetryTimer = null;
                                                                 }
                                                                 if(!window.__almahalaWantPlay){
-                                                                  try{ window.__setRemoteApplying(300); v.pause(); }catch(e){}
+                                                                  window.__setRemoteApplying(1000);
+                                                                  try{
+                                                                    var mp = getMP();
+                                                                    if (mp && typeof mp.pauseVideo === 'function') mp.pauseVideo();
+                                                                    v.pause();
+                                                                  }catch(e){}
                                                                   return;
                                                                 }
                                                                 if(window.__almahalaResetTimer) clearTimeout(window.__almahalaResetTimer);
@@ -2183,7 +2258,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                                   if(cur && !cur.paused && window.__almahalaWantPlay) {
                                                                     window.__almahalaRecoveryCount = 0;
                                                                   }
-                                                                }, 4000);
+                                                                }, 3000);
                                                                 if(!window.__almahalaApplyingRemote && window.AndroidBridge && window.AndroidBridge.reportState) window.AndroidBridge.reportState(1);
                                                               });
                                                               v.addEventListener('playing', function(){
@@ -2196,17 +2271,27 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                                 }
                                                                 if(window.__almahalaApplyingRemote) return;
                                                                 if(window.__almahalaWantPlay && !v.seeking && !v.ended){
+                                                                  var mp = getMP();
+                                                                  var mpState = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
+                                                                  if (mpState === 3) return;
                                                                   var now = Date.now();
-                                                                  if (window.__almahalaRecoveryCount < 2 && (now - (window.__almahalaLastRecoveryAt || 0)) >= 2000) {
+                                                                  if (window.__almahalaRecoveryCount < 4 && (now - (window.__almahalaLastRecoveryAt || 0)) >= 1400) {
                                                                     window.__almahalaLastRecoveryAt = now;
                                                                     window.__almahalaRecoveryCount = (window.__almahalaRecoveryCount || 0) + 1;
                                                                     if (window.__almahalaPauseRetryTimer) clearTimeout(window.__almahalaPauseRetryTimer);
                                                                     window.__almahalaPauseRetryTimer = setTimeout(function(){
                                                                       if(window.__almahalaWantPlay && !window.__almahalaApplyingRemote){
                                                                         var cur = getV();
-                                                                        if (cur && cur.paused) { window.__setRemoteApplying(300); cur.play().catch(function(){}); }
+                                                                        var m = getMP();
+                                                                        var mst = (m && typeof m.getPlayerState === 'function') ? m.getPlayerState() : -1;
+                                                                        if (mst === 3 || (cur && cur.seeking)) return;
+                                                                        if (cur && cur.paused) {
+                                                                          window.__setRemoteApplying(1100);
+                                                                          if (m && typeof m.playVideo === 'function') { try { m.playVideo(); } catch(e){} }
+                                                                          if (cur.paused) cur.play().catch(function(){});
+                                                                        }
                                                                       }
-                                                                    }, 900);
+                                                                    }, 380);
                                                                   }
                                                                   return;
                                                                 }
@@ -2215,14 +2300,38 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                                 }
                                                               });
                                                             }
+                                                            window.__almahalaInitialEnforced = false;
                                                             if(!window.__almahalaTimer){
                                                               window.__almahalaTimer = setInterval(function(){
                                                                 var v = getV();
+                                                                var mp = getMP();
                                                                 if(v){
                                                                   bindWatchVideoEvents(v);
-                                                                  if(targetInitSec > 1 && v.readyState >= 1 && Math.abs((v.currentTime||0) - targetInitSec) >= 1.5){ window.__setRemoteApplying(300); v.currentTime = targetInitSec; targetInitSec = 0; }
-                                                                  if(window.AndroidBridge && v.duration>0 && isFinite(v.duration) && window.AndroidBridge.reportTime){
-                                                                    window.AndroidBridge.reportTime(v.currentTime||0, v.duration);
+                                                                  var tSec = window.__almahalaTargetInitSec || 0;
+                                                                  if(tSec > 1 && v.readyState >= 1 && !isAdActive(mp)){
+                                                                    var curPos = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
+                                                                    if(Math.abs(curPos - tSec) >= 1.5){
+                                                                      window.__setRemoteApplying(1400);
+                                                                      if(mp && typeof mp.seekTo === 'function') mp.seekTo(tSec, true);
+                                                                      else v.currentTime = tSec;
+                                                                    }
+                                                                    window.__almahalaTargetInitSec = 0;
+                                                                  }
+                                                                  if (!window.__almahalaInitialEnforced && v.readyState >= 1 && !isAdActive(mp)) {
+                                                                    if (window.__almahalaWantPlay) {
+                                                                      if (!v.seeking) {
+                                                                        window.__almahalaInitialEnforced = true;
+                                                                        if (v.paused) window.playVideo();
+                                                                      }
+                                                                    } else {
+                                                                      window.__almahalaInitialEnforced = true;
+                                                                      if (!v.paused) window.pauseVideo();
+                                                                    }
+                                                                  }
+                                                                  if(window.AndroidBridge && window.AndroidBridge.reportTime && !isAdActive(mp)){
+                                                                    var c = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
+                                                                    var d = (mp && typeof mp.getDuration === 'function') ? (mp.getDuration()||0) : (v.duration||0);
+                                                                    if(d > 0 && isFinite(d)) window.AndroidBridge.reportTime(c, d);
                                                                   }
                                                                 }
                                                               }, 350);
@@ -2230,7 +2339,8 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                             var v = getV();
                                                             if(v){
                                                               bindWatchVideoEvents(v);
-                                                              if(window.__almahalaWantPlay){ window.playVideo(); }
+                                                              window.__almahalaInitialEnforced = true;
+                                                              if(window.__almahalaWantPlay){ window.playVideo(); } else { window.pauseVideo(); }
                                                             }
                                                           } catch(e){}
                                                         })();
@@ -2264,15 +2374,13 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                             hasWebViewPlayedForCurrentVideo = true
                                                             if (!YouTubeRoomPlaybackHolder.isPlaying) {
                                                                 val nowMs = System.currentTimeMillis()
-                                                                if (nowMs - lastWebViewAutoEnforceAtMs >= 1500L && webViewRecoveryAttempts < 2) {
+                                                                if (nowMs - lastWebViewAutoEnforceAtMs >= 750L && webViewRecoveryAttempts < 4) {
                                                                     lastWebViewAutoEnforceAtMs = nowMs
                                                                     webViewRecoveryAttempts++
                                                                     YouTubeRoomPlaybackHolder.applyRemoteState {
-                                                                        safeEvaluateJs("if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(350); } if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                                                                        safeEvaluateJs("if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } if (typeof pauseVideo === 'function') { pauseVideo(); }")
                                                                     }
                                                                 }
-                                                            } else if (!currentHasPlaybackPermission && hasReceivedMasterState) {
-                                                                YouTubeRoomPlaybackHolder.onPlayerReadyOrUnbuffered?.invoke()
                                                             }
                                                         }
                                                     }
@@ -2303,10 +2411,16 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                         val initialId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
                                         lastWebViewSyncedVideoId = initialId
                                         val initialVolPercent = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
-                                        val initialStartSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                        val liveInitSec = if (!currentIsHost && hasReceivedMasterState) {
+                                            computeExpectedMasterTime()
+                                        } else {
+                                            maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                        }
+                                        val initialStartSec = liveInitSec.toInt().coerceAtLeast(0)
+                                        val initialAutoPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
                                         loadDataWithBaseURL(
                                             "https://www.youtube-nocookie.com",
-                                            buildNoCookiePlayerHtml(initialId, YouTubeRoomPlaybackHolder.isPlaying, initialVolPercent, initialStartSec),
+                                            buildNoCookiePlayerHtml(initialId, initialAutoPlay, initialVolPercent, initialStartSec),
                                             "text/html",
                                             "utf-8",
                                             "https://www.youtube-nocookie.com"
@@ -2341,9 +2455,11 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                             if (latestVid.isNotBlank() && lastWebViewSyncedVideoId != latestVid) {
                                                 lastWebViewSyncedVideoId = latestVid
                                                 hasWebViewPlayedForCurrentVideo = false
-                                                val seekSec = maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec).toInt().coerceAtLeast(0)
+                                                val seekSec = (if (!currentIsHost && hasReceivedMasterState) computeExpectedMasterTime() else maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)).toInt().coerceAtLeast(0)
+                                                val wantPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
                                                 YouTubeRoomPlaybackHolder.evaluateJsInRetainedWebView(
-                                                    "if (typeof loadVideoById === 'function') { loadVideoById('${latestVid.replace("'", "")}', ${YouTubeRoomPlaybackHolder.isPlaying}, $seekSec); }"
+                                                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1400); } " +
+                                                        "if (typeof loadVideoById === 'function') { loadVideoById('${latestVid.replace("'", "")}', $wantPlay, $seekSec); }"
                                                 )
                                             }
                                         }

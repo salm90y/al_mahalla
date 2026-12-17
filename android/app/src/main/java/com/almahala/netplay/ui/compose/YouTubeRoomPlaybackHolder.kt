@@ -159,13 +159,14 @@ object YouTubeRoomPlaybackHolder {
         private set
     @Volatile private var remoteApplyGeneration: Long = 0L
     @Volatile var onPlayerReadyOrUnbuffered: (() -> Unit)? = null
+    @Volatile var liveMasterStateProvider: (() -> Triple<Boolean, Float, Boolean>)? = null
     @Volatile private var hasHeldNativeAudioFocus = false
     private var lastPendingSeekRetryMs = 0L
     private var pendingSeekRetryCount = 0
 
     private val voipHookInstalled = AtomicBoolean(false)
 
-    fun applyRemoteState(holdDurationMs: Long = 350L, block: () -> Unit) {
+    fun applyRemoteState(holdDurationMs: Long = 950L, block: () -> Unit) {
         val gen = ++remoteApplyGeneration
         isApplyingRemoteState = true
         try {
@@ -175,7 +176,7 @@ object YouTubeRoomPlaybackHolder {
                 if (remoteApplyGeneration == gen) {
                     isApplyingRemoteState = false
                 }
-            }, holdDurationMs.coerceIn(80L, 1200L))
+            }, holdDurationMs.coerceIn(150L, 1800L))
         }
     }
 
@@ -342,6 +343,7 @@ object YouTubeRoomPlaybackHolder {
 
         val sameVideoAlreadyLoaded = activeRoomId == roomId &&
             currentVideo.id.equals(cleanId, ignoreCase = false) &&
+            !webViewCrashFallback &&
             (isResolvingStream || resolvedDirectStream != null || useWebViewFallback)
 
         if (sameVideoAlreadyLoaded) {
@@ -406,6 +408,17 @@ object YouTubeRoomPlaybackHolder {
             }
             if (isReleasedExplicitly || activeRoomId != roomId || currentVideo.id != cleanId) {
                 return@launch
+            }
+            // Refresh live master sync position & play state right after async resolution finishes
+            if (!isHostForCurrentRoom) {
+                val master = liveMasterStateProvider?.invoke()
+                if (master != null && master.first) {
+                    val liveTarget = master.second.coerceAtLeast(0f)
+                    val masterWantPlay = master.third
+                    isPlaying = masterWantPlay
+                    currentPositionSec = liveTarget
+                    pendingSeekSec = liveTarget
+                }
             }
             isResolvingStream = false
             if (stream != null) {
@@ -519,11 +532,16 @@ object YouTubeRoomPlaybackHolder {
                                 hasMeasuredDuration = true
                             }
                             if (pendingSeekSec > 0.5f) {
-                                val targetMs = (pendingSeekSec * 1000f).toLong()
-                                applyRemoteState {
-                                    player.seekTo(targetMs)
+                                val actualPosSec = (player.currentPosition.coerceAtLeast(0L)) / 1000f
+                                if (kotlin.math.abs(actualPosSec - pendingSeekSec) >= 1.2f) {
+                                    val targetMs = (pendingSeekSec * 1000f).toLong()
+                                    applyRemoteState {
+                                        player.seekTo(targetMs)
+                                    }
+                                    currentPositionSec = pendingSeekSec
+                                } else {
+                                    currentPositionSec = actualPosSec
                                 }
-                                currentPositionSec = pendingSeekSec
                                 pendingSeekSec = 0f
                             }
                             if (!isApplyingRemoteState) {
@@ -852,13 +870,24 @@ object YouTubeRoomPlaybackHolder {
     }
 
     fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
+        if (durSec > 0f) {
+            totalDurationSec = durSec
+            hasMeasuredDuration = true
+        }
         if (pendingSeekSec > 0.5f && kotlin.math.abs(currSec - pendingSeekSec) > 3.5f) {
+            // While player hasn't even started playing at 0s yet, wait calmly without wiping pendingSeekSec
+            if (durSec <= 1f || currSec < 0.35f) {
+                return
+            }
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastPendingSeekRetryMs >= 2200L) {
+            if (nowMs - lastPendingSeekRetryMs >= 2400L) {
                 if (pendingSeekRetryCount < 2) {
                     pendingSeekRetryCount++
                     lastPendingSeekRetryMs = nowMs
-                    evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }")
+                    evaluateJsInRetainedWebView(
+                        "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1200); } " +
+                            "if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }"
+                    )
                 } else {
                     pendingSeekSec = 0f
                     pendingSeekRetryCount = 0
@@ -871,10 +900,6 @@ object YouTubeRoomPlaybackHolder {
                 pendingSeekRetryCount = 0
             }
             currentPositionSec = currSec.coerceAtLeast(0f)
-        }
-        if (durSec > 0f) {
-            totalDurationSec = durSec
-            hasMeasuredDuration = true
         }
     }
 
@@ -917,7 +942,7 @@ object YouTubeRoomPlaybackHolder {
             }
             if (useWebViewFallback) {
                 val remotePrefix = if (fromRemoteSync || fromSystemInterrupt) {
-                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(350); } "
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } "
                 } else ""
                 if (play) {
                     evaluateJsInRetainedWebView("${remotePrefix}if (typeof playVideo === 'function') { playVideo(); }")
@@ -960,13 +985,13 @@ object YouTubeRoomPlaybackHolder {
                 }
             } else if (useWebViewFallback) {
                 val remotePrefix = if (fromRemoteSync) {
-                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(350); } "
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1400); } "
                 } else ""
                 evaluateJsInRetainedWebView("${remotePrefix}if (typeof seekTo === 'function') { seekTo($safeSec); }")
             }
         }
         if (fromRemoteSync) {
-            applyRemoteState { executeSeek() }
+            applyRemoteState(holdDurationMs = 1100L) { executeSeek() }
         } else {
             executeSeek()
         }
@@ -1048,5 +1073,6 @@ object YouTubeRoomPlaybackHolder {
         lastLocalControlAtMs = 0L
         isApplyingRemoteState = false
         onPlayerReadyOrUnbuffered = null
+        liveMasterStateProvider = null
     }
 }

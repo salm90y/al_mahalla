@@ -1134,12 +1134,27 @@ class YouTubeSyncWebSocket(
     private var isManuallyClosed: Boolean = false
     private var isSocketOpen: Boolean = false
     private var reconnectAttempt: Int = 0
+    @Volatile private var connectedAsHost: Boolean? = null
     private val client = YouTubeRoomManager.sharedSyncHttpClient
 
     fun connect() {
         isManuallyClosed = false
         reconnectAttempt = 0
         openSocket()
+    }
+
+    fun ensureRoleConnection(isHostController: Boolean) {
+        if (isManuallyClosed) return
+        val expected = !isStealthMode && isHostController
+        val prev = connectedAsHost
+        if (prev != null && prev != expected) {
+            try {
+                webSocket?.close(1000, "Role Sync")
+                webSocket = null
+            } catch (_: Exception) {}
+            isSocketOpen = false
+            openSocket()
+        }
     }
 
     private fun openSocket() {
@@ -1151,12 +1166,14 @@ class YouTubeSyncWebSocket(
         val username = if (isStealthMode) "مجهول" else CloudflareClient.getCurrentUsername(context)
         val cleanRoomId = roomId.ifBlank { "global_yt_lobby" }
         val isHostNow = !isStealthMode && (isHostControllerProvider?.invoke() ?: false)
+        connectedAsHost = isHostNow
 
         val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode&isHost=$isHostNow"
 
         val request = Request.Builder().url(wsUrl).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 isSocketOpen = true
                 reconnectAttempt = 0
                 Log.i("YTSync", "Connected to watch-party room: $cleanRoomId (Stealth: $isStealthMode)")
@@ -1171,6 +1188,7 @@ class YouTubeSyncWebSocket(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 try {
                     val obj = JSONObject(text)
                     val incomingToken = obj.optString("clientToken", "")
@@ -1426,12 +1444,14 @@ class YouTubeSyncWebSocket(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 isSocketOpen = false
                 mainHandler.post { onConnectionStateChanged?.invoke(false) }
                 scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (this@YouTubeSyncWebSocket.webSocket !== webSocket) return
                 isSocketOpen = false
                 Log.w("YTSync", "WebSocket error: ${t.message}")
                 mainHandler.post { onConnectionStateChanged?.invoke(false) }
