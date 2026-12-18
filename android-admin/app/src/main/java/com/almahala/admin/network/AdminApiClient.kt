@@ -249,7 +249,7 @@ object AdminApiClient {
             mainHandler.post { callback(false, null) }
             return
         }
-        val cachedSelf = getCurrentUser(context)
+        val cachedSelf = getCachedAdminUser(context)
         completeOAuthTokenLogin(context, token) { ok, err, user ->
             if (ok && user != null) {
                 callback(true, user)
