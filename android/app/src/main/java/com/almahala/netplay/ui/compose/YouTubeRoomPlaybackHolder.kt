@@ -114,7 +114,7 @@ object YouTubeRoomPlaybackHolder {
     var webViewCrashFallback by mutableStateOf(false)
     var isMediaPrepared by mutableStateOf(false)
         private set
-    var isPlaying by mutableStateOf(true)
+    var isPlaying by mutableStateOf(false)
         private set
     var userVolume by mutableFloatStateOf(1.0f)
         private set
@@ -168,12 +168,34 @@ object YouTubeRoomPlaybackHolder {
         private set
     @Volatile var lastWebViewStateReportedAtMs: Long = 0L
         private set
+    @Volatile var lastSeekIssuedAtMs: Long = 0L
+        private set
+    @Volatile var lastPlayCommandAtMs: Long = 0L
+        private set
+    @Volatile var lastVideoLoadedAtMs: Long = 0L
+        private set
     private var lastPendingSeekRetryMs = 0L
     private var pendingSeekRetryCount = 0
 
     private val voipHookInstalled = AtomicBoolean(false)
 
-    fun applyRemoteState(holdDurationMs: Long = 950L, block: () -> Unit) {
+    fun isBufferingNow(): Boolean {
+        if (isResolvingStream) return true
+        val player = exoPlayer
+        if (!useWebViewFallback && player != null) {
+            return try {
+                player.playbackState == Player.STATE_BUFFERING
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (useWebViewFallback) {
+            return actualWebViewPlayerState == 3
+        }
+        return false
+    }
+
+    fun applyRemoteState(holdDurationMs: Long = 1100L, block: () -> Unit) {
         val gen = ++remoteApplyGeneration
         isApplyingRemoteState = true
         try {
@@ -183,7 +205,7 @@ object YouTubeRoomPlaybackHolder {
                 if (remoteApplyGeneration == gen) {
                     isApplyingRemoteState = false
                 }
-            }, holdDurationMs.coerceIn(150L, 1800L))
+            }, holdDurationMs.coerceIn(150L, 2000L))
         }
     }
 
@@ -415,12 +437,18 @@ object YouTubeRoomPlaybackHolder {
             isWebPlayerReady = false
         }
         isPlaying = autoPlay
+        val nowLoadMs = System.currentTimeMillis()
+        lastVideoLoadedAtMs = nowLoadMs
+        lastPlayCommandAtMs = nowLoadMs
+        if (seekSec > 0.5f) {
+            lastSeekIssuedAtMs = nowLoadMs
+        }
         if (!fromRemoteSync) {
-            lastLocalControlAtMs = System.currentTimeMillis()
+            lastLocalControlAtMs = nowLoadMs
         }
         currentPositionSec = seekSec.coerceAtLeast(0f)
         pendingSeekSec = seekSec.coerceAtLeast(0f)
-        lastPendingSeekRetryMs = if (seekSec > 0f) System.currentTimeMillis() else 0L
+        lastPendingSeekRetryMs = if (seekSec > 0f) nowLoadMs else 0L
         pendingSeekRetryCount = 0
         isResolvingStream = true
 
@@ -583,11 +611,12 @@ object YouTubeRoomPlaybackHolder {
                             }
                             if (pendingSeekSec > 0.5f) {
                                 val actualPosSec = (player.currentPosition.coerceAtLeast(0L)) / 1000f
-                                if (kotlin.math.abs(actualPosSec - pendingSeekSec) >= 1.2f) {
+                                if (kotlin.math.abs(actualPosSec - pendingSeekSec) >= 2.2f) {
                                     val targetMs = (pendingSeekSec * 1000f).toLong()
-                                    applyRemoteState {
+                                    applyRemoteState(holdDurationMs = 1100L) {
                                         player.seekTo(targetMs)
                                     }
+                                    lastSeekIssuedAtMs = System.currentTimeMillis()
                                     currentPositionSec = pendingSeekSec
                                 } else {
                                     currentPositionSec = actualPosSec
@@ -600,18 +629,21 @@ object YouTubeRoomPlaybackHolder {
                                     val expectedPos = master.second.coerceAtLeast(0f)
                                     val masterWantPlay = master.third
                                     val curPosSec = (player.currentPosition.coerceAtLeast(0L)) / 1000f
-                                    if (kotlin.math.abs(curPosSec - expectedPos) >= 1.5f) {
-                                        applyRemoteState(holdDurationMs = 950L) {
+                                    val nowMs = System.currentTimeMillis()
+                                    if (kotlin.math.abs(curPosSec - expectedPos) >= 4.5f && (nowMs - lastSeekIssuedAtMs >= 5500L)) {
+                                        applyRemoteState(holdDurationMs = 1100L) {
                                             try {
                                                 player.seekTo((expectedPos * 1000f).toLong())
+                                                lastSeekIssuedAtMs = nowMs
                                                 currentPositionSec = expectedPos
                                                 pendingSeekSec = 0f
                                             } catch (_: Throwable) {}
                                         }
                                     }
                                     if (isPlaying != masterWantPlay || player.playWhenReady != masterWantPlay || (masterWantPlay && !player.isPlaying)) {
-                                        applyRemoteState(holdDurationMs = 950L) {
+                                        applyRemoteState(holdDurationMs = 1100L) {
                                             isPlaying = masterWantPlay
+                                            lastPlayCommandAtMs = System.currentTimeMillis()
                                             try {
                                                 player.playWhenReady = masterWantPlay
                                                 if (masterWantPlay) {
@@ -775,12 +807,13 @@ object YouTubeRoomPlaybackHolder {
                     }
                     if (posMs >= 0L) {
                         val posSec = posMs / 1000f
-                        if (pendingSeekSec > 0.5f && kotlin.math.abs(posSec - pendingSeekSec) > 3.5f && isMediaPrepared) {
+                        if (pendingSeekSec > 0.5f && kotlin.math.abs(posSec - pendingSeekSec) > 4.5f && isMediaPrepared && player.playbackState == Player.STATE_READY) {
                             val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastPendingSeekRetryMs >= 2200L) {
-                                if (pendingSeekRetryCount < 2) {
+                            if (nowMs - lastPendingSeekRetryMs >= 3200L) {
+                                if (pendingSeekRetryCount < 1) {
                                     pendingSeekRetryCount++
                                     lastPendingSeekRetryMs = nowMs
+                                    lastSeekIssuedAtMs = nowMs
                                     player.seekTo((pendingSeekSec * 1000f).toLong())
                                 } else {
                                     pendingSeekSec = 0f
@@ -793,7 +826,7 @@ object YouTubeRoomPlaybackHolder {
                                 }
                             }
                         } else {
-                            if (pendingSeekSec > 0f && kotlin.math.abs(posSec - pendingSeekSec) <= 3.5f) {
+                            if (pendingSeekSec > 0f && kotlin.math.abs(posSec - pendingSeekSec) <= 4.5f) {
                                 pendingSeekSec = 0f
                                 pendingSeekRetryCount = 0
                             }
@@ -958,9 +991,17 @@ object YouTubeRoomPlaybackHolder {
         val master = if (!isHostForCurrentRoom) liveMasterStateProvider?.invoke() else null
         val targetPlay = if (master != null && master.first) master.third else isPlaying
         val targetSeek = if (master != null && master.first) master.second.coerceAtLeast(0f) else pendingSeekSec.takeIf { it > 0.5f }
-        applyRemoteState(holdDurationMs = 1100L) {
+        val nowMs = System.currentTimeMillis()
+        applyRemoteState(holdDurationMs = 1200L) {
             isPlaying = targetPlay
-            if (targetSeek != null && (targetSeek > 1.2f || kotlin.math.abs(currentPositionSec - targetSeek) >= 1.2f)) {
+            lastPlayCommandAtMs = nowMs
+            // Use AND (not OR): only seek if player position actually differs from targetSeek by >= 2.5s
+            if (targetSeek != null &&
+                kotlin.math.abs(currentPositionSec - targetSeek) >= 2.5f &&
+                !isBufferingNow() &&
+                (nowMs - lastSeekIssuedAtMs >= 3500L)
+            ) {
+                lastSeekIssuedAtMs = nowMs
                 currentPositionSec = targetSeek
                 pendingSeekSec = targetSeek
                 evaluateJsInRetainedWebView(
@@ -970,7 +1011,7 @@ object YouTubeRoomPlaybackHolder {
             }
             val cmd = if (targetPlay) "playVideo()" else "pauseVideo()"
             evaluateJsInRetainedWebView(
-                "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } " +
+                "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1200); } " +
                     "if (typeof ${if (targetPlay) "playVideo" else "pauseVideo"} === 'function') { $cmd; }"
             )
         }
@@ -992,18 +1033,19 @@ object YouTubeRoomPlaybackHolder {
             totalDurationSec = durSec
             hasMeasuredDuration = true
         }
-        if (pendingSeekSec > 0.5f && kotlin.math.abs(currSec - pendingSeekSec) > 3.5f) {
-            // While player hasn't even started playing at 0s yet, wait calmly without wiping pendingSeekSec
-            if (durSec <= 1f || currSec < 0.35f) {
+        if (pendingSeekSec > 0.5f && kotlin.math.abs(currSec - pendingSeekSec) > 4.5f) {
+            // While player hasn't even started playing at 0s yet, or is buffering, wait calmly without wiping pendingSeekSec
+            if (durSec <= 1f || currSec < 0.35f || actualWebViewPlayerState == 3) {
                 return
             }
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastPendingSeekRetryMs >= 2400L) {
-                if (pendingSeekRetryCount < 2) {
+            if (nowMs - lastPendingSeekRetryMs >= 3400L) {
+                if (pendingSeekRetryCount < 1) {
                     pendingSeekRetryCount++
                     lastPendingSeekRetryMs = nowMs
+                    lastSeekIssuedAtMs = nowMs
                     evaluateJsInRetainedWebView(
-                        "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1200); } " +
+                        "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1300); } " +
                             "if (typeof seekTo === 'function') { seekTo($pendingSeekSec); }"
                     )
                 } else {
@@ -1013,7 +1055,7 @@ object YouTubeRoomPlaybackHolder {
                 }
             }
         } else {
-            if (pendingSeekSec > 0f && kotlin.math.abs(currSec - pendingSeekSec) <= 3.5f) {
+            if (pendingSeekSec > 0f && kotlin.math.abs(currSec - pendingSeekSec) <= 4.5f) {
                 pendingSeekSec = 0f
                 pendingSeekRetryCount = 0
             }
@@ -1041,13 +1083,15 @@ object YouTubeRoomPlaybackHolder {
         play: Boolean,
         seekSec: Float? = null
     ) {
-        if (seekSec != null) {
-            seekTo(seekSec, fromRemoteSync = true)
+        val nowMs = System.currentTimeMillis()
+        if (seekSec != null && !isBufferingNow() && (nowMs - lastSeekIssuedAtMs >= 5500L)) {
+            seekTo(seekSec, fromRemoteSync = true, fromDriftCorrection = true)
         }
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
-        applyRemoteState(holdDurationMs = 1100L) {
+        applyRemoteState(holdDurationMs = 1200L) {
             isPlaying = play
+            lastPlayCommandAtMs = System.currentTimeMillis()
             val useNativeExo = !useWebViewFallback && exoPlayer != null
             if (play) {
                 if (useNativeExo) {
@@ -1087,9 +1131,11 @@ object YouTubeRoomPlaybackHolder {
     ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
+        val nowCmdMs = System.currentTimeMillis()
+        lastPlayCommandAtMs = nowCmdMs
         if (!fromSystemInterrupt && !fromRemoteSync) {
             wasPlayingBeforeVoipCall = false
-            lastLocalControlAtMs = System.currentTimeMillis()
+            lastLocalControlAtMs = nowCmdMs
         }
         val executeChange = {
             isPlaying = play
@@ -1118,7 +1164,7 @@ object YouTubeRoomPlaybackHolder {
             }
             if (useWebViewFallback) {
                 val remotePrefix = if (fromRemoteSync || fromSystemInterrupt) {
-                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } "
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1200); } "
                 } else ""
                 if (play) {
                     evaluateJsInRetainedWebView("${remotePrefix}if (typeof playVideo === 'function') { playVideo(); }")
@@ -1134,19 +1180,26 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
-    fun seekTo(targetSec: Float, fromRemoteSync: Boolean = false) {
+    fun seekTo(targetSec: Float, fromRemoteSync: Boolean = false, fromDriftCorrection: Boolean = false) {
+        val nowMs = System.currentTimeMillis()
         if (!fromRemoteSync) {
-            lastLocalControlAtMs = System.currentTimeMillis()
+            lastLocalControlAtMs = nowMs
         }
         val safeSec = if (hasMeasuredDuration && totalDurationSec > 1f) {
             targetSec.coerceIn(0f, totalDurationSec)
         } else {
             targetSec.coerceAtLeast(0f)
         }
-        if (kotlin.math.abs(currentPositionSec - safeSec) < 0.4f && pendingSeekSec <= 0.5f && (isMediaPrepared || useWebViewFallback)) {
+        if (fromDriftCorrection) {
+            if (isBufferingNow()) return
+            if (nowMs - lastSeekIssuedAtMs < 5500L) return
+            if (kotlin.math.abs(currentPositionSec - safeSec) < 4.5f) return
+        }
+        if (kotlin.math.abs(currentPositionSec - safeSec) < 0.6f && pendingSeekSec <= 0.5f && (isMediaPrepared || useWebViewFallback)) {
             return
         }
         val executeSeek = {
+            lastSeekIssuedAtMs = System.currentTimeMillis()
             currentPositionSec = safeSec
             pendingSeekSec = safeSec
             pendingSeekRetryCount = 0
@@ -1167,7 +1220,7 @@ object YouTubeRoomPlaybackHolder {
             }
         }
         if (fromRemoteSync) {
-            applyRemoteState(holdDurationMs = 1100L) { executeSeek() }
+            applyRemoteState(holdDurationMs = 1200L) { executeSeek() }
         } else {
             executeSeek()
         }
@@ -1240,6 +1293,7 @@ object YouTubeRoomPlaybackHolder {
             publishedTime = "",
             thumbnailUrl = ""
         )
+        isPlaying = false
         currentPositionSec = 0f
         totalDurationSec = 100f
         hasMeasuredDuration = false
@@ -1250,6 +1304,9 @@ object YouTubeRoomPlaybackHolder {
         actualWebViewPlayerState = -1
         isWebPlayerReady = false
         lastWebViewStateReportedAtMs = 0L
+        lastSeekIssuedAtMs = 0L
+        lastPlayCommandAtMs = 0L
+        lastVideoLoadedAtMs = 0L
         isApplyingRemoteState = false
         onPlayerReadyOrUnbuffered = null
         liveMasterStateProvider = null

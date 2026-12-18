@@ -183,7 +183,7 @@ export class ChatRoomDO {
               }
 
               const isAuthorizedController = session
-                ? (!session.isStealth && (session.isAdmin || this.authorizedUserIds.has(userId) || !session.hasExplicitRole))
+                ? (!session.isStealth && (session.isAdmin || this.authorizedUserIds.has(userId)))
                 : false;
 
               const isSyncEvent = data.type === "yt_sync_v2" || data.type === "yt_video_change" || data.type === "yt_playback_state";
@@ -191,6 +191,8 @@ export class ChatRoomDO {
                 // Single Source of Truth: drop any viewer playback/video mutation completely
                 return;
               }
+
+              const targetUidPrecheck = typeof data.targetUserId === "string" ? data.targetUserId.trim() : "";
 
               if (data.type === "yt_member_action") {
                 if (!isAuthorizedController) {
@@ -230,23 +232,25 @@ export class ChatRoomDO {
                 } else if (action === "PLAY" || action === "PAUSE" || action === "SEEK" || action === "SNAPSHOT") {
                   const vid = incomingVid || this.currentVideo?.videoId || "";
                   if (!vid) return;
-                  this.syncSeq++;
-                  const nextPlaying = action === "PLAY"
-                    ? true
-                    : action === "PAUSE"
-                      ? false
-                      : (incomingPlaying !== undefined ? incomingPlaying : (this.currentVideo?.isPlaying ?? true));
-                  const pos = incomingPos !== null ? incomingPos : (this.currentVideo?.positionSec ?? 0);
-                  this.currentVideo = {
-                    seq: this.syncSeq,
-                    action,
-                    videoId: vid,
-                    videoTitle: incomingTitle || this.currentVideo?.videoTitle || "فيديو متزامن",
-                    isPlaying: nextPlaying,
-                    positionSec: Number(pos.toFixed(3)),
-                    updatedAt: nowMs,
-                    playbackRate: nextPlaying ? 1.0 : 0.0
-                  };
+                  if (!targetUidPrecheck || !this.currentVideo) {
+                    this.syncSeq++;
+                    const nextPlaying = action === "PLAY"
+                      ? true
+                      : action === "PAUSE"
+                        ? false
+                        : (incomingPlaying !== undefined ? incomingPlaying : (this.currentVideo?.isPlaying ?? true));
+                    const pos = incomingPos !== null ? incomingPos : (this.currentVideo?.positionSec ?? 0);
+                    this.currentVideo = {
+                      seq: this.syncSeq,
+                      action,
+                      videoId: vid,
+                      videoTitle: incomingTitle || this.currentVideo?.videoTitle || "فيديو متزامن",
+                      isPlaying: nextPlaying,
+                      positionSec: Number(pos.toFixed(3)),
+                      updatedAt: nowMs,
+                      playbackRate: nextPlaying ? 1.0 : 0.0
+                    };
+                  }
                 } else if (action === "HEARTBEAT") {
                   const vid = incomingVid || this.currentVideo?.videoId || "";
                   if (!vid) return;
@@ -418,6 +422,9 @@ function invalidateUnifiedUsersCache() {
 const isolateLastAdminBroadcastSig = { sig: "" };
 const isolateLastConvCacheSig = new Map<string, string>();
 const isolateLastFriendsCacheSig = new Map<string, string>();
+const isolateAppConfigCache = new Map<string, string>();
+const isolateProxyCookieJarCache = new Map<string, string>();
+let isolateAppConfigTableReady = false;
 
 function isD1SchemaColumnError(err: any): boolean {
   const msg = String(err?.message || err || "").toLowerCase();
@@ -14827,11 +14834,74 @@ export default {
       };
 
       const BROWSER_PROXIES_KV_KEY = "browser_proxies_list_v1";
+      const WEB_PROXY_VPS_CONFIG_KEY = "web_proxy_external_vps_url";
+
+      const ensureAppConfigTable = async () => {
+        if (isolateAppConfigTableReady || !env.DB) return;
+        try {
+          await env.DB.prepare(
+            "CREATE TABLE IF NOT EXISTS app_config_store (config_key TEXT PRIMARY KEY, config_value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)"
+          ).run();
+          isolateAppConfigTableReady = true;
+        } catch {}
+      };
+
+      const readAppConfigValue = async (key: string): Promise<string> => {
+        if (isolateAppConfigCache.has(key)) {
+          return isolateAppConfigCache.get(key) || "";
+        }
+        if (env.DB) {
+          try {
+            await ensureAppConfigTable();
+            const row: any = await env.DB.prepare(
+              "SELECT config_value FROM app_config_store WHERE config_key = ? LIMIT 1"
+            ).bind(key).first().catch(() => null);
+            if (row && typeof row.config_value === "string") {
+              isolateAppConfigCache.set(key, row.config_value);
+              return row.config_value;
+            }
+          } catch {}
+        }
+        // One-way legacy read fallback from KV (never writes back to KV)
+        if (env.SESSIONS) {
+          try {
+            const legacy = await env.SESSIONS.get(key).catch(() => null);
+            if (typeof legacy === "string" && legacy.length > 0) {
+              isolateAppConfigCache.set(key, legacy);
+              if (env.DB) {
+                try {
+                  await ensureAppConfigTable();
+                  await env.DB.prepare(
+                    "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+                  ).bind(key, legacy, Date.now()).run();
+                } catch {}
+              }
+              return legacy;
+            }
+          } catch {}
+        }
+        return "";
+      };
+
+      const writeAppConfigValue = async (key: string, value: string) => {
+        isolateAppConfigCache.set(key, value);
+        if (env.DB) {
+          await ensureAppConfigTable();
+          if (value === "") {
+            await env.DB.prepare("DELETE FROM app_config_store WHERE config_key = ?").bind(key).run();
+          } else {
+            await env.DB.prepare(
+              "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+            ).bind(key, value, Date.now()).run();
+          }
+          return;
+        }
+        // Zero KV writes when D1 is available; memory cache stays populated if DB is absent in local tests
+      };
 
       const loadBrowserProxyStore = async (): Promise<{ proxies: StoredBrowserProxy[]; activeId: string }> => {
-        if (!env.SESSIONS) return { proxies: [], activeId: "" };
         try {
-          const raw = await env.SESSIONS.get(BROWSER_PROXIES_KV_KEY);
+          const raw = await readAppConfigValue(BROWSER_PROXIES_KV_KEY);
           if (!raw) return { proxies: [], activeId: "" };
           const parsed: any = JSON.parse(raw);
           const list: StoredBrowserProxy[] = Array.isArray(parsed?.proxies) ? parsed.proxies : [];
@@ -14846,14 +14916,13 @@ export default {
       };
 
       const saveBrowserProxyStore = async (proxies: StoredBrowserProxy[], activeId: string) => {
-        if (!env.SESSIONS) return;
         const normalized = proxies.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId) }));
-        await env.SESSIONS.put(BROWSER_PROXIES_KV_KEY, JSON.stringify({ proxies: normalized, activeId }));
+        await writeAppConfigValue(BROWSER_PROXIES_KV_KEY, JSON.stringify({ proxies: normalized, activeId }));
         const activeProxy = normalized.find((p) => p.id === activeId && p.isActive);
         if (activeProxy && activeProxy.type === "vps" && activeProxy.vpsUrl) {
-          await env.SESSIONS.put("web_proxy_external_vps_url", activeProxy.vpsUrl);
+          await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, activeProxy.vpsUrl);
         } else {
-          await env.SESSIONS.delete("web_proxy_external_vps_url").catch(() => {});
+          await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, "").catch(() => {});
         }
       };
 
@@ -14876,12 +14945,21 @@ export default {
               const qPort = Number(u.searchParams.get("port") || 0);
               const qUser = String(u.searchParams.get("user") || "").trim();
               const qPass = String(u.searchParams.get("pass") || "").trim();
+              const qSecret = String(u.searchParams.get("secret") || "").trim();
+              if (qSecret && !u.pathname.toLowerCase().includes("socks")) {
+                return {
+                  ok: false,
+                  error: "هذا رابط تيليجرام MTProto (يحمل secret) ولا يدعم تصفح المواقع — استخدم بروكسي SOCKS5 (tg://socks) أو HTTP أو VPS"
+                };
+              }
               if (qHost && qPort > 0) {
                 host = qHost;
                 port = qPort;
                 if (!username) username = qUser;
                 if (!password) password = qPass;
                 if (!pType || pType === "auto") pType = "socks5";
+              } else {
+                return { ok: false, error: "رابط تيليجرام لا يحتوي على server و port صالحين" };
               }
             } else if (/^(socks5?|http|https):\/\//i.test(rawLink)) {
               const u = new URL(rawLink);
@@ -14964,9 +15042,9 @@ export default {
       if (url.pathname === "/api/browser-proxy/active" && method === "GET") {
         const store = await loadBrowserProxyStore();
         let activeProxy = store.proxies.find((p) => p.id === store.activeId && p.isActive) || null;
-        if (!activeProxy && env.SESSIONS) {
-          const kvVps = String((await env.SESSIONS.get("web_proxy_external_vps_url").catch(() => "")) || "").trim().replace(/\/+$/, "");
-          const vpsFallback = kvVps || String(env.EXTERNAL_PROXY_URL || "").trim().replace(/\/+$/, "");
+        if (!activeProxy) {
+          const cfgVps = String((await readAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY).catch(() => "")) || "").trim().replace(/\/+$/, "");
+          const vpsFallback = cfgVps || String(env.EXTERNAL_PROXY_URL || "").trim().replace(/\/+$/, "");
           if (vpsFallback) {
             try {
               const vp = new URL(vpsFallback);
@@ -15140,11 +15218,8 @@ export default {
 
       if (url.pathname === "/api/web-proxy/config" && (method === "GET" || method === "POST")) {
         if (method === "GET") {
-          let kvVps = "";
-          if (env.SESSIONS) {
-            kvVps = String((await env.SESSIONS.get("web_proxy_external_vps_url").catch(() => "")) || "").trim();
-          }
-          const active = kvVps || String(env.EXTERNAL_PROXY_URL || "").trim();
+          const cfgVps = String((await readAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY).catch(() => "")) || "").trim();
+          const active = cfgVps || String(env.EXTERNAL_PROXY_URL || "").trim();
           return json({ configured: Boolean(active), mode: active ? "external-vps" : "worker-direct" });
         }
         const auth = await getAuthUser();
@@ -15162,14 +15237,10 @@ export default {
           if ((parsedVps.protocol !== "http:" && parsedVps.protocol !== "https:") || isPrivateOrDisallowedHost(parsedVps.hostname)) {
             return json({ error: "رابط خادم VPS غير مسموح به" }, 403);
           }
-          if (env.SESSIONS) {
-            await env.SESSIONS.put("web_proxy_external_vps_url", rawVps);
-          }
+          await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, rawVps);
           return json({ success: true, configured: true, vpsUrl: rawVps });
         } else {
-          if (env.SESSIONS) {
-            await env.SESSIONS.delete("web_proxy_external_vps_url");
-          }
+          await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, "");
           return json({ success: true, configured: Boolean(env.EXTERNAL_PROXY_URL), vpsUrl: "" });
         }
       }
@@ -15191,7 +15262,7 @@ export default {
           return json({ error: "غير مسموح بالوصول إلى عناوين محلية" }, 403);
         }
 
-        // Resolve optional External VPS Reverse Proxy (Header / Query / Env / KV)
+        // Resolve optional External VPS Reverse Proxy (Header / Query / Env / D1 Config)
         let externalVpsBase = "";
         const reqVpsCandidate = String(request.headers.get("X-Vps-Proxy-Base") || url.searchParams.get("vps") || "").trim().replace(/\/+$/, "");
         if (reqVpsCandidate) {
@@ -15205,9 +15276,9 @@ export default {
         if (!externalVpsBase && env.EXTERNAL_PROXY_URL) {
           externalVpsBase = String(env.EXTERNAL_PROXY_URL).trim().replace(/\/+$/, "");
         }
-        if (!externalVpsBase && env.SESSIONS) {
-          const kvVps = String((await env.SESSIONS.get("web_proxy_external_vps_url").catch(() => "")) || "").trim().replace(/\/+$/, "");
-          if (kvVps) externalVpsBase = kvVps;
+        if (!externalVpsBase) {
+          const cfgVps = String((await readAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY).catch(() => "")) || "").trim().replace(/\/+$/, "");
+          if (cfgVps) externalVpsBase = cfgVps;
         }
 
         const sessionJarId = String(request.headers.get("X-Proxy-Session") || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
@@ -15215,11 +15286,8 @@ export default {
         const defaultUa =
           "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
 
-        // Load KV Cookie Jar + merge client X-Proxy-Cookie
-        let jarStoredCookie = "";
-        if (env.SESSIONS) {
-          jarStoredCookie = String((await env.SESSIONS.get(jarKvKey).catch(() => "")) || "").trim();
-        }
+        // Load isolate memory Cookie Jar + merge client X-Proxy-Cookie (Zero KV writes)
+        const jarStoredCookie = String(isolateProxyCookieJarCache.get(jarKvKey) || "").trim();
         const clientCookieHdr = String(request.headers.get("X-Proxy-Cookie") || "").trim();
         const mergeCookiePairs = (baseStr: string, extraStr: string): string => {
           const map = new Map<string, string>();
@@ -15319,7 +15387,7 @@ export default {
             });
           }
 
-          // Collect Set-Cookie headers & update KV Cookie Jar
+          // Collect Set-Cookie headers & update isolate Cookie Jar (Zero KV writes)
           const collectSetCookies = (respObj: Response): string[] => {
             const fromCustom = respObj.headers.get("X-Proxy-Set-Cookie");
             const getSetCookieFn = (respObj.headers as any).getSetCookie;
@@ -15336,14 +15404,14 @@ export default {
           };
 
           const setCookiesArr = collectSetCookies(upstream);
-          if (env.SESSIONS && setCookiesArr.length > 0) {
+          if (setCookiesArr.length > 0) {
             const cookieUpdates = setCookiesArr
               .map((sc) => sc.split(";")[0]?.trim())
               .filter(Boolean)
               .join("; ");
             if (cookieUpdates) {
-              const updatedJar = mergeCookiePairs(jarStoredCookie, cookieUpdates);
-              ctx.waitUntil(env.SESSIONS.put(jarKvKey, updatedJar, { expirationTtl: 7 * 86400 }).catch(() => {}));
+              if (isolateProxyCookieJarCache.size > 400) isolateProxyCookieJarCache.clear();
+              isolateProxyCookieJarCache.set(jarKvKey, mergeCookiePairs(jarStoredCookie, cookieUpdates));
             }
           }
 

@@ -2955,6 +2955,15 @@ private fun AdminProxyManagerTab(
                         "https://t.me/" + raw.substringAfter("://")
                     } else raw
                     val uri = Uri.parse(normalized)
+                    val secret = uri.getQueryParameter("secret").orEmpty().trim()
+                    if (secret.isNotBlank() && !normalized.contains("/socks", ignoreCase = true)) {
+                        Toast.makeText(
+                            context,
+                            "هذا رابط MTProto خاص بتطبيق تيليجرام فقط (لا يدعم متصفح الويب) — استخدم رابط SOCKS5 (tg://socks) أو HTTP/HTTPS",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return false
+                    }
                     val s = uri.getQueryParameter("server").orEmpty().trim()
                     val p = uri.getQueryParameter("port").orEmpty().trim()
                     val u = uri.getQueryParameter("user").orEmpty().trim()
@@ -3170,9 +3179,10 @@ private fun AdminProxyManagerTab(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
-                                if (parseQuickLinkToFields(quickLinkInput)) {
+                                val parsedOk = parseQuickLinkToFields(quickLinkInput)
+                                if (parsedOk) {
                                     Toast.makeText(context, "تم استخراج البيانات في النموذج", Toast.LENGTH_SHORT).show()
-                                } else {
+                                } else if (!quickLinkInput.contains("secret=", ignoreCase = true)) {
                                     Toast.makeText(context, "صيغة الرابط غير معروفة", Toast.LENGTH_SHORT).show()
                                 }
                             },
