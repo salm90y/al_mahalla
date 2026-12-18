@@ -125,7 +125,13 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
      * Clears all session tokens and logs out from Cloudflare
      */
     fun logout(context: Context) {
-        getPrefs(context).edit().clear().apply()
+        val prefs = getPrefs(context)
+        val cachedAccounts = prefs.getString(KEY_ALL_ACCOUNTS_JSON, null)
+        val editor = prefs.edit().clear()
+        if (!cachedAccounts.isNullOrEmpty()) {
+            editor.putString(KEY_ALL_ACCOUNTS_JSON, cachedAccounts)
+        }
+        editor.apply()
         profileRevision++
         com.almahala.netplay.network.HeartbeatManager.stopHeartbeat(context, sendOfflineSignal = true)
         com.almahala.netplay.network.IncomingCallMonitorService.stop(context)

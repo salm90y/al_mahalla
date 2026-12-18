@@ -397,6 +397,9 @@ export class ChatRoomDO {
 
 // Isolate-level caches to eliminate redundant D1 reads and full-table scans
 let isolateSchemaReady = false;
+let isolateD1CooldownUntil = 0;
+let isolateRecentDeleteTs = 0;
+let isolateAdminStatsCache: { ts: number; data: any } | null = null;
 const isolateUserCache = new Map<string, { id: string; username: string; ts: number }>();
 const isolateHeartbeatWrite = new Map<string, number>();
 const isolatePresenceCache = new Map<string, { data: any; ts: number }>();
@@ -406,6 +409,7 @@ const isolateLastDirKvWrite = { ts: 0, sig: "" };
 let isolateUnifiedUsersCache: { ts: number; users: any[]; d1Healthy: boolean } | null = null;
 function invalidateUnifiedUsersCache() {
   isolateUnifiedUsersCache = null;
+  isolateAdminStatsCache = null;
   isolateLastDirKvWrite.sig = "";
   isolateLastDirKvWrite.ts = 0;
 }
@@ -530,42 +534,62 @@ async function getExpandedPresenceAliases(env: Env, id?: string | null, username
 async function overlayLivePresenceKv(env: Env, list: any[], idKey = "id", unameKey = "username", statusKey = "status", lastSeenKey = "last_seen") {
   if (!env?.SESSIONS || !Array.isArray(list) || list.length === 0) return;
   const now = Date.now();
-  await Promise.all(
-    list.slice(0, 60).map(async (item) => {
-      try {
-        const uid = String(item[idKey] || "").trim().toLowerCase();
-        const uname = String(item[unameKey] || "").trim().toLowerCase();
-        const uemail = String(item.email || item.other_email || "").trim().toLowerCase();
-        const candidates = await getExpandedPresenceAliases(env, uid, uname, uemail);
-        let bestKv: any = null;
-        const kvValues = await Promise.all(
-          candidates.map((c) => env.SESSIONS!.get(`presence:${c}`).catch(() => null))
-        );
-        for (const raw of kvValues) {
-          if (raw) {
+  const sliced = list.slice(0, 60);
+  const itemCandidates: Array<{ item: any; keys: string[] }> = [];
+  const allPresKeys: string[] = [];
+
+  for (const item of sliced) {
+    try {
+      const uid = String(item[idKey] || "").trim().toLowerCase();
+      const uname = String(item[unameKey] || "").trim().toLowerCase();
+      const uemail = String(item.email || item.other_email || "").trim().toLowerCase();
+      const candidates = getPresenceAliases(uid, uname, uemail);
+      if (
+        (candidates.includes("u_ahmed_1986") || candidates.includes("ahmed") || candidates.includes(ADMIN_MANAGER_EMAIL)) &&
+        !candidates.includes("u_ahmed_1986")
+      ) {
+        candidates.push("u_ahmed_1986");
+      }
+      const pKeys = candidates.map((c) => `presence:${c}`);
+      itemCandidates.push({ item, keys: pKeys });
+      for (const pk of pKeys) allPresKeys.push(pk);
+    } catch (_) {
+      itemCandidates.push({ item, keys: [] });
+    }
+  }
+
+  const presMap = allPresKeys.length > 0 ? await kvBatchGetMap(env, allPresKeys, 12) : new Map<string, string>();
+
+  for (const { item, keys } of itemCandidates) {
+    try {
+      let bestKv: any = null;
+      for (const pk of keys) {
+        const raw = presMap.get(pk);
+        if (raw) {
+          try {
             const parsed = JSON.parse(raw);
             if (!bestKv || Number(parsed?.last_seen || 0) >= Number(bestKv?.last_seen || 0)) {
               bestKv = parsed;
             }
-          }
+          } catch (_) {}
         }
-        const rowSeen = Number(item[lastSeenKey] || 0);
-        const rowStatus = String(item[statusKey] || "offline").toLowerCase();
-        const kvSeen = Number(bestKv?.last_seen || 0);
-        const kvStatus = String(bestKv?.status || "").toLowerCase();
+      }
+      const rowSeen = Number(item[lastSeenKey] || 0);
+      const rowStatus = String(item[statusKey] || "offline").toLowerCase();
+      const kvSeen = Number(bestKv?.last_seen || 0);
+      const kvStatus = String(bestKv?.status || "").toLowerCase();
 
-        if (bestKv && kvSeen >= rowSeen - 5000) {
-          const alive = kvStatus === "online" && (now - kvSeen) < 300_000;
-          item[statusKey] = alive ? "online" : "offline";
-          item[lastSeenKey] = Math.max(kvSeen, rowSeen);
-        } else if (rowStatus === "online" && rowSeen > 0 && (now - rowSeen) < 300_000) {
-          item[statusKey] = "online";
-        } else {
-          item[statusKey] = "offline";
-        }
-      } catch (_) {}
-    })
-  );
+      if (bestKv && kvSeen >= rowSeen - 5000) {
+        const alive = kvStatus === "online" && (now - kvSeen) < 300_000;
+        item[statusKey] = alive ? "online" : "offline";
+        item[lastSeenKey] = Math.max(kvSeen, rowSeen);
+      } else if (rowStatus === "online" && rowSeen > 0 && (now - rowSeen) < 300_000) {
+        item[statusKey] = "online";
+      } else {
+        item[statusKey] = "offline";
+      }
+    } catch (_) {}
+  }
 }
 
 function parseRoomPermissions(raw: any, isManagerAccount = false) {
@@ -1227,7 +1251,7 @@ async function ensureAuthenticatedUserPersisted(
 async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean; forceFresh?: boolean }): Promise<{ users: any[]; d1Healthy: boolean }> {
   const allowBackfill = options?.allowBackfill === true;
   const forceFresh = options?.forceFresh === true;
-  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && (Date.now() - isolateUnifiedUsersCache.ts) < 5000 && isolateUnifiedUsersCache.users.length > 0) {
+  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && (Date.now() - isolateUnifiedUsersCache.ts) < 15_000 && isolateUnifiedUsersCache.users.length > 0) {
     return { users: isolateUnifiedUsersCache.users, d1Healthy: isolateUnifiedUsersCache.d1Healthy };
   }
   const byKey = new Map<string, any>();
@@ -1237,16 +1261,25 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
   const kvDirIds = new Set<string>();
   const kvProfileExistingIds = new Set<string>();
   let d1Healthy = true;
+  let d1ReadDone = false;
+  let d1RowsCount = 0;
 
   let deletedMap: Record<string, number> = {};
   let managerLegacySet = new Set<string>();
+  let preFetchedDirRaw: string | null = null;
+  let preFetchedAdminRaw: string | null = null;
 
   if (env.SESSIONS) {
     try {
-      const [delRaw, legRaw] = await Promise.all([
-        env.SESSIONS.get("admin_deleted_users_v1").catch(() => null),
-        env.SESSIONS.get("manager_legacy_aliases").catch(() => null)
-      ]);
+      const coreKvMap = await kvBatchGetMap(
+        env,
+        ["admin_deleted_users_v1", "manager_legacy_aliases", "users_directory_v1", "admin_users_cache"],
+        6
+      );
+      const delRaw = coreKvMap.get("admin_deleted_users_v1") || null;
+      const legRaw = coreKvMap.get("manager_legacy_aliases") || null;
+      preFetchedDirRaw = coreKvMap.get("users_directory_v1") || null;
+      preFetchedAdminRaw = coreKvMap.get("admin_users_cache") || null;
       if (delRaw) {
         const parsed = JSON.parse(delRaw);
         if (parsed && typeof parsed === "object") deletedMap = parsed;
@@ -1422,7 +1455,8 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     }
   };
 
-  if (env.DB) {
+  const nowD1Check = Date.now();
+  if (env.DB && (forceFresh || nowD1Check >= isolateD1CooldownUntil)) {
     const fullUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, block_friend_search, exact_username_search_only, hidden_from_search, room_permissions, admin_updated_at, created_at, last_seen
          FROM users
          WHERE COALESCE(password_hash, '') != 'auto_gen'
@@ -1437,6 +1471,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     } catch (e: any) {
       if (isD1QuotaOrLockError(e)) {
         d1Healthy = false;
+        isolateD1CooldownUntil = Date.now() + 60_000;
       } else if (isD1SchemaColumnError(e)) {
         await ensureAllTables(env.DB, env, true).catch(() => {});
         try {
@@ -1446,13 +1481,15 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
         } catch (e2: any) {
           if (isD1QuotaOrLockError(e2)) {
             d1Healthy = false;
+            isolateD1CooldownUntil = Date.now() + 60_000;
           } else {
             try {
               const rowsCore = await env.DB.prepare("SELECT * FROM users ORDER BY created_at DESC LIMIT 5000").all();
               d1Rows = (rowsCore.results || []).filter((r: any) => r?.password_hash !== "auto_gen");
               readDone = true;
             } catch (e3: any) {
-              if (isD1QuotaOrLockError(e3)) d1Healthy = false;
+              d1Healthy = false;
+              if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 60_000;
             }
           }
         }
@@ -1462,61 +1499,72 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
           d1Rows = (rowsCore.results || []).filter((r: any) => r?.password_hash !== "auto_gen");
           readDone = true;
         } catch (e3: any) {
-          if (isD1QuotaOrLockError(e3)) d1Healthy = false;
+          d1Healthy = false;
+          if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 60_000;
         }
       }
     }
-    if (readDone && d1Rows.length > 0) {
-      for (const r of d1Rows as any[]) {
-        if (r?.id) d1Ids.add(String(r.id).toLowerCase());
+    if (!readDone) {
+      d1Healthy = false;
+    } else {
+      d1ReadDone = true;
+      d1RowsCount = d1Rows.length;
+      if (d1Rows.length > 0) {
+        isolateD1CooldownUntil = 0;
+        for (const r of d1Rows as any[]) {
+          if (r?.id) d1Ids.add(String(r.id).toLowerCase());
+        }
+        mergeIntoMap(d1Rows, "d1");
       }
-      mergeIntoMap(d1Rows, "d1");
     }
   } else {
     d1Healthy = false;
   }
 
-  let cachedDirRaw: string | null = null;
-  let cachedAdminRaw: string | null = null;
+  let cachedDirRaw: string | null = preFetchedDirRaw;
+  let cachedAdminRaw: string | null = preFetchedAdminRaw;
   let previousCachedCount = 0;
   const presByAlias = new Map<string, any>();
 
-  // Always check ALL KV user registries + active sessions + live presence + authoritative user_perms overrides
+  if (cachedDirRaw) {
+    try {
+      const dirArr = JSON.parse(cachedDirRaw);
+      if (Array.isArray(dirArr)) {
+        previousCachedCount = Math.max(previousCachedCount, dirArr.length);
+        mergeIntoMap(dirArr, "kv_dir");
+      }
+    } catch (_) {}
+  }
+  if (cachedAdminRaw) {
+    try {
+      const cacheArr = JSON.parse(cachedAdminRaw);
+      if (Array.isArray(cacheArr)) {
+        previousCachedCount = Math.max(previousCachedCount, cacheArr.length);
+        mergeIntoMap(cacheArr, "kv_dir");
+      }
+    } catch (_) {}
+  }
+
+  // Run lightweight KV presence check normally; only run full 8-prefix KV discovery on sync or recovery to stay strictly under 50 subrequests
+  const needsDeepDiscovery = forceFresh || allowBackfill || !d1ReadDone || byKey.size <= 1 || (!cachedDirRaw && !cachedAdminRaw);
   if (env.SESSIONS) {
     try {
-      const [dirRaw, cacheRaw, userDirList, oauthList, emailList, phoneList, profileList, permsList, sessionList, presList] = await Promise.all([
-        env.SESSIONS.get("users_directory_v1").catch(() => null),
-        env.SESSIONS.get("admin_users_cache").catch(() => null),
-        env.SESSIONS.list({ prefix: "user_dir:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "oauth_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "email_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "phone_user:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "user_profile:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "user_perms:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "session:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true })),
-        env.SESSIONS.list({ prefix: "presence:", limit: 1000 }).catch(() => ({ keys: [], list_complete: true }))
-      ]);
-      cachedDirRaw = dirRaw;
-      cachedAdminRaw = cacheRaw;
-
-      if (dirRaw) {
-        try {
-          const dirArr = JSON.parse(dirRaw);
-          if (Array.isArray(dirArr)) {
-            previousCachedCount = Math.max(previousCachedCount, dirArr.length);
-            mergeIntoMap(dirArr, "kv_dir");
-          }
-        } catch (_) {}
-      }
-      if (cacheRaw) {
-        try {
-          const cacheArr = JSON.parse(cacheRaw);
-          if (Array.isArray(cacheArr)) {
-            previousCachedCount = Math.max(previousCachedCount, cacheArr.length);
-            mergeIntoMap(cacheArr, "kv_dir");
-          }
-        } catch (_) {}
-      }
+      const emptyList = { keys: [], list_complete: true };
+      const [userDirList, oauthList, emailList, phoneList, profileList, permsList, sessionList, presList] = needsDeepDiscovery
+        ? await Promise.all([
+            env.SESSIONS.list({ prefix: "user_dir:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "oauth_user:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "email_user:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "phone_user:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "user_profile:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "user_perms:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "session:", limit: 1000 }).catch(() => emptyList),
+            env.SESSIONS.list({ prefix: "presence:", limit: 1000 }).catch(() => emptyList)
+          ])
+        : [
+            emptyList, emptyList, emptyList, emptyList, emptyList, emptyList, emptyList,
+            await env.SESSIONS.list({ prefix: "presence:", limit: 1000 }).catch(() => emptyList)
+          ];
 
       // Read user_dir:* metadata with zero extra KV subrequests
       const dirMetaUsers: any[] = [];
@@ -1774,8 +1822,19 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
 
   finalList.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
 
-  // Never overwrite directory with a shrunken partial snapshot
-  if (env.SESSIONS && finalList.length > 0 && (d1Healthy || finalList.length >= previousCachedCount)) {
+  // Strict shrink-protection: NEVER overwrite directory caches with a partial/single-user failure snapshot
+  const recentAdminDelete = (Date.now() - isolateRecentDeleteTs) < 120_000;
+  const isSuspiciousSingleCollapse = finalList.length <= 1 && !d1ReadDone && (previousCachedCount > 1 || (!cachedDirRaw && !cachedAdminRaw));
+  const canSafelyWriteDirectory =
+    !isSuspiciousSingleCollapse &&
+    finalList.length > 0 &&
+    (
+      (previousCachedCount > 0 && finalList.length >= previousCachedCount) ||
+      (d1Healthy && d1ReadDone && d1RowsCount > 1 && (finalList.length >= previousCachedCount || recentAdminDelete)) ||
+      (previousCachedCount === 0 && !cachedDirRaw && !cachedAdminRaw && finalList.length > 1)
+    );
+
+  if (env.SESSIONS && canSafelyWriteDirectory) {
     const structSig = finalList
       .map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.hidden_from_search || 0}|${JSON.stringify(u.room_permissions || {})}|${u.auth_provider}`)
       .join(";");
@@ -1796,7 +1855,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     }
   }
 
-  if (finalList.length > 0) {
+  if (finalList.length > 0 && !isSuspiciousSingleCollapse) {
     isolateUnifiedUsersCache = { ts: Date.now(), users: finalList, d1Healthy };
   }
 
@@ -5235,22 +5294,24 @@ export default {
         const usersModerators = allUsers.filter((u: any) => u.role === "moderator").length;
         const recentUsers = allUsers.slice(0, 6);
 
-        let totalMessages = 0;
-        let totalConversations = 0;
-        let totalFriendships = 0;
-        let activeCalls = 0;
-        let totalTvChannels = 0;
-        let totalBroadcasts = 0;
+        let totalMessages = Number(isolateAdminStatsCache?.data?.totalMessages || 0);
+        let totalConversations = Number(isolateAdminStatsCache?.data?.totalConversations || 0);
+        let totalFriendships = Number(isolateAdminStatsCache?.data?.totalFriendships || 0);
+        let activeCalls = Number(isolateAdminStatsCache?.data?.activeCalls || 0);
+        let totalTvChannels = Number(isolateAdminStatsCache?.data?.totalTvChannels || 0);
+        let totalBroadcasts = Number(isolateAdminStatsCache?.data?.totalBroadcasts || 0);
 
-        if (env.DB && d1Healthy) {
+        const statsCacheFresh = !!isolateAdminStatsCache && (now - isolateAdminStatsCache.ts) < 45_000;
+
+        if (!statsCacheFresh && env.DB && d1Healthy && now >= isolateD1CooldownUntil) {
           try {
             const [msgRow, convRow, friendRow, callRow, tvRow, bcastRow] = await Promise.all([
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM private_messages").first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM conversations").first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM friendships").first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM active_calls WHERE status IN ('calling', 'ringing', 'connected') AND created_at > ?").bind(now - 600_000).first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM tv_channels").first<any>().catch(() => ({ cnt: 0 })),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first<any>().catch(() => ({ cnt: 0 }))
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM private_messages").first<any>(),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM conversations").first<any>(),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM friendships").first<any>(),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM active_calls WHERE status IN ('calling', 'ringing', 'connected') AND created_at > ?").bind(now - 600_000).first<any>(),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM tv_channels").first<any>(),
+              env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first<any>()
             ]);
 
             totalMessages = Number(msgRow?.cnt || 0);
@@ -5260,7 +5321,10 @@ export default {
             totalTvChannels = Number(tvRow?.cnt || 0);
             totalBroadcasts = Number(bcastRow?.cnt || 0);
           } catch (e: any) {
-            if (isD1QuotaOrLockError(e)) d1Healthy = false;
+            if (isD1QuotaOrLockError(e)) {
+              d1Healthy = false;
+              isolateD1CooldownUntil = now + 60_000;
+            }
           }
         }
 
@@ -5278,7 +5342,7 @@ export default {
         const roomCutoff = now - 86_400_000;
         const roomsMap = new Map<string, { type: string; viewers: number }>();
 
-        if (env.DB && d1Healthy) {
+        if (!statsCacheFresh && env.DB && d1Healthy && now >= isolateD1CooldownUntil) {
           try {
             await ensureMediaRoomsTable(env.DB);
             const mrRes = await env.DB.prepare(
@@ -5294,10 +5358,15 @@ export default {
               } catch (_) {}
               roomsMap.set(rId, { type: String(row?.room_type || "youtube").toLowerCase(), viewers });
             }
-          } catch (_) {}
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) {
+              d1Healthy = false;
+              isolateD1CooldownUntil = now + 60_000;
+            }
+          }
         }
 
-        if (env.SESSIONS) {
+        if (!statsCacheFresh && env.SESSIONS) {
           try {
             const roomBuckets: Array<{ keys: string[]; prefix: string; type: string }> = [
               { keys: ["yt_all_rooms", "yt_public_rooms"], prefix: "yt_room:", type: "youtube" },
@@ -5305,15 +5374,12 @@ export default {
               { keys: ["tv_all_rooms", "tv_public_rooms"], prefix: "tv_room:", type: "tv" },
               { keys: ["m3u_rooms_index_v1"], prefix: "m3u_room:", type: "m3u" }
             ];
-            const rawLists = await Promise.all(
-              roomBuckets.flatMap((b) => b.keys.map((k) => env.SESSIONS!.get(k).catch(() => null)))
-            );
+            const rawMap = await kvBatchGetMap(env, roomBuckets.flatMap((b) => b.keys), 10);
             const kvRoomKeysToFetch: string[] = [];
             const keyTypeHint = new Map<string, string>();
-            let cursorIdx = 0;
             for (const b of roomBuckets) {
-              for (const _k of b.keys) {
-                const raw = rawLists[cursorIdx++];
+              for (const k of b.keys) {
+                const raw = rawMap.get(k);
                 if (!raw) continue;
                 try {
                   const arr = JSON.parse(raw);
@@ -5360,29 +5426,31 @@ export default {
           } catch (_) {}
         }
 
-        let activeYtRooms = 0;
-        let activeMovieRooms = 0;
-        let activeTvRooms = 0;
-        let activeM3uRooms = 0;
-        let totalRoomViewers = 0;
-        for (const info of roomsMap.values()) {
-          totalRoomViewers += info.viewers;
-          if (info.type === "youtube") activeYtRooms++;
-          else if (info.type === "movies") activeMovieRooms++;
-          else if (info.type === "tv") activeTvRooms++;
-          else if (info.type === "m3u") activeM3uRooms++;
+        let activeYtRooms = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.activeYtRooms || 0) : 0;
+        let activeMovieRooms = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.activeMovieRooms || 0) : 0;
+        let activeTvRooms = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.activeTvRooms || 0) : 0;
+        let activeM3uRooms = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.activeM3uRooms || 0) : 0;
+        let totalRoomViewers = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.totalRoomViewers || 0) : 0;
+        if (!statsCacheFresh) {
+          for (const info of roomsMap.values()) {
+            totalRoomViewers += info.viewers;
+            if (info.type === "youtube") activeYtRooms++;
+            else if (info.type === "movies") activeMovieRooms++;
+            else if (info.type === "tv") activeTvRooms++;
+            else if (info.type === "m3u") activeM3uRooms++;
+          }
         }
 
         // Real R2 storage volume & file count breakdown
-        let totalFiles = 0;
-        let totalBytes = 0;
-        let avatarsCount = 0;
-        let avatarsBytes = 0;
-        let chatMediaCount = 0;
-        let chatMediaBytes = 0;
-        let otherFilesCount = 0;
-        let otherBytes = 0;
-        if (env.MEDIA_BUCKET) {
+        let totalFiles = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.totalFiles || 0) : 0;
+        let totalBytes = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.totalBytes || 0) : 0;
+        let avatarsCount = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.avatarsCount || 0) : 0;
+        let avatarsBytes = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.avatarsBytes || 0) : 0;
+        let chatMediaCount = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.chatMediaCount || 0) : 0;
+        let chatMediaBytes = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.chatMediaBytes || 0) : 0;
+        let otherFilesCount = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.otherFilesCount || 0) : 0;
+        let otherBytes = statsCacheFresh ? Number(isolateAdminStatsCache?.data?.otherBytes || 0) : 0;
+        if (!statsCacheFresh && env.MEDIA_BUCKET) {
           try {
             let cursor: string | undefined = undefined;
             for (let page = 0; page < 2; page++) {
@@ -5406,6 +5474,33 @@ export default {
               cursor = listed.cursor;
             }
           } catch (_) {}
+        }
+
+        if (!statsCacheFresh) {
+          isolateAdminStatsCache = {
+            ts: now,
+            data: {
+              totalMessages,
+              totalConversations,
+              totalFriendships,
+              activeCalls,
+              totalTvChannels,
+              totalBroadcasts,
+              activeYtRooms,
+              activeMovieRooms,
+              activeTvRooms,
+              activeM3uRooms,
+              totalRoomViewers,
+              totalFiles,
+              totalBytes,
+              avatarsCount,
+              avatarsBytes,
+              chatMediaCount,
+              chatMediaBytes,
+              otherFilesCount,
+              otherBytes
+            }
+          };
         }
 
         return json({
@@ -5802,6 +5897,8 @@ export default {
         }
 
         const delTs = Date.now();
+        isolateRecentDeleteTs = delTs;
+        isolateAdminStatsCache = null;
         const tidLower = targetId.toLowerCase();
         const tunameLower = targetUsername.toLowerCase();
         const temailLower = targetEmail.toLowerCase();
@@ -8070,7 +8167,7 @@ export default {
 
       const kvAppendConvMessages = async (convKeys: string[], msgObjs: any[]): Promise<boolean> => {
         if (!env.SESSIONS || convKeys.length === 0 || msgObjs.length === 0) return false;
-        const uniqueKeys = Array.from(new Set(convKeys.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean)));
+        const uniqueKeys = Array.from(new Set(convKeys.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean))).slice(0, 2);
         let anySaved = false;
         await Promise.all(
           uniqueKeys.map(async (cKey) => {
@@ -8089,7 +8186,7 @@ export default {
               }
               const sorted = Array.from(byId.values())
                 .sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0))
-                .slice(-150);
+                .slice(-300);
               await env.SESSIONS!.put(kvKey, JSON.stringify(sorted));
               anySaved = true;
             } catch (_) {}
@@ -8286,71 +8383,86 @@ export default {
           }
         }
 
-        // 3. Lean KV Backup (minimize writes to protect 1000/day KV Free Tier quota)
+        // 3. Always mirror message + conversation summary to KV so D1 outages/quotas never hide chats or messages
         let kvSaved = false;
         if (env.SESSIONS) {
           try {
             const kvKeysToWrite = [canonicalConvId];
-            if (!d1MsgSaved && clientConvId !== canonicalConvId) {
+            if (clientConvId !== canonicalConvId) {
               kvKeysToWrite.push(clientConvId);
             }
             kvSaved = await kvAppendConvMessages(kvKeysToWrite, [msgRecord]);
 
-            if (!d1ConvSaved) {
-              const senderAliases = await getExpandedPresenceAliases(env, senderId, auth?.username || resolvedSender?.username || "", auth?.email || resolvedSender?.email || "");
-              const receiverAliases = await getExpandedPresenceAliases(env, receiverId, resolvedReceiver?.username || "", resolvedReceiver?.email || "");
-              const previewText = content || `[${type}]`;
-              const senderDisplay = pickHumanName(resolvedSender?.display_name, resolvedSender?.username, auth?.username, senderId);
-              const receiverDisplay = pickHumanName(resolvedReceiver?.display_name, resolvedReceiver?.username, receiverId);
+            const syncConvStoreKv = async () => {
+              try {
+                const senderAliases = await getExpandedPresenceAliases(env, senderId, auth?.username || resolvedSender?.username || "", auth?.email || resolvedSender?.email || "");
+                const receiverAliases = await getExpandedPresenceAliases(env, receiverId, resolvedReceiver?.username || "", resolvedReceiver?.email || "");
+                const previewText = content || `[${type}]`;
+                const senderDisplay = pickHumanName(resolvedSender?.display_name, resolvedSender?.username, auth?.username, senderId);
+                const receiverDisplay = pickHumanName(resolvedReceiver?.display_name, resolvedReceiver?.username, receiverId);
 
-              const senderObj = {
-                id: canonicalConvId,
-                user1_id: sortedIds[0],
-                user2_id: sortedIds[1],
-                other_user_id: receiverId,
-                other_username: resolvedReceiver?.username || receiverDisplay,
-                other_display_name: receiverDisplay,
-                other_avatar: resolvedReceiver?.avatar_url || "",
-                last_message_id: messageId,
-                last_message_text: previewText,
-                last_message_at: now,
-                unread_count: 0
-              };
-              const receiverObj = {
-                id: canonicalConvId,
-                user1_id: sortedIds[0],
-                user2_id: sortedIds[1],
-                other_user_id: senderId,
-                other_username: resolvedSender?.username || auth?.username || senderDisplay,
-                other_display_name: senderDisplay,
-                other_avatar: resolvedSender?.avatar_url || "",
-                last_message_id: messageId,
-                last_message_text: previewText,
-                last_message_at: now,
-                unread_count: 1
-              };
-              const upsertConvKv = async (key: string, entry: any, incrementUnread: boolean) => {
-                const raw = await env.SESSIONS!.get(key).catch(() => null);
-                const arr: any[] = raw ? (JSON.parse(raw) || []) : [];
-                const prev = arr.find((c: any) =>
-                  String(c?.other_user_id || "").toLowerCase() === String(entry.other_user_id).toLowerCase() ||
-                  String(c?.id || "").toLowerCase() === String(entry.id).toLowerCase()
-                );
-                const nextEntry = {
-                  ...entry,
-                  unread_count: incrementUnread ? (Number(prev?.unread_count || 0) + 1) : 0
+                const senderObj = {
+                  id: canonicalConvId,
+                  user1_id: sortedIds[0],
+                  user2_id: sortedIds[1],
+                  other_user_id: receiverId,
+                  other_username: resolvedReceiver?.username || receiverDisplay,
+                  other_display_name: receiverDisplay,
+                  other_avatar: resolvedReceiver?.avatar_url || "",
+                  last_message_id: messageId,
+                  last_message_text: previewText,
+                  last_message_at: now,
+                  unread_count: 0
                 };
-                const next = arr.filter((c: any) =>
-                  String(c?.other_user_id || "").toLowerCase() !== String(entry.other_user_id).toLowerCase() &&
-                  String(c?.id || "").toLowerCase() !== String(entry.id).toLowerCase()
-                );
-                next.unshift(nextEntry);
-                await env.SESSIONS!.put(key, JSON.stringify(next.slice(0, 60))).catch(() => {});
-              };
-              await Promise.all([
-                senderAliases[0] ? upsertConvKv(`conv_store:${senderAliases[0]}`, senderObj, false) : Promise.resolve(),
-                receiverAliases[0] ? upsertConvKv(`conv_store:${receiverAliases[0]}`, receiverObj, true) : Promise.resolve()
-              ]);
+                const receiverObj = {
+                  id: canonicalConvId,
+                  user1_id: sortedIds[0],
+                  user2_id: sortedIds[1],
+                  other_user_id: senderId,
+                  other_username: resolvedSender?.username || auth?.username || senderDisplay,
+                  other_display_name: senderDisplay,
+                  other_avatar: resolvedSender?.avatar_url || "",
+                  last_message_id: messageId,
+                  last_message_text: previewText,
+                  last_message_at: now,
+                  unread_count: 1
+                };
+                const senderKey = senderAliases[0] ? `conv_store:${senderAliases[0]}` : "";
+                const receiverKey = receiverAliases[0] ? `conv_store:${receiverAliases[0]}` : "";
+                const existingConvMap = await kvBatchGetMap(env, [senderKey, receiverKey].filter(Boolean), 4);
+
+                const upsertConvKv = async (key: string, entry: any, incrementUnread: boolean) => {
+                  if (!key) return;
+                  const raw = existingConvMap.get(key) || null;
+                  const arr: any[] = raw ? (JSON.parse(raw) || []) : [];
+                  const prev = arr.find((c: any) =>
+                    String(c?.other_user_id || "").toLowerCase() === String(entry.other_user_id).toLowerCase() ||
+                    String(c?.id || "").toLowerCase() === String(entry.id).toLowerCase()
+                  );
+                  const nextEntry = {
+                    ...entry,
+                    unread_count: incrementUnread ? (Number(prev?.unread_count || 0) + 1) : 0
+                  };
+                  const next = arr.filter((c: any) =>
+                    String(c?.other_user_id || "").toLowerCase() !== String(entry.other_user_id).toLowerCase() &&
+                    String(c?.id || "").toLowerCase() !== String(entry.id).toLowerCase()
+                  );
+                  next.unshift(nextEntry);
+                  await env.SESSIONS!.put(key, JSON.stringify(next.slice(0, 80))).catch(() => {});
+                };
+                for (const sa of senderAliases) isolateLastConvCacheSig.delete(sa);
+                for (const ra of receiverAliases) isolateLastConvCacheSig.delete(ra);
+                await Promise.all([
+                  upsertConvKv(senderKey, senderObj, false),
+                  upsertConvKv(receiverKey, receiverObj, true)
+                ]);
+              } catch (_) {}
+            };
+
+            if (!d1ConvSaved) {
+              await syncConvStoreKv();
+            } else {
+              ctx.waitUntil(syncConvStoreKv());
             }
           } catch (_) {}
         }
@@ -8743,14 +8855,14 @@ export default {
           String(currentUserId),
           auth?.username || request.headers.get("x-user-name") || "",
           auth?.email || ""
-        )).slice(0, 6);
+        )).slice(0, 4);
         if (myIdentifiers.length === 0) myIdentifiers.push(String(currentUserId).trim().toLowerCase());
         if (!auth?.username) {
           const resolvedMe = await resolveUserFast(String(currentUserId)).catch(() => null);
           if (resolvedMe) {
             const extra = await getExpandedPresenceAliases(env, resolvedMe.id, resolvedMe.username, resolvedMe.email || "");
             for (const e of extra) {
-              if (!myIdentifiers.includes(e) && myIdentifiers.length < 6) myIdentifiers.push(e);
+              if (!myIdentifiers.includes(e) && myIdentifiers.length < 4) myIdentifiers.push(e);
             }
           }
         }
@@ -8785,8 +8897,8 @@ export default {
         const otherAliases = (otherUser
           ? await getExpandedPresenceAliases(env, otherUser.id, otherUser.username, otherUser.email || "")
           : (candidateOther ? [candidateOther.toLowerCase()] : [])
-        ).slice(0, 6);
-        if (explicitOther && !otherAliases.includes(explicitOther.toLowerCase()) && otherAliases.length < 6) {
+        ).slice(0, 4);
+        if (explicitOther && !otherAliases.includes(explicitOther.toLowerCase()) && otherAliases.length < 4) {
           otherAliases.push(explicitOther.toLowerCase());
         }
 
@@ -8800,9 +8912,9 @@ export default {
           for (const oa of otherAliases) {
             const pair = [ma, oa].sort();
             convKeySet.add(`${pair[0]}_${pair[1]}`);
-            if (convKeySet.size >= 16) break;
+            if (convKeySet.size >= 4) break;
           }
-          if (convKeySet.size >= 16) break;
+          if (convKeySet.size >= 4) break;
         }
         const convKeys = Array.from(convKeySet);
 
@@ -8840,7 +8952,7 @@ export default {
           }
         };
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             d1Messages = await queryD1Messages();
           } catch (e: any) {
@@ -8849,15 +8961,15 @@ export default {
                 await ensureAllTables(env.DB, env, true);
                 d1Messages = await queryD1Messages();
               } catch (e2) {
-                console.error("D1 retry read messages error:", e2);
+                if (isD1QuotaOrLockError(e2)) isolateD1CooldownUntil = Date.now() + 60_000;
               }
-            } else {
-              console.error("D1 read messages error:", e);
+            } else if (isD1QuotaOrLockError(e)) {
+              isolateD1CooldownUntil = Date.now() + 60_000;
             }
           }
         }
 
-        // Load KV deletion tombstones & cleared timestamps + KV conv_msgs backup in parallel
+        // Load KV deletion tombstones & cleared timestamps + KV conv_msgs backup in ONE batch call (staying well below 50 subrequests)
         const deletedIds = new Set<string>();
         let clearedBeforeMs = 0;
         const combined = new Map<string, any>();
@@ -8867,44 +8979,43 @@ export default {
 
         if (env.SESSIONS) {
           try {
-            const [kvMsgReads, kvTombstoneReads] = await Promise.all([
-              Promise.all(convKeys.map((cKey) => env.SESSIONS!.get(`conv_msgs:${cKey}`).catch(() => null))),
-              Promise.all([
-                ...convKeys.map((cid) => env.SESSIONS!.get(`deleted_msgs_global:${cid}`).catch(() => null)),
-                ...convKeys.map((cid) => env.SESSIONS!.get(`conv_cleared_global:${cid}`).catch(() => null)),
-                ...myIdentifiers.flatMap((ma) =>
-                  convKeys.map((cid) => env.SESSIONS!.get(`deleted_msgs_user:${ma}:${cid}`).catch(() => null))
-                ),
-                ...myIdentifiers.flatMap((ma) =>
-                  convKeys.map((cid) => env.SESSIONS!.get(`conv_cleared_user:${ma}:${cid}`).catch(() => null))
-                )
-              ])
-            ]);
+            const msgKvKeys = convKeys.map((cKey) => `conv_msgs:${cKey}`);
+            const globalDelKeys = convKeys.map((cid) => `deleted_msgs_global:${cid}`);
+            const globalClrKeys = convKeys.map((cid) => `conv_cleared_global:${cid}`);
+            const userDelKeys = myIdentifiers.slice(0, 3).flatMap((ma) => convKeys.map((cid) => `deleted_msgs_user:${ma}:${cid}`));
+            const userClrKeys = myIdentifiers.slice(0, 3).flatMap((ma) => convKeys.map((cid) => `conv_cleared_user:${ma}:${cid}`));
 
-            for (const raw of kvMsgReads) {
+            const kvMap = await kvBatchGetMap(
+              env,
+              [...msgKvKeys, ...globalDelKeys, ...globalClrKeys, ...userDelKeys, ...userClrKeys],
+              16
+            );
+
+            for (const mk of msgKvKeys) {
+              const raw = kvMap.get(mk);
               if (!raw) continue;
-              const arr = JSON.parse(raw);
-              if (Array.isArray(arr)) {
-                for (const m of arr) {
-                  if (m?.id && !combined.has(String(m.id))) {
-                    combined.set(String(m.id), m);
+              try {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr)) {
+                  for (const m of arr) {
+                    if (m?.id && !combined.has(String(m.id))) {
+                      combined.set(String(m.id), m);
+                    }
                   }
                 }
-              }
+              } catch (_) {}
             }
 
-            const nConv = convKeys.length;
-            const globalDelSlice = kvTombstoneReads.slice(0, nConv);
-            const globalClrSlice = kvTombstoneReads.slice(nConv, nConv * 2);
-            const userDelSlice = kvTombstoneReads.slice(nConv * 2, nConv * 2 + myIdentifiers.length * nConv);
-            const userClrSlice = kvTombstoneReads.slice(nConv * 2 + myIdentifiers.length * nConv);
-
-            for (const raw of [...globalDelSlice, ...userDelSlice]) {
+            for (const dk of [...globalDelKeys, ...userDelKeys]) {
+              const raw = kvMap.get(dk);
               if (!raw) continue;
-              const arr = JSON.parse(raw);
-              if (Array.isArray(arr)) arr.forEach((id) => deletedIds.add(String(id)));
+              try {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr)) arr.forEach((id) => deletedIds.add(String(id)));
+              } catch (_) {}
             }
-            for (const raw of [...globalClrSlice, ...userClrSlice]) {
+            for (const ck of [...globalClrKeys, ...userClrKeys]) {
+              const raw = kvMap.get(ck);
               if (!raw) continue;
               const ts = Number(raw || 0);
               if (ts > clearedBeforeMs) clearedBeforeMs = ts;
@@ -8912,68 +9023,62 @@ export default {
           } catch (_) {}
         }
 
-        // Smart R2 recovery: always list top candidate keys and fetch ONLY messages missing from D1/KV (zero redundant R2 gets)
+        // Smart R2 recovery: scan top 2 candidate keys (bounded subrequests <= 17) and fetch ONLY messages missing from D1/KV
         if (env.MEDIA_BUCKET) {
           try {
             const r2Recovered: any[] = [];
-            const r2CandidateKeys = convKeys.slice(0, 4);
+            const r2CandidateKeys = convKeys.slice(0, 2);
+            const allMissingObjs: R2Object[] = [];
             for (const cKey of r2CandidateKeys) {
-              let allObjs: R2Object[] = [];
-              let cursor: string | undefined = undefined;
-              for (let page = 0; page < 4; page++) {
-                const listed = await env.MEDIA_BUCKET.list({
-                  prefix: `messages/${cKey}/`,
-                  limit: 250,
-                  cursor
-                });
-                allObjs.push(...listed.objects);
-                if (!listed.truncated || !listed.cursor) break;
-                cursor = listed.cursor;
-              }
-              const recentObjs = allObjs.slice(-limit);
-              const missingObjs = recentObjs.filter((obj) => {
+              const listed = await env.MEDIA_BUCKET.list({
+                prefix: `messages/${cKey}/`,
+                limit: 500
+              });
+              const recentObjs = (listed.objects || []).slice(-limit);
+              for (const obj of recentObjs) {
                 const baseName = obj.key.split("/").pop() || "";
                 const withoutExt = baseName.endsWith(".json") ? baseName.slice(0, -5) : baseName;
                 const sepIdx = withoutExt.indexOf("_");
                 if (sepIdx > 0) {
                   const tsPart = Number(withoutExt.slice(0, sepIdx));
                   const idPart = withoutExt.slice(sepIdx + 1);
-                  if (Number.isFinite(tsPart) && clearedBeforeMs > 0 && tsPart <= clearedBeforeMs) return false;
-                  if (idPart) {
-                    if (deletedIds.has(idPart) || combined.has(idPart)) return false;
-                  }
+                  if (Number.isFinite(tsPart) && clearedBeforeMs > 0 && tsPart <= clearedBeforeMs) continue;
+                  if (idPart && (deletedIds.has(idPart) || combined.has(idPart))) continue;
                 }
-                return true;
-              });
-              if (missingObjs.length > 0) {
-                const fetchedFiles = await Promise.all(
-                  missingObjs.slice(-50).map((obj) => env.MEDIA_BUCKET!.get(obj.key).catch(() => null))
-                );
-                for (const file of fetchedFiles) {
-                  if (!file) continue;
-                  try {
-                    const parsed = JSON.parse(await file.text());
-                    if (parsed?.id) {
-                      const mid = String(parsed.id);
-                      r2Recovered.push(parsed);
-                      if (!combined.has(mid)) {
-                        combined.set(mid, parsed);
-                      }
+                allMissingObjs.push(obj);
+              }
+            }
+            if (allMissingObjs.length > 0) {
+              const fetchedFiles = await Promise.all(
+                allMissingObjs.slice(-15).map((obj) => env.MEDIA_BUCKET!.get(obj.key).catch(() => null))
+              );
+              for (const file of fetchedFiles) {
+                if (!file) continue;
+                try {
+                  const parsed = JSON.parse(await file.text());
+                  if (parsed?.id) {
+                    const mid = String(parsed.id);
+                    r2Recovered.push(parsed);
+                    if (!combined.has(mid)) {
+                      combined.set(mid, parsed);
                     }
-                  } catch (_) {}
-                }
+                  }
+                } catch (_) {}
               }
             }
             if (r2Recovered.length > 0) {
               const backfillTasks: Promise<any>[] = [];
-              if (env.DB) {
-                for (const rm of r2Recovered) {
+              if (env.DB && Date.now() >= isolateD1CooldownUntil) {
+                for (const rm of r2Recovered.slice(0, 8)) {
                   const mid = String(rm?.id || "");
                   const rTs = Number(rm?.created_at || 0);
                   if (mid && !deletedIds.has(mid) && (clearedBeforeMs === 0 || rTs > clearedBeforeMs)) {
                     backfillTasks.push(upsertPrivateMessageInD1(env.DB, env, rm));
                   }
                 }
+              }
+              if (env.SESSIONS && convKeys[0]) {
+                backfillTasks.push(kvAppendConvMessages([convKeys[0]], r2Recovered));
               }
               if (backfillTasks.length > 0) {
                 ctx.waitUntil(Promise.allSettled(backfillTasks));
@@ -8999,7 +9104,7 @@ export default {
         const hasUnread = finalMessages.some(
           (m) => Number(m.is_read || 0) === 0 && myIdentifiers.includes(String(m.receiver_id || "").toLowerCase())
         );
-        if (hasUnread && env.DB) {
+        if (hasUnread && env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const convOr = convKeys.map(() => "conversation_id = ? COLLATE NOCASE").join(" OR ");
             const recvOr = myIdentifiers.map(() => "receiver_id = ? COLLATE NOCASE").join(" OR ");
@@ -9460,7 +9565,7 @@ export default {
             String(currentUserId),
             auth?.username || request.headers.get("x-user-name") || "",
             auth?.email || ""
-          )).slice(0, 8)
+          )).slice(0, 4)
         );
         if (idSet.size === 0) idSet.add(String(currentUserId).trim().toLowerCase());
         if (!auth?.username) {
@@ -9468,24 +9573,30 @@ export default {
           if (resolvedMe) {
             const extra = await getExpandedPresenceAliases(env, resolvedMe.id, resolvedMe.username, resolvedMe.email || "");
             for (const e of extra) {
-              if (idSet.size < 8) idSet.add(e);
+              if (idSet.size < 4) idSet.add(e);
             }
           }
         }
         const userIds = Array.from(idSet);
 
-        // Load KV directory map + deleted_convs tombstones + KV conv_store
+        // Load KV directory map + deleted_convs tombstones + KV conv_store + conv_cache in ONE batched KV call
         const dirMap = new Map<string, any>();
         const deletedConvsMap: Record<string, number> = {};
         const mergedConvsMap = new Map<string, any>();
+        let prevConvCacheCount = 0;
 
         if (env.SESSIONS) {
           try {
-            const [dirRaw, ...kvOther] = await Promise.all([
-              env.SESSIONS.get("users_directory_v1").catch(() => null),
-              ...userIds.map((uid) => env.SESSIONS!.get(`deleted_convs:${uid}`).catch(() => null)),
-              ...userIds.map((uid) => env.SESSIONS!.get(`conv_store:${uid}`).catch(() => null))
-            ]);
+            const delKeys = userIds.map((uid) => `deleted_convs:${uid}`);
+            const storeKeys = userIds.map((uid) => `conv_store:${uid}`);
+            const cacheKeys = userIds.map((uid) => `conv_cache:${uid}`);
+            const kvMap = await kvBatchGetMap(
+              env,
+              ["users_directory_v1", ...delKeys, ...storeKeys, ...cacheKeys],
+              16
+            );
+
+            const dirRaw = kvMap.get("users_directory_v1");
             if (dirRaw) {
               const dirArr = JSON.parse(dirRaw);
               if (Array.isArray(dirArr)) {
@@ -9496,9 +9607,8 @@ export default {
                 }
               }
             }
-            const delSlice = kvOther.slice(0, userIds.length);
-            const storeSlice = kvOther.slice(userIds.length);
-            for (const rawDel of delSlice) {
+            for (const dk of delKeys) {
+              const rawDel = kvMap.get(dk);
               if (!rawDel) continue;
               const obj = JSON.parse(rawDel);
               if (obj && typeof obj === "object") {
@@ -9508,10 +9618,14 @@ export default {
                 }
               }
             }
-            for (const rawStore of storeSlice) {
+            for (const sk of [...storeKeys, ...cacheKeys]) {
+              const rawStore = kvMap.get(sk);
               if (!rawStore) continue;
               const arr = JSON.parse(rawStore);
               if (Array.isArray(arr)) {
+                if (sk.startsWith("conv_cache:")) {
+                  prevConvCacheCount = Math.max(prevConvCacheCount, arr.length);
+                }
                 for (const c of arr) {
                   const oid = String(c?.other_user_id || "").trim();
                   if (!oid || idSet.has(oid.toLowerCase())) continue;
@@ -9553,7 +9667,7 @@ export default {
           return (convs.results || []) as any[];
         };
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           let convRows: any[] = [];
           try {
             convRows = await queryD1Conversations();
@@ -9564,7 +9678,11 @@ export default {
                 await ensureAllTables(env.DB, env, true);
                 convRows = await queryD1Conversations();
                 d1Worked = true;
-              } catch (_) {}
+              } catch (d1Err2: any) {
+                if (isD1QuotaOrLockError(d1Err2)) isolateD1CooldownUntil = Date.now() + 60_000;
+              }
+            } else if (isD1QuotaOrLockError(d1Err)) {
+              isolateD1CooldownUntil = Date.now() + 60_000;
             }
           }
           for (const row of convRows) {
@@ -9612,24 +9730,39 @@ export default {
               }
             }
             d1Worked = true;
-          } catch (_) {}
+          } catch (pmErr: any) {
+            if (isD1QuotaOrLockError(pmErr)) isolateD1CooldownUntil = Date.now() + 60_000;
+          }
+        }
+
+        // Batch-load any missing profiles in ONE KV call outside the loop
+        if (env.SESSIONS && mergedConvsMap.size > 0) {
+          const missingProfKeys: string[] = [];
+          for (const c of mergedConvsMap.values()) {
+            const oid = String(c.other_user_id || "").trim();
+            const uname = String(c.other_username || "").trim();
+            if (!oid) continue;
+            if (!dirMap.has(oid.toLowerCase()) && !dirMap.has(uname.toLowerCase())) {
+              missingProfKeys.push(`user_profile:${oid}`, `user_profile:${oid.toLowerCase()}`);
+            }
+          }
+          if (missingProfKeys.length > 0) {
+            const extraProfs = await kvBatchGetMap(env, missingProfKeys, 8);
+            for (const val of extraProfs.values()) {
+              try {
+                const u = JSON.parse(val);
+                if (u?.id) dirMap.set(String(u.id).toLowerCase(), u);
+                if (u?.username) dirMap.set(String(u.username).toLowerCase(), u);
+              } catch (_) {}
+            }
+          }
         }
 
         // Enrich every conversation with KV profiles & filter out deleted conversations & self-aliases
         const enrichedByCanonicalId = new Map<string, any>();
         for (const c of mergedConvsMap.values()) {
           let otherId = String(c.other_user_id || "").trim();
-          let prof = dirMap.get(otherId.toLowerCase()) || dirMap.get(String(c.other_username || "").toLowerCase()) || null;
-          if (!prof && env.SESSIONS && otherId) {
-            try {
-              const pRaw = await env.SESSIONS.get(`user_profile:${otherId}`) || await env.SESSIONS.get(`user_profile:${otherId.toLowerCase()}`);
-              if (pRaw) prof = JSON.parse(pRaw);
-            } catch (_) {}
-          }
-          if (!prof && otherId) {
-            const fast = await resolveUserFast(otherId).catch(() => null);
-            if (fast) prof = fast;
-          }
+          const prof = dirMap.get(otherId.toLowerCase()) || dirMap.get(String(c.other_username || "").toLowerCase()) || null;
           if (prof?.id) otherId = String(prof.id);
           if (!otherId || idSet.has(otherId.toLowerCase())) continue;
 
@@ -9664,27 +9797,8 @@ export default {
         }
         const enrichedList = Array.from(enrichedByCanonicalId.values());
 
-        // Fallback to conv_cache only if neither D1 nor conv_store produced anything and D1 failed
-        if (enrichedList.length === 0 && !d1Worked && env.SESSIONS) {
-          try {
-            const cachedRaw = await env.SESSIONS.get(`conv_cache:${userIds[0]}`);
-            if (cachedRaw) {
-              const parsed = JSON.parse(cachedRaw);
-              if (Array.isArray(parsed)) {
-                for (const c of parsed) {
-                  const oid = String(c?.other_user_id || "").toLowerCase();
-                  if (!oid || idSet.has(oid)) continue;
-                  const delAt = deletedConvsMap[oid] || 0;
-                  if (delAt > 0 && Number(c?.last_message_at || 0) <= delAt) continue;
-                  enrichedList.push(c);
-                }
-              }
-            }
-          } catch (_) {}
-        }
-
-        // Hydrate live D1 users table presence & identity for all conversations (especially private_messages/conv_store entries)
-        if (env.DB && enrichedList.length > 0) {
+        // Hydrate live D1 users table presence & identity for all conversations
+        if (env.DB && Date.now() >= isolateD1CooldownUntil && enrichedList.length > 0) {
           try {
             const lookupKeys = Array.from(new Set(
               enrichedList.flatMap((c: any) => [
@@ -9732,15 +9846,13 @@ export default {
         await overlayLivePresenceKv(env, enrichedList, "other_user_id", "other_username", "other_status", "other_last_seen");
         enrichedList.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0));
 
-        // Only update conv_cache if D1 failed so normal polling uses 0 KV writes
-        if (!d1Worked && enrichedList.length > 0 && env.SESSIONS) {
-          try {
-            const convSig = enrichedList.map((c: any) => `${c.other_user_id}:${c.last_message_id}:${c.last_message_at}:${c.unread_count || 0}`).join("|");
-            if (isolateLastConvCacheSig.get(userIds[0]) !== convSig) {
-              isolateLastConvCacheSig.set(userIds[0], convSig);
-              await env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(enrichedList));
-            }
-          } catch (_) {}
+        // Always keep conv_cache asynchronously warm on change (shrink-protected so D1 glitches never shrink KV cache)
+        if (env.SESSIONS && enrichedList.length > 0 && (d1Worked || enrichedList.length >= prevConvCacheCount)) {
+          const convSig = enrichedList.map((c: any) => `${c.other_user_id}:${c.last_message_id}:${c.last_message_at}:${c.unread_count || 0}`).join("|");
+          if (isolateLastConvCacheSig.get(userIds[0]) !== convSig) {
+            isolateLastConvCacheSig.set(userIds[0], convSig);
+            ctx.waitUntil(env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(enrichedList.slice(0, 80))).catch(() => {}));
+          }
         }
         return json({ conversations: enrichedList, server_now: Date.now() });
       }
@@ -9800,12 +9912,19 @@ export default {
         const myAliases = getIdentityAliases(auth);
         const primaryKey = myAliases.includes("u_ahmed_1986") ? "u_ahmed_1986" : auth.id.toLowerCase();
         const mergedByFriendId = new Map<string, any>();
+        const deletedFriendsMap: Record<string, number> = {};
+        let prevKvFriendsCount = 0;
 
-        // Load directory map from KV (1 fast read) to enrich profiles even if D1 has missing rows or quota limit
+        // Batch-load directory + all friend KV stores/caches + deleted tombstones in ONE KV subrequest
         const dirMap = new Map<string, any>();
         if (env.SESSIONS) {
           try {
-            const dirRaw = await env.SESSIONS.get("users_directory_v1");
+            const friendKvKeys = [
+              "users_directory_v1",
+              ...myAliases.flatMap((alias) => [`friends_store:${alias}`, `friends_cache:${alias}`, `deleted_friends:${alias}`])
+            ];
+            const kvMap = await kvBatchGetMap(env, friendKvKeys, 12);
+            const dirRaw = kvMap.get("users_directory_v1");
             if (dirRaw) {
               const dirArr = JSON.parse(dirRaw);
               if (Array.isArray(dirArr)) {
@@ -9815,38 +9934,63 @@ export default {
                 }
               }
             }
+            for (const alias of myAliases) {
+              const delRaw = kvMap.get(`deleted_friends:${alias}`);
+              if (delRaw) {
+                try {
+                  const delObj = JSON.parse(delRaw);
+                  if (delObj && typeof delObj === "object") {
+                    for (const [k, v] of Object.entries(delObj)) {
+                      const ts = Number(v || 0);
+                      if (ts > (deletedFriendsMap[k.toLowerCase()] || 0)) deletedFriendsMap[k.toLowerCase()] = ts;
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+            for (const alias of myAliases) {
+              for (const kName of [`friends_store:${alias}`, `friends_cache:${alias}`]) {
+                const raw = kvMap.get(kName);
+                if (!raw) continue;
+                try {
+                  const arr = JSON.parse(raw);
+                  if (!Array.isArray(arr)) continue;
+                  prevKvFriendsCount = Math.max(prevKvFriendsCount, arr.length);
+                  for (const f of arr) {
+                    const fid = String(f?.id || "").trim();
+                    if (!fid || myAliases.includes(fid.toLowerCase())) continue;
+                    const fDate = Number(f.friendship_date || 0);
+                    const delTs = Math.max(
+                      deletedFriendsMap[fid.toLowerCase()] || 0,
+                      deletedFriendsMap[String(f?.username || "").toLowerCase()] || 0
+                    );
+                    if (delTs > 0 && fDate <= delTs) continue;
+                    const enriched = dirMap.get(fid.toLowerCase()) || dirMap.get(String(f?.username || "").toLowerCase()) || {};
+                    mergedByFriendId.set(fid.toLowerCase(), {
+                      friendship_id: f.friendship_id || `${primaryKey}_${fid}`,
+                      friendship_date: fDate || Date.now(),
+                      is_blocked: Number(f.is_blocked || 0),
+                      blocked_by: f.blocked_by || "",
+                      mute_until: Number(f.mute_until || 0),
+                      mute_type: f.mute_type || "all",
+                      id: enriched.id || fid,
+                      username: enriched.username || f.username || fid,
+                      display_name: enriched.display_name || f.display_name || enriched.username || f.username || fid,
+                      avatar_url: enriched.avatar_url || f.avatar_url || "",
+                      status: enriched.status || f.status || "offline",
+                      last_seen: Number(enriched.last_seen || f.last_seen || 0),
+                      prevent_chat_screenshot: Number(enriched.prevent_chat_screenshot ?? f.prevent_chat_screenshot ?? 0) === 1 || enriched.prevent_chat_screenshot === true,
+                      prevent_room_screenshot: Number(enriched.prevent_room_screenshot ?? f.prevent_room_screenshot ?? 0) === 1 || enriched.prevent_room_screenshot === true
+                    });
+                  }
+                } catch (_) {}
+              }
+            }
           } catch (_) {}
         }
 
-        // Seed from persistent KV stores across all user aliases
-        for (const alias of myAliases) {
-          for (const prefix of [`friends_store:${alias}`, `friends_cache:${alias}`]) {
-            const arr = await readKvArray(prefix);
-            for (const f of arr) {
-              const fid = String(f?.id || "").trim();
-              if (!fid) continue;
-              const enriched = dirMap.get(fid.toLowerCase()) || dirMap.get(String(f?.username || "").toLowerCase()) || {};
-              mergedByFriendId.set(fid.toLowerCase(), {
-                friendship_id: f.friendship_id || `${primaryKey}_${fid}`,
-                friendship_date: f.friendship_date || Date.now(),
-                is_blocked: Number(f.is_blocked || 0),
-                blocked_by: f.blocked_by || "",
-                mute_until: Number(f.mute_until || 0),
-                mute_type: f.mute_type || "all",
-                id: enriched.id || fid,
-                username: enriched.username || f.username || fid,
-                display_name: enriched.display_name || f.display_name || enriched.username || f.username || fid,
-                avatar_url: enriched.avatar_url || f.avatar_url || "",
-                status: enriched.status || f.status || "offline",
-                last_seen: Number(enriched.last_seen || f.last_seen || 0),
-                prevent_chat_screenshot: Number(enriched.prevent_chat_screenshot ?? f.prevent_chat_screenshot ?? 0) === 1 || enriched.prevent_chat_screenshot === true,
-                prevent_room_screenshot: Number(enriched.prevent_room_screenshot ?? f.prevent_room_screenshot ?? 0) === 1 || enriched.prevent_room_screenshot === true
-              });
-            }
-          }
-        }
-
-        if (env.DB) {
+        let d1FriendsWorked = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const ph = myAliases.map(() => "?").join(",");
             const u1Or = myAliases.map(() => "LOWER(f.user1_id) = ?").join(" OR ");
@@ -9861,19 +10005,47 @@ export default {
                WHERE (${u1Or}) OR (${u2Or})
                ORDER BY f.created_at DESC`
             ).bind(...myAliases, ...myAliases, ...myAliases, ...myAliases).all();
+            d1FriendsWorked = true;
 
-            for (const row of (friends.results || []) as any[]) {
+            const d1Rows = (friends.results || []) as any[];
+            const missingProfKeys: string[] = [];
+            for (const row of d1Rows) {
+              if (!row.joined_id) {
+                const u1Low = String(row.user1_id || "").toLowerCase();
+                const rawOther = myAliases.includes(u1Low) ? String(row.user2_id || "") : String(row.user1_id || "");
+                if (rawOther && !dirMap.has(rawOther.toLowerCase())) {
+                  missingProfKeys.push(`user_profile:${rawOther}`, `user_profile:${rawOther.toLowerCase()}`);
+                }
+              }
+            }
+            if (missingProfKeys.length > 0 && env.SESSIONS) {
+              const extraProfs = await kvBatchGetMap(env, missingProfKeys, 8);
+              for (const val of extraProfs.values()) {
+                try {
+                  const u = JSON.parse(val);
+                  if (u?.id) dirMap.set(String(u.id).toLowerCase(), u);
+                  if (u?.username) dirMap.set(String(u.username).toLowerCase(), u);
+                } catch (_) {}
+              }
+            }
+
+            for (const row of d1Rows) {
               const u1Low = String(row.user1_id || "").toLowerCase();
               const rawOther = myAliases.includes(u1Low) ? String(row.user2_id || "") : String(row.user1_id || "");
-              const prof = row.joined_id
-                ? null
-                : await lookupUserProfileAny(rawOther, dirMap);
+              const prof = row.joined_id ? null : (dirMap.get(rawOther.toLowerCase()) || null);
               const resolvedId = row.joined_id || prof?.id || rawOther;
               if (!resolvedId || myAliases.includes(resolvedId.toLowerCase())) continue;
 
+              const fDate = Number(row.friendship_date || 0);
+              const delTs = Math.max(
+                deletedFriendsMap[resolvedId.toLowerCase()] || 0,
+                deletedFriendsMap[rawOther.toLowerCase()] || 0
+              );
+              if (delTs > 0 && fDate <= delTs) continue;
+
               mergedByFriendId.set(resolvedId.toLowerCase(), {
                 friendship_id: row.friendship_id,
-                friendship_date: Number(row.friendship_date || Date.now()),
+                friendship_date: fDate || Date.now(),
                 is_blocked: Number(row.is_blocked || 0),
                 blocked_by: row.blocked_by || "",
                 mute_until: Number(row.mute_until || 0),
@@ -9888,7 +10060,9 @@ export default {
                 prevent_room_screenshot: Number(row.joined_prevent_room ?? prof?.prevent_room_screenshot ?? 0) === 1 || prof?.prevent_room_screenshot === true
               });
             }
-          } catch (_) {}
+          } catch (e: any) {
+            if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 60_000;
+          }
         }
 
         const finalFriends = Array.from(mergedByFriendId.values());
@@ -9900,12 +10074,17 @@ export default {
           return Number(b.last_seen || 0) - Number(a.last_seen || 0);
         });
 
-        if (env.SESSIONS && finalFriends.length > 0) {
+        // Shrink-protected KV mirror write
+        if (env.SESSIONS && finalFriends.length > 0 && (d1FriendsWorked || finalFriends.length >= prevKvFriendsCount)) {
           const friendsSig = finalFriends.map((f: any) => `${f.id}:${f.is_blocked}:${f.mute_type}`).join("|");
           if (isolateLastFriendsCacheSig.get(primaryKey) !== friendsSig) {
             isolateLastFriendsCacheSig.set(primaryKey, friendsSig);
-            await env.SESSIONS.put(`friends_store:${primaryKey}`, JSON.stringify(finalFriends)).catch(() => {});
-            await env.SESSIONS.put(`friends_cache:${auth.id.toLowerCase()}`, JSON.stringify(finalFriends)).catch(() => {});
+            ctx.waitUntil(
+              Promise.all([
+                env.SESSIONS.put(`friends_store:${primaryKey}`, JSON.stringify(finalFriends)).catch(() => {}),
+                env.SESSIONS.put(`friends_cache:${auth.id.toLowerCase()}`, JSON.stringify(finalFriends)).catch(() => {})
+              ])
+            );
           }
         }
 
@@ -9928,7 +10107,7 @@ export default {
 
         const callerAdminCheck = await checkAdminAuthorized(auth);
         let targetUser: any = null;
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             targetUser = await env.DB.prepare(
               `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
@@ -9960,7 +10139,7 @@ export default {
         const myPrimaryId = (auth.id === "u_ahmed_1986" || auth.email?.toLowerCase() === ADMIN_MANAGER_EMAIL) ? "u_ahmed_1986" : auth.id;
         const [u1, u2] = [myPrimaryId, targetUserId].sort();
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const existing = await env.DB.prepare(
               "SELECT id FROM friendships WHERE user1_id = ? AND user2_id = ?"
@@ -10037,14 +10216,21 @@ export default {
         const myAliases = getIdentityAliases(auth);
         const byReqId = new Map<string, any>();
 
-        for (const alias of myAliases) {
-          const kvReqs = await readKvArray(`friend_req_in:${alias}`);
-          for (const r of kvReqs) {
-            if (r?.id && r.status === "pending") byReqId.set(r.id, r);
+        if (env.SESSIONS && myAliases.length > 0) {
+          const kvMap = await kvBatchGetMap(env, myAliases.map((a) => `friend_req_in:${a}`), 6);
+          for (const raw of kvMap.values()) {
+            try {
+              const kvReqs = JSON.parse(raw);
+              if (Array.isArray(kvReqs)) {
+                for (const r of kvReqs) {
+                  if (r?.id && r.status === "pending") byReqId.set(r.id, r);
+                }
+              }
+            } catch (_) {}
           }
         }
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const toClause = myAliases.map(() => "LOWER(r.to_user_id) = ?").join(" OR ");
             const reqs = await env.DB.prepare(`
@@ -10079,14 +10265,21 @@ export default {
         const myAliases = getIdentityAliases(auth);
         const byReqId = new Map<string, any>();
 
-        for (const alias of myAliases) {
-          const kvReqs = await readKvArray(`friend_req_out:${alias}`);
-          for (const r of kvReqs) {
-            if (r?.id && r.status === "pending") byReqId.set(r.id, r);
+        if (env.SESSIONS && myAliases.length > 0) {
+          const kvMap = await kvBatchGetMap(env, myAliases.map((a) => `friend_req_out:${a}`), 6);
+          for (const raw of kvMap.values()) {
+            try {
+              const kvReqs = JSON.parse(raw);
+              if (Array.isArray(kvReqs)) {
+                for (const r of kvReqs) {
+                  if (r?.id && r.status === "pending") byReqId.set(r.id, r);
+                }
+              }
+            } catch (_) {}
           }
         }
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const fromClause = myAliases.map(() => "LOWER(r.from_user_id) = ?").join(" OR ");
             const reqs = await env.DB.prepare(`
@@ -10184,8 +10377,16 @@ export default {
               },
               ...list.filter((f: any) => String(f?.id || "").toLowerCase() !== String(prof.id || "").toLowerCase())
             ];
-            await env.SESSIONS.put(`friends_store:${toLow}`, JSON.stringify(addToList(toList, fromProf))).catch(() => {});
-            await env.SESSIONS.put(`friends_store:${fromLow}`, JSON.stringify(addToList(fromList, toProf))).catch(() => {});
+            const nextToList = addToList(toList, fromProf);
+            const nextFromList = addToList(fromList, toProf);
+            isolateLastFriendsCacheSig.delete(toLow);
+            isolateLastFriendsCacheSig.delete(fromLow);
+            await Promise.all([
+              env.SESSIONS.put(`friends_store:${toLow}`, JSON.stringify(nextToList)).catch(() => {}),
+              env.SESSIONS.put(`friends_cache:${toLow}`, JSON.stringify(nextToList)).catch(() => {}),
+              env.SESSIONS.put(`friends_store:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {}),
+              env.SESSIONS.put(`friends_cache:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {})
+            ]);
           }
           return json({ success: true, message: "تم قبول طلب الصداقة" });
         } else {
@@ -10201,6 +10402,7 @@ export default {
         if (!auth) return json({ error: "Unauthorized" }, 401);
         const targetId = url.pathname.replace("/friends/", "");
         const myAliases = getIdentityAliases(auth);
+        const delTs = Date.now();
         if (env.DB) {
           for (const myA of myAliases) {
             const [u1, u2] = [myA, targetId].sort();
@@ -10208,10 +10410,28 @@ export default {
           }
         }
         if (env.SESSIONS) {
+          const kvKeys = myAliases.flatMap((myA) => [`friends_store:${myA}`, `friends_cache:${myA}`, `deleted_friends:${myA}`]);
+          const kvMap = await kvBatchGetMap(env, kvKeys, 8);
+          const writes: Promise<any>[] = [];
           for (const myA of myAliases) {
-            const arr = await readKvArray(`friends_store:${myA}`);
-            await env.SESSIONS.put(`friends_store:${myA}`, JSON.stringify(arr.filter((f: any) => String(f?.id || "").toLowerCase() !== targetId.toLowerCase()))).catch(() => {});
+            isolateLastFriendsCacheSig.delete(myA);
+            for (const kName of [`friends_store:${myA}`, `friends_cache:${myA}`]) {
+              const raw = kvMap.get(kName);
+              if (raw) {
+                try {
+                  const arr = JSON.parse(raw);
+                  if (Array.isArray(arr)) {
+                    writes.push(env.SESSIONS.put(kName, JSON.stringify(arr.filter((f: any) => String(f?.id || "").toLowerCase() !== targetId.toLowerCase()))).catch(() => {}));
+                  }
+                } catch (_) {}
+              }
+            }
+            const rawDel = kvMap.get(`deleted_friends:${myA}`);
+            const delMapObj: Record<string, number> = rawDel ? (JSON.parse(rawDel) || {}) : {};
+            delMapObj[targetId.toLowerCase()] = delTs;
+            writes.push(env.SESSIONS.put(`deleted_friends:${myA}`, JSON.stringify(delMapObj)).catch(() => {}));
           }
+          await Promise.all(writes);
         }
         return json({ success: true });
       }

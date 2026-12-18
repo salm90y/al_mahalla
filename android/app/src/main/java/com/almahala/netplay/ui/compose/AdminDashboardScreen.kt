@@ -80,11 +80,12 @@ fun AdminDashboardScreen(
         isLoadingUsers = true
         CloudflareClient.getAllUsers(context) { success, list ->
             isLoadingUsers = false
-            if (success && list != null) {
+            val cached = UserManager.getAllUsers(context)
+            if (success && list != null && list.isNotEmpty() && (list.size >= cached.size || list.size > 1 || cached.size <= 1)) {
                 allUsers = list
                 UserManager.saveAllUsers(context, list)
             } else {
-                allUsers = UserManager.getAllUsers(context)
+                allUsers = if (cached.isNotEmpty()) cached else (list ?: emptyList())
             }
         }
     }

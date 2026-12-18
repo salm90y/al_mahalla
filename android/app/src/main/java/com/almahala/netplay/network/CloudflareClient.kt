@@ -2829,7 +2829,7 @@ val list = mutableListOf<FriendItem>()
 
     fun deleteLocalFriend(context: Context, friendId: String) {
         val current = getLocalFriends(context).toMutableList()
-        current.removeAll { it.id == friendId }
+        current.removeAll { it.id.equals(friendId, ignoreCase = true) }
         saveLocalFriends(context, current)
     }
 
@@ -3574,17 +3574,23 @@ override fun onResponse(call: Call, response: Response) {
                                     )
                                 )
                             }
-                            // Preserve recent locally-sent conversations that might still be propagating
-                            val now = estimatedServerNowMs()
+                            if (serverList.isEmpty() && existingById.isNotEmpty()) {
+                                val fallbackLocal = getLocalConversations(context)
+                                mainHandler.post { callback(fallbackLocal) }
+                                return
+                            }
+                            // Preserve non-deleted local conversations missing from a partial server snapshot (instead of wiping after 120s)
                             val serverIds = serverList.map { it.otherUserId.trim().lowercase() }.toSet()
-                            val freshLocalOnly = existingById.values.filter { loc ->
+                            val serverNames = serverList.map { it.otherUsername.trim().lowercase() }.filter { it.isNotBlank() && it != "مستخدم" }.toSet()
+                            val preservedLocalOnly = existingById.values.filter { loc ->
                                 val lk = loc.otherUserId.trim().lowercase()
+                                val ln = loc.otherUsername.trim().lowercase()
                                 val delAt = getDeletedConvTimestamp(context, loc.otherUserId)
                                 !serverIds.contains(lk) &&
-                                    (delAt == 0L || loc.lastMessageAt > delAt) &&
-                                    (now - loc.lastMessageAt < 120_000L)
+                                    !serverNames.contains(ln) &&
+                                    (delAt == 0L || loc.lastMessageAt > delAt)
                             }
-                            val reconciled = (serverList + freshLocalOnly).sortedByDescending { it.lastMessageAt }
+                            val reconciled = (serverList + preservedLocalOnly).sortedByDescending { it.lastMessageAt }
                             saveLocalConversationsList(context, reconciled)
                             mainHandler.post { callback(reconciled) }
                             return

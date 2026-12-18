@@ -191,7 +191,6 @@ object AdminApiClient {
         getPrefs(context).edit()
             .remove(KEY_AUTH_TOKEN)
             .remove(KEY_USER_JSON)
-            .remove(KEY_CACHED_USERS_JSON)
             .apply()
     }
 
@@ -250,9 +249,28 @@ object AdminApiClient {
             mainHandler.post { callback(false, null) }
             return
         }
-        completeOAuthTokenLogin(context, token) { ok, _, user ->
-            if (!ok) logout(context)
-            callback(ok, user)
+        val cachedSelf = getCurrentUser(context)
+        completeOAuthTokenLogin(context, token) { ok, err, user ->
+            if (ok && user != null) {
+                callback(true, user)
+            } else {
+                val errStr = err.orEmpty()
+                val explicitAuthRejected =
+                    errStr.contains("(401)") ||
+                    errStr.contains("(403)") ||
+                    errStr.contains("مرفوض:") ||
+                    errStr.contains("Unauthorized", ignoreCase = true) ||
+                    errStr.contains("غير مصرح")
+                if (explicitAuthRejected) {
+                    logout(context)
+                    callback(false, null)
+                } else if (cachedSelf != null) {
+                    // Transient network/server glitch: preserve session & cached directory instead of logging out
+                    callback(true, cachedSelf)
+                } else {
+                    callback(false, null)
+                }
+            }
         }
     }
 
@@ -330,11 +348,18 @@ object AdminApiClient {
                 val d1Healthy = json.optBoolean("d1_healthy", true)
                 val arr = json.optJSONArray("users") ?: JSONArray()
                 val list = parseDedupedUsers(arr)
-                if (list.isNotEmpty() && (list.size > 1 || cached.size <= 1 || d1Healthy)) {
+                val canSave = list.isNotEmpty() && (
+                    list.size >= cached.size ||
+                    (d1Healthy && list.size > 1) ||
+                    cached.size <= 1
+                )
+                if (canSave) {
                     saveCachedUsers(context, list)
                     callback(true, list, null)
                 } else if (cached.isNotEmpty()) {
-                    callback(true, cached, null)
+                    val merged = (list + cached).distinctBy { it.id.ifBlank { it.email.ifBlank { it.username } }.lowercase() }
+                    saveCachedUsers(context, merged)
+                    callback(true, merged, null)
                 } else if (!d1Healthy && list.isEmpty()) {
                     callback(false, emptyList(), "قاعدة البيانات مشغولة مؤقتاً")
                 } else {
@@ -365,11 +390,18 @@ object AdminApiClient {
                 val d1Healthy = json.optBoolean("d1_healthy", true)
                 val arr = json.optJSONArray("users") ?: JSONArray()
                 val list = parseDedupedUsers(arr)
-                if (list.isNotEmpty() && (list.size > 1 || cached.size <= 1)) {
+                val canSave = list.isNotEmpty() && (
+                    list.size >= cached.size ||
+                    (d1Healthy && list.size > 1) ||
+                    cached.size <= 1
+                )
+                if (canSave) {
                     saveCachedUsers(context, list)
                     callback(true, list, null)
-                } else if (cached.isNotEmpty() && (!d1Healthy || list.size <= 1)) {
-                    callback(true, cached, null)
+                } else if (cached.isNotEmpty()) {
+                    val merged = (list + cached).distinctBy { it.id.ifBlank { it.email.ifBlank { it.username } }.lowercase() }
+                    saveCachedUsers(context, merged)
+                    callback(true, merged, null)
                 } else {
                     callback(true, list, null)
                 }
