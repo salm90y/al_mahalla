@@ -29,9 +29,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -51,6 +53,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -58,6 +63,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -92,8 +98,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class ParsedM3uChannel(
@@ -3261,13 +3269,31 @@ private suspend fun probeCapturedStreamMetadata(
 }
 
 private class M3uWebSnifferJsBridge(
-    private val onUrlFound: (String) -> Unit
+    private val onUrlFound: (String) -> Unit,
+    private val onVideoTapGestureCb: () -> Unit = {},
+    private val onVideoTappedCb: (String, String) -> Unit = { _, _ -> }
 ) {
     @JavascriptInterface
     fun onMediaFound(rawUrl: String?) {
         val u = rawUrl?.trim().orEmpty()
         if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
             onUrlFound(u)
+        }
+    }
+
+    @JavascriptInterface
+    fun onVideoTapGesture() {
+        onVideoTapGestureCb()
+    }
+
+    @JavascriptInterface
+    fun onVideoElementTapped(rawUrl: String?, pageTitle: String?) {
+        val u = rawUrl?.trim().orEmpty()
+        val title = pageTitle?.trim().orEmpty()
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            onVideoTappedCb(u, title)
+        } else {
+            onVideoTapGestureCb()
         }
     }
 }
@@ -3297,9 +3323,16 @@ private fun detectCapturedMediaFormat(url: String): String? {
     return when {
         pathOnly.endsWith(".m3u8") || lower.contains(".m3u8?") || lower.contains(".m3u8&") || lower.contains("format=m3u8") || lower.contains("output=hls") -> "M3U8"
         pathOnly.endsWith(".mp4") || lower.contains(".mp4?") || lower.contains(".mp4&") || lower.contains("mime=video/mp4") || lower.contains("mime=video%2fmp4") -> "MP4"
+        pathOnly.endsWith(".mkv") || lower.contains(".mkv?") -> "MKV"
+        pathOnly.endsWith(".webm") || lower.contains(".webm?") -> "WEBM"
+        pathOnly.endsWith(".mov") || lower.contains(".mov?") -> "MOV"
         pathOnly.endsWith(".ts") || lower.contains(".ts?") || lower.contains(".ts&") || lower.contains("output=mpegts") -> "TS"
         else -> null
     }
+}
+
+private fun isDirectPlayableVideoFormat(fmt: String?): Boolean {
+    return fmt == "M3U8" || fmt == "MP4" || fmt == "MKV" || fmt == "WEBM" || fmt == "MOV"
 }
 
 private fun isLikelyHlsSegmentChunk(url: String): Boolean {
@@ -3314,11 +3347,45 @@ private fun isLikelyHlsSegmentChunk(url: String): Boolean {
         Regex("""^\d+\.ts$""").matches(pathLast)
 }
 
+private fun stripCfwrQueryParam(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (!trimmed.contains("ref=cfwr", ignoreCase = true)) return trimmed
+    return runCatching {
+        val uri = Uri.parse(trimmed)
+        val names = uri.queryParameterNames
+        if (names.none { it.equals("ref", ignoreCase = true) && uri.getQueryParameter(it).equals("cfwr", ignoreCase = true) }) {
+            return trimmed
+        }
+        val builder = uri.buildUpon().clearQuery()
+        for (name in names) {
+            val values = uri.getQueryParameters(name)
+            for (v in values) {
+                if (name.equals("ref", ignoreCase = true) && v.equals("cfwr", ignoreCase = true)) continue
+                builder.appendQueryParameter(name, v)
+            }
+        }
+        builder.build().toString()
+    }.getOrDefault(trimmed)
+}
+
+private fun unwrapWebProxyTargetUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return ""
+    val lower = trimmed.lowercase()
+    if (lower.contains("/api/web-proxy?") || lower.contains("/proxy?")) {
+        val inner = runCatching { Uri.parse(trimmed).getQueryParameter("url") }.getOrNull()
+        if (!inner.isNullOrBlank() && (inner.startsWith("http://", true) || inner.startsWith("https://", true))) {
+            return stripCfwrQueryParam(inner)
+        }
+    }
+    return stripCfwrQueryParam(trimmed)
+}
+
 private fun resolveBrowserInputToUrl(rawInput: String): String {
     val q = rawInput.trim()
     if (q.isEmpty()) return "https://www.google.com"
     if (q.startsWith("http://", ignoreCase = true) || q.startsWith("https://", ignoreCase = true)) {
-        return q
+        return stripCfwrQueryParam(q)
     }
     if (!q.contains(" ") && q.contains(".") && !q.startsWith(".")) {
         return "https://$q"
@@ -3353,7 +3420,7 @@ private fun shouldBypassWebProxyForHost(rawUrl: String): Boolean {
 
 private fun resolveWebNavigationUrl(rawUrl: String, depth: Int = 0): String? {
     if (depth > 3) return null
-    val u = rawUrl.trim()
+    val u = stripCfwrQueryParam(rawUrl.trim())
     if (
         u.isEmpty() ||
         u.startsWith("javascript:", ignoreCase = true) ||
@@ -3390,20 +3457,79 @@ private fun resolveWebNavigationUrl(rawUrl: String, depth: Int = 0): String? {
             if (unwrapped != null) return unwrapped
         }
     }
-    return u
+    return stripCfwrQueryParam(u)
 }
 
 private val M3U_BROWSER_SNIFFER_JS = """
 (function() {
   try {
-    function reportUrl(u) {
-      if (!u || typeof u !== 'string') return;
+    function toAbsUrl(u) {
+      if (!u || typeof u !== 'string') return '';
+      var trimmed = u.trim();
+      if (!trimmed || trimmed.indexOf('blob:') === 0 || trimmed.indexOf('data:') === 0) return '';
       try {
-        var abs = new URL(u, window.location.href).href;
+        return new URL(trimmed, window.location.href).href;
+      } catch (e) {
+        return '';
+      }
+    }
+    function reportUrl(u) {
+      var abs = toAbsUrl(u);
+      if (!abs) return;
+      try {
         if (window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onMediaFound === 'function') {
           window.AlmahalaSniffer.onMediaFound(abs);
         }
       } catch (e) {}
+    }
+    function isPlayableDirectHref(u) {
+      if (!u) return false;
+      var l = u.toLowerCase().split('#')[0].split('?')[0];
+      return l.endsWith('.m3u8') || l.endsWith('.mp4') || l.endsWith('.mkv') || l.endsWith('.webm') || l.endsWith('.mov') || u.toLowerCase().indexOf('.m3u8?') !== -1 || u.toLowerCase().indexOf('.mp4?') !== -1;
+    }
+    function extractSrcFromVideoEl(v) {
+      if (!v) return '';
+      var cand = v.currentSrc || v.src || (v.getAttribute && (v.getAttribute('src') || v.getAttribute('data-src')));
+      if (cand && cand.indexOf('blob:') !== 0) return toAbsUrl(cand);
+      if (v.querySelectorAll) {
+        var sources = v.querySelectorAll('source');
+        for (var i = 0; i < sources.length; i++) {
+          var s = sources[i].src || (sources[i].getAttribute && sources[i].getAttribute('src'));
+          if (s && s.indexOf('blob:') !== 0) return toAbsUrl(s);
+        }
+      }
+      return '';
+    }
+    function findNearestVideoUrl(target) {
+      if (!target) return '';
+      if (target.tagName === 'VIDEO') {
+        var direct = extractSrcFromVideoEl(target);
+        if (direct) return direct;
+      }
+      var anchor = target.closest ? target.closest('a[href]') : null;
+      if (anchor && anchor.href && isPlayableDirectHref(anchor.href)) {
+        return toAbsUrl(anchor.href);
+      }
+      var container = target.closest ? target.closest('video, .video-js, .jwplayer, .plyr, .artplayer-video-player, .dplayer, [class*="player"], [id*="player"], [class*="video"], [data-video], [data-src]') : null;
+      if (container) {
+        if (container.tagName === 'VIDEO') {
+          var vSrc = extractSrcFromVideoEl(container);
+          if (vSrc) return vSrc;
+        }
+        var dataSrc = container.getAttribute && (container.getAttribute('data-src') || container.getAttribute('data-video') || container.getAttribute('data-file'));
+        if (dataSrc && isPlayableDirectHref(dataSrc)) return toAbsUrl(dataSrc);
+        var innerVideo = container.querySelector && container.querySelector('video');
+        if (innerVideo) {
+          var innerSrc = extractSrcFromVideoEl(innerVideo);
+          if (innerSrc) return innerSrc;
+        }
+      }
+      var allVideos = document.querySelectorAll('video');
+      for (var k = 0; k < allVideos.length; k++) {
+        var vs = extractSrcFromVideoEl(allVideos[k]);
+        if (vs && isPlayableDirectHref(vs)) return vs;
+      }
+      return '';
     }
     function scanDom() {
       try {
@@ -3425,6 +3551,7 @@ private val M3U_BROWSER_SNIFFER_JS = """
     }
     if (!window.__almahalaSnifferInstalled) {
       window.__almahalaSnifferInstalled = true;
+      window.__almahalaLastTapMs = 0;
       var origFetch = window.fetch;
       if (typeof origFetch === 'function') {
         window.fetch = function(input) {
@@ -3440,12 +3567,47 @@ private val M3U_BROWSER_SNIFFER_JS = """
         try { if (url) reportUrl(url); } catch (e) {}
         return origOpen.apply(this, arguments);
       };
+      document.addEventListener('click', function(ev) {
+        try {
+          var t = ev && ev.target;
+          if (!t) return;
+          var inVideoArea = (t.tagName === 'VIDEO') || (t.closest && t.closest('video, .video-js, .jwplayer, .plyr, .artplayer-video-player, .dplayer, [class*="player"], [id*="player"], [class*="video"], [class*="play-btn"], [class*="play_btn"], [aria-label*="Play"], [data-video], [data-src]'));
+          var directAnchor = t.closest ? t.closest('a[href]') : null;
+          var directHref = (directAnchor && directAnchor.href && isPlayableDirectHref(directAnchor.href)) ? toAbsUrl(directAnchor.href) : '';
+          if (inVideoArea || directHref) {
+            window.__almahalaLastTapMs = Date.now();
+            var foundSrc = directHref || findNearestVideoUrl(t);
+            if (window.AlmahalaSniffer) {
+              if (foundSrc && typeof window.AlmahalaSniffer.onVideoElementTapped === 'function') {
+                window.AlmahalaSniffer.onVideoElementTapped(foundSrc, document.title || '');
+              } else if (typeof window.AlmahalaSniffer.onVideoTapGesture === 'function') {
+                window.AlmahalaSniffer.onVideoTapGesture();
+              }
+            }
+          }
+        } catch (e) {}
+      }, true);
+      document.addEventListener('play', function(ev) {
+        try {
+          var v = ev && ev.target;
+          if (!v || v.tagName !== 'VIDEO') return;
+          var src = extractSrcFromVideoEl(v);
+          if (src) reportUrl(src);
+          if ((Date.now() - (window.__almahalaLastTapMs || 0)) <= 4500 && src && window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onVideoElementTapped === 'function') {
+            window.AlmahalaSniffer.onVideoElementTapped(src, document.title || '');
+          }
+        } catch (e) {}
+      }, true);
     }
     scanDom();
   } catch (e) {}
 })();
 """.trimIndent()
 
+private const val M3U_PREFS_NAME = "almahala_m3u_browser_prefs"
+private const val KEY_EXTERNAL_VPS_PROXY_URL = "external_vps_proxy_url"
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun M3uWebBrowserSnifferDialog(
     initialUrl: String,
@@ -3464,6 +3626,8 @@ private fun M3uWebBrowserSnifferDialog(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val focusManager = LocalFocusManager.current
+    val urlFocusRequester = remember { FocusRequester() }
     val surfaceBg = if (isDark) DarkSurface else Color.White
     val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
     val inputBg = if (isDark) DarkBg else Color(0xFFF1F5F9)
@@ -3473,6 +3637,7 @@ private fun M3uWebBrowserSnifferDialog(
     val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
 
     var addressText by remember { mutableStateOf(initialUrl.ifBlank { "https://www.google.com" }) }
+    var isUrlEditing by remember { mutableStateOf(false) }
     var currentPageTitle by remember { mutableStateOf("Google") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -3488,7 +3653,22 @@ private fun M3uWebBrowserSnifferDialog(
     LaunchedEffect(isProxyEnabled) {
         proxyEnabledRef.set(isProxyEnabled)
     }
+    val prefs = remember { context.getSharedPreferences(M3U_PREFS_NAME, Context.MODE_PRIVATE) }
+    var customVpsProxyUrl by remember {
+        mutableStateOf(prefs.getString(KEY_EXTERNAL_VPS_PROXY_URL, "").orEmpty().trim().trimEnd('/'))
+    }
+    val customVpsProxyUrlRef = remember { AtomicReference(customVpsProxyUrl) }
+    LaunchedEffect(customVpsProxyUrl) {
+        customVpsProxyUrlRef.set(customVpsProxyUrl.trim().trimEnd('/'))
+    }
+    var showVpsConfigDialog by remember { mutableStateOf(false) }
+    var vpsInputText by remember(showVpsConfigDialog) { mutableStateOf(customVpsProxyUrl) }
+
     val workerBaseUrl = remember { CloudflareClient.getBaseUrl(context).trimEnd('/') }
+    val cfBlockedHosts = remember { ConcurrentHashMap.newKeySet<String>() }
+    val lastUserVideoTapAtMs = remember { AtomicLong(0L) }
+    val directLaunchLock = remember { AtomicBoolean(false) }
+
     val proxyHttpClient = remember {
         OkHttpClient.Builder()
             .connectTimeout(18, TimeUnit.SECONDS)
@@ -3537,10 +3717,41 @@ private fun M3uWebBrowserSnifferDialog(
         capturedStreams.count { isAudioAndVideoValid(it) && !it.isLive && it.durationSec != null && it.durationSec > 0L && it.durationSec < 600L }
     }
 
+    fun launchDirectStreamToPlayer(rawUrl: String, explicitTitle: String = "") {
+        val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
+        val format = detectCapturedMediaFormat(cleanUrl) ?: return
+        if (!isDirectPlayableVideoFormat(format)) return
+        if (isLikelyHlsSegmentChunk(cleanUrl)) return
+        if (!directLaunchLock.compareAndSet(false, true)) return
+        lastUserVideoTapAtMs.set(0L)
+        runCatching {
+            webViewRef.get()?.evaluateJavascript(
+                "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(e){}",
+                null
+            )
+        }
+        val title = explicitTitle.ifBlank { pageTitleState }.ifBlank { "فيديو $format" }.take(64)
+        val directItem = M3uCapturedStreamItem(
+            url = cleanUrl,
+            formatLabel = format,
+            title = title
+        )
+        onStreamCaptured(directItem)
+        showCapturedDrawer = false
+        onConfirmConvertToPlayer(directItem)
+    }
+
     fun handleDetectedUrl(rawUrl: String) {
+        val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
+        val format = detectCapturedMediaFormat(cleanUrl) ?: return
+
+        val tappedRecently = (System.currentTimeMillis() - lastUserVideoTapAtMs.get()) <= 3800L
+        if (tappedRecently && isDirectPlayableVideoFormat(format) && !isLikelyHlsSegmentChunk(cleanUrl)) {
+            launchDirectStreamToPlayer(cleanUrl, pageTitleState)
+            return
+        }
+
         if (!captureActiveState) return
-        val format = detectCapturedMediaFormat(rawUrl) ?: return
-        val cleanUrl = rawUrl.trim()
         val hostLower = runCatching { Uri.parse(cleanUrl).host.orEmpty().lowercase() }.getOrDefault("")
         if (format == "TS" && isLikelyHlsSegmentChunk(cleanUrl)) {
             val hasM3u8OnSameHost = capturedRef.any {
@@ -3581,8 +3792,29 @@ private fun M3uWebBrowserSnifferDialog(
     fun navigateToInput() {
         val target = resolveBrowserInputToUrl(addressText)
         addressText = target
+        isUrlEditing = false
+        focusManager.clearFocus(force = true)
         onUrlChanged(target)
         webViewRef.get()?.loadUrl(target)
+    }
+
+    fun goHomeGoogle() {
+        val home = "https://www.google.com"
+        addressText = home
+        isUrlEditing = false
+        focusManager.clearFocus(force = true)
+        onUrlChanged(home)
+        webViewRef.get()?.loadUrl(home)
+    }
+
+    fun toggleProxyShield() {
+        val next = !isProxyEnabled
+        if (next) {
+            cfBlockedHosts.clear()
+        }
+        isProxyEnabled = next
+        proxyEnabledRef.set(next)
+        webViewRef.get()?.reload()
     }
 
     fun triggerManualScanAndCapture() {
@@ -3593,7 +3825,13 @@ private fun M3uWebBrowserSnifferDialog(
         if (eligibleDisplayStreams.isNotEmpty() || capturedStreams.isNotEmpty()) {
             showCapturedDrawer = true
         } else {
-            Toast.makeText(context, "الالتقاط المستمر نشط — شغّل الفيديو بالموقع وسيتم التقاط الروابط في القائمة", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "الالتقاط نشط — اضغط على الفيديو للتشغيل أو التصفح", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(isUrlEditing) {
+        if (isUrlEditing) {
+            runCatching { urlFocusRequester.requestFocus() }
         }
     }
 
@@ -3608,6 +3846,69 @@ private fun M3uWebBrowserSnifferDialog(
             } catch (_: Throwable) {}
             webViewRef.set(null)
         }
+    }
+
+    if (showVpsConfigDialog) {
+        AlertDialog(
+            onDismissRequest = { showVpsConfigDialog = false },
+            containerColor = surfaceBg,
+            title = {
+                Text(
+                    text = "خادم البروكسي الخارجي (VPS)",
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    color = textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "أدخل رابط خادم البروكسي الخارجي (خارج Cloudflare) لتجاوز حظر CF Worker access not allowed بشكل كامل، أو اتركه فارغاً لاستخدام البروكسي المدمج.",
+                        fontFamily = TajawalFontFamily,
+                        fontSize = 12.sp,
+                        color = textSecondary
+                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        OutlinedTextField(
+                            value = vpsInputText,
+                            onValueChange = { vpsInputText = it },
+                            placeholder = { Text("https://proxy.example.com", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val normalized = vpsInputText.trim().trimEnd('/')
+                        customVpsProxyUrl = normalized
+                        prefs.edit().putString(KEY_EXTERNAL_VPS_PROXY_URL, normalized).apply()
+                        cfBlockedHosts.clear()
+                        showVpsConfigDialog = false
+                        if (normalized.isNotBlank() && !isProxyEnabled) {
+                            isProxyEnabled = true
+                            proxyEnabledRef.set(true)
+                        }
+                        webViewRef.get()?.reload()
+                        Toast.makeText(
+                            context,
+                            if (normalized.isNotBlank()) "تم تفعيل خادم البروكسي الخارجي" else "تمت العودة للبروكسي الافتراضي",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                ) {
+                    Text("حفظ", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = primaryBlue)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showVpsConfigDialog = false }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = textSecondary)
+                }
+            }
+        )
     }
 
     Dialog(
@@ -3633,11 +3934,11 @@ private fun M3uWebBrowserSnifferDialog(
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .imePadding()
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = surfaceBg,
                     border = BorderStroke(1.dp, borderColor),
                     shadowElevation = 14.dp,
@@ -3645,229 +3946,221 @@ private fun M3uWebBrowserSnifferDialog(
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.fillMaxSize()) {
-                            // 1. Top Web Search & Navigation Bar (Default Google)
+                            // 1. Clean Top Browser Bar: [Home] + [Wide LTR URL Box (Shield inside start, Clear/Search inside end)] + [Compact Capture/Pause Icon Pill]
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(subtleBg)
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                IconButton(
-                                    onClick = onDismiss,
+                                Box(
                                     modifier = Modifier
                                         .size(34.dp)
-                                        .background(surfaceBg, CircleShape)
-                                        .border(1.dp, borderColor, CircleShape)
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color(0xFFDC2626), modifier = Modifier.size(17.dp))
-                                }
-
-                                IconButton(
-                                    onClick = { webViewRef.get()?.goBack() },
-                                    enabled = canGoBack,
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .background(surfaceBg, CircleShape)
-                                        .border(1.dp, borderColor, CircleShape)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { goHomeGoogle() },
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.ArrowForward,
-                                        contentDescription = "رجوع",
-                                        tint = if (canGoBack) primaryBlue else textSecondary.copy(alpha = 0.4f),
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                }
-
-                                IconButton(
-                                    onClick = { webViewRef.get()?.goForward() },
-                                    enabled = canGoForward,
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .background(surfaceBg, CircleShape)
-                                        .border(1.dp, borderColor, CircleShape)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowBack,
-                                        contentDescription = "تقدم",
-                                        tint = if (canGoForward) primaryBlue else textSecondary.copy(alpha = 0.4f),
-                                        modifier = Modifier.size(17.dp)
+                                        imageVector = Icons.Default.Home,
+                                        contentDescription = "الرئيسية",
+                                        tint = primaryBlue,
+                                        modifier = Modifier.size(21.dp)
                                     )
                                 }
 
                                 Row(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(38.dp)
-                                        .clip(RoundedCornerShape(19.dp))
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
                                         .background(inputBg)
-                                        .border(1.dp, borderColor, RoundedCornerShape(19.dp))
-                                        .padding(horizontal = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(Icons.Default.Public, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(16.dp))
-                                    BasicTextField(
-                                        value = addressText,
-                                        onValueChange = { addressText = it },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                        keyboardActions = KeyboardActions(onSearch = { navigateToInput() }),
-                                        textStyle = TextStyle(fontSize = 12.sp, color = textPrimary, fontWeight = FontWeight.Medium),
-                                        cursorBrush = SolidColor(primaryBlue),
-                                        modifier = Modifier.weight(1f),
-                                        decorationBox = { inner ->
-                                            if (addressText.isEmpty()) {
-                                                Text("ابحث في جوجل أو أدخل رابط الموقع...", fontSize = 11.5.sp, fontFamily = TajawalFontFamily, color = textSecondary, maxLines = 1)
-                                            }
-                                            inner()
-                                        }
-                                    )
-                                    if (addressText.isNotEmpty()) {
-                                        IconButton(onClick = { addressText = "" }, modifier = Modifier.size(20.dp)) {
-                                            Icon(Icons.Default.Clear, contentDescription = "مسح", tint = textSecondary, modifier = Modifier.size(14.dp))
-                                        }
-                                    }
-                                    Surface(
-                                        onClick = { navigateToInput() },
-                                        shape = CircleShape,
-                                        color = primaryBlue,
-                                        modifier = Modifier.size(26.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color.White, modifier = Modifier.size(14.dp))
-                                        }
-                                    }
-                                }
-
-                                IconButton(
-                                    onClick = { webViewRef.get()?.reload() },
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .background(surfaceBg, CircleShape)
-                                        .border(1.dp, borderColor, CircleShape)
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryBlue, modifier = Modifier.size(17.dp))
-                                }
-
-                                IconButton(
-                                    onClick = {
-                                        val next = !isProxyEnabled
-                                        isProxyEnabled = next
-                                        proxyEnabledRef.set(next)
-                                        webViewRef.get()?.reload()
-                                    },
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .background(
-                                            if (isProxyEnabled) Color(0xFF10B981).copy(alpha = 0.18f) else surfaceBg,
-                                            CircleShape
-                                        )
                                         .border(
-                                            1.2.dp,
-                                            if (isProxyEnabled) Color(0xFF10B981) else borderColor,
-                                            CircleShape
+                                            1.dp,
+                                            if (isUrlEditing) primaryBlue else borderColor,
+                                            RoundedCornerShape(18.dp)
                                         )
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (isProxyEnabled) Icons.Default.Shield else Icons.Default.Security,
-                                        contentDescription = null,
-                                        tint = if (isProxyEnabled) Color(0xFF10B981) else textSecondary,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                }
-                            }
-
-                            // 2. Capture Bar below Search Bar (m3u8 / ts / mp4 Smart Capture: Audio+Video & >10m filter)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(surfaceBg)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Surface(
-                                    onClick = { triggerManualScanAndCapture() },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (isCaptureActive) Color(0xFF10B981).copy(alpha = 0.14f) else primaryBlue.copy(alpha = 0.12f),
-                                    border = BorderStroke(1.dp, if (isCaptureActive) Color(0xFF10B981) else primaryBlue),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    val shieldTint = when {
+                                        isProxyEnabled && customVpsProxyUrl.isNotBlank() -> Color(0xFF0EA5E9)
+                                        isProxyEnabled -> Color(0xFF10B981)
+                                        else -> textSecondary
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .combinedClickable(
+                                                onClick = { toggleProxyShield() },
+                                                onLongClick = { showVpsConfigDialog = true }
+                                            ),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        if (probingUrls.isNotEmpty()) {
-                                            CircularProgressIndicator(
-                                                color = Color(0xFF10B981),
-                                                strokeWidth = 1.8.dp,
-                                                modifier = Modifier.size(13.dp)
-                                            )
-                                        } else {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(if (isCaptureActive) Color(0xFF10B981) else Color(0xFF94A3B8))
+                                        Icon(
+                                            imageVector = if (isProxyEnabled) Icons.Default.Shield else Icons.Default.Security,
+                                            contentDescription = "تبديل البروكسي",
+                                            tint = shieldTint,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            if (isUrlEditing) {
+                                                BasicTextField(
+                                                    value = addressText,
+                                                    onValueChange = { addressText = it },
+                                                    singleLine = true,
+                                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                                    keyboardActions = KeyboardActions(onSearch = { navigateToInput() }),
+                                                    textStyle = TextStyle(
+                                                        fontSize = 12.5.sp,
+                                                        color = textPrimary,
+                                                        fontWeight = FontWeight.Medium
+                                                    ),
+                                                    cursorBrush = SolidColor(primaryBlue),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .focusRequester(urlFocusRequester)
+                                                        .onFocusChanged { st ->
+                                                            if (!st.isFocused && isUrlEditing) {
+                                                                isUrlEditing = false
+                                                            }
+                                                        },
+                                                    decorationBox = { inner ->
+                                                        if (addressText.isEmpty()) {
+                                                            Text(
+                                                                text = "https://www.google.com",
+                                                                fontSize = 12.sp,
+                                                                color = textSecondary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                        inner()
+                                                    }
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = addressText.ifBlank { "https://www.google.com" },
+                                                    fontSize = 12.5.sp,
+                                                    color = if (addressText.isBlank()) textSecondary else textPrimary,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { isUrlEditing = true }
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (addressText.isNotEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    addressText = ""
+                                                    isUrlEditing = true
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Clear,
+                                                contentDescription = "مسح",
+                                                tint = textSecondary,
+                                                modifier = Modifier.size(16.dp)
                                             )
                                         }
-                                        Icon(
-                                            imageVector = Icons.Default.VideoCall,
-                                            contentDescription = null,
-                                            tint = if (isCaptureActive) Color(0xFF059669) else primaryBlue,
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                        Text(
-                                            text = when {
-                                                probingUrls.isNotEmpty() -> "جاري فحص الدقة والمدة..."
-                                                isCaptureActive -> "التقاط (+10د • صوت وصورة)"
-                                                else -> "تشغيل التقاط M3U8 / MP4"
-                                            },
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = if (isCaptureActive) (if (isDark) Color(0xFF6EE7B7) else Color(0xFF047857)) else primaryBlue,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .clickable { navigateToInput() },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Search,
+                                                contentDescription = "بحث",
+                                                tint = primaryBlue,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
                                     }
                                 }
 
+                                // Compact Icon-Only Capture + Pause Pill (34dp height, zero explanatory text)
                                 Surface(
-                                    onClick = { onToggleCapture(!isCaptureActive) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = subtleBg,
-                                    border = BorderStroke(1.dp, borderColor)
+                                    shape = RoundedCornerShape(17.dp),
+                                    color = if (isCaptureActive) Color(0xFF10B981).copy(alpha = 0.14f) else inputBg,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isCaptureActive) Color(0xFF10B981).copy(alpha = 0.55f) else borderColor
+                                    ),
+                                    modifier = Modifier.height(34.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (isCaptureActive) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = if (isCaptureActive) "إيقاف مؤقت" else "استئناف",
-                                        tint = if (isCaptureActive) Color(0xFFD97706) else Color(0xFF10B981),
-                                        modifier = Modifier.padding(7.dp).size(18.dp)
-                                    )
-                                }
-
-                                if (capturedStreams.isNotEmpty()) {
-                                    Surface(
-                                        onClick = { showCapturedDrawer = !showCapturedDrawer },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = primaryBlue,
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 9.dp),
+                                            modifier = Modifier
+                                                .height(34.dp)
+                                                .clickable { triggerManualScanAndCapture() }
+                                                .padding(horizontal = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            Icon(Icons.Default.PlaylistPlay, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                            Text(
-                                                text = "${eligibleDisplayStreams.size}",
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color.White
+                                            if (probingUrls.isNotEmpty()) {
+                                                CircularProgressIndicator(
+                                                    color = Color(0xFF10B981),
+                                                    strokeWidth = 1.8.dp,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.PhotoCamera,
+                                                    contentDescription = "التقاط",
+                                                    tint = if (isCaptureActive) Color(0xFF10B981) else primaryBlue,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            if (eligibleDisplayStreams.isNotEmpty() || capturedStreams.isNotEmpty()) {
+                                                Text(
+                                                    text = "${eligibleDisplayStreams.size}",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isCaptureActive) Color(0xFF059669) else primaryBlue
+                                                )
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .width(1.dp)
+                                                .height(16.dp)
+                                                .background(borderColor)
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .height(34.dp)
+                                                .clickable { onToggleCapture(!isCaptureActive) }
+                                                .padding(horizontal = 7.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isCaptureActive) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                contentDescription = if (isCaptureActive) "إيقاف مؤقت" else "استئناف",
+                                                tint = if (isCaptureActive) Color(0xFFD97706) else Color(0xFF10B981),
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
                                     }
@@ -3885,7 +4178,7 @@ private fun M3uWebBrowserSnifferDialog(
                                 HorizontalDivider(color = borderColor, thickness = 0.8.dp)
                             }
 
-                            // 3. Embedded WebView displaying website below bar
+                            // 2. Embedded WebView displaying website with full screen space
                             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                 AndroidView(
                                     modifier = Modifier.fillMaxSize(),
@@ -3910,9 +4203,24 @@ private fun M3uWebBrowserSnifferDialog(
                                                 userAgentString = M3U_SNIFFER_USER_AGENT
                                             }
                                             addJavascriptInterface(
-                                                M3uWebSnifferJsBridge { foundUrl ->
-                                                    mainHandler.post { handleDetectedUrl(foundUrl) }
-                                                },
+                                                M3uWebSnifferJsBridge(
+                                                    onUrlFound = { foundUrl ->
+                                                        mainHandler.post { handleDetectedUrl(foundUrl) }
+                                                    },
+                                                    onVideoTapGestureCb = {
+                                                        lastUserVideoTapAtMs.set(System.currentTimeMillis())
+                                                    },
+                                                    onVideoTappedCb = { tappedUrl, tappedTitle ->
+                                                        lastUserVideoTapAtMs.set(System.currentTimeMillis())
+                                                        mainHandler.post {
+                                                            val cleanTapped = unwrapWebProxyTargetUrl(tappedUrl)
+                                                            val fmt = detectCapturedMediaFormat(cleanTapped)
+                                                            if (isDirectPlayableVideoFormat(fmt) && !isLikelyHlsSegmentChunk(cleanTapped)) {
+                                                                launchDirectStreamToPlayer(cleanTapped, tappedTitle)
+                                                            }
+                                                        }
+                                                    }
+                                                ),
                                                 "AlmahalaSniffer"
                                             )
                                             webChromeClient = object : WebChromeClient() {
@@ -3951,7 +4259,10 @@ private fun M3uWebBrowserSnifferDialog(
                                                                 val resolved = resolveWebNavigationUrl(raw)
                                                                 mainHandler.post {
                                                                     if (resolved != null) {
-                                                                        if (detectCapturedMediaFormat(resolved) != null) {
+                                                                        val fmt = detectCapturedMediaFormat(resolved)
+                                                                        if (isDirectPlayableVideoFormat(fmt) && !isLikelyHlsSegmentChunk(resolved)) {
+                                                                            launchDirectStreamToPlayer(resolved, pageTitleState)
+                                                                        } else if (fmt != null) {
                                                                             handleDetectedUrl(resolved)
                                                                         } else {
                                                                             webViewRef.get()?.loadUrl(resolved)
@@ -3982,7 +4293,10 @@ private fun M3uWebBrowserSnifferDialog(
                                                         val directResolved = resolveWebNavigationUrl(hit.extra.orEmpty())
                                                         if (directResolved != null) {
                                                             mainHandler.post {
-                                                                if (detectCapturedMediaFormat(directResolved) != null) {
+                                                                val fmt = detectCapturedMediaFormat(directResolved)
+                                                                if (isDirectPlayableVideoFormat(fmt) && !isLikelyHlsSegmentChunk(directResolved)) {
+                                                                    launchDirectStreamToPlayer(directResolved, pageTitleState)
+                                                                } else if (fmt != null) {
                                                                     handleDetectedUrl(directResolved)
                                                                 } else {
                                                                     webViewRef.get()?.loadUrl(directResolved)
@@ -3997,8 +4311,14 @@ private fun M3uWebBrowserSnifferDialog(
                                             webViewClient = object : WebViewClient() {
                                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                                     val raw = request?.url?.toString().orEmpty()
-                                                    if (detectCapturedMediaFormat(raw) != null) {
-                                                        mainHandler.post { handleDetectedUrl(raw) }
+                                                    val cleanDirect = unwrapWebProxyTargetUrl(raw)
+                                                    val directFmt = detectCapturedMediaFormat(cleanDirect)
+                                                    if (isDirectPlayableVideoFormat(directFmt) && !isLikelyHlsSegmentChunk(cleanDirect)) {
+                                                        mainHandler.post { launchDirectStreamToPlayer(cleanDirect, pageTitleState) }
+                                                        return true
+                                                    }
+                                                    if (directFmt != null) {
+                                                        mainHandler.post { handleDetectedUrl(cleanDirect) }
                                                         return true
                                                     }
                                                     val resolved = resolveWebNavigationUrl(raw)
@@ -4013,22 +4333,31 @@ private fun M3uWebBrowserSnifferDialog(
                                                 }
 
                                                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                                                    val u = request?.url?.toString().orEmpty()
+                                                    val rawReqUrl = request?.url?.toString().orEmpty()
+                                                    val u = stripCfwrQueryParam(rawReqUrl)
                                                     if (detectCapturedMediaFormat(u) != null) {
                                                         mainHandler.post { handleDetectedUrl(u) }
                                                     }
                                                     val reqMethod = request?.method ?: "GET"
+                                                    val reqHost = runCatching { Uri.parse(u).host?.lowercase().orEmpty() }.getOrDefault("")
+                                                    val activeVps = customVpsProxyUrlRef.get().trim().trimEnd('/')
                                                     if (
                                                         proxyEnabledRef.get() &&
                                                         (reqMethod.equals("GET", ignoreCase = true) || reqMethod.equals("HEAD", ignoreCase = true)) &&
                                                         (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) &&
                                                         !u.startsWith(workerBaseUrl, ignoreCase = true) &&
-                                                        !shouldBypassWebProxyForHost(u)
+                                                        (activeVps.isBlank() || !u.startsWith(activeVps, ignoreCase = true)) &&
+                                                        !shouldBypassWebProxyForHost(u) &&
+                                                        (activeVps.isNotBlank() || !cfBlockedHosts.contains(reqHost))
                                                     ) {
                                                         val isMainFrame = request?.isForMainFrame == true
                                                         try {
                                                             val manualParam = if (isMainFrame) "&manual_redirect=1" else ""
-                                                            val proxiedUrl = "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}$manualParam"
+                                                            val proxiedUrl = if (activeVps.isNotBlank()) {
+                                                                "$activeVps/proxy?url=${Uri.encode(u)}&raw=1$manualParam"
+                                                            } else {
+                                                                "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}&raw=1$manualParam"
+                                                            }
                                                             val reqBuilder = Request.Builder().url(proxiedUrl)
                                                             if (reqMethod.equals("HEAD", ignoreCase = true)) {
                                                                 reqBuilder.head()
@@ -4056,10 +4385,31 @@ private fun M3uWebBrowserSnifferDialog(
                                                                     }
                                                                 }
                                                             }
+                                                            val isCfBlockedHeader = resp.header("X-Proxy-Cf-Blocked") == "1"
+                                                            if (isCfBlockedHeader) {
+                                                                resp.close()
+                                                                if (reqHost.isNotBlank() && activeVps.isBlank()) {
+                                                                    cfBlockedHosts.add(reqHost)
+                                                                    if (isMainFrame) {
+                                                                        mainHandler.post {
+                                                                            Toast.makeText(
+                                                                                context,
+                                                                                "الموقع يحظر Cloudflare — فتح مباشر (أو اضغط مطولاً على الدرع لإضافة VPS)",
+                                                                                Toast.LENGTH_LONG
+                                                                            ).show()
+                                                                        }
+                                                                    }
+                                                                }
+                                                                return super.shouldInterceptRequest(view, request)
+                                                            }
                                                             if (isMainFrame && resp.code in 300..399) {
                                                                 val loc = resp.header("Location")?.trim().orEmpty()
                                                                 resp.close()
-                                                                val resolvedLoc = resolveWebNavigationUrl(loc) ?: loc
+                                                                if (loc.contains("ref=cfwr", ignoreCase = true) && activeVps.isBlank()) {
+                                                                    if (reqHost.isNotBlank()) cfBlockedHosts.add(reqHost)
+                                                                    return super.shouldInterceptRequest(view, request)
+                                                                }
+                                                                val resolvedLoc = resolveWebNavigationUrl(loc) ?: stripCfwrQueryParam(loc)
                                                                 if (resolvedLoc.startsWith("http://", ignoreCase = true) || resolvedLoc.startsWith("https://", ignoreCase = true)) {
                                                                     val safeJsUrl = org.json.JSONObject.quote(resolvedLoc)
                                                                     val redirectHtml = "<!doctype html><html><head><meta charset='utf-8'><script>window.location.replace($safeJsUrl);</script></head><body></body></html>"
@@ -4090,10 +4440,14 @@ private fun M3uWebBrowserSnifferDialog(
                                                                         hkl != "x-frame-options" &&
                                                                         hkl != "content-security-policy" &&
                                                                         hkl != "content-security-policy-report-only" &&
+                                                                        hkl != "cross-origin-opener-policy" &&
+                                                                        hkl != "cross-origin-embedder-policy" &&
+                                                                        hkl != "cross-origin-resource-policy" &&
                                                                         hkl != "content-encoding" &&
                                                                         hkl != "transfer-encoding" &&
                                                                         hkl != "x-proxy-set-cookie" &&
-                                                                        hkl != "x-proxy-final-url"
+                                                                        hkl != "x-proxy-final-url" &&
+                                                                        hkl != "x-proxy-cf-blocked"
                                                                     ) {
                                                                         headersMap[hk] = hv
                                                                     }
@@ -4124,8 +4478,11 @@ private fun M3uWebBrowserSnifferDialog(
                                                 override fun onPageFinished(view: WebView?, url: String?) {
                                                     super.onPageFinished(view, url)
                                                     if (!url.isNullOrBlank()) {
-                                                        addressText = url
-                                                        onUrlChanged(url)
+                                                        val cleaned = stripCfwrQueryParam(url)
+                                                        if (!isUrlEditing) {
+                                                            addressText = cleaned
+                                                        }
+                                                        onUrlChanged(cleaned)
                                                     }
                                                     canGoBack = view?.canGoBack() == true
                                                     canGoForward = view?.canGoForward() == true
@@ -4328,6 +4685,68 @@ private fun M3uWebBrowserSnifferDialog(
                                             }
                                         }
                                     }
+                                }
+                            }
+
+                            // 3. Compact Bottom Navigation Bar (48dp height, flat 20dp-22dp icons, no big circles)
+                            HorizontalDivider(color = borderColor, thickness = 0.8.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .background(subtleBg)
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceAround
+                            ) {
+                                IconButton(
+                                    onClick = { webViewRef.get()?.goBack() },
+                                    enabled = canGoBack,
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowForward,
+                                        contentDescription = "رجوع",
+                                        tint = if (canGoBack) primaryBlue else textSecondary.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { webViewRef.get()?.goForward() },
+                                    enabled = canGoForward,
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowBack,
+                                        contentDescription = "تقدم",
+                                        tint = if (canGoForward) primaryBlue else textSecondary.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { webViewRef.get()?.reload() },
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "تحديث",
+                                        tint = primaryBlue,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "إغلاق",
+                                        tint = Color(0xFFDC2626),
+                                        modifier = Modifier.size(21.dp)
+                                    )
                                 }
                             }
                         }

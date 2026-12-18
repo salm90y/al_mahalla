@@ -38,6 +38,8 @@ export interface Env {
   GOOGLE_CLIENT_SECRET?: string;
   FACEBOOK_APP_ID?: string;
   FACEBOOK_APP_SECRET?: string;
+  EXTERNAL_PROXY_URL?: string;
+  EXTERNAL_PROXY_TOKEN?: string;
 }
 
 // Durable Object for Real-Time Chat & Signaling
@@ -3751,7 +3753,8 @@ export default {
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Range, Cache-Control, X-Proxy-Cookie, X-Proxy-Referer, X-File-Name, X-Admin-App, X-User-Id, X-User-Name, X-Target-Room, X-Item-Title, X-Media-Title, X-Invited-Users, X-R2-Key, X-Upload-Id, X-Part-Number, X-Version-Code, X-Version-Name, X-Release-Notes",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Range, Cache-Control, X-Proxy-Cookie, X-Proxy-Referer, X-Proxy-Session, X-Vps-Proxy-Base, X-Proxy-Token, X-File-Name, X-Admin-App, X-User-Id, X-User-Name, X-Target-Room, X-Item-Title, X-Media-Title, X-Invited-Users, X-R2-Key, X-Upload-Id, X-Part-Number, X-Version-Code, X-Version-Name, X-Release-Notes",
+      "Access-Control-Expose-Headers": "Content-Type, Content-Length, Content-Range, Accept-Ranges, X-Proxy-Set-Cookie, X-Proxy-Final-Url, X-Proxy-Cf-Blocked",
     };
 
     if (method === "OPTIONS") {
@@ -14773,25 +14776,27 @@ export default {
         return json({ success: true });
       }
 
-      if (url.pathname === "/api/web-proxy" && (method === "GET" || method === "HEAD" || method === "POST")) {
-        const targetRaw = String(url.searchParams.get("url") || "").trim();
-        const manualRedirect = url.searchParams.get("manual_redirect") === "1";
-        let targetUrl: URL;
+      const cleanCfwrParam = (rawInput: string): string => {
         try {
-          targetUrl = new URL(targetRaw);
+          const parsed = new URL(rawInput);
+          if (parsed.searchParams.has("ref") && String(parsed.searchParams.get("ref") || "").toLowerCase() === "cfwr") {
+            parsed.searchParams.delete("ref");
+          }
+          return parsed.toString();
         } catch {
-          return json({ error: "رابط غير صالح" }, 400);
+          return rawInput;
         }
-        if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
-          return json({ error: "بروتوكول غير مدعوم" }, 400);
-        }
-        const hostL = targetUrl.hostname.toLowerCase();
-        const isPrivateOrLocal =
+      };
+
+      const isPrivateOrDisallowedHost = (hostnameRaw: string): boolean => {
+        const hostL = String(hostnameRaw || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+        if (!hostL) return true;
+        return (
           hostL === url.hostname.toLowerCase() ||
           hostL === "localhost" ||
           hostL === "0.0.0.0" ||
           hostL === "::1" ||
-          hostL === "[::1]" ||
+          hostL === "::" ||
           hostL.endsWith(".local") ||
           hostL.endsWith(".internal") ||
           /^127\./.test(hostL) ||
@@ -14800,38 +14805,265 @@ export default {
           /^169\.254\./.test(hostL) ||
           /^172\.(1[6-9]|2\d|3[01])\./.test(hostL) ||
           /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(hostL) ||
-          /^\[(fc|fd|fe80)/i.test(hostL);
-        if (isPrivateOrLocal) {
+          /^(fc|fd|fe80)/i.test(hostL)
+        );
+      };
+
+      if (url.pathname === "/api/web-proxy/config" && (method === "GET" || method === "POST")) {
+        if (method === "GET") {
+          let kvVps = "";
+          if (env.SESSIONS) {
+            kvVps = String((await env.SESSIONS.get("web_proxy_external_vps_url").catch(() => "")) || "").trim();
+          }
+          const active = kvVps || String(env.EXTERNAL_PROXY_URL || "").trim();
+          return json({ configured: Boolean(active), mode: active ? "external-vps" : "worker-direct" });
+        }
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const rawVps = String(bodyData?.vpsUrl || "").trim().replace(/\/+$/, "");
+        if (rawVps) {
+          let parsedVps: URL;
+          try {
+            parsedVps = new URL(rawVps);
+          } catch {
+            return json({ error: "رابط خادم VPS غير صالح" }, 400);
+          }
+          if ((parsedVps.protocol !== "http:" && parsedVps.protocol !== "https:") || isPrivateOrDisallowedHost(parsedVps.hostname)) {
+            return json({ error: "رابط خادم VPS غير مسموح به" }, 403);
+          }
+          if (env.SESSIONS) {
+            await env.SESSIONS.put("web_proxy_external_vps_url", rawVps);
+          }
+          return json({ success: true, configured: true, vpsUrl: rawVps });
+        } else {
+          if (env.SESSIONS) {
+            await env.SESSIONS.delete("web_proxy_external_vps_url");
+          }
+          return json({ success: true, configured: Boolean(env.EXTERNAL_PROXY_URL), vpsUrl: "" });
+        }
+      }
+
+      if (url.pathname === "/api/web-proxy" && (method === "GET" || method === "HEAD" || method === "POST" || method === "PUT" || method === "DELETE")) {
+        const targetRaw = cleanCfwrParam(String(url.searchParams.get("url") || "").trim());
+        const manualRedirect = url.searchParams.get("manual_redirect") === "1";
+        const rawMode = url.searchParams.get("raw") === "1";
+        let targetUrl: URL;
+        try {
+          targetUrl = new URL(targetRaw);
+        } catch {
+          return json({ error: "رابط غير صالح" }, 400);
+        }
+        if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:" && targetUrl.protocol !== "ws:" && targetUrl.protocol !== "wss:") {
+          return json({ error: "بروتوكول غير مدعوم" }, 400);
+        }
+        if (isPrivateOrDisallowedHost(targetUrl.hostname)) {
           return json({ error: "غير مسموح بالوصول إلى عناوين محلية" }, 403);
         }
-        try {
-          const reqHeaders = new Headers();
-          reqHeaders.set(
-            "User-Agent",
-            request.headers.get("User-Agent") ||
-              "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-          );
-          reqHeaders.set("Accept", request.headers.get("Accept") || "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-          reqHeaders.set("Accept-Language", request.headers.get("Accept-Language") || "ar,en-US;q=0.9,en;q=0.8");
-          const clientRef = request.headers.get("X-Proxy-Referer") || request.headers.get("Referer") || "";
-          if (clientRef && !clientRef.startsWith(url.origin)) {
-            reqHeaders.set("Referer", clientRef);
-          } else {
+
+        // Resolve optional External VPS Reverse Proxy (Header / Query / Env / KV)
+        let externalVpsBase = "";
+        const reqVpsCandidate = String(request.headers.get("X-Vps-Proxy-Base") || url.searchParams.get("vps") || "").trim().replace(/\/+$/, "");
+        if (reqVpsCandidate) {
+          try {
+            const vpsParsed = new URL(reqVpsCandidate);
+            if ((vpsParsed.protocol === "http:" || vpsParsed.protocol === "https:") && !isPrivateOrDisallowedHost(vpsParsed.hostname)) {
+              externalVpsBase = reqVpsCandidate;
+            }
+          } catch {}
+        }
+        if (!externalVpsBase && env.EXTERNAL_PROXY_URL) {
+          externalVpsBase = String(env.EXTERNAL_PROXY_URL).trim().replace(/\/+$/, "");
+        }
+        if (!externalVpsBase && env.SESSIONS) {
+          const kvVps = String((await env.SESSIONS.get("web_proxy_external_vps_url").catch(() => "")) || "").trim().replace(/\/+$/, "");
+          if (kvVps) externalVpsBase = kvVps;
+        }
+
+        const sessionJarId = String(request.headers.get("X-Proxy-Session") || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+        const jarKvKey = `proxy_cookie_jar:${sessionJarId}:${targetUrl.hostname.toLowerCase()}`;
+        const defaultUa =
+          "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
+
+        // Load KV Cookie Jar + merge client X-Proxy-Cookie
+        let jarStoredCookie = "";
+        if (env.SESSIONS) {
+          jarStoredCookie = String((await env.SESSIONS.get(jarKvKey).catch(() => "")) || "").trim();
+        }
+        const clientCookieHdr = String(request.headers.get("X-Proxy-Cookie") || "").trim();
+        const mergeCookiePairs = (baseStr: string, extraStr: string): string => {
+          const map = new Map<string, string>();
+          for (const src of [baseStr, extraStr]) {
+            for (const part of String(src || "").split(";")) {
+              const trimmed = part.trim();
+              const eq = trimmed.indexOf("=");
+              if (eq > 0) {
+                map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+              }
+            }
+          }
+          return Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+        };
+        const mergedOutgoingCookie = mergeCookiePairs(jarStoredCookie, clientCookieHdr);
+
+        // Build clean, spoofed headers without proxy-identifying or CF headers
+        const reqHeaders = new Headers();
+        reqHeaders.set("User-Agent", request.headers.get("User-Agent") || defaultUa);
+        reqHeaders.set("Accept", request.headers.get("Accept") || "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
+        reqHeaders.set("Accept-Language", request.headers.get("Accept-Language") || "ar,en-US;q=0.9,en;q=0.8");
+        reqHeaders.set("Origin", targetUrl.origin);
+        const rawClientRef = String(request.headers.get("X-Proxy-Referer") || "").trim();
+        if (rawClientRef && !rawClientRef.startsWith(url.origin)) {
+          try {
+            const refParsed = new URL(rawClientRef);
+            reqHeaders.set("Referer", refParsed.origin === targetUrl.origin ? rawClientRef : `${targetUrl.origin}/`);
+          } catch {
             reqHeaders.set("Referer", `${targetUrl.origin}/`);
           }
-          const proxyCookie = request.headers.get("X-Proxy-Cookie");
-          if (proxyCookie) reqHeaders.set("Cookie", proxyCookie);
-          const rangeHdr = request.headers.get("Range");
-          if (rangeHdr) reqHeaders.set("Range", rangeHdr);
-          const contentTypeHdr = request.headers.get("Content-Type");
-          if (contentTypeHdr && method === "POST") reqHeaders.set("Content-Type", contentTypeHdr);
+        } else {
+          reqHeaders.set("Referer", `${targetUrl.origin}/`);
+        }
+        reqHeaders.set("Sec-Fetch-Dest", "document");
+        reqHeaders.set("Sec-Fetch-Mode", "navigate");
+        reqHeaders.set("Sec-Fetch-Site", "same-origin");
+        reqHeaders.set("Upgrade-Insecure-Requests", "1");
+        if (mergedOutgoingCookie) reqHeaders.set("Cookie", mergedOutgoingCookie);
+        const rangeHdr = request.headers.get("Range");
+        if (rangeHdr) reqHeaders.set("Range", rangeHdr);
+        const contentTypeHdr = request.headers.get("Content-Type");
+        if (contentTypeHdr && method !== "GET" && method !== "HEAD") reqHeaders.set("Content-Type", contentTypeHdr);
 
-          const upstream = await fetch(targetUrl.toString(), {
-            method,
-            headers: reqHeaders,
-            body: method === "POST" ? request.body : undefined,
-            redirect: manualRedirect ? "manual" : "follow"
-          });
+        // Handle WebSocket Upgrade tunneling
+        if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+          try {
+            const wsTarget = externalVpsBase
+              ? `${externalVpsBase}/proxy?url=${encodeURIComponent(targetUrl.toString())}`
+              : targetUrl.toString();
+            const wsHeaders = new Headers(reqHeaders);
+            wsHeaders.set("Upgrade", "websocket");
+            wsHeaders.set("Connection", "Upgrade");
+            if (externalVpsBase && env.EXTERNAL_PROXY_TOKEN) {
+              wsHeaders.set("X-Proxy-Token", env.EXTERNAL_PROXY_TOKEN);
+            }
+            return await fetch(wsTarget, { headers: wsHeaders });
+          } catch (wsErr: any) {
+            return json({ error: wsErr?.message || "WebSocket proxy failed" }, 502);
+          }
+        }
+
+        try {
+          const requestBodyBuffer =
+            method !== "GET" && method !== "HEAD" ? await request.arrayBuffer() : undefined;
+
+          const fetchViaExternalVps = async (): Promise<Response> => {
+            const vpsEndpoint = `${externalVpsBase}/proxy?url=${encodeURIComponent(targetUrl.toString())}${rawMode ? "&raw=1" : ""}${manualRedirect ? "&manual_redirect=1" : ""}`;
+            const vpsHdrs = new Headers();
+            vpsHdrs.set("User-Agent", reqHeaders.get("User-Agent") || defaultUa);
+            vpsHdrs.set("Accept", reqHeaders.get("Accept") || "*/*");
+            vpsHdrs.set("Accept-Language", reqHeaders.get("Accept-Language") || "ar,en-US;q=0.9,en;q=0.8");
+            vpsHdrs.set("X-Proxy-Referer", reqHeaders.get("Referer") || `${targetUrl.origin}/`);
+            vpsHdrs.set("X-Proxy-Session", sessionJarId);
+            if (mergedOutgoingCookie) vpsHdrs.set("X-Proxy-Cookie", mergedOutgoingCookie);
+            if (rangeHdr) vpsHdrs.set("Range", rangeHdr);
+            if (contentTypeHdr && method !== "GET" && method !== "HEAD") vpsHdrs.set("Content-Type", contentTypeHdr);
+            if (env.EXTERNAL_PROXY_TOKEN) vpsHdrs.set("X-Proxy-Token", env.EXTERNAL_PROXY_TOKEN);
+            return await fetch(vpsEndpoint, {
+              method,
+              headers: vpsHdrs,
+              body: requestBodyBuffer,
+              redirect: manualRedirect ? "manual" : "follow"
+            });
+          };
+
+          let upstream: Response;
+          let servedViaVps = false;
+          if (externalVpsBase) {
+            upstream = await fetchViaExternalVps();
+            servedViaVps = true;
+          } else {
+            upstream = await fetch(targetUrl.toString(), {
+              method,
+              headers: reqHeaders,
+              body: requestBodyBuffer,
+              redirect: manualRedirect ? "manual" : "follow"
+            });
+          }
+
+          // Collect Set-Cookie headers & update KV Cookie Jar
+          const collectSetCookies = (respObj: Response): string[] => {
+            const fromCustom = respObj.headers.get("X-Proxy-Set-Cookie");
+            const getSetCookieFn = (respObj.headers as any).getSetCookie;
+            const list: string[] = [];
+            if (typeof getSetCookieFn === "function") {
+              const arr: string[] = getSetCookieFn.call(respObj.headers) || [];
+              for (const c of arr) if (c) list.push(c);
+            } else {
+              const sc = respObj.headers.get("set-cookie");
+              if (sc) list.push(sc);
+            }
+            if (fromCustom && !list.includes(fromCustom)) list.push(fromCustom);
+            return list;
+          };
+
+          const setCookiesArr = collectSetCookies(upstream);
+          if (env.SESSIONS && setCookiesArr.length > 0) {
+            const cookieUpdates = setCookiesArr
+              .map((sc) => sc.split(";")[0]?.trim())
+              .filter(Boolean)
+              .join("; ");
+            if (cookieUpdates) {
+              const updatedJar = mergeCookiePairs(jarStoredCookie, cookieUpdates);
+              ctx.waitUntil(env.SESSIONS.put(jarKvKey, updatedJar, { expirationTtl: 7 * 86400 }).catch(() => {}));
+            }
+          }
+
+          const rawLoc = upstream.headers.get("location");
+          const cleanLoc = rawLoc ? cleanCfwrParam(rawLoc) : null;
+          const locWasCfwr = Boolean(rawLoc && /ref=cfwr/i.test(rawLoc));
+
+          const upstreamCt = (upstream.headers.get("content-type") || "").toLowerCase();
+          const finalResolvedUrl = cleanCfwrParam(
+            upstream.headers.get("X-Proxy-Final-Url") || upstream.url || targetUrl.toString()
+          );
+
+          // Check for Cloudflare Worker block signatures ("CF Worker access not allowed" or ref=cfwr)
+          let bufferedTextForCheck: string | null = null;
+          let isCfWorkerBlocked =
+            !servedViaVps &&
+            (locWasCfwr || /ref=cfwr/i.test(finalResolvedUrl));
+
+          if (
+            !servedViaVps &&
+            !isCfWorkerBlocked &&
+            (upstream.status === 403 || upstream.status === 503 || upstream.status === 429) &&
+            (upstreamCt.includes("text/html") || upstreamCt.includes("text/plain") || !upstreamCt)
+          ) {
+            bufferedTextForCheck = await upstream.text().catch(() => "");
+            if (
+              /cf\s*worker\s*access\s*not\s*allowed/i.test(bufferedTextForCheck) ||
+              /ref=cfwr/i.test(bufferedTextForCheck) ||
+              /worker\s*requests?\s*not\s*allowed/i.test(bufferedTextForCheck)
+            ) {
+              isCfWorkerBlocked = true;
+            }
+          }
+
+          if (isCfWorkerBlocked) {
+            const blockedHdrs = new Headers(corsHeaders);
+            blockedHdrs.set("Content-Type", "application/json; charset=utf-8");
+            blockedHdrs.set("X-Proxy-Cf-Blocked", "1");
+            blockedHdrs.set("X-Proxy-Final-Url", finalResolvedUrl);
+            return new Response(
+              JSON.stringify({
+                error: "الموقع يرفض طلبات Cloudflare Worker — يرجى استخدام خادم البروكسي الخارجي (VPS)",
+                cfBlocked: true,
+                targetUrl: targetUrl.toString()
+              }),
+              { status: 403, headers: blockedHdrs }
+            );
+          }
+
           const outHeaders = new Headers();
           const hasUpstreamEncoding = Boolean(upstream.headers.get("content-encoding"));
           const passHeaders = [
@@ -14847,28 +15079,107 @@ export default {
             const v = upstream.headers.get(h);
             if (v) outHeaders.set(h, v);
           }
-          const rawLoc = upstream.headers.get("location");
-          if (rawLoc) {
+          // Intentionally strip X-Frame-Options, Content-Security-Policy, Cross-Origin-* so sites render cleanly
+          if (cleanLoc) {
             try {
-              outHeaders.set("Location", new URL(rawLoc, targetUrl.toString()).toString());
+              outHeaders.set("Location", cleanCfwrParam(new URL(cleanLoc, targetUrl.toString()).toString()));
             } catch {
-              outHeaders.set("Location", rawLoc);
+              outHeaders.set("Location", cleanLoc);
             }
           }
-          outHeaders.set("X-Proxy-Final-Url", upstream.url || targetUrl.toString());
-          const getSetCookieFn = (upstream.headers as any).getSetCookie;
-          if (typeof getSetCookieFn === "function") {
-            const cookiesArr: string[] = getSetCookieFn.call(upstream.headers) || [];
-            for (const c of cookiesArr) {
-              if (c) outHeaders.append("X-Proxy-Set-Cookie", c);
-            }
-          } else {
-            const singleCookie = upstream.headers.get("set-cookie");
-            if (singleCookie) outHeaders.append("X-Proxy-Set-Cookie", singleCookie);
+          outHeaders.set("X-Proxy-Final-Url", finalResolvedUrl);
+          for (const c of setCookiesArr) {
+            outHeaders.append("X-Proxy-Set-Cookie", c);
           }
           for (const [k, v] of Object.entries(corsHeaders)) {
             outHeaders.set(k, v);
           }
+
+          const makeWorkerProxyHref = (absUrl: string): string =>
+            `${url.origin}/api/web-proxy?url=${encodeURIComponent(cleanCfwrParam(absUrl))}`;
+
+          const shouldRewriteContent =
+            !rawMode &&
+            !servedViaVps &&
+            method === "GET" &&
+            upstream.status >= 200 &&
+            upstream.status < 300 &&
+            (upstreamCt.includes("text/html") ||
+              upstreamCt.includes("text/css") ||
+              upstreamCt.includes("mpegurl") ||
+              finalResolvedUrl.toLowerCase().includes(".m3u8"));
+
+          if (shouldRewriteContent) {
+            const rawText = bufferedTextForCheck !== null ? bufferedTextForCheck : await upstream.text();
+            let rewritten = rawText;
+            if (upstreamCt.includes("text/html")) {
+              rewritten = rawText.replace(
+                /\b(src|href|action|poster|data-src)\s*=\s*(["'])([^"']+)\2/gi,
+                (full, attr, quote, val) => {
+                  const v = String(val || "").trim();
+                  if (!v || v.startsWith("#") || v.startsWith("javascript:") || v.startsWith("mailto:") || v.startsWith("tel:") || v.startsWith("data:") || v.startsWith("blob:")) {
+                    return full;
+                  }
+                  try {
+                    const abs = new URL(v, finalResolvedUrl).toString();
+                    return `${attr}=${quote}${makeWorkerProxyHref(abs)}${quote}`;
+                  } catch {
+                    return full;
+                  }
+                }
+              );
+              const hookJs = `<script>(function(){try{var PB=${JSON.stringify(url.origin + "/api/web-proxy")};var BU=${JSON.stringify(finalResolvedUrl)};function wp(u){if(!u||typeof u!=='string')return u;if(u.indexOf(PB)===0||u.indexOf('data:')===0||u.indexOf('blob:')===0)return u;try{return PB+'?url='+encodeURIComponent(new URL(u,BU).href);}catch(e){return u;}}var of=window.fetch;if(typeof of==='function'){window.fetch=function(i,init){if(typeof i==='string')i=wp(i);else if(i&&i.url)i=new Request(wp(i.url),i);return of.call(this,i,init);};}var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(u)arguments[1]=wp(u);return oo.apply(this,arguments);};}catch(e){}})();</script>`;
+              rewritten = /<head[^>]*>/i.test(rewritten)
+                ? rewritten.replace(/<head[^>]*>/i, (m) => `${m}\n${hookJs}`)
+                : `${hookJs}\n${rewritten}`;
+            } else if (upstreamCt.includes("text/css")) {
+              rewritten = rawText.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (full, q, ref) => {
+                const c = String(ref || "").trim();
+                if (!c || c.startsWith("data:") || c.startsWith("blob:") || c.startsWith("#")) return full;
+                try {
+                  return `url(${q}${makeWorkerProxyHref(new URL(c, finalResolvedUrl).toString())}${q})`;
+                } catch {
+                  return full;
+                }
+              });
+            } else if (upstreamCt.includes("mpegurl") || finalResolvedUrl.toLowerCase().includes(".m3u8")) {
+              rewritten = rawText
+                .split("\n")
+                .map((line) => {
+                  const t = line.trim();
+                  if (!t) return line;
+                  if (t.startsWith("#")) {
+                    return line.replace(/URI="([^"]+)"/gi, (_m, uRef) => {
+                      try {
+                        return `URI="${makeWorkerProxyHref(new URL(uRef, finalResolvedUrl).toString())}"`;
+                      } catch {
+                        return _m;
+                      }
+                    });
+                  }
+                  try {
+                    return makeWorkerProxyHref(new URL(t, finalResolvedUrl).toString());
+                  } catch {
+                    return line;
+                  }
+                })
+                .join("\n");
+            }
+            outHeaders.delete("content-length");
+            return new Response(rewritten, {
+              status: upstream.status,
+              headers: outHeaders
+            });
+          }
+
+          if (bufferedTextForCheck !== null) {
+            outHeaders.delete("content-length");
+            return new Response(method === "HEAD" ? null : bufferedTextForCheck, {
+              status: upstream.status,
+              headers: outHeaders
+            });
+          }
+
           return new Response(method === "HEAD" ? null : upstream.body, {
             status: upstream.status,
             headers: outHeaders
