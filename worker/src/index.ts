@@ -14809,6 +14809,335 @@ export default {
         );
       };
 
+      type StoredBrowserProxy = {
+        id: string;
+        label: string;
+        type: "socks5" | "http" | "https" | "vps";
+        host: string;
+        port: number;
+        username: string;
+        password: string;
+        vpsUrl: string;
+        isActive: boolean;
+        lastLatencyMs: number;
+        lastCheckOk: boolean | null;
+        lastCheckedAt: number;
+        createdAt: number;
+        updatedAt: number;
+      };
+
+      const BROWSER_PROXIES_KV_KEY = "browser_proxies_list_v1";
+
+      const loadBrowserProxyStore = async (): Promise<{ proxies: StoredBrowserProxy[]; activeId: string }> => {
+        if (!env.SESSIONS) return { proxies: [], activeId: "" };
+        try {
+          const raw = await env.SESSIONS.get(BROWSER_PROXIES_KV_KEY);
+          if (!raw) return { proxies: [], activeId: "" };
+          const parsed: any = JSON.parse(raw);
+          const list: StoredBrowserProxy[] = Array.isArray(parsed?.proxies) ? parsed.proxies : [];
+          const activeId = String(parsed?.activeId || list.find((p) => p.isActive)?.id || "");
+          return {
+            proxies: list.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId) })),
+            activeId
+          };
+        } catch {
+          return { proxies: [], activeId: "" };
+        }
+      };
+
+      const saveBrowserProxyStore = async (proxies: StoredBrowserProxy[], activeId: string) => {
+        if (!env.SESSIONS) return;
+        const normalized = proxies.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId) }));
+        await env.SESSIONS.put(BROWSER_PROXIES_KV_KEY, JSON.stringify({ proxies: normalized, activeId }));
+        const activeProxy = normalized.find((p) => p.id === activeId && p.isActive);
+        if (activeProxy && activeProxy.type === "vps" && activeProxy.vpsUrl) {
+          await env.SESSIONS.put("web_proxy_external_vps_url", activeProxy.vpsUrl);
+        } else {
+          await env.SESSIONS.delete("web_proxy_external_vps_url").catch(() => {});
+        }
+      };
+
+      const parseProxyPayload = (bodyData: any): { ok: true; item: Omit<StoredBrowserProxy, "id" | "isActive" | "lastLatencyMs" | "lastCheckOk" | "lastCheckedAt" | "createdAt" | "updatedAt"> } | { ok: false; error: string } => {
+        let pType = String(bodyData?.type || "").trim().toLowerCase();
+        let host = String(bodyData?.host || bodyData?.server || "").trim();
+        let port = Number(bodyData?.port || 0);
+        let username = String(bodyData?.username || bodyData?.user || "").trim();
+        let password = String(bodyData?.password || bodyData?.pass || "").trim();
+        let vpsUrl = String(bodyData?.vpsUrl || "").trim().replace(/\/+$/, "");
+        let label = String(bodyData?.label || bodyData?.name || "").trim();
+        const rawLink = String(bodyData?.proxyLink || bodyData?.link || bodyData?.url || "").trim();
+
+        if (rawLink) {
+          try {
+            if (/^(tg:\/\/|https?:\/\/(?:t\.me|telegram\.me|telegram\.dog)\/)/i.test(rawLink)) {
+              const normalizedUrl = rawLink.replace(/^tg:\/\//i, "https://t.me/");
+              const u = new URL(normalizedUrl);
+              const qHost = String(u.searchParams.get("server") || "").trim();
+              const qPort = Number(u.searchParams.get("port") || 0);
+              const qUser = String(u.searchParams.get("user") || "").trim();
+              const qPass = String(u.searchParams.get("pass") || "").trim();
+              if (qHost && qPort > 0) {
+                host = qHost;
+                port = qPort;
+                if (!username) username = qUser;
+                if (!password) password = qPass;
+                if (!pType || pType === "auto") pType = "socks5";
+              }
+            } else if (/^(socks5?|http|https):\/\//i.test(rawLink)) {
+              const u = new URL(rawLink);
+              const proto = u.protocol.replace(":", "").toLowerCase();
+              if (pType === "vps") {
+                vpsUrl = rawLink.replace(/\/+$/, "");
+              } else {
+                pType = (proto === "socks" || proto === "socks5") ? "socks5" : (proto === "https" ? "https" : "http");
+                host = u.hostname;
+                port = Number(u.port || (pType === "https" ? 443 : pType === "http" ? 8080 : 1080));
+                if (!username && u.username) username = decodeURIComponent(u.username);
+                if (!password && u.password) password = decodeURIComponent(u.password);
+              }
+            } else if (rawLink.includes(":")) {
+              const parts = rawLink.split(":").map((s) => s.trim());
+              if (parts.length >= 2 && /^\d+$/.test(parts[1])) {
+                host = parts[0];
+                port = Number(parts[1]);
+                if (!username && parts[2]) username = parts[2];
+                if (!password && parts[3]) password = parts[3];
+                if (!pType || pType === "auto") pType = "socks5";
+              }
+            }
+          } catch {
+            return { ok: false, error: "صيغة رابط البروكسي غير صالحة" };
+          }
+        }
+
+        if (!pType || pType === "auto") pType = vpsUrl ? "vps" : "socks5";
+        if (pType !== "socks5" && pType !== "http" && pType !== "https" && pType !== "vps") {
+          return { ok: false, error: "نوع البروكسي يجب أن يكون SOCKS5 أو HTTP أو HTTPS أو VPS" };
+        }
+
+        if (pType === "vps") {
+          const targetVps = (vpsUrl || (host ? `https://${host}${port > 0 ? `:${port}` : ""}` : "")).replace(/\/+$/, "");
+          let parsedVps: URL;
+          try {
+            parsedVps = new URL(targetVps);
+          } catch {
+            return { ok: false, error: "رابط خادم VPS غير صالح" };
+          }
+          if ((parsedVps.protocol !== "http:" && parsedVps.protocol !== "https:") || isPrivateOrDisallowedHost(parsedVps.hostname)) {
+            return { ok: false, error: "رابط خادم VPS غير مسموح به" };
+          }
+          return {
+            ok: true,
+            item: {
+              label: label || parsedVps.hostname,
+              type: "vps",
+              host: parsedVps.hostname,
+              port: Number(parsedVps.port || (parsedVps.protocol === "https:" ? 443 : 80)),
+              username: "",
+              password: "",
+              vpsUrl: targetVps
+            }
+          };
+        }
+
+        host = host.replace(/^\[|\]$/g, "").trim();
+        if (!host || isPrivateOrDisallowedHost(host)) {
+          return { ok: false, error: "عنوان الخادم (Server/Host) غير صالح أو محظور" };
+        }
+        if (!Number.isFinite(port) || port < 1 || port > 65535) {
+          return { ok: false, error: "رقم المنفذ (Port) يجب أن يكون بين 1 و 65535" };
+        }
+        return {
+          ok: true,
+          item: {
+            label: label || `${pType.toUpperCase()} • ${host}:${port}`,
+            type: pType as "socks5" | "http" | "https",
+            host,
+            port: Math.floor(port),
+            username,
+            password,
+            vpsUrl: ""
+          }
+        };
+      };
+
+      if (url.pathname === "/api/browser-proxy/active" && method === "GET") {
+        const store = await loadBrowserProxyStore();
+        let activeProxy = store.proxies.find((p) => p.id === store.activeId && p.isActive) || null;
+        if (!activeProxy && env.SESSIONS) {
+          const kvVps = String((await env.SESSIONS.get("web_proxy_external_vps_url").catch(() => "")) || "").trim().replace(/\/+$/, "");
+          const vpsFallback = kvVps || String(env.EXTERNAL_PROXY_URL || "").trim().replace(/\/+$/, "");
+          if (vpsFallback) {
+            try {
+              const vp = new URL(vpsFallback);
+              activeProxy = {
+                id: "vps_default",
+                label: vp.hostname,
+                type: "vps",
+                host: vp.hostname,
+                port: Number(vp.port || (vp.protocol === "https:" ? 443 : 80)),
+                username: "",
+                password: "",
+                vpsUrl: vpsFallback,
+                isActive: true,
+                lastLatencyMs: 0,
+                lastCheckOk: true,
+                lastCheckedAt: 0,
+                createdAt: 0,
+                updatedAt: 0
+              };
+            } catch {}
+          }
+        }
+        return json({
+          configured: Boolean(activeProxy),
+          proxy: activeProxy
+        });
+      }
+
+      if (url.pathname === "/api/admin/proxies" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const store = await loadBrowserProxyStore();
+        return json({ success: true, proxies: store.proxies, activeId: store.activeId });
+      }
+
+      if (url.pathname === "/api/admin/proxies" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const parsed = parseProxyPayload(bodyData);
+        if (!parsed.ok) return json({ error: parsed.error }, 400);
+        const store = await loadBrowserProxyStore();
+        const now = Date.now();
+        const editId = String(bodyData?.id || "").trim();
+        const shouldActivate = bodyData?.activate === true || store.proxies.length === 0;
+        let savedItem: StoredBrowserProxy;
+        if (editId && store.proxies.some((p) => p.id === editId)) {
+          const existing = store.proxies.find((p) => p.id === editId)!;
+          savedItem = {
+            ...existing,
+            ...parsed.item,
+            updatedAt: now
+          };
+          store.proxies = store.proxies.map((p) => (p.id === editId ? savedItem : p));
+        } else {
+          savedItem = {
+            id: "px_" + crypto.randomUUID().slice(0, 12),
+            ...parsed.item,
+            isActive: false,
+            lastLatencyMs: 0,
+            lastCheckOk: null,
+            lastCheckedAt: 0,
+            createdAt: now,
+            updatedAt: now
+          };
+          store.proxies.unshift(savedItem);
+        }
+        const nextActiveId = shouldActivate ? savedItem.id : store.activeId;
+        await saveBrowserProxyStore(store.proxies, nextActiveId);
+        const updatedStore = await loadBrowserProxyStore();
+        return json({
+          success: true,
+          proxy: updatedStore.proxies.find((p) => p.id === savedItem.id) || savedItem,
+          proxies: updatedStore.proxies,
+          activeId: updatedStore.activeId
+        });
+      }
+
+      if (url.pathname === "/api/admin/proxies/activate" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const id = String(bodyData?.id || "").trim();
+        const activeFlag = bodyData?.active !== false;
+        const store = await loadBrowserProxyStore();
+        if (activeFlag && (!id || !store.proxies.some((p) => p.id === id))) {
+          return json({ error: "البروكسي غير موجود" }, 404);
+        }
+        const nextActiveId = activeFlag ? id : "";
+        await saveBrowserProxyStore(store.proxies, nextActiveId);
+        const updatedStore = await loadBrowserProxyStore();
+        return json({ success: true, proxies: updatedStore.proxies, activeId: updatedStore.activeId });
+      }
+
+      if (url.pathname === "/api/admin/proxies/test" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const id = String(bodyData?.id || "").trim();
+        const store = await loadBrowserProxyStore();
+        const target = id ? store.proxies.find((p) => p.id === id) : null;
+        if (!target) return json({ error: "البروكسي غير موجود" }, 404);
+
+        const started = Date.now();
+        let ok = false;
+        let detail = "";
+        try {
+          if (target.type === "vps" && target.vpsUrl) {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 5000);
+            const r = await fetch(`${target.vpsUrl}/health`, { signal: ctrl.signal }).catch(() => null);
+            clearTimeout(t);
+            ok = Boolean(r && r.status < 500);
+            detail = r ? `HTTP ${r.status}` : "تعذر الوصول إلى خادم VPS";
+          } else {
+            const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(target.host);
+            if (isIp) {
+              ok = true;
+              detail = `عنوان IP جاهز (${target.host}:${target.port})`;
+            } else {
+              const ctrl = new AbortController();
+              const t = setTimeout(() => ctrl.abort(), 4500);
+              const doh = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(target.host)}&type=A`, {
+                headers: { Accept: "application/dns-json" },
+                signal: ctrl.signal
+              }).catch(() => null);
+              clearTimeout(t);
+              if (doh && doh.ok) {
+                const dohJson: any = await doh.json().catch(() => ({}));
+                const hasAnswer = Array.isArray(dohJson?.Answer) && dohJson.Answer.length > 0;
+                ok = hasAnswer;
+                detail = hasAnswer ? `DNS صالح (${dohJson.Answer[0]?.data || target.host})` : "تعذر حل اسم النطاق";
+              } else {
+                ok = false;
+                detail = "فشل فحص DNS";
+              }
+            }
+          }
+        } catch (err: any) {
+          ok = false;
+          detail = err?.message || "فشل الاختبار";
+        }
+        const latencyMs = Math.max(1, Date.now() - started);
+        store.proxies = store.proxies.map((p) =>
+          p.id === target.id
+            ? { ...p, lastLatencyMs: latencyMs, lastCheckOk: ok, lastCheckedAt: Date.now() }
+            : p
+        );
+        await saveBrowserProxyStore(store.proxies, store.activeId);
+        return json({ success: true, ok, latencyMs, detail, proxies: store.proxies });
+      }
+
+      if ((url.pathname === "/api/admin/proxies" || url.pathname === "/api/admin/proxies/delete") && (method === "DELETE" || method === "POST")) {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = method === "POST" ? await request.json().catch(() => ({})) : {};
+        const id = String(url.searchParams.get("id") || bodyData?.id || "").trim();
+        if (!id) return json({ error: "معرف البروكسي مطلوب" }, 400);
+        const store = await loadBrowserProxyStore();
+        const remaining = store.proxies.filter((p) => p.id !== id);
+        const nextActiveId = store.activeId === id ? (remaining[0]?.id || "") : store.activeId;
+        await saveBrowserProxyStore(remaining, nextActiveId);
+        const updatedStore = await loadBrowserProxyStore();
+        return json({ success: true, proxies: updatedStore.proxies, activeId: updatedStore.activeId });
+      }
+
       if (url.pathname === "/api/web-proxy/config" && (method === "GET" || method === "POST")) {
         if (method === "GET") {
           let kvVps = "";

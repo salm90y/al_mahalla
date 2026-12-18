@@ -23,6 +23,7 @@ import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
 import com.almahala.admin.model.AdminAgoraConfig
+import com.almahala.admin.model.AdminBrowserProxyItem
 import com.almahala.admin.model.AdminZegoConfig
 import com.almahala.admin.model.ZegoDiagnosticEntry
 import com.almahala.admin.model.ZegoDiagnosticsBundle
@@ -2035,6 +2036,175 @@ object AdminApiClient {
         executeWithFallback(context, "/api/admin/room-media/delete", "POST", body.toString()) { ok, _, err ->
             callback(ok, err)
         }
+    }
+
+    fun fetchBrowserProxies(
+        context: Context,
+        callback: (Boolean, List<AdminBrowserProxyItem>, String?, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/proxies", "GET", null) { ok, raw, err ->
+            if (!ok) {
+                callback(false, emptyList(), null, err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(raw)
+                val arr = json.optJSONArray("proxies") ?: JSONArray()
+                val activeId = json.optString("activeId", "")
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, list, activeId, null)
+            } catch (e: Exception) {
+                callback(false, emptyList(), null, e.message ?: "تعذر تحليل قائمة البروكسي")
+            }
+        }
+    }
+
+    fun saveBrowserProxy(
+        context: Context,
+        id: String? = null,
+        type: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        vpsUrl: String,
+        label: String,
+        proxyLink: String = "",
+        activate: Boolean = true,
+        callback: (Boolean, List<AdminBrowserProxyItem>, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            if (!id.isNullOrBlank()) put("id", id.trim())
+            put("type", type.trim().lowercase())
+            put("host", host.trim())
+            put("port", port)
+            put("username", username.trim())
+            put("password", password)
+            put("vpsUrl", vpsUrl.trim())
+            put("label", label.trim())
+            if (proxyLink.isNotBlank()) put("proxyLink", proxyLink.trim())
+            put("activate", activate)
+        }
+        executeWithFallback(context, "/api/admin/proxies", "POST", body.toString()) { ok, raw, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(raw)
+                val arr = json.optJSONArray("proxies") ?: JSONArray()
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, list, null)
+            } catch (e: Exception) {
+                callback(false, emptyList(), e.message)
+            }
+        }
+    }
+
+    fun activateBrowserProxy(
+        context: Context,
+        id: String,
+        active: Boolean,
+        callback: (Boolean, List<AdminBrowserProxyItem>, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("id", id)
+            put("active", active)
+        }
+        executeWithFallback(context, "/api/admin/proxies/activate", "POST", body.toString()) { ok, raw, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(raw).optJSONArray("proxies") ?: JSONArray()
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, list, null)
+            } catch (e: Exception) {
+                callback(false, emptyList(), e.message)
+            }
+        }
+    }
+
+    fun testBrowserProxy(
+        context: Context,
+        id: String,
+        callback: (Boolean, Boolean, Int, String, List<AdminBrowserProxyItem>) -> Unit
+    ) {
+        val body = JSONObject().apply { put("id", id) }
+        executeWithFallback(context, "/api/admin/proxies/test", "POST", body.toString()) { ok, raw, err ->
+            if (!ok) {
+                callback(false, false, 0, err ?: "فشل الفحص", emptyList())
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(raw)
+                val checkOk = json.optBoolean("ok", false)
+                val latencyMs = json.optInt("latencyMs", 0)
+                val detail = json.optString("detail", "")
+                val arr = json.optJSONArray("proxies") ?: JSONArray()
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, checkOk, latencyMs, detail, list)
+            } catch (e: Exception) {
+                callback(false, false, 0, e.message ?: "فشل الفحص", emptyList())
+            }
+        }
+    }
+
+    fun deleteBrowserProxy(
+        context: Context,
+        id: String,
+        callback: (Boolean, List<AdminBrowserProxyItem>, String?) -> Unit
+    ) {
+        val body = JSONObject().apply { put("id", id) }
+        executeWithFallback(context, "/api/admin/proxies/delete", "POST", body.toString()) { ok, raw, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(raw).optJSONArray("proxies") ?: JSONArray()
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, list, null)
+            } catch (e: Exception) {
+                callback(false, emptyList(), e.message)
+            }
+        }
+    }
+
+    private fun parseBrowserProxyItem(o: JSONObject): AdminBrowserProxyItem {
+        val checkOk = if (o.isNull("lastCheckOk")) null else o.optBoolean("lastCheckOk", false)
+        return AdminBrowserProxyItem(
+            id = o.optString("id", ""),
+            label = o.optString("label", ""),
+            type = o.optString("type", "socks5").lowercase().ifBlank { "socks5" },
+            host = o.optString("host", ""),
+            port = o.optInt("port", 1080),
+            username = o.optString("username", ""),
+            password = o.optString("password", ""),
+            vpsUrl = o.optString("vpsUrl", ""),
+            isActive = o.optBoolean("isActive", false),
+            lastLatencyMs = o.optInt("lastLatencyMs", 0),
+            lastCheckOk = checkOk,
+            lastCheckedAt = o.optLong("lastCheckedAt", 0L),
+            createdAt = o.optLong("createdAt", 0L),
+            updatedAt = o.optLong("updatedAt", 0L)
+        )
     }
 
     private fun parseRoomMediaItem(context: Context, o: JSONObject): com.almahala.admin.model.AdminRoomMediaItem {

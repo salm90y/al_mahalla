@@ -738,6 +738,10 @@ fun YouTubeRoomScreen(
                     val alreadyPendingSameSeek = YouTubeRoomPlaybackHolder.pendingSeekSec > 0.5f &&
                         kotlin.math.abs(YouTubeRoomPlaybackHolder.pendingSeekSec - targetTime) <= 1.2f
 
+                    val actualMatches = YouTubeRoomPlaybackHolder.isUnderlyingPlayerActuallyPlaying() == effIsPlaying
+                    val playerActiveReady = YouTubeRoomPlaybackHolder.isMediaPrepared ||
+                        (YouTubeRoomPlaybackHolder.useWebViewFallback && YouTubeRoomPlaybackHolder.isWebPlayerReady)
+
                     YouTubeRoomPlaybackHolder.applyRemoteState(holdDurationMs = 1100L) {
                         if (shouldSeek && !alreadyPendingSameSeek) {
                             YouTubeRoomPlaybackHolder.seekTo(targetTime, fromRemoteSync = true)
@@ -749,6 +753,12 @@ fun YouTubeRoomScreen(
                                 play = effIsPlaying,
                                 fromSystemInterrupt = true,
                                 fromRemoteSync = true
+                            )
+                        } else if (!currentIsHost && !YouTubeRoomPlaybackHolder.isResolvingStream && playerActiveReady && !actualMatches) {
+                            YouTubeRoomPlaybackHolder.forceReapplyPlaybackToUnderlyingPlayer(
+                                context = context,
+                                play = effIsPlaying,
+                                seekSec = if (shouldSeek && !alreadyPendingSameSeek) targetTime else null
                             )
                         }
                     }
@@ -1388,8 +1398,8 @@ fun YouTubeRoomScreen(
                                 context = context,
                                 roomId = roomId,
                                 video = latestItem,
-                                autoPlay = if (currentIsHost) YouTubeRoomPlaybackHolder.isPlaying else false,
-                                seekSec = YouTubeRoomPlaybackHolder.pendingSeekSec,
+                                autoPlay = if (currentIsHost) YouTubeRoomPlaybackHolder.isPlaying else (if (hasReceivedMasterState) masterIsPlaying else false),
+                                seekSec = if (!currentIsHost && hasReceivedMasterState) computeExpectedMasterTime() else YouTubeRoomPlaybackHolder.pendingSeekSec,
                                 fromRemoteSync = !currentIsHost
                             )
                         }
@@ -1427,6 +1437,7 @@ fun YouTubeRoomScreen(
     // Reconcile ordinary members quietly after buffering or unexpected local player transitions without emitting anything
     LaunchedEffect(roomId) {
         var lastUnbufferedReconcileAtMs = 0L
+        var lastWatchdogKickAtMs = 0L
         YouTubeRoomPlaybackHolder.liveMasterStateProvider = {
             Triple(hasReceivedMasterState, computeExpectedMasterTime(), masterIsPlaying)
         }
@@ -1446,14 +1457,46 @@ fun YouTubeRoomScreen(
                     if (drift >= 1.5f) {
                         YouTubeRoomPlaybackHolder.seekTo(expectedTime, fromRemoteSync = true)
                     }
-                    if (YouTubeRoomPlaybackHolder.isPlaying != masterIsPlaying) {
+                    if (YouTubeRoomPlaybackHolder.isPlaying != masterIsPlaying ||
+                        YouTubeRoomPlaybackHolder.isUnderlyingPlayerActuallyPlaying() != masterIsPlaying
+                    ) {
                         webViewRecoveryAttempts = 0
-                        YouTubeRoomPlaybackHolder.setPlaybackPlaying(
+                        YouTubeRoomPlaybackHolder.forceReapplyPlaybackToUnderlyingPlayer(
                             context = context,
                             play = masterIsPlaying,
-                            fromSystemInterrupt = true,
-                            fromRemoteSync = true
+                            seekSec = if (drift >= 1.5f) expectedTime else null
                         )
+                    }
+                }
+            }
+        }
+        while (!isRoomDisposed) {
+            delay(1200L)
+            if (!currentIsHost &&
+                hasReceivedMasterState &&
+                masterVideoId.isNotBlank() &&
+                !YouTubeRoomPlaybackHolder.isResolvingStream &&
+                YouTubeRoomPlaybackHolder.currentVideo.id == masterVideoId
+            ) {
+                val playerReady = YouTubeRoomPlaybackHolder.isMediaPrepared ||
+                    (YouTubeRoomPlaybackHolder.useWebViewFallback &&
+                        (YouTubeRoomPlaybackHolder.isWebPlayerReady || YouTubeRoomPlaybackHolder.actualWebViewPlayerState != -1))
+                if (playerReady) {
+                    val expectedTime = computeExpectedMasterTime()
+                    val drift = kotlin.math.abs(YouTubeRoomPlaybackHolder.currentPositionSec - expectedTime)
+                    val holderMismatch = YouTubeRoomPlaybackHolder.isPlaying != masterIsPlaying
+                    val actualMismatch = YouTubeRoomPlaybackHolder.isUnderlyingPlayerActuallyPlaying() != masterIsPlaying
+                    val nowMs = System.currentTimeMillis()
+                    if ((holderMismatch || actualMismatch) && (nowMs - lastWatchdogKickAtMs >= 1400L)) {
+                        lastWatchdogKickAtMs = nowMs
+                        YouTubeRoomPlaybackHolder.forceReapplyPlaybackToUnderlyingPlayer(
+                            context = context,
+                            play = masterIsPlaying,
+                            seekSec = if (drift >= 2.0f) expectedTime else null
+                        )
+                    } else if (drift >= 2.4f && YouTubeRoomPlaybackHolder.pendingSeekSec <= 0.5f && (nowMs - lastWatchdogKickAtMs >= 2200L)) {
+                        lastWatchdogKickAtMs = nowMs
+                        YouTubeRoomPlaybackHolder.seekTo(expectedTime, fromRemoteSync = true)
                     }
                 }
             }
@@ -2007,7 +2050,7 @@ function onYouTubeIframeAPIReady(){
     var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
     if(!initId)return;
     player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:$ap,controls:0,disablekb:1,fs:0,rel:0,modestbranding:1,cc_load_policy:0,showinfo:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
-      onReady:function(e){isPlayerReady=true;setApplyingRemote(1100);try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});if(!pendingPlayState)e.target.pauseVideo();pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){var curT=0;try{curT=e.target.getCurrentTime()||0;}catch(_){}if(Math.abs(curT-pendingSeek)>=0.8){e.target.seekTo(pendingSeek,true);}pendingSeek=null;}if(!pendingPlayState){e.target.pauseVideo();}else{var pst=-1;try{pst=e.target.getPlayerState();}catch(_){}if(pst!==1&&pst!==3){e.target.playVideo();}}}}catch(err){}},
+      onReady:function(e){isPlayerReady=true;setApplyingRemote(1100);try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});if(!pendingPlayState)e.target.pauseVideo();pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){var curT=0;try{curT=e.target.getCurrentTime()||0;}catch(_){}if(Math.abs(curT-pendingSeek)>=0.8){e.target.seekTo(pendingSeek,true);}pendingSeek=null;}if(!pendingPlayState){e.target.pauseVideo();}else{var pst=-1;try{pst=e.target.getPlayerState();}catch(_){}if(pst!==1&&pst!==3){e.target.playVideo();}}}if(window.AndroidBridge&&window.AndroidBridge.onWebPlayerReady){window.AndroidBridge.onWebPlayerReady();}setTimeout(function(){try{if(pendingPlayState&&player&&isPlayerReady){var st=player.getPlayerState?player.getPlayerState():-1;if(st!==1&&st!==3){setApplyingRemote(1100);player.playVideo();}}}catch(_){}},550);}catch(err){}},
       onStateChange:function(e){
         if(e.data===1){
           hasStartedPlaying=true;
@@ -2017,27 +2060,25 @@ function onYouTubeIframeAPIReady(){
           resetCounterTimer=setTimeout(function(){if(pendingPlayState&&player&&isPlayerReady&&player.getPlayerState&&player.getPlayerState()===1){autoRetryCount=0;}},3000);
           if(!isApplyingRemoteState&&window.AndroidBridge&&window.AndroidBridge.reportUnbuffered){window.AndroidBridge.reportUnbuffered();}
         }
-        if(e.data===2){
+        if(e.data===2||e.data===5){
           if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}
-          if(!hasStartedPlaying||isApplyingRemoteState)return;
-          if(pendingPlayState){
-            if(autoRetryCount<4 && (Date.now()-lastAutoRetryAt)>=1800){
+          if(pendingPlayState&&!isApplyingRemoteState){
+            if(autoRetryCount<6&&(Date.now()-lastAutoRetryAt)>=1300){
               if(retryTimer)clearTimeout(retryTimer);
               retryTimer=setTimeout(function(){
                 retryTimer=null;
                 if(!pendingPlayState||!player||!isPlayerReady||isApplyingRemoteState)return;
                 var st=player.getPlayerState?player.getPlayerState():-1;
-                if(st===2||st===5){lastAutoRetryAt=Date.now();autoRetryCount++;try{setApplyingRemote(1000);player.playVideo();}catch(err){}}
+                if(st===2||st===5||st===-1){lastAutoRetryAt=Date.now();autoRetryCount++;try{setApplyingRemote(1000);player.playVideo();}catch(err){}}
               },450);
             }
-            return;
           }
         }
-        if(!isApplyingRemoteState&&window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);
+        if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);
       },
       onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}
     }});
-    setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0;if(d>0&&window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d);}}catch(e){}},350);
+    setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0,st=(typeof player.getPlayerState==='function')?player.getPlayerState():-1;if(window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d,st);}}catch(e){}},350);
   }catch(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(999);}
 }
 function playVideo(){pendingPlayState=true;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.playVideo();}}catch(e){}}
@@ -2331,6 +2372,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                                     window.__almahalaTargetInitSec = 0;
                                                                   }
                                                                   if (!window.__almahalaInitialEnforced && v.readyState >= 1 && !isAdActive(mp)) {
+                                                                    if (!window.__almahalaNotifiedReady && window.AndroidBridge && window.AndroidBridge.onWebPlayerReady) {
+                                                                      window.__almahalaNotifiedReady = true;
+                                                                      window.AndroidBridge.onWebPlayerReady();
+                                                                    }
                                                                     if (window.__almahalaWantPlay) {
                                                                       if (!v.seeking) {
                                                                         window.__almahalaInitialEnforced = true;
@@ -2340,11 +2385,19 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                                       window.__almahalaInitialEnforced = true;
                                                                       if (!v.paused) window.pauseVideo();
                                                                     }
+                                                                  } else if (window.__almahalaWantPlay && v.paused && !v.seeking && !v.ended && v.readyState >= 2 && !window.__almahalaApplyingRemote && !isAdActive(mp)) {
+                                                                    var nowTick = Date.now();
+                                                                    if ((window.__almahalaRecoveryCount || 0) < 6 && (nowTick - (window.__almahalaLastRecoveryAt || 0)) >= 1400) {
+                                                                      window.__almahalaLastRecoveryAt = nowTick;
+                                                                      window.__almahalaRecoveryCount = (window.__almahalaRecoveryCount || 0) + 1;
+                                                                      window.playVideo();
+                                                                    }
                                                                   }
                                                                   if(window.AndroidBridge && window.AndroidBridge.reportTime && !isAdActive(mp)){
                                                                     var c = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
                                                                     var d = (mp && typeof mp.getDuration === 'function') ? (mp.getDuration()||0) : (v.duration||0);
-                                                                    if(d > 0 && isFinite(d)) window.AndroidBridge.reportTime(c, d);
+                                                                    var st = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : (v.paused ? (v.readyState < 2 ? 3 : 2) : 1);
+                                                                    window.AndroidBridge.reportTime(c, (d > 0 && isFinite(d)) ? d : 0, st);
                                                                   }
                                                                 }
                                                               }, 350);
@@ -2352,6 +2405,10 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                             var v = getV();
                                                             if(v){
                                                               bindWatchVideoEvents(v);
+                                                              if (!window.__almahalaNotifiedReady && window.AndroidBridge && window.AndroidBridge.onWebPlayerReady) {
+                                                                window.__almahalaNotifiedReady = true;
+                                                                window.AndroidBridge.onWebPlayerReady();
+                                                              }
                                                               window.__almahalaInitialEnforced = true;
                                                               if(window.__almahalaWantPlay){ window.playVideo(); } else { window.pauseVideo(); }
                                                             }
@@ -2373,6 +2430,15 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                         addJavascriptInterface(
                                             object {
                                                 @JavascriptInterface
+                                                fun onWebPlayerReady() {
+                                                    mainHandler.post {
+                                                        if (!isRoomDisposed) {
+                                                            YouTubeRoomPlaybackHolder.onWebViewPlayerReady()
+                                                        }
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
                                                 fun reportTime(curr: Float, dur: Float) {
                                                     mainHandler.post {
                                                         YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur)
@@ -2380,9 +2446,18 @@ function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRet
                                                 }
 
                                                 @JavascriptInterface
+                                                fun reportTime(curr: Float, dur: Float, state: Int) {
+                                                    mainHandler.post {
+                                                        YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur, state)
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
                                                 fun reportState(state: Int) {
                                                     mainHandler.post {
-                                                        if (isRoomDisposed || YouTubeRoomPlaybackHolder.isApplyingRemoteState) return@post
+                                                        if (isRoomDisposed) return@post
+                                                        YouTubeRoomPlaybackHolder.updateWebViewActualState(state)
+                                                        if (YouTubeRoomPlaybackHolder.isApplyingRemoteState) return@post
                                                         if (state == 1) {
                                                             hasWebViewPlayedForCurrentVideo = true
                                                             if (!YouTubeRoomPlaybackHolder.isPlaying) {

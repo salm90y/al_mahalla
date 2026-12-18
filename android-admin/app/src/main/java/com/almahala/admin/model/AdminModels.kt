@@ -263,6 +263,23 @@ data class AdminRoomMediaItem(
     val updatedAt: Long = 0L
 )
 
+data class AdminBrowserProxyItem(
+    val id: String = "",
+    val label: String = "",
+    val type: String = "socks5", // "socks5" | "http" | "https" | "vps"
+    val host: String = "",
+    val port: Int = 1080,
+    val username: String = "",
+    val password: String = "",
+    val vpsUrl: String = "",
+    val isActive: Boolean = false,
+    val lastLatencyMs: Int = 0,
+    val lastCheckOk: Boolean? = null,
+    val lastCheckedAt: Long = 0L,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

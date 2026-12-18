@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.almahala.admin.model.AdminBroadcast
+import com.almahala.admin.model.AdminBrowserProxyItem
 import com.almahala.admin.model.AdminCallActivity
 import com.almahala.admin.model.AdminCategorizedContent
 import com.almahala.admin.model.AdminRoomPermissions
@@ -89,6 +90,13 @@ import com.almahala.admin.model.R2MediaFile
 import com.almahala.admin.model.formatByteSize
 import com.almahala.admin.model.formatTimestampArabic
 import com.almahala.admin.network.AdminApiClient
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.ui.text.input.VisualTransformation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -116,6 +124,7 @@ fun AdminDashboardRoot(
     var recentCalls by remember { mutableStateOf<List<AdminCallActivity>>(emptyList()) }
     var categorizedContent by remember { mutableStateOf(AdminCategorizedContent()) }
     var appUpdates by remember { mutableStateOf<List<AppUpdateRelease>>(emptyList()) }
+    var browserProxies by remember { mutableStateOf<List<AdminBrowserProxyItem>>(emptyList()) }
     var contentFilterUser by remember { mutableStateOf<AdminUser?>(null) }
     var isLoadingContent by remember { mutableStateOf(false) }
     var syncEpoch by remember { mutableIntStateOf(0) }
@@ -200,6 +209,9 @@ fun AdminDashboardRoot(
         }
         AdminApiClient.fetchAppUpdates(context) { ok, list, _ ->
             if (ok) appUpdates = list
+        }
+        AdminApiClient.fetchBrowserProxies(context) { ok, list, _, _ ->
+            if (ok) browserProxies = list
         }
         isLoadingContent = true
         val uidFilter = contentFilterUser?.let { it.id.ifBlank { it.username } }
@@ -500,9 +512,11 @@ fun AdminDashboardRoot(
                     4 -> SystemSettingsTab(
                         manager = currentManager,
                         stats = stats,
+                        activeProxy = browserProxies.firstOrNull { it.isActive },
                         isDark = isDark,
                         onToggleTheme = onToggleTheme,
                         onOpenAppUpdates = { selectedTab = 5 },
+                        onOpenProxyManager = { selectedTab = 8 },
                         onRefresh = { refreshAllData() },
                         onSignOut = onSignOut
                     )
@@ -515,6 +529,12 @@ fun AdminDashboardRoot(
                     7 -> AdminRoomMediaTab(
                         users = allUsers,
                         isDark = isDark
+                    )
+                    8 -> AdminProxyManagerTab(
+                        proxies = browserProxies,
+                        isDark = isDark,
+                        onProxiesChanged = { updatedList -> browserProxies = updatedList },
+                        onBack = { selectedTab = 4 }
                     )
                 }
             }
@@ -2521,9 +2541,11 @@ private fun AppUpdatesConsoleTab(
 private fun SystemSettingsTab(
     manager: AdminUser,
     stats: AdminStats?,
+    activeProxy: AdminBrowserProxyItem?,
     isDark: Boolean,
     onToggleTheme: (Boolean) -> Unit,
     onOpenAppUpdates: () -> Unit,
+    onOpenProxyManager: () -> Unit,
     onRefresh: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -2598,6 +2620,49 @@ private fun SystemSettingsTab(
                         Text("الوضع الداكن لمركز العمليات", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                     }
                     Switch(checked = isDark, onCheckedChange = onToggleTheme)
+                }
+            }
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(1.dp, if (activeProxy != null) CommandCyan.copy(alpha = 0.65f) else border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenProxyManager() }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Shield, contentDescription = null, tint = if (activeProxy != null) CommandCyan else primaryAccent)
+                        Column {
+                            Text("بروكسي متصفح M3U (نظام تيليجرام)", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            Text(
+                                text = if (activeProxy != null) {
+                                    "مفعل: ${activeProxy.type.uppercase()} • ${if (activeProxy.type == "vps") activeProxy.vpsUrl else "${activeProxy.host}:${activeProxy.port}"}"
+                                } else {
+                                    "إضافة وتفعيل بروكسي SOCKS5 / HTTP / VPS للمتصفح"
+                                },
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = if (activeProxy != null) CommandCyan else textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Icon(Icons.Default.Settings, contentDescription = null, tint = if (activeProxy != null) CommandCyan else primaryAccent)
                 }
             }
         }
@@ -2817,5 +2882,758 @@ private fun ServerHealthRow(
             tint = if (healthy) CommandEmerald else CommandGold,
             modifier = Modifier.size(18.dp)
         )
+    }
+}
+
+@Composable
+private fun AdminProxyManagerTab(
+    proxies: List<AdminBrowserProxyItem>,
+    isDark: Boolean,
+    onProxiesChanged: (List<AdminBrowserProxyItem>) -> Unit,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
+    val elevated = if (isDark) ConsoleElevatedDark else ConsoleElevatedLight
+    val border = if (isDark) ConsoleBorderDark else ConsoleBorderLight
+    val textPrimary = if (isDark) ConsoleTextPrimaryDark else ConsoleTextPrimaryLight
+    val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
+    val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
+
+    var isBusy by remember { mutableStateOf(false) }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var selectedType by remember { mutableStateOf("socks5") } // socks5 | http | https | vps
+    var hostInput by remember { mutableStateOf("") }
+    var portInput by remember { mutableStateOf("1080") }
+    var usernameInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var vpsUrlInput by remember { mutableStateOf("") }
+    var labelInput by remember { mutableStateOf("") }
+    var quickLinkInput by remember { mutableStateOf("") }
+    var localTestStatusMap by remember { mutableStateOf<Map<String, Pair<Boolean, String>>>(emptyMap()) }
+    var testingProxyId by remember { mutableStateOf<String?>(null) }
+
+    fun reloadList() {
+        isBusy = true
+        AdminApiClient.fetchBrowserProxies(context) { ok, list, _, err ->
+            isBusy = false
+            if (ok) {
+                onProxiesChanged(list)
+            } else if (!err.isNullOrBlank()) {
+                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        reloadList()
+    }
+
+    fun resetForm() {
+        editingId = null
+        selectedType = "socks5"
+        hostInput = ""
+        portInput = "1080"
+        usernameInput = ""
+        passwordInput = ""
+        vpsUrlInput = ""
+        labelInput = ""
+        quickLinkInput = ""
+    }
+
+    fun parseQuickLinkToFields(rawLink: String): Boolean {
+        val raw = rawLink.trim()
+        if (raw.isEmpty()) return false
+        return try {
+            when {
+                raw.startsWith("tg://", ignoreCase = true) ||
+                    raw.contains("t.me/", ignoreCase = true) ||
+                    raw.contains("telegram.me/", ignoreCase = true) -> {
+                    val normalized = if (raw.startsWith("tg://", ignoreCase = true)) {
+                        "https://t.me/" + raw.substringAfter("://")
+                    } else raw
+                    val uri = Uri.parse(normalized)
+                    val s = uri.getQueryParameter("server").orEmpty().trim()
+                    val p = uri.getQueryParameter("port").orEmpty().trim()
+                    val u = uri.getQueryParameter("user").orEmpty().trim()
+                    val pw = uri.getQueryParameter("pass").orEmpty().trim()
+                    if (s.isNotBlank() && p.isNotBlank()) {
+                        selectedType = "socks5"
+                        hostInput = s
+                        portInput = p
+                        usernameInput = u
+                        passwordInput = pw
+                        if (labelInput.isBlank()) labelInput = "Telegram • $s"
+                        true
+                    } else false
+                }
+                raw.startsWith("socks5://", ignoreCase = true) ||
+                    raw.startsWith("socks://", ignoreCase = true) ||
+                    raw.startsWith("http://", ignoreCase = true) ||
+                    raw.startsWith("https://", ignoreCase = true) -> {
+                    val uri = Uri.parse(raw)
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    val h = uri.host.orEmpty().trim()
+                    val portNum = uri.port
+                    if (selectedType == "vps" && (scheme == "http" || scheme == "https")) {
+                        vpsUrlInput = raw.trimEnd('/')
+                        true
+                    } else if (portNum > 0 || scheme.startsWith("socks")) {
+                        selectedType = when (scheme) {
+                            "socks", "socks5" -> "socks5"
+                            "https" -> "https"
+                            else -> "http"
+                        }
+                        hostInput = h
+                        portInput = (if (portNum > 0) portNum else if (selectedType == "https") 443 else if (selectedType == "http") 8080 else 1080).toString()
+                        val userInfo = uri.userInfo.orEmpty()
+                        if (userInfo.contains(":")) {
+                            usernameInput = Uri.decode(userInfo.substringBefore(":"))
+                            passwordInput = Uri.decode(userInfo.substringAfter(":"))
+                        } else if (userInfo.isNotBlank()) {
+                            usernameInput = Uri.decode(userInfo)
+                        }
+                        if (labelInput.isBlank() && h.isNotBlank()) labelInput = "${selectedType.uppercase()} • $h"
+                        h.isNotBlank()
+                    } else if (scheme == "http" || scheme == "https") {
+                        selectedType = "vps"
+                        vpsUrlInput = raw.trimEnd('/')
+                        if (labelInput.isBlank() && h.isNotBlank()) labelInput = h
+                        true
+                    } else false
+                }
+                raw.contains(":") -> {
+                    val parts = raw.split(":").map { it.trim() }
+                    if (parts.size >= 2 && parts[0].isNotBlank() && parts[1].toIntOrNull() != null) {
+                        selectedType = "socks5"
+                        hostInput = parts[0]
+                        portInput = parts[1]
+                        if (parts.size >= 3) usernameInput = parts[2]
+                        if (parts.size >= 4) passwordInput = parts[3]
+                        if (labelInput.isBlank()) labelInput = "SOCKS5 • ${parts[0]}"
+                        true
+                    } else false
+                }
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    val activeProxy = proxies.firstOrNull { it.isActive }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.ArrowForward, contentDescription = "رجوع", tint = primaryAccent)
+                    }
+                    Column {
+                        Text(
+                            text = "إعدادات البروكسي (نظام تيليجرام)",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                        Text(
+                            text = "يرتبط مباشرة بزر الدرع في متصفح غرفة M3U",
+                            fontSize = 11.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textMuted
+                        )
+                    }
+                }
+                IconButton(onClick = { reloadList() }, enabled = !isBusy) {
+                    Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryAccent)
+                }
+            }
+        }
+
+        // Master Telegram-style Toggle Card
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(1.dp, if (activeProxy != null) primaryAccent.copy(alpha = 0.6f) else border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = if (activeProxy != null) primaryAccent else textMuted
+                        )
+                        Column {
+                            Text(
+                                text = "استخدام البروكسي",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = if (activeProxy != null) {
+                                    "${activeProxy.type.uppercase()} • ${if (activeProxy.type == "vps") activeProxy.vpsUrl else "${activeProxy.host}:${activeProxy.port}"}"
+                                } else {
+                                    "متوقف — اختر أو أضف بروكسي بالأسفل"
+                                },
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = if (activeProxy != null) primaryAccent else textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = activeProxy != null,
+                        enabled = !isBusy && proxies.isNotEmpty(),
+                        onCheckedChange = { wantOn ->
+                            val targetId = if (wantOn) (proxies.firstOrNull()?.id.orEmpty()) else (activeProxy?.id.orEmpty())
+                            if (targetId.isBlank()) {
+                                Toast.makeText(context, "أضف بروكسي أولاً", Toast.LENGTH_SHORT).show()
+                                return@Switch
+                            }
+                            isBusy = true
+                            AdminApiClient.activateBrowserProxy(context, targetId, wantOn) { ok, list, err ->
+                                isBusy = false
+                                if (ok) {
+                                    onProxiesChanged(list)
+                                    Toast.makeText(context, if (wantOn) "تم تفعيل البروكسي للمتصفح" else "تم إيقاف البروكسي", Toast.LENGTH_SHORT).show()
+                                } else if (!err.isNullOrBlank()) {
+                                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // Quick Telegram / URI Paste Card
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(1.dp, border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Default.Link, contentDescription = null, tint = CommandCyan, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "لصق رابط بروكسي سريع (تيليجرام / SOCKS5 / HTTP)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                    }
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        OutlinedTextField(
+                            value = quickLinkInput,
+                            onValueChange = { quickLinkInput = it },
+                            placeholder = {
+                                Text("tg://socks?server=...&port=... أو socks5://user:pass@ip:port", fontSize = 11.sp)
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (parseQuickLinkToFields(quickLinkInput)) {
+                                    Toast.makeText(context, "تم استخراج البيانات في النموذج", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "صيغة الرابط غير معروفة", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = quickLinkInput.isNotBlank() && !isBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("تحليل للحقول", fontFamily = TajawalFontFamily, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                isBusy = true
+                                AdminApiClient.saveBrowserProxy(
+                                    context = context,
+                                    type = "auto",
+                                    host = "",
+                                    port = 0,
+                                    username = "",
+                                    password = "",
+                                    vpsUrl = "",
+                                    label = labelInput.trim(),
+                                    proxyLink = quickLinkInput.trim(),
+                                    activate = true
+                                ) { ok, list, err ->
+                                    isBusy = false
+                                    if (ok) {
+                                        onProxiesChanged(list)
+                                        quickLinkInput = ""
+                                        Toast.makeText(context, "تم إضافة البروكسي وتفعيله ✅", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, err ?: "فشل حفظ الرابط", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            },
+                            enabled = quickLinkInput.isNotBlank() && !isBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = CommandCyan, contentColor = Color.Black),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("إضافة وتفعيل", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Manual Telegram-Style Add / Edit Form
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = primaryAccent, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = if (editingId != null) "تعديل البروكسي" else "إضافة بروكسي جديد",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                        }
+                        if (editingId != null) {
+                            TextButton(onClick = { resetForm() }) {
+                                Text("إلغاء التعديل", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = CommandRose)
+                            }
+                        }
+                    }
+
+                    // Protocol Selection Chips (Telegram style: SOCKS5 / HTTP / HTTPS / VPS)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("socks5" to "SOCKS5", "http" to "HTTP", "https" to "HTTPS", "vps" to "VPS").forEach { (protoKey, protoLabel) ->
+                            val isSel = selectedType == protoKey
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isSel) primaryAccent.copy(alpha = 0.18f) else elevated,
+                                border = BorderStroke(1.dp, if (isSel) primaryAccent else border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        selectedType = protoKey
+                                        if (portInput == "1080" && protoKey == "http") portInput = "8080"
+                                        else if (portInput == "8080" && protoKey == "socks5") portInput = "1080"
+                                        else if ((portInput == "1080" || portInput == "8080") && protoKey == "https") portInput = "443"
+                                    }
+                            ) {
+                                Text(
+                                    text = protoLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.Medium,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (isSel) primaryAccent else textMuted,
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    if (selectedType == "vps") {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = vpsUrlInput,
+                                onValueChange = { vpsUrlInput = it },
+                                label = { Text("رابط خادم VPS (https://proxy.example.com)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    } else {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                OutlinedTextField(
+                                    value = hostInput,
+                                    onValueChange = { hostInput = it },
+                                    label = { Text("الخادم (Server / IP)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(2.2f)
+                                )
+                                OutlinedTextField(
+                                    value = portInput,
+                                    onValueChange = { txt -> if (txt.all { it.isDigit() } && txt.length <= 5) portInput = txt },
+                                    label = { Text("المنفذ (Port)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                OutlinedTextField(
+                                    value = usernameInput,
+                                    onValueChange = { usernameInput = it },
+                                    label = { Text("اسم المستخدم (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = passwordInput,
+                                    onValueChange = { passwordInput = it },
+                                    label = { Text("كلمة المرور (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showPassword = !showPassword }) {
+                                            Icon(
+                                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = labelInput,
+                        onValueChange = { labelInput = it },
+                        label = { Text("اسم البروكسي التعريفي (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Button(
+                        onClick = {
+                            val parsedPort = portInput.trim().toIntOrNull() ?: 0
+                            if (selectedType == "vps" && vpsUrlInput.isBlank()) {
+                                Toast.makeText(context, "أدخل رابط خادم VPS", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            if (selectedType != "vps" && (hostInput.isBlank() || parsedPort !in 1..65535)) {
+                                Toast.makeText(context, "تأكد من إدخال الخادم ورقم المنفذ الصحيح (1-65535)", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            isBusy = true
+                            AdminApiClient.saveBrowserProxy(
+                                context = context,
+                                id = editingId,
+                                type = selectedType,
+                                host = hostInput.trim(),
+                                port = parsedPort,
+                                username = usernameInput.trim(),
+                                password = passwordInput,
+                                vpsUrl = vpsUrlInput.trim(),
+                                label = labelInput.trim(),
+                                activate = true
+                            ) { ok, list, err ->
+                                isBusy = false
+                                if (ok) {
+                                    onProxiesChanged(list)
+                                    resetForm()
+                                    Toast.makeText(context, "تم حفظ البروكسي وتفعيله ✅", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, err ?: "فشل حفظ البروكسي", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(containerColor = primaryAccent, contentColor = Color.Black),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    ) {
+                        Text(
+                            text = if (editingId != null) "حفظ التعديلات وتفعيل" else "حفظ وتفعيل البروكسي",
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Saved Proxies List
+        item {
+            Text(
+                text = "قائمة البروكسيات المحفوظة (${proxies.size})",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = textPrimary,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        if (proxies.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = panel,
+                    border = BorderStroke(1.dp, border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp).fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Default.Public, contentDescription = null, tint = textMuted, modifier = Modifier.size(30.dp))
+                        Text("لا توجد بروكسيات مضافة بعد", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                        Text("أضف بروكسي SOCKS5 أو HTTP أو VPS بالأعلى ليعمل فوراً عند الضغط على الدرع في متصفح M3U", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                    }
+                }
+            }
+        } else {
+            items(proxies, key = { it.id }) { px ->
+                val localCheck = localTestStatusMap[px.id]
+                val isTestingThis = testingProxyId == px.id
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (px.isActive) primaryAccent.copy(alpha = 0.08f) else panel,
+                    border = BorderStroke(1.dp, if (px.isActive) primaryAccent else border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (isBusy) return@clickable
+                            isBusy = true
+                            AdminApiClient.activateBrowserProxy(context, px.id, !px.isActive) { ok, list, err ->
+                                isBusy = false
+                                if (ok) {
+                                    onProxiesChanged(list)
+                                    Toast.makeText(
+                                        context,
+                                        if (!px.isActive) "تم تفعيل: ${px.label}" else "تم إيقاف البروكسي",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else if (!err.isNullOrBlank()) {
+                                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (px.isActive) primaryAccent else textMuted.copy(alpha = 0.35f),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp),
+                                            color = (if (px.type == "vps") CommandCyan else primaryAccent).copy(alpha = 0.16f)
+                                        ) {
+                                            Text(
+                                                text = px.type.uppercase(),
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = if (px.type == "vps") CommandCyan else primaryAccent,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = px.label.ifBlank { "${px.host}:${px.port}" },
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = if (px.type == "vps") px.vpsUrl else "${px.host}:${px.port}" + if (px.username.isNotBlank()) " • ${px.username}" else "",
+                                        fontSize = 11.sp,
+                                        color = textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (px.isActive) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = primaryAccent.copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = "متصل",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = primaryAccent,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        val statusLabel = when {
+                            isTestingThis -> "جاري قياس سرعة الاتصال..."
+                            localCheck != null -> localCheck.second
+                            px.lastCheckOk == true -> "متاح (${px.lastLatencyMs} ms)"
+                            px.lastCheckOk == false -> "غير مستجيب"
+                            else -> "اضغط فحص لاختبار الاتصال"
+                        }
+                        val statusColor = when {
+                            isTestingThis -> CommandCyan
+                            localCheck != null -> if (localCheck.first) primaryAccent else CommandRose
+                            px.lastCheckOk == true -> primaryAccent
+                            px.lastCheckOk == false -> CommandRose
+                            else -> textMuted
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = statusLabel,
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = statusColor,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        testingProxyId = px.id
+                                        scope.launch(Dispatchers.IO) {
+                                            val startMs = System.currentTimeMillis()
+                                            val tcpRes: Pair<Boolean, String> = if (px.type == "vps") {
+                                                withContext(Dispatchers.Main) {
+                                                    AdminApiClient.testBrowserProxy(context, px.id) { _, ok, lat, detail, list ->
+                                                        testingProxyId = null
+                                                        if (list.isNotEmpty()) onProxiesChanged(list)
+                                                        localTestStatusMap = localTestStatusMap + (px.id to (ok to (if (ok) "متاح ($lat ms)" else detail)))
+                                                    }
+                                                }
+                                                return@launch
+                                            } else {
+                                                try {
+                                                    val sock = java.net.Socket()
+                                                    sock.connect(java.net.InetSocketAddress(px.host, px.port), 3500)
+                                                    sock.close()
+                                                    val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                                                    true to "متاح مباشر ($ms ms)"
+                                                } catch (e: Throwable) {
+                                                    false to "تعذر الوصول (${e.message ?: "Timeout"})"
+                                                }
+                                            }
+                                            withContext(Dispatchers.Main) {
+                                                testingProxyId = null
+                                                localTestStatusMap = localTestStatusMap + (px.id to tcpRes)
+                                            }
+                                        }
+                                    },
+                                    enabled = !isTestingThis,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(14.dp), tint = CommandCyan)
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("فحص", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = CommandCyan)
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        editingId = px.id
+                                        selectedType = px.type
+                                        hostInput = px.host
+                                        portInput = px.port.toString()
+                                        usernameInput = px.username
+                                        passwordInput = px.password
+                                        vpsUrlInput = px.vpsUrl
+                                        labelInput = px.label
+                                    },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.Edit, contentDescription = "تعديل", tint = textMuted, modifier = Modifier.size(16.dp))
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        isBusy = true
+                                        AdminApiClient.deleteBrowserProxy(context, px.id) { ok, list, err ->
+                                            isBusy = false
+                                            if (ok) {
+                                                onProxiesChanged(list)
+                                                if (editingId == px.id) resetForm()
+                                                Toast.makeText(context, "تم حذف البروكسي", Toast.LENGTH_SHORT).show()
+                                            } else if (!err.isNullOrBlank()) {
+                                                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    enabled = !isBusy,
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "حذف", tint = CommandRose, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

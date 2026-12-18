@@ -5552,4 +5552,63 @@ override fun onResponse(call: Call, response: Response) {
             }
         })
     }
+
+    data class RemoteBrowserProxyConfig(
+        val id: String = "",
+        val label: String = "",
+        val type: String = "", // "socks5" | "http" | "https" | "vps"
+        val host: String = "",
+        val port: Int = 0,
+        val username: String = "",
+        val password: String = "",
+        val vpsUrl: String = ""
+    )
+
+    fun fetchActiveBrowserProxy(
+        context: Context,
+        callback: (Boolean, RemoteBrowserProxyConfig?) -> Unit
+    ) {
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/browser-proxy/active")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        mainHandler.post { callback(false, null) }
+                        return
+                    }
+                    try {
+                        val json = JSONObject(raw)
+                        val configured = json.optBoolean("configured", false)
+                        val pObj = json.optJSONObject("proxy")
+                        if (!configured || pObj == null) {
+                            mainHandler.post { callback(true, null) }
+                            return
+                        }
+                        val cfg = RemoteBrowserProxyConfig(
+                            id = pObj.optString("id", ""),
+                            label = pObj.optString("label", ""),
+                            type = pObj.optString("type", "").lowercase(),
+                            host = pObj.optString("host", ""),
+                            port = pObj.optInt("port", 0),
+                            username = pObj.optString("username", ""),
+                            password = pObj.optString("password", ""),
+                            vpsUrl = pObj.optString("vpsUrl", "").trim().trimEnd('/')
+                        )
+                        mainHandler.post { callback(true, cfg) }
+                    } catch (_: Exception) {
+                        mainHandler.post { callback(false, null) }
+                    }
+                }
+            }
+        })
+    }
 }

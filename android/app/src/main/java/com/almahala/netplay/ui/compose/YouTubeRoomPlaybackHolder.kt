@@ -162,6 +162,12 @@ object YouTubeRoomPlaybackHolder {
     @Volatile var onPlayerReadyOrUnbuffered: (() -> Unit)? = null
     @Volatile var liveMasterStateProvider: (() -> Triple<Boolean, Float, Boolean>)? = null
     @Volatile private var hasHeldNativeAudioFocus = false
+    var actualWebViewPlayerState by mutableIntStateOf(-1)
+        private set
+    var isWebPlayerReady by mutableStateOf(false)
+        private set
+    @Volatile var lastWebViewStateReportedAtMs: Long = 0L
+        private set
     private var lastPendingSeekRetryMs = 0L
     private var pendingSeekRetryCount = 0
 
@@ -404,6 +410,10 @@ object YouTubeRoomPlaybackHolder {
         isMediaPrepared = false
         hasMeasuredDuration = false
         totalDurationSec = 100f
+        actualWebViewPlayerState = -1
+        if (!keepWarmWebView) {
+            isWebPlayerReady = false
+        }
         isPlaying = autoPlay
         if (!fromRemoteSync) {
             lastLocalControlAtMs = System.currentTimeMillis()
@@ -583,6 +593,37 @@ object YouTubeRoomPlaybackHolder {
                                     currentPositionSec = actualPosSec
                                 }
                                 pendingSeekSec = 0f
+                            }
+                            if (!isHostForCurrentRoom) {
+                                val master = liveMasterStateProvider?.invoke()
+                                if (master != null && master.first) {
+                                    val expectedPos = master.second.coerceAtLeast(0f)
+                                    val masterWantPlay = master.third
+                                    val curPosSec = (player.currentPosition.coerceAtLeast(0L)) / 1000f
+                                    if (kotlin.math.abs(curPosSec - expectedPos) >= 1.5f) {
+                                        applyRemoteState(holdDurationMs = 950L) {
+                                            try {
+                                                player.seekTo((expectedPos * 1000f).toLong())
+                                                currentPositionSec = expectedPos
+                                                pendingSeekSec = 0f
+                                            } catch (_: Throwable) {}
+                                        }
+                                    }
+                                    if (isPlaying != masterWantPlay || player.playWhenReady != masterWantPlay || (masterWantPlay && !player.isPlaying)) {
+                                        applyRemoteState(holdDurationMs = 950L) {
+                                            isPlaying = masterWantPlay
+                                            try {
+                                                player.playWhenReady = masterWantPlay
+                                                if (masterWantPlay) {
+                                                    requestMediaAudioFocus(appCtx)
+                                                    player.play()
+                                                } else {
+                                                    player.pause()
+                                                }
+                                            } catch (_: Throwable) {}
+                                        }
+                                    }
+                                }
                             }
                             if (!isApplyingRemoteState) {
                                 onPlayerReadyOrUnbuffered?.invoke()
@@ -911,7 +952,42 @@ object YouTubeRoomPlaybackHolder {
         } catch (_: Throwable) {}
     }
 
-    fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
+    fun onWebViewPlayerReady() {
+        isWebPlayerReady = true
+        if (appContextRef == null) return
+        val master = if (!isHostForCurrentRoom) liveMasterStateProvider?.invoke() else null
+        val targetPlay = if (master != null && master.first) master.third else isPlaying
+        val targetSeek = if (master != null && master.first) master.second.coerceAtLeast(0f) else pendingSeekSec.takeIf { it > 0.5f }
+        applyRemoteState(holdDurationMs = 1100L) {
+            isPlaying = targetPlay
+            if (targetSeek != null && (targetSeek > 1.2f || kotlin.math.abs(currentPositionSec - targetSeek) >= 1.2f)) {
+                currentPositionSec = targetSeek
+                pendingSeekSec = targetSeek
+                evaluateJsInRetainedWebView(
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1400); } " +
+                        "if (typeof seekTo === 'function') { seekTo($targetSeek); }"
+                )
+            }
+            val cmd = if (targetPlay) "playVideo()" else "pauseVideo()"
+            evaluateJsInRetainedWebView(
+                "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } " +
+                    "if (typeof ${if (targetPlay) "playVideo" else "pauseVideo"} === 'function') { $cmd; }"
+            )
+        }
+    }
+
+    fun updateWebViewActualState(state: Int) {
+        actualWebViewPlayerState = state
+        lastWebViewStateReportedAtMs = System.currentTimeMillis()
+        if (state == 1 || state == 2 || state == 3 || state == 5) {
+            isWebPlayerReady = true
+        }
+    }
+
+    fun updateWebViewReportedTime(currSec: Float, durSec: Float, playerState: Int = -99) {
+        if (playerState != -99) {
+            updateWebViewActualState(playerState)
+        }
         if (durSec > 0f) {
             totalDurationSec = durSec
             hasMeasuredDuration = true
@@ -942,6 +1018,64 @@ object YouTubeRoomPlaybackHolder {
                 pendingSeekRetryCount = 0
             }
             currentPositionSec = currSec.coerceAtLeast(0f)
+        }
+    }
+
+    fun isUnderlyingPlayerActuallyPlaying(): Boolean {
+        val player = exoPlayer
+        if (!useWebViewFallback && player != null) {
+            return try {
+                player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (useWebViewFallback) {
+            return actualWebViewPlayerState == 1 || actualWebViewPlayerState == 3
+        }
+        return false
+    }
+
+    fun forceReapplyPlaybackToUnderlyingPlayer(
+        context: Context,
+        play: Boolean,
+        seekSec: Float? = null
+    ) {
+        if (seekSec != null) {
+            seekTo(seekSec, fromRemoteSync = true)
+        }
+        val appCtx = context.applicationContext ?: context
+        appContextRef = appCtx
+        applyRemoteState(holdDurationMs = 1100L) {
+            isPlaying = play
+            val useNativeExo = !useWebViewFallback && exoPlayer != null
+            if (play) {
+                if (useNativeExo) {
+                    requestMediaAudioFocus(appCtx)
+                } else if (hasHeldNativeAudioFocus || audioFocusRequest != null) {
+                    abandonMediaAudioFocus(appCtx)
+                }
+                if (currentVideo.id.isNotBlank()) {
+                    YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, true)
+                }
+            } else {
+                if (currentVideo.id.isNotBlank()) {
+                    YouTubePlaybackService.startOrUpdate(appCtx, currentVideo.title, false)
+                }
+            }
+            val player = exoPlayer
+            if (player != null && !useWebViewFallback) {
+                try {
+                    player.playWhenReady = play
+                    if (play) player.play() else player.pause()
+                } catch (_: Throwable) {}
+            } else if (useWebViewFallback) {
+                val fn = if (play) "playVideo" else "pauseVideo"
+                evaluateJsInRetainedWebView(
+                    "if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } " +
+                        "if (typeof $fn === 'function') { $fn(); }"
+                )
+            }
         }
     }
 
@@ -1113,6 +1247,9 @@ object YouTubeRoomPlaybackHolder {
         lastPendingSeekRetryMs = 0L
         pendingSeekRetryCount = 0
         lastLocalControlAtMs = 0L
+        actualWebViewPlayerState = -1
+        isWebPlayerReady = false
+        lastWebViewStateReportedAtMs = 0L
         isApplyingRemoteState = false
         onPlayerReadyOrUnbuffered = null
         liveMasterStateProvider = null

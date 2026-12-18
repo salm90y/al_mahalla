@@ -94,13 +94,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.net.Authenticator
+import java.net.InetSocketAddress
+import java.net.PasswordAuthentication
+import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -3269,32 +3275,60 @@ private suspend fun probeCapturedStreamMetadata(
 }
 
 private class M3uWebSnifferJsBridge(
-    private val onUrlFound: (String) -> Unit,
-    private val onVideoTapGestureCb: () -> Unit = {},
-    private val onVideoTappedCb: (String, String) -> Unit = { _, _ -> }
+    private val onUrlFound: (String, Boolean) -> Unit,
+    private val onVideoTapGestureCb: (String, Boolean) -> Unit = { _, _ -> },
+    private val onVideoTappedCb: (String, String, String) -> Unit = { _, _, _ -> },
+    private val onSpaRouteChangedCb: (String) -> Unit = {}
 ) {
     @JavascriptInterface
     fun onMediaFound(rawUrl: String?) {
+        onMediaFound(rawUrl, false)
+    }
+
+    @JavascriptInterface
+    fun onMediaFound(rawUrl: String?, isHistoryResource: Boolean) {
         val u = rawUrl?.trim().orEmpty()
         if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
-            onUrlFound(u)
+            onUrlFound(u, isHistoryResource)
         }
     }
 
     @JavascriptInterface
     fun onVideoTapGesture() {
-        onVideoTapGestureCb()
+        onVideoTapGestureCb("", false)
+    }
+
+    @JavascriptInterface
+    fun onVideoTapGesture(pageUrl: String?) {
+        onVideoTapGestureCb(pageUrl?.trim().orEmpty(), false)
+    }
+
+    @JavascriptInterface
+    fun onVideoTapGesture(pageUrl: String?, hasVisibleBlobVideo: Boolean) {
+        onVideoTapGestureCb(pageUrl?.trim().orEmpty(), hasVisibleBlobVideo)
     }
 
     @JavascriptInterface
     fun onVideoElementTapped(rawUrl: String?, pageTitle: String?) {
+        onVideoElementTapped(rawUrl, pageTitle, "")
+    }
+
+    @JavascriptInterface
+    fun onVideoElementTapped(rawUrl: String?, pageTitle: String?, pageUrl: String?) {
         val u = rawUrl?.trim().orEmpty()
         val title = pageTitle?.trim().orEmpty()
+        val pg = pageUrl?.trim().orEmpty()
         if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
-            onVideoTappedCb(u, title)
+            onVideoTappedCb(u, title, pg)
         } else {
-            onVideoTapGestureCb()
+            onVideoTapGestureCb(pg, false)
         }
+    }
+
+    @JavascriptInterface
+    fun onSpaRouteChanged(newPageUrl: String?) {
+        val u = newPageUrl?.trim().orEmpty()
+        if (u.isNotBlank()) onSpaRouteChangedCb(u)
     }
 }
 
@@ -3473,12 +3507,12 @@ private val M3U_BROWSER_SNIFFER_JS = """
         return '';
       }
     }
-    function reportUrl(u) {
+    function reportUrl(u, isHistory) {
       var abs = toAbsUrl(u);
       if (!abs) return;
       try {
         if (window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onMediaFound === 'function') {
-          window.AlmahalaSniffer.onMediaFound(abs);
+          window.AlmahalaSniffer.onMediaFound(abs, !!isHistory);
         }
       } catch (e) {}
     }
@@ -3486,6 +3520,42 @@ private val M3U_BROWSER_SNIFFER_JS = """
       if (!u) return false;
       var l = u.toLowerCase().split('#')[0].split('?')[0];
       return l.endsWith('.m3u8') || l.endsWith('.mp4') || l.endsWith('.mkv') || l.endsWith('.webm') || l.endsWith('.mov') || u.toLowerCase().indexOf('.m3u8?') !== -1 || u.toLowerCase().indexOf('.mp4?') !== -1;
+    }
+    function isElementTrulyVisible(el) {
+      if (!el || !el.getBoundingClientRect) return false;
+      try {
+        var r = el.getBoundingClientRect();
+        var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (r.width < 24 || r.height < 24) return false;
+        if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
+        var st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+    function getVisibleRectArea(el) {
+      try {
+        var r = el.getBoundingClientRect();
+        var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        var w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        var h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        return w * h;
+      } catch (e) {
+        return 0;
+      }
+    }
+    function pointInRect(el, x, y) {
+      if (typeof x !== 'number' || typeof y !== 'number' || (x === 0 && y === 0)) return false;
+      try {
+        var r = el.getBoundingClientRect();
+        return x >= r.left - 8 && x <= r.right + 8 && y >= r.top - 8 && y <= r.bottom + 8;
+      } catch (e) {
+        return false;
+      }
     }
     function extractSrcFromVideoEl(v) {
       if (!v) return '';
@@ -3500,88 +3570,166 @@ private val M3U_BROWSER_SNIFFER_JS = """
       }
       return '';
     }
-    function findNearestVideoUrl(target) {
+    function findVisibleVideoUrlAtPoint(target, tapX, tapY) {
       if (!target) return '';
-      if (target.tagName === 'VIDEO') {
-        var direct = extractSrcFromVideoEl(target);
-        if (direct) return direct;
+      if (target.tagName === 'VIDEO' && isElementTrulyVisible(target)) {
+        return extractSrcFromVideoEl(target);
       }
       var anchor = target.closest ? target.closest('a[href]') : null;
-      if (anchor && anchor.href && isPlayableDirectHref(anchor.href)) {
+      if (anchor && isElementTrulyVisible(anchor) && anchor.href && isPlayableDirectHref(anchor.href)) {
         return toAbsUrl(anchor.href);
       }
+      if (document.elementsFromPoint && typeof tapX === 'number' && typeof tapY === 'number') {
+        try {
+          var stack = document.elementsFromPoint(tapX, tapY) || [];
+          for (var si = 0; si < stack.length; si++) {
+            var hit = stack[si];
+            if (hit && hit.tagName === 'VIDEO' && isElementTrulyVisible(hit)) {
+              var hs = extractSrcFromVideoEl(hit);
+              if (hs) return hs;
+            }
+            if (hit && hit.tagName === 'A' && hit.href && isPlayableDirectHref(hit.href) && isElementTrulyVisible(hit)) {
+              return toAbsUrl(hit.href);
+            }
+          }
+        } catch (e) {}
+      }
       var container = target.closest ? target.closest('video, .video-js, .jwplayer, .plyr, .artplayer-video-player, .dplayer, [class*="player"], [id*="player"], [class*="video"], [data-video], [data-src]') : null;
-      if (container) {
+      if (container && isElementTrulyVisible(container)) {
         if (container.tagName === 'VIDEO') {
-          var vSrc = extractSrcFromVideoEl(container);
-          if (vSrc) return vSrc;
+          return extractSrcFromVideoEl(container);
         }
         var dataSrc = container.getAttribute && (container.getAttribute('data-src') || container.getAttribute('data-video') || container.getAttribute('data-file'));
         if (dataSrc && isPlayableDirectHref(dataSrc)) return toAbsUrl(dataSrc);
-        var innerVideo = container.querySelector && container.querySelector('video');
-        if (innerVideo) {
-          var innerSrc = extractSrcFromVideoEl(innerVideo);
-          if (innerSrc) return innerSrc;
+        var innerVideos = container.querySelectorAll ? container.querySelectorAll('video') : [];
+        for (var iv = 0; iv < innerVideos.length; iv++) {
+          if (isElementTrulyVisible(innerVideos[iv])) {
+            var innerSrc = extractSrcFromVideoEl(innerVideos[iv]);
+            if (innerSrc) return innerSrc;
+          }
         }
       }
       var allVideos = document.querySelectorAll('video');
+      var bestVideo = null;
+      var bestScore = -1;
       for (var k = 0; k < allVideos.length; k++) {
-        var vs = extractSrcFromVideoEl(allVideos[k]);
-        if (vs && isPlayableDirectHref(vs)) return vs;
+        var vidEl = allVideos[k];
+        if (!isElementTrulyVisible(vidEl)) continue;
+        var vSrc = extractSrcFromVideoEl(vidEl);
+        if (!vSrc || !isPlayableDirectHref(vSrc)) continue;
+        var score = getVisibleRectArea(vidEl);
+        if (pointInRect(vidEl, tapX, tapY)) score += 2000000;
+        if (!vidEl.paused && vidEl.currentTime > 0) score += 150000;
+        if (score > bestScore) {
+          bestScore = score;
+          bestVideo = vSrc;
+        }
       }
-      return '';
+      return bestVideo || '';
     }
     function scanDom() {
       try {
         var vids = document.querySelectorAll('video, source');
         for (var i = 0; i < vids.length; i++) {
           var el = vids[i];
-          if (el.currentSrc) reportUrl(el.currentSrc);
-          if (el.src) reportUrl(el.src);
+          var hostVid = el.tagName === 'VIDEO' ? el : (el.closest ? el.closest('video') : null);
+          if (hostVid && !isElementTrulyVisible(hostVid)) continue;
+          if (el.currentSrc) reportUrl(el.currentSrc, false);
+          if (el.src) reportUrl(el.src, false);
           var attrSrc = el.getAttribute && el.getAttribute('src');
-          if (attrSrc) reportUrl(attrSrc);
+          if (attrSrc) reportUrl(attrSrc, false);
         }
         if (window.performance && performance.getEntriesByType) {
           var res = performance.getEntriesByType('resource') || [];
           for (var j = 0; j < res.length; j++) {
-            if (res[j] && res[j].name) reportUrl(res[j].name);
+            if (res[j] && res[j].name) reportUrl(res[j].name, true);
           }
         }
       } catch (e) {}
     }
+    function notifyRouteIfChanged() {
+      var curHref = window.location.href || '';
+      if (window.__almahalaPageHref !== curHref) {
+        window.__almahalaPageHref = curHref;
+        window.__almahalaLastTapMs = 0;
+        window.__almahalaLastTappedEl = null;
+        try {
+          if (window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onSpaRouteChanged === 'function') {
+            window.AlmahalaSniffer.onSpaRouteChanged(curHref);
+          }
+        } catch (e) {}
+      }
+    }
     if (!window.__almahalaSnifferInstalled) {
       window.__almahalaSnifferInstalled = true;
+      window.__almahalaPageHref = window.location.href || '';
       window.__almahalaLastTapMs = 0;
+      window.__almahalaLastTappedEl = null;
+      var origPush = history.pushState;
+      if (typeof origPush === 'function') {
+        history.pushState = function() {
+          var r = origPush.apply(this, arguments);
+          notifyRouteIfChanged();
+          return r;
+        };
+      }
+      var origReplace = history.replaceState;
+      if (typeof origReplace === 'function') {
+        history.replaceState = function() {
+          var r = origReplace.apply(this, arguments);
+          notifyRouteIfChanged();
+          return r;
+        };
+      }
+      window.addEventListener('popstate', notifyRouteIfChanged, true);
+      window.addEventListener('hashchange', notifyRouteIfChanged, true);
+
       var origFetch = window.fetch;
       if (typeof origFetch === 'function') {
         window.fetch = function(input) {
           try {
             var u = typeof input === 'string' ? input : (input && input.url);
-            if (u) reportUrl(u);
+            if (u) reportUrl(u, false);
           } catch (e) {}
           return origFetch.apply(this, arguments);
         };
       }
       var origOpen = XMLHttpRequest.prototype.open;
       XMLHttpRequest.prototype.open = function(method, url) {
-        try { if (url) reportUrl(url); } catch (e) {}
+        try { if (url) reportUrl(url, false); } catch (e) {}
         return origOpen.apply(this, arguments);
       };
       document.addEventListener('click', function(ev) {
         try {
+          notifyRouteIfChanged();
           var t = ev && ev.target;
           if (!t) return;
           var inVideoArea = (t.tagName === 'VIDEO') || (t.closest && t.closest('video, .video-js, .jwplayer, .plyr, .artplayer-video-player, .dplayer, [class*="player"], [id*="player"], [class*="video"], [class*="play-btn"], [class*="play_btn"], [aria-label*="Play"], [data-video], [data-src]'));
           var directAnchor = t.closest ? t.closest('a[href]') : null;
-          var directHref = (directAnchor && directAnchor.href && isPlayableDirectHref(directAnchor.href)) ? toAbsUrl(directAnchor.href) : '';
+          var directHref = (directAnchor && isElementTrulyVisible(directAnchor) && directAnchor.href && isPlayableDirectHref(directAnchor.href)) ? toAbsUrl(directAnchor.href) : '';
           if (inVideoArea || directHref) {
             window.__almahalaLastTapMs = Date.now();
-            var foundSrc = directHref || findNearestVideoUrl(t);
+            window.__almahalaLastTappedEl = t;
+            var tapX = (typeof ev.clientX === 'number') ? ev.clientX : -1;
+            var tapY = (typeof ev.clientY === 'number') ? ev.clientY : -1;
+            var foundSrc = directHref || findVisibleVideoUrlAtPoint(t, tapX, tapY);
+            var hasVisibleBlob = false;
+            if (!foundSrc) {
+              var allV = document.querySelectorAll('video');
+              for (var bi = 0; bi < allV.length; bi++) {
+                if (!isElementTrulyVisible(allV[bi])) continue;
+                var curS = allV[bi].currentSrc || allV[bi].src || '';
+                if (curS.indexOf('blob:') === 0 || allV[bi].readyState > 0) {
+                  hasVisibleBlob = true;
+                  break;
+                }
+              }
+            }
             if (window.AlmahalaSniffer) {
               if (foundSrc && typeof window.AlmahalaSniffer.onVideoElementTapped === 'function') {
-                window.AlmahalaSniffer.onVideoElementTapped(foundSrc, document.title || '');
+                window.AlmahalaSniffer.onVideoElementTapped(foundSrc, document.title || '', window.location.href || '');
               } else if (typeof window.AlmahalaSniffer.onVideoTapGesture === 'function') {
-                window.AlmahalaSniffer.onVideoTapGesture();
+                window.AlmahalaSniffer.onVideoTapGesture(window.location.href || '', hasVisibleBlob);
               }
             }
           }
@@ -3591,14 +3739,16 @@ private val M3U_BROWSER_SNIFFER_JS = """
         try {
           var v = ev && ev.target;
           if (!v || v.tagName !== 'VIDEO') return;
+          if (!isElementTrulyVisible(v)) return;
           var src = extractSrcFromVideoEl(v);
-          if (src) reportUrl(src);
+          if (src) reportUrl(src, false);
           if ((Date.now() - (window.__almahalaLastTapMs || 0)) <= 4500 && src && window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onVideoElementTapped === 'function') {
-            window.AlmahalaSniffer.onVideoElementTapped(src, document.title || '');
+            window.AlmahalaSniffer.onVideoElementTapped(src, document.title || '', window.location.href || '');
           }
         } catch (e) {}
       }, true);
     }
+    notifyRouteIfChanged();
     scanDom();
   } catch (e) {}
 })();
@@ -3668,8 +3818,54 @@ private fun M3uWebBrowserSnifferDialog(
     val cfBlockedHosts = remember { ConcurrentHashMap.newKeySet<String>() }
     val lastUserVideoTapAtMs = remember { AtomicLong(0L) }
     val directLaunchLock = remember { AtomicBoolean(false) }
+    val currentPageGeneration = remember { AtomicInteger(0) }
+    val stalePreviousPageUrls = remember { ConcurrentHashMap.newKeySet<String>() }
+    val currentPageDetectedUrls = remember { ConcurrentHashMap.newKeySet<String>() }
+    val preTapUrlsSnapshot = remember { ConcurrentHashMap.newKeySet<String>() }
+    val currentPageLatestPlayableUrl = remember { AtomicReference("") }
+    val lastNavigatedUrlRef = remember { AtomicReference("") }
 
-    val proxyHttpClient = remember {
+    var activeAdminProxy by remember { mutableStateOf<CloudflareClient.RemoteBrowserProxyConfig?>(null) }
+    val activeAdminProxyRef = remember { AtomicReference<CloudflareClient.RemoteBrowserProxyConfig?>(null) }
+    LaunchedEffect(activeAdminProxy) {
+        activeAdminProxyRef.set(activeAdminProxy)
+    }
+
+    fun syncAdminProxyAuthenticator(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
+        if (cfg != null &&
+            (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https") &&
+            cfg.username.isNotBlank()
+        ) {
+            Authenticator.setDefault(object : Authenticator() {
+                override fun getPasswordAuthentication(): PasswordAuthentication? {
+                    val reqHost = requestingHost.orEmpty()
+                    if (reqHost.equals(cfg.host, ignoreCase = true) || requestingPort == cfg.port) {
+                        return PasswordAuthentication(cfg.username, cfg.password.toCharArray())
+                    }
+                    return null
+                }
+            })
+        } else {
+            Authenticator.setDefault(null)
+        }
+    }
+
+    fun loadAdminProxyFromServer(onResult: ((CloudflareClient.RemoteBrowserProxyConfig?) -> Unit)? = null) {
+        CloudflareClient.fetchActiveBrowserProxy(context) { ok, cfg ->
+            if (ok) {
+                activeAdminProxy = cfg
+                activeAdminProxyRef.set(cfg)
+                syncAdminProxyAuthenticator(cfg)
+            }
+            onResult?.invoke(if (ok) cfg else activeAdminProxyRef.get())
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        loadAdminProxyFromServer()
+    }
+
+    val directHttpClient = remember {
         OkHttpClient.Builder()
             .connectTimeout(18, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
@@ -3677,7 +3873,7 @@ private fun M3uWebBrowserSnifferDialog(
             .followSslRedirects(true)
             .build()
     }
-    val noRedirectProxyHttpClient = remember {
+    val noRedirectDirectHttpClient = remember {
         OkHttpClient.Builder()
             .connectTimeout(18, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
@@ -3685,10 +3881,55 @@ private fun M3uWebBrowserSnifferDialog(
             .followSslRedirects(false)
             .build()
     }
+    val tunnelClientCache = remember { ConcurrentHashMap<String, Pair<OkHttpClient, OkHttpClient>>() }
+
+    fun getTunnelClientsForProxy(cfg: CloudflareClient.RemoteBrowserProxyConfig): Pair<OkHttpClient, OkHttpClient> {
+        val key = "${cfg.type}|${cfg.host}|${cfg.port}|${cfg.username}|${cfg.password}"
+        return tunnelClientCache.getOrPut(key) {
+            val javaProxyType = if (cfg.type == "socks5") Proxy.Type.SOCKS else Proxy.Type.HTTP
+            val javaProxy = Proxy(javaProxyType, InetSocketAddress(cfg.host, cfg.port))
+            val builder = OkHttpClient.Builder()
+                .proxy(javaProxy)
+                .connectTimeout(18, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+            if (cfg.type != "socks5" && cfg.username.isNotBlank()) {
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) {
+                        null
+                    } else {
+                        val cred = Credentials.basic(cfg.username, cfg.password)
+                        response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                    }
+                }
+            }
+            val redirectClient = builder.followRedirects(true).followSslRedirects(true).build()
+            val noRedirectClient = builder.followRedirects(false).followSslRedirects(false).build()
+            redirectClient to noRedirectClient
+        }
+    }
+
     val captureActiveState by rememberUpdatedState(isCaptureActive)
     val pageTitleState by rememberUpdatedState(currentPageTitle)
     val pageUrlState by rememberUpdatedState(addressText)
     val capturedRef by rememberUpdatedState(capturedStreams)
+
+    fun resetPageMediaGeneration(newUrl: String = "") {
+        val cleanPageUrl = stripCfwrQueryParam(newUrl.trim())
+        val prevUrl = lastNavigatedUrlRef.get()
+        if (cleanPageUrl.isNotBlank() && cleanPageUrl == prevUrl) {
+            return
+        }
+        if (cleanPageUrl.isNotBlank()) {
+            lastNavigatedUrlRef.set(cleanPageUrl)
+        }
+        currentPageGeneration.incrementAndGet()
+        lastUserVideoTapAtMs.set(0L)
+        directLaunchLock.set(false)
+        stalePreviousPageUrls.addAll(currentPageDetectedUrls)
+        currentPageDetectedUrls.clear()
+        preTapUrlsSnapshot.clear()
+        currentPageLatestPlayableUrl.set("")
+    }
 
     fun isAudioAndVideoValid(s: M3uCapturedStreamItem): Boolean {
         val lower = s.url.lowercase()
@@ -3739,16 +3980,39 @@ private fun M3uWebBrowserSnifferDialog(
         onStreamCaptured(directItem)
         showCapturedDrawer = false
         onConfirmConvertToPlayer(directItem)
+        mainHandler.postDelayed({ directLaunchLock.set(false) }, 1400L)
     }
 
-    fun handleDetectedUrl(rawUrl: String) {
+    fun handleDetectedUrl(rawUrl: String, fromHistoryPerf: Boolean = false, explicitFromVisibleTap: Boolean = false) {
         val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
         val format = detectCapturedMediaFormat(cleanUrl) ?: return
 
-        val tappedRecently = (System.currentTimeMillis() - lastUserVideoTapAtMs.get()) <= 3800L
-        if (tappedRecently && isDirectPlayableVideoFormat(format) && !isLikelyHlsSegmentChunk(cleanUrl)) {
+        if (explicitFromVisibleTap) {
+            stalePreviousPageUrls.remove(cleanUrl)
+            currentPageDetectedUrls.add(cleanUrl)
             launchDirectStreamToPlayer(cleanUrl, pageTitleState)
             return
+        }
+
+        if (fromHistoryPerf && stalePreviousPageUrls.contains(cleanUrl) && !currentPageDetectedUrls.contains(cleanUrl)) {
+            return
+        }
+
+        if (!fromHistoryPerf) {
+            val tappedRecently = (System.currentTimeMillis() - lastUserVideoTapAtMs.get()) <= 3800L
+            val isStaleFromPreviousPage = stalePreviousPageUrls.contains(cleanUrl) && !currentPageDetectedUrls.contains(cleanUrl)
+            val seenBeforeTap = preTapUrlsSnapshot.contains(cleanUrl)
+            currentPageDetectedUrls.add(cleanUrl)
+            if (isDirectPlayableVideoFormat(format) && !isLikelyHlsSegmentChunk(cleanUrl) && !isStaleFromPreviousPage) {
+                val existingBest = currentPageLatestPlayableUrl.get()
+                if (existingBest.isBlank() || format == "M3U8" || detectCapturedMediaFormat(existingBest) != "M3U8") {
+                    currentPageLatestPlayableUrl.set(cleanUrl)
+                }
+            }
+            if (tappedRecently && !isStaleFromPreviousPage && !seenBeforeTap && isDirectPlayableVideoFormat(format) && !isLikelyHlsSegmentChunk(cleanUrl)) {
+                launchDirectStreamToPlayer(cleanUrl, pageTitleState)
+                return
+            }
         }
 
         if (!captureActiveState) return
@@ -3794,6 +4058,7 @@ private fun M3uWebBrowserSnifferDialog(
         addressText = target
         isUrlEditing = false
         focusManager.clearFocus(force = true)
+        resetPageMediaGeneration(target)
         onUrlChanged(target)
         webViewRef.get()?.loadUrl(target)
     }
@@ -3803,6 +4068,7 @@ private fun M3uWebBrowserSnifferDialog(
         addressText = home
         isUrlEditing = false
         focusManager.clearFocus(force = true)
+        resetPageMediaGeneration(home)
         onUrlChanged(home)
         webViewRef.get()?.loadUrl(home)
     }
@@ -3811,10 +4077,27 @@ private fun M3uWebBrowserSnifferDialog(
         val next = !isProxyEnabled
         if (next) {
             cfBlockedHosts.clear()
+            isProxyEnabled = true
+            proxyEnabledRef.set(true)
+            loadAdminProxyFromServer { cfg ->
+                val localVps = customVpsProxyUrlRef.get().trim()
+                val msg = when {
+                    cfg != null && cfg.type == "vps" -> "تم تفعيل البروكسي: ${cfg.label.ifBlank { cfg.vpsUrl }} (VPS)"
+                    cfg != null && (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https") ->
+                        "تم تفعيل البروكسي: ${cfg.label.ifBlank { "${cfg.host}:${cfg.port}" }} (${cfg.type.uppercase()})"
+                    localVps.isNotBlank() -> "تم تفعيل بروكسي VPS المحلي"
+                    else -> "تم تفعيل البروكسي الافتراضي (يمكنك إضافة بروكسي تيليجرام من تطبيق الأدمن)"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                webViewRef.get()?.reload()
+            }
+        } else {
+            isProxyEnabled = false
+            proxyEnabledRef.set(false)
+            syncAdminProxyAuthenticator(null)
+            Toast.makeText(context, "تم إيقاف البروكسي", Toast.LENGTH_SHORT).show()
+            webViewRef.get()?.reload()
         }
-        isProxyEnabled = next
-        proxyEnabledRef.set(next)
-        webViewRef.get()?.reload()
     }
 
     fun triggerManualScanAndCapture() {
@@ -3837,6 +4120,7 @@ private fun M3uWebBrowserSnifferDialog(
 
     DisposableEffect(Unit) {
         onDispose {
+            syncAdminProxyAuthenticator(null)
             try {
                 webViewRef.get()?.apply {
                     stopLoading()
@@ -3986,7 +4270,7 @@ private fun M3uWebBrowserSnifferDialog(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     val shieldTint = when {
-                                        isProxyEnabled && customVpsProxyUrl.isNotBlank() -> Color(0xFF0EA5E9)
+                                        isProxyEnabled && (customVpsProxyUrl.isNotBlank() || activeAdminProxy != null) -> Color(0xFF0EA5E9)
                                         isProxyEnabled -> Color(0xFF10B981)
                                         else -> textSecondary
                                     }
@@ -4204,20 +4488,49 @@ private fun M3uWebBrowserSnifferDialog(
                                             }
                                             addJavascriptInterface(
                                                 M3uWebSnifferJsBridge(
-                                                    onUrlFound = { foundUrl ->
-                                                        mainHandler.post { handleDetectedUrl(foundUrl) }
+                                                    onUrlFound = { foundUrl, isHistoryPerf ->
+                                                        mainHandler.post { handleDetectedUrl(foundUrl, fromHistoryPerf = isHistoryPerf) }
                                                     },
-                                                    onVideoTapGestureCb = {
-                                                        lastUserVideoTapAtMs.set(System.currentTimeMillis())
-                                                    },
-                                                    onVideoTappedCb = { tappedUrl, tappedTitle ->
-                                                        lastUserVideoTapAtMs.set(System.currentTimeMillis())
+                                                    onVideoTapGestureCb = { pageHref, hasVisibleBlob ->
                                                         mainHandler.post {
+                                                            if (pageHref.isNotBlank() && pageHref != lastNavigatedUrlRef.get()) {
+                                                                resetPageMediaGeneration(pageHref)
+                                                            }
+                                                            preTapUrlsSnapshot.clear()
+                                                            preTapUrlsSnapshot.addAll(currentPageDetectedUrls)
+                                                            val genAtTap = currentPageGeneration.get()
+                                                            lastUserVideoTapAtMs.set(System.currentTimeMillis())
+                                                            if (hasVisibleBlob) {
+                                                                mainHandler.postDelayed({
+                                                                    if (currentPageGeneration.get() == genAtTap && !directLaunchLock.get()) {
+                                                                        val curPageStream = currentPageLatestPlayableUrl.get()
+                                                                        if (curPageStream.isNotBlank() &&
+                                                                            currentPageDetectedUrls.contains(curPageStream) &&
+                                                                            !stalePreviousPageUrls.contains(curPageStream)
+                                                                        ) {
+                                                                            launchDirectStreamToPlayer(curPageStream, pageTitleState)
+                                                                        }
+                                                                    }
+                                                                }, 420L)
+                                                            }
+                                                        }
+                                                    },
+                                                    onVideoTappedCb = { tappedUrl, tappedTitle, pageHref ->
+                                                        mainHandler.post {
+                                                            if (pageHref.isNotBlank() && pageHref != lastNavigatedUrlRef.get()) {
+                                                                resetPageMediaGeneration(pageHref)
+                                                            }
+                                                            lastUserVideoTapAtMs.set(System.currentTimeMillis())
                                                             val cleanTapped = unwrapWebProxyTargetUrl(tappedUrl)
                                                             val fmt = detectCapturedMediaFormat(cleanTapped)
                                                             if (isDirectPlayableVideoFormat(fmt) && !isLikelyHlsSegmentChunk(cleanTapped)) {
                                                                 launchDirectStreamToPlayer(cleanTapped, tappedTitle)
                                                             }
+                                                        }
+                                                    },
+                                                    onSpaRouteChangedCb = { newHref ->
+                                                        mainHandler.post {
+                                                            resetPageMediaGeneration(newHref)
                                                         }
                                                     }
                                                 ),
@@ -4332,137 +4645,203 @@ private fun M3uWebBrowserSnifferDialog(
                                                     return false
                                                 }
 
+                                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                                    super.onPageStarted(view, url, favicon)
+                                                    if (!url.isNullOrBlank()) {
+                                                        val cleaned = stripCfwrQueryParam(url)
+                                                        resetPageMediaGeneration(cleaned)
+                                                    }
+                                                }
+
                                                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                                     val rawReqUrl = request?.url?.toString().orEmpty()
                                                     val u = stripCfwrQueryParam(rawReqUrl)
                                                     if (detectCapturedMediaFormat(u) != null) {
-                                                        mainHandler.post { handleDetectedUrl(u) }
+                                                        mainHandler.post { handleDetectedUrl(u, fromHistoryPerf = false) }
                                                     }
                                                     val reqMethod = request?.method ?: "GET"
                                                     val reqHost = runCatching { Uri.parse(u).host?.lowercase().orEmpty() }.getOrDefault("")
+                                                    val adminCfg = activeAdminProxyRef.get()
+                                                    val isTunnelProxy = adminCfg != null && (adminCfg.type == "socks5" || adminCfg.type == "http" || adminCfg.type == "https") && adminCfg.host.isNotBlank() && adminCfg.port in 1..65535
                                                     val activeVps = customVpsProxyUrlRef.get().trim().trimEnd('/')
+                                                        .ifBlank { if (adminCfg?.type == "vps") adminCfg.vpsUrl.trim().trimEnd('/') else "" }
+
                                                     if (
                                                         proxyEnabledRef.get() &&
                                                         (reqMethod.equals("GET", ignoreCase = true) || reqMethod.equals("HEAD", ignoreCase = true)) &&
                                                         (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) &&
                                                         !u.startsWith(workerBaseUrl, ignoreCase = true) &&
                                                         (activeVps.isBlank() || !u.startsWith(activeVps, ignoreCase = true)) &&
-                                                        !shouldBypassWebProxyForHost(u) &&
-                                                        (activeVps.isNotBlank() || !cfBlockedHosts.contains(reqHost))
+                                                        (isTunnelProxy || activeVps.isNotBlank() || !shouldBypassWebProxyForHost(u)) &&
+                                                        (isTunnelProxy || activeVps.isNotBlank() || !cfBlockedHosts.contains(reqHost))
                                                     ) {
                                                         val isMainFrame = request?.isForMainFrame == true
                                                         try {
-                                                            val manualParam = if (isMainFrame) "&manual_redirect=1" else ""
-                                                            val proxiedUrl = if (activeVps.isNotBlank()) {
-                                                                "$activeVps/proxy?url=${Uri.encode(u)}&raw=1$manualParam"
-                                                            } else {
-                                                                "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}&raw=1$manualParam"
-                                                            }
-                                                            val reqBuilder = Request.Builder().url(proxiedUrl)
-                                                            if (reqMethod.equals("HEAD", ignoreCase = true)) {
-                                                                reqBuilder.head()
-                                                            }
-                                                            request?.requestHeaders?.forEach { (k, v) ->
-                                                                val kl = k.lowercase()
-                                                                if (kl == "accept" || kl == "range" || kl == "accept-language" || kl == "user-agent") {
-                                                                    reqBuilder.addHeader(k, v)
-                                                                } else if (kl == "referer") {
-                                                                    reqBuilder.addHeader("X-Proxy-Referer", v)
-                                                                }
-                                                            }
-                                                            val cookieStr = runCatching { CookieManager.getInstance().getCookie(u).orEmpty() }.getOrDefault("")
-                                                            if (cookieStr.isNotBlank()) {
-                                                                reqBuilder.addHeader("X-Proxy-Cookie", cookieStr)
-                                                            }
-                                                            val client = if (isMainFrame) noRedirectProxyHttpClient else proxyHttpClient
-                                                            val resp = client.newCall(reqBuilder.build()).execute()
-                                                            val setCookies = resp.headers("X-Proxy-Set-Cookie")
-                                                            if (setCookies.isNotEmpty()) {
-                                                                runCatching {
-                                                                    val cm = CookieManager.getInstance()
-                                                                    for (sc in setCookies) {
-                                                                        cm.setCookie(u, sc)
+                                                            if (isTunnelProxy && adminCfg != null) {
+                                                                syncAdminProxyAuthenticator(adminCfg)
+                                                                val (redirClient, noRedirClient) = getTunnelClientsForProxy(adminCfg)
+                                                                val directReq = Request.Builder().url(u).apply {
+                                                                    if (reqMethod.equals("HEAD", ignoreCase = true)) head() else get()
+                                                                    request?.requestHeaders?.forEach { (k, v) ->
+                                                                        if (!k.equals("Accept-Encoding", ignoreCase = true)) {
+                                                                            addHeader(k, v)
+                                                                        }
+                                                                    }
+                                                                    val ck = runCatching { CookieManager.getInstance().getCookie(u).orEmpty() }.getOrDefault("")
+                                                                    if (ck.isNotBlank() && request?.requestHeaders?.keys?.none { it.equals("Cookie", ignoreCase = true) } != false) {
+                                                                        addHeader("Cookie", ck)
+                                                                    }
+                                                                }.build()
+                                                                val client = if (isMainFrame) noRedirClient else redirClient
+                                                                val resp = client.newCall(directReq).execute()
+                                                                val respSetCookies = resp.headers("Set-Cookie")
+                                                                if (respSetCookies.isNotEmpty()) {
+                                                                    runCatching {
+                                                                        val cm = CookieManager.getInstance()
+                                                                        for (sc in respSetCookies) cm.setCookie(u, sc)
                                                                     }
                                                                 }
-                                                            }
-                                                            val isCfBlockedHeader = resp.header("X-Proxy-Cf-Blocked") == "1"
-                                                            if (isCfBlockedHeader) {
-                                                                resp.close()
-                                                                if (reqHost.isNotBlank() && activeVps.isBlank()) {
-                                                                    cfBlockedHosts.add(reqHost)
-                                                                    if (isMainFrame) {
-                                                                        mainHandler.post {
-                                                                            Toast.makeText(
-                                                                                context,
-                                                                                "الموقع يحظر Cloudflare — فتح مباشر (أو اضغط مطولاً على الدرع لإضافة VPS)",
-                                                                                Toast.LENGTH_LONG
-                                                                            ).show()
+                                                                if (isMainFrame && resp.code in 300..399) {
+                                                                    val loc = resp.header("Location")?.trim().orEmpty()
+                                                                    resp.close()
+                                                                    val resolvedLoc = resolveWebNavigationUrl(loc) ?: stripCfwrQueryParam(loc)
+                                                                    if (resolvedLoc.startsWith("http://", ignoreCase = true) || resolvedLoc.startsWith("https://", ignoreCase = true)) {
+                                                                        val safeJsUrl = org.json.JSONObject.quote(resolvedLoc)
+                                                                        val redirectHtml = "<!doctype html><html><head><meta charset='utf-8'><script>window.location.replace($safeJsUrl);</script></head><body></body></html>"
+                                                                        return WebResourceResponse("text/html", "UTF-8", 200, "OK", mapOf("Cache-Control" to "no-store"), redirectHtml.byteInputStream(Charsets.UTF_8))
+                                                                    }
+                                                                    return null
+                                                                }
+                                                                val body = resp.body
+                                                                if (body != null && resp.code in 200..599) {
+                                                                    val rawCt = resp.header("Content-Type") ?: "application/octet-stream"
+                                                                    val mime = rawCt.substringBefore(';').trim().ifBlank { "text/html" }
+                                                                    val charset = rawCt.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { "UTF-8" }
+                                                                    val headersMap = HashMap<String, String>()
+                                                                    resp.headers.forEach { (hk, hv) ->
+                                                                        val hkl = hk.lowercase()
+                                                                        if (hkl != "x-frame-options" && hkl != "content-security-policy" && hkl != "content-security-policy-report-only" && hkl != "content-encoding" && hkl != "transfer-encoding") {
+                                                                            headersMap[hk] = hv
+                                                                        }
+                                                                    }
+                                                                    headersMap["Access-Control-Allow-Origin"] = "*"
+                                                                    return WebResourceResponse(mime, charset, resp.code, resp.message.ifBlank { "OK" }, headersMap, body.byteStream())
+                                                                } else {
+                                                                    resp.close()
+                                                                }
+                                                            } else {
+                                                                val manualParam = if (isMainFrame) "&manual_redirect=1" else ""
+                                                                val proxiedUrl = if (activeVps.isNotBlank()) {
+                                                                    "$activeVps/proxy?url=${Uri.encode(u)}&raw=1$manualParam"
+                                                                } else {
+                                                                    "$workerBaseUrl/api/web-proxy?url=${Uri.encode(u)}&raw=1$manualParam"
+                                                                }
+                                                                val reqBuilder = Request.Builder().url(proxiedUrl)
+                                                                if (reqMethod.equals("HEAD", ignoreCase = true)) {
+                                                                    reqBuilder.head()
+                                                                }
+                                                                request?.requestHeaders?.forEach { (k, v) ->
+                                                                    val kl = k.lowercase()
+                                                                    if (kl == "accept" || kl == "range" || kl == "accept-language" || kl == "user-agent") {
+                                                                        reqBuilder.addHeader(k, v)
+                                                                    } else if (kl == "referer") {
+                                                                        reqBuilder.addHeader("X-Proxy-Referer", v)
+                                                                    }
+                                                                }
+                                                                val cookieStr = runCatching { CookieManager.getInstance().getCookie(u).orEmpty() }.getOrDefault("")
+                                                                if (cookieStr.isNotBlank()) {
+                                                                    reqBuilder.addHeader("X-Proxy-Cookie", cookieStr)
+                                                                }
+                                                                val client = if (isMainFrame) noRedirectDirectHttpClient else directHttpClient
+                                                                val resp = client.newCall(reqBuilder.build()).execute()
+                                                                val setCookies = resp.headers("X-Proxy-Set-Cookie")
+                                                                if (setCookies.isNotEmpty()) {
+                                                                    runCatching {
+                                                                        val cm = CookieManager.getInstance()
+                                                                        for (sc in setCookies) {
+                                                                            cm.setCookie(u, sc)
                                                                         }
                                                                     }
                                                                 }
-                                                                return super.shouldInterceptRequest(view, request)
-                                                            }
-                                                            if (isMainFrame && resp.code in 300..399) {
-                                                                val loc = resp.header("Location")?.trim().orEmpty()
-                                                                resp.close()
-                                                                if (loc.contains("ref=cfwr", ignoreCase = true) && activeVps.isBlank()) {
-                                                                    if (reqHost.isNotBlank()) cfBlockedHosts.add(reqHost)
+                                                                val isCfBlockedHeader = resp.header("X-Proxy-Cf-Blocked") == "1"
+                                                                if (isCfBlockedHeader) {
+                                                                    resp.close()
+                                                                    if (reqHost.isNotBlank() && activeVps.isBlank()) {
+                                                                        cfBlockedHosts.add(reqHost)
+                                                                        if (isMainFrame) {
+                                                                            mainHandler.post {
+                                                                                Toast.makeText(
+                                                                                    context,
+                                                                                    "الموقع يحظر Cloudflare — أضف بروكسي SOCKS5 أو VPS في تطبيق الأدمن",
+                                                                                    Toast.LENGTH_LONG
+                                                                                ).show()
+                                                                            }
+                                                                        }
+                                                                    }
                                                                     return super.shouldInterceptRequest(view, request)
                                                                 }
-                                                                val resolvedLoc = resolveWebNavigationUrl(loc) ?: stripCfwrQueryParam(loc)
-                                                                if (resolvedLoc.startsWith("http://", ignoreCase = true) || resolvedLoc.startsWith("https://", ignoreCase = true)) {
-                                                                    val safeJsUrl = org.json.JSONObject.quote(resolvedLoc)
-                                                                    val redirectHtml = "<!doctype html><html><head><meta charset='utf-8'><script>window.location.replace($safeJsUrl);</script></head><body></body></html>"
-                                                                    return WebResourceResponse(
-                                                                        "text/html",
-                                                                        "UTF-8",
-                                                                        200,
-                                                                        "OK",
-                                                                        mapOf("Cache-Control" to "no-store"),
-                                                                        redirectHtml.byteInputStream(Charsets.UTF_8)
-                                                                    )
-                                                                }
-                                                                return null
-                                                            }
-                                                            if (resp.code == 502 || resp.code == 504) {
-                                                                resp.close()
-                                                                return super.shouldInterceptRequest(view, request)
-                                                            }
-                                                            val body = resp.body
-                                                            if (body != null && resp.code in 200..599) {
-                                                                val rawCt = resp.header("Content-Type") ?: "application/octet-stream"
-                                                                val mime = rawCt.substringBefore(';').trim().ifBlank { "text/html" }
-                                                                val charset = rawCt.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { "UTF-8" }
-                                                                val headersMap = HashMap<String, String>()
-                                                                resp.headers.forEach { (hk, hv) ->
-                                                                    val hkl = hk.lowercase()
-                                                                    if (
-                                                                        hkl != "x-frame-options" &&
-                                                                        hkl != "content-security-policy" &&
-                                                                        hkl != "content-security-policy-report-only" &&
-                                                                        hkl != "cross-origin-opener-policy" &&
-                                                                        hkl != "cross-origin-embedder-policy" &&
-                                                                        hkl != "cross-origin-resource-policy" &&
-                                                                        hkl != "content-encoding" &&
-                                                                        hkl != "transfer-encoding" &&
-                                                                        hkl != "x-proxy-set-cookie" &&
-                                                                        hkl != "x-proxy-final-url" &&
-                                                                        hkl != "x-proxy-cf-blocked"
-                                                                    ) {
-                                                                        headersMap[hk] = hv
+                                                                if (isMainFrame && resp.code in 300..399) {
+                                                                    val loc = resp.header("Location")?.trim().orEmpty()
+                                                                    resp.close()
+                                                                    if (loc.contains("ref=cfwr", ignoreCase = true) && activeVps.isBlank()) {
+                                                                        if (reqHost.isNotBlank()) cfBlockedHosts.add(reqHost)
+                                                                        return super.shouldInterceptRequest(view, request)
                                                                     }
+                                                                    val resolvedLoc = resolveWebNavigationUrl(loc) ?: stripCfwrQueryParam(loc)
+                                                                    if (resolvedLoc.startsWith("http://", ignoreCase = true) || resolvedLoc.startsWith("https://", ignoreCase = true)) {
+                                                                        val safeJsUrl = org.json.JSONObject.quote(resolvedLoc)
+                                                                        val redirectHtml = "<!doctype html><html><head><meta charset='utf-8'><script>window.location.replace($safeJsUrl);</script></head><body></body></html>"
+                                                                        return WebResourceResponse(
+                                                                            "text/html",
+                                                                            "UTF-8",
+                                                                            200,
+                                                                            "OK",
+                                                                            mapOf("Cache-Control" to "no-store"),
+                                                                            redirectHtml.byteInputStream(Charsets.UTF_8)
+                                                                        )
+                                                                    }
+                                                                    return null
                                                                 }
-                                                                headersMap["Access-Control-Allow-Origin"] = "*"
-                                                                return WebResourceResponse(
-                                                                    mime,
-                                                                    charset,
-                                                                    resp.code,
-                                                                    resp.message.ifBlank { "OK" },
-                                                                    headersMap,
-                                                                    body.byteStream()
-                                                                )
-                                                            } else {
-                                                                resp.close()
+                                                                if (resp.code == 502 || resp.code == 504) {
+                                                                    resp.close()
+                                                                    return super.shouldInterceptRequest(view, request)
+                                                                }
+                                                                val body = resp.body
+                                                                if (body != null && resp.code in 200..599) {
+                                                                    val rawCt = resp.header("Content-Type") ?: "application/octet-stream"
+                                                                    val mime = rawCt.substringBefore(';').trim().ifBlank { "text/html" }
+                                                                    val charset = rawCt.substringAfter("charset=", "").substringBefore(';').trim().ifBlank { "UTF-8" }
+                                                                    val headersMap = HashMap<String, String>()
+                                                                    resp.headers.forEach { (hk, hv) ->
+                                                                        val hkl = hk.lowercase()
+                                                                        if (
+                                                                            hkl != "x-frame-options" &&
+                                                                            hkl != "content-security-policy" &&
+                                                                            hkl != "content-security-policy-report-only" &&
+                                                                            hkl != "cross-origin-opener-policy" &&
+                                                                            hkl != "cross-origin-embedder-policy" &&
+                                                                            hkl != "cross-origin-resource-policy" &&
+                                                                            hkl != "content-encoding" &&
+                                                                            hkl != "transfer-encoding" &&
+                                                                            hkl != "x-proxy-set-cookie" &&
+                                                                            hkl != "x-proxy-final-url" &&
+                                                                            hkl != "x-proxy-cf-blocked"
+                                                                        ) {
+                                                                            headersMap[hk] = hv
+                                                                        }
+                                                                    }
+                                                                    headersMap["Access-Control-Allow-Origin"] = "*"
+                                                                    return WebResourceResponse(
+                                                                        mime,
+                                                                        charset,
+                                                                        resp.code,
+                                                                        resp.message.ifBlank { "OK" },
+                                                                        headersMap,
+                                                                        body.byteStream()
+                                                                    )
+                                                                } else {
+                                                                    resp.close()
+                                                                }
                                                             }
                                                         } catch (_: Throwable) {}
                                                     }
@@ -4471,6 +4850,12 @@ private fun M3uWebBrowserSnifferDialog(
 
                                                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                                                     super.doUpdateVisitedHistory(view, url, isReload)
+                                                    if (!url.isNullOrBlank()) {
+                                                        val cleaned = stripCfwrQueryParam(url)
+                                                        if (cleaned != lastNavigatedUrlRef.get()) {
+                                                            resetPageMediaGeneration(cleaned)
+                                                        }
+                                                    }
                                                     canGoBack = view?.canGoBack() == true
                                                     canGoForward = view?.canGoForward() == true
                                                 }
