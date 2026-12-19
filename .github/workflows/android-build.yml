@@ -89,26 +89,72 @@ jobs:
 
       - name: Verify Generated APKs
         run: |
+          set -euo pipefail
           BUILD_TOOLS_DIR=$(ls -1d "$ANDROID_HOME/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)
           AAPT2="$BUILD_TOOLS_DIR/aapt2"
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
           MODERN_APK=$(ls android/app/build/outputs/apk/modern/release/*.apk | head -n 1)
           LEGACY_APK=$(ls android/app/build/outputs/apk/legacy/release/*.apk | head -n 1)
+
           echo "=== Modern APK (Android 8.0+ / arm64-v8a) ==="
           ls -lh "$MODERN_APK"
-          echo "=== Legacy APK (Android 5.0+ / Weak & Old Devices / armeabi-v7a) ==="
+          echo "=== Legacy APK (Samsung Galaxy J6 & Old 32-bit Devices / armeabi-v7a) ==="
           ls -lh "$LEGACY_APK"
+
           if [ -x "$AAPT2" ]; then
             echo "=== Modern Badging ==="
-            "$AAPT2" dump badging "$MODERN_APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:" || true
-            echo "=== Legacy Badging ==="
-            "$AAPT2" dump badging "$LEGACY_APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:" || true
+            MODERN_BADGING=$("$AAPT2" dump badging "$MODERN_APK")
+            echo "$MODERN_BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|densities:" || true
+            if ! echo "$MODERN_BADGING" | grep -q "native-code:.*'arm64-v8a'"; then
+              echo "ERROR: Modern APK is missing arm64-v8a native-code!"
+              exit 1
+            fi
+
+            echo "=== Legacy (Galaxy J6) Badging ==="
+            LEGACY_BADGING=$("$AAPT2" dump badging "$LEGACY_APK")
+            echo "$LEGACY_BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|densities:" || true
+
+            LEGACY_SDK=$(echo "$LEGACY_BADGING" | sed -n "s/^sdkVersion:'\([0-9]*\)'.*/\1/p" | head -n 1)
+            if [ -z "$LEGACY_SDK" ] || [ "$LEGACY_SDK" -gt 26 ]; then
+              echo "ERROR: Legacy APK sdkVersion ($LEGACY_SDK) must be <= 26 for Galaxy J6 (Android 8.0/9.0/10)!"
+              exit 1
+            fi
+            if ! echo "$LEGACY_BADGING" | grep -q "native-code:.*'armeabi-v7a'"; then
+              echo "ERROR: Legacy APK must include armeabi-v7a native-code for Galaxy J6 32-bit OS!"
+              exit 1
+            fi
+            if echo "$LEGACY_BADGING" | grep -q "native-code:.*'arm64-v8a'"; then
+              echo "ERROR: Legacy APK unexpectedly contains arm64-v8a!"
+              exit 1
+            fi
+            if "$AAPT2" dump xmltree "$LEGACY_APK" --file AndroidManifest.xml | grep -q "compatible-screens"; then
+              echo "ERROR: Legacy APK contains restrictive compatible-screens tag!"
+              exit 1
+            fi
           fi
+
+          echo "=== Legacy (Galaxy J6) Native Libraries ==="
+          LEGACY_LIBS=$(unzip -Z1 "$LEGACY_APK" | grep '^lib/' || true)
+          echo "$LEGACY_LIBS" | head -n 40
+          echo "$LEGACY_LIBS" | grep -qx 'lib/armeabi-v7a/libalmahala_netplay_core.so' || { echo "ERROR: Missing lib/armeabi-v7a/libalmahala_netplay_core.so"; exit 1; }
+          echo "$LEGACY_LIBS" | grep -qx 'lib/armeabi-v7a/libc++_shared.so' || { echo "ERROR: Missing lib/armeabi-v7a/libc++_shared.so"; exit 1; }
+          if echo "$LEGACY_LIBS" | grep -q '^lib/arm64-v8a/'; then
+            echo "ERROR: Legacy APK must not contain lib/arm64-v8a/!"
+            exit 1
+          fi
+
           if [ -x "$APKSIGNER" ]; then
             echo "=== Modern Signature ==="
-            "$APKSIGNER" verify --verbose "$MODERN_APK" | grep -E "Verifies|Verified using v"
-            echo "=== Legacy Signature ==="
-            "$APKSIGNER" verify --verbose "$LEGACY_APK" | grep -E "Verifies|Verified using v"
+            MODERN_SIG=$("$APKSIGNER" verify --verbose "$MODERN_APK")
+            echo "$MODERN_SIG" | grep -E "Verifies|Verified using v"
+            echo "$MODERN_SIG" | grep -q "Verified using v1 scheme (JAR signing): true" || { echo "ERROR: Modern APK missing v1 signature"; exit 1; }
+            echo "$MODERN_SIG" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "ERROR: Modern APK missing v2 signature"; exit 1; }
+
+            echo "=== Legacy (Galaxy J6) Signature ==="
+            LEGACY_SIG=$("$APKSIGNER" verify --verbose "$LEGACY_APK")
+            echo "$LEGACY_SIG" | grep -E "Verifies|Verified using v"
+            echo "$LEGACY_SIG" | grep -q "Verified using v1 scheme (JAR signing): true" || { echo "ERROR: Legacy APK missing v1 signature"; exit 1; }
+            echo "$LEGACY_SIG" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "ERROR: Legacy APK missing v2 signature"; exit 1; }
           fi
 
       - name: Upload Modern APK Artifact
@@ -119,10 +165,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Legacy APK Artifact (Weak & Old Devices)
+      - name: Upload Legacy APK Artifact (Galaxy J6 & 32-bit armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:
-          name: AlMahalla-v1.6.${{ github.run_number }}-Legacy-OldDevices-APK
+          name: AlMahalla-v1.6.${{ github.run_number }}-Legacy-armeabi-v7a-GalaxyJ6-APK
           path: android/app/build/outputs/apk/legacy/release/*.apk
           if-no-files-found: error
           retention-days: 14
