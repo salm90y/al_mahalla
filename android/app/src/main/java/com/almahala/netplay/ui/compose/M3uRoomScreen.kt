@@ -3945,8 +3945,9 @@ private fun M3uWebBrowserSnifferDialog(
                     password = cfg.password
                 )
                 // Pass-through synthetic address preserves target hostname with zero local DNS lookup
-                val remoteDns = Dns { hostname ->
-                    listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
+                val remoteDns = object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> =
+                        listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
                 }
                 builder.proxy(Proxy.NO_PROXY)
                     .dns(remoteDns)
