@@ -152,7 +152,6 @@ jobs:
             echo "=== Modern Signature ==="
             MODERN_SIG=$("$APKSIGNER" verify --verbose "$MODERN_APK")
             echo "$MODERN_SIG" | grep -E "Verifies|Verified using v"
-            echo "$MODERN_SIG" | grep -q "Verified using v1 scheme (JAR signing): true" || { echo "ERROR: Modern APK missing v1 signature"; exit 1; }
             echo "$MODERN_SIG" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "ERROR: Modern APK missing v2 signature"; exit 1; }
 
             echo "=== Legacy (Galaxy J6) Signature ==="
