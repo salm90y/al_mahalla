@@ -21,7 +21,7 @@ android {
 
     defaultConfig {
         applicationId = "com.almahala.netplay"
-        minSdk = 26
+        minSdk = 21
         targetSdk = 34
         val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
         versionCode = 16 + ciRunNumber
@@ -74,6 +74,8 @@ android {
         val useEnvKeystore = envKsFile != null && envKsFile.exists()
 
         getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
             if (useEnvKeystore && envKsFile != null) {
                 storeFile = envKsFile
                 storePassword = System.getenv("KEYSTORE_PASSWORD")
@@ -91,6 +93,8 @@ android {
             }
         }
         create("release") {
+            enableV1Signing = true
+            enableV2Signing = true
             if (useEnvKeystore && envKsFile != null) {
                 storeFile = envKsFile
                 storePassword = System.getenv("KEYSTORE_PASSWORD")

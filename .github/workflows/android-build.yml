@@ -89,10 +89,27 @@ jobs:
 
       - name: Verify Generated APKs
         run: |
+          BUILD_TOOLS_DIR=$(ls -1d "$ANDROID_HOME/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          MODERN_APK=$(ls android/app/build/outputs/apk/modern/release/*.apk | head -n 1)
+          LEGACY_APK=$(ls android/app/build/outputs/apk/legacy/release/*.apk | head -n 1)
           echo "=== Modern APK (Android 8.0+ / arm64-v8a) ==="
-          ls -lh android/app/build/outputs/apk/modern/release/*.apk
+          ls -lh "$MODERN_APK"
           echo "=== Legacy APK (Android 5.0+ / Weak & Old Devices / armeabi-v7a) ==="
-          ls -lh android/app/build/outputs/apk/legacy/release/*.apk
+          ls -lh "$LEGACY_APK"
+          if [ -x "$AAPT2" ]; then
+            echo "=== Modern Badging ==="
+            "$AAPT2" dump badging "$MODERN_APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:" || true
+            echo "=== Legacy Badging ==="
+            "$AAPT2" dump badging "$LEGACY_APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:" || true
+          fi
+          if [ -x "$APKSIGNER" ]; then
+            echo "=== Modern Signature ==="
+            "$APKSIGNER" verify --verbose "$MODERN_APK" | grep -E "Verifies|Verified using v"
+            echo "=== Legacy Signature ==="
+            "$APKSIGNER" verify --verbose "$LEGACY_APK" | grep -E "Verifies|Verified using v"
+          fi
 
       - name: Upload Modern APK Artifact
         uses: actions/upload-artifact@v4
