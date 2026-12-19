@@ -3839,7 +3839,7 @@ export default {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, Range, Cache-Control, X-Proxy-Cookie, X-Proxy-Referer, X-Proxy-Session, X-Vps-Proxy-Base, X-Proxy-Token, X-File-Name, X-Admin-App, X-User-Id, X-User-Name, X-Target-Room, X-Item-Title, X-Media-Title, X-Invited-Users, X-R2-Key, X-Upload-Id, X-Part-Number, X-Version-Code, X-Version-Name, X-Release-Notes",
-      "Access-Control-Expose-Headers": "Content-Type, Content-Length, Content-Range, Accept-Ranges, X-Proxy-Set-Cookie, X-Proxy-Final-Url, X-Proxy-Cf-Blocked",
+      "Access-Control-Expose-Headers": "Content-Type, Content-Length, Content-Range, Accept-Ranges, X-Proxy-Set-Cookie, X-Proxy-Final-Url, X-Proxy-Cf-Blocked, X-Proxy-Failed",
     };
 
     if (method === "OPTIONS") {

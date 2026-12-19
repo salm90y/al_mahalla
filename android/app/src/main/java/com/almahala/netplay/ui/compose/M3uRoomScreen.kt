@@ -3862,27 +3862,32 @@ private fun M3uWebBrowserSnifferDialog(
         activeAdminProxyRef.set(activeAdminProxy)
     }
 
+    var isProxyChecking by remember { mutableStateOf(false) }
+    var proxyVerifiedOk by remember { mutableStateOf<Boolean?>(null) }
     val tunnelProxyFailureCount = remember { AtomicInteger(0) }
     val tunnelProxyTrippedUntilMs = remember { AtomicLong(0L) }
     val tunnelFallbackNotified = remember { AtomicBoolean(false) }
 
-    fun loadAdminProxyFromServer(onResult: ((CloudflareClient.RemoteBrowserProxyConfig?) -> Unit)? = null) {
+    fun loadAdminProxyFromServer(onResult: ((Boolean, CloudflareClient.RemoteBrowserProxyConfig?) -> Unit)? = null) {
         CloudflareClient.fetchActiveBrowserProxy(context) { ok, cfg ->
             if (ok) {
                 activeAdminProxy = cfg
                 activeAdminProxyRef.set(cfg)
             }
-            onResult?.invoke(if (ok) cfg else activeAdminProxyRef.get())
+            onResult?.invoke(ok, if (ok) cfg else activeAdminProxyRef.get())
         }
     }
 
     LaunchedEffect(Unit) {
-        loadAdminProxyFromServer { cfg ->
+        loadAdminProxyFromServer { _, cfg ->
             if (isProxyEnabled && cfg != null) {
                 tunnelProxyFailureCount.set(0)
                 tunnelProxyTrippedUntilMs.set(0L)
                 tunnelFallbackNotified.set(false)
+                proxyVerifiedOk = true
                 webViewRef.get()?.reload()
+            } else if (isProxyEnabled && cfg == null) {
+                proxyVerifiedOk = false
             }
         }
     }
@@ -3974,59 +3979,72 @@ private fun M3uWebBrowserSnifferDialog(
 
     fun probeActiveProxyConnectivity(
         cfg: CloudflareClient.RemoteBrowserProxyConfig,
-        onDone: (Boolean, Long, String) -> Unit
+        onDone: (Boolean, Long, String, String) -> Unit
     ) {
         coroutineScope.launch(Dispatchers.IO) {
             val started = System.currentTimeMillis()
-            val result: Pair<Boolean, String> = try {
-                if (cfg.type == "vps") {
-                    val vpsBase = cfg.vpsUrl.trim().trimEnd('/')
-                    if (vpsBase.isBlank()) {
-                        false to "رابط VPS غير مضبوط"
+            var winningType = cfg.type
+            fun trySingleConfig(candidate: CloudflareClient.RemoteBrowserProxyConfig): Pair<Boolean, String> {
+                return try {
+                    if (candidate.type == "vps") {
+                        val vpsBase = candidate.vpsUrl.trim().trimEnd('/')
+                        if (vpsBase.isBlank()) {
+                            false to "رابط VPS غير مضبوط"
+                        } else {
+                            val req = Request.Builder()
+                                .url("$vpsBase/proxy?url=${Uri.encode("https://www.google.com/generate_204")}&raw=1")
+                                .get()
+                                .build()
+                            val probeClient = directHttpClient.newBuilder()
+                                .connectTimeout(5, TimeUnit.SECONDS)
+                                .readTimeout(7, TimeUnit.SECONDS)
+                                .callTimeout(9, TimeUnit.SECONDS)
+                                .build()
+                            probeClient.newCall(req).execute().use { r ->
+                                if (r.code == 204 || r.code in 200..399) {
+                                    true to "متصل"
+                                } else {
+                                    false to "خادم VPS أعاد رمز ${r.code}"
+                                }
+                            }
+                        }
                     } else {
-                        val req = Request.Builder()
-                            .url("$vpsBase/proxy?url=${Uri.encode("https://www.google.com/generate_204")}&raw=1")
-                            .get()
-                            .build()
-                        val probeClient = directHttpClient.newBuilder()
+                        val (redirClient, _) = getTunnelClientsForProxy(candidate)
+                        val probeClient = redirClient.newBuilder()
                             .connectTimeout(5, TimeUnit.SECONDS)
-                            .readTimeout(7, TimeUnit.SECONDS)
-                            .callTimeout(9, TimeUnit.SECONDS)
+                            .readTimeout(6, TimeUnit.SECONDS)
+                            .callTimeout(8, TimeUnit.SECONDS)
+                            .build()
+                        val req = Request.Builder()
+                            .url("https://www.google.com/generate_204")
+                            .header("User-Agent", "Mozilla/5.0")
+                            .get()
                             .build()
                         probeClient.newCall(req).execute().use { r ->
                             if (r.code == 204 || r.code in 200..399) {
                                 true to "متصل"
                             } else {
-                                false to "خادم VPS أعاد رمز ${r.code}"
+                                false to "رمز الاستجابة ${r.code}"
                             }
                         }
                     }
-                } else {
-                    val (redirClient, _) = getTunnelClientsForProxy(cfg)
-                    val probeClient = redirClient.newBuilder()
-                        .connectTimeout(5, TimeUnit.SECONDS)
-                        .readTimeout(6, TimeUnit.SECONDS)
-                        .callTimeout(8, TimeUnit.SECONDS)
-                        .build()
-                    val req = Request.Builder()
-                        .url("https://www.google.com/generate_204")
-                        .header("User-Agent", "Mozilla/5.0")
-                        .get()
-                        .build()
-                    probeClient.newCall(req).execute().use { r ->
-                        if (r.code == 204 || r.code in 200..399) {
-                            true to "متصل"
-                        } else {
-                            false to "رمز الاستجابة ${r.code}"
-                        }
-                    }
+                } catch (e: Throwable) {
+                    false to (e.message?.take(60) ?: "انتهت مهلة الاتصال")
                 }
-            } catch (e: Throwable) {
-                false to (e.message?.take(60) ?: "انتهت مهلة الاتصال")
+            }
+
+            var result = trySingleConfig(cfg)
+            if (!result.first && (cfg.type == "socks5" || cfg.type == "http")) {
+                val altType = if (cfg.type == "socks5") "http" else "socks5"
+                val altAttempt = trySingleConfig(cfg.copy(type = altType))
+                if (altAttempt.first) {
+                    winningType = altType
+                    result = altAttempt
+                }
             }
             val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
             withContext(Dispatchers.Main) {
-                onDone(result.first, elapsed, result.second)
+                onDone(result.first, elapsed, result.second, winningType)
             }
         }
     }
@@ -4205,53 +4223,69 @@ private fun M3uWebBrowserSnifferDialog(
             tunnelFallbackNotified.set(false)
             isProxyEnabled = true
             proxyEnabledRef.set(true)
-            loadAdminProxyFromServer { cfg ->
+            isProxyChecking = true
+            proxyVerifiedOk = null
+            loadAdminProxyFromServer { fetchOk, cfg ->
                 val localVps = customVpsProxyUrlRef.get().trim()
                 if (cfg != null && (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https" || cfg.type == "vps")) {
-                    Toast.makeText(
-                        context,
-                        "جاري التحقق من البروكسي (${cfg.type.uppercase()})...",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    probeActiveProxyConnectivity(cfg) { ok, ms, detail ->
+                    probeActiveProxyConnectivity(cfg) { ok, ms, detail, winType ->
+                        isProxyChecking = false
                         if (ok) {
+                            val effectiveCfg = if (winType != cfg.type) cfg.copy(type = winType) else cfg
+                            activeAdminProxy = effectiveCfg
+                            activeAdminProxyRef.set(effectiveCfg)
                             tunnelProxyFailureCount.set(0)
                             tunnelProxyTrippedUntilMs.set(0L)
+                            proxyVerifiedOk = true
                             Toast.makeText(
                                 context,
-                                "تم تفعيل البروكسي ومتصل (${cfg.label.ifBlank { "${cfg.host}:${cfg.port}" }} - $ms ms)",
+                                "البروكسي فعّال (${effectiveCfg.type.uppercase()} • ${effectiveCfg.host}:${effectiveCfg.port} • $ms ms)",
                                 Toast.LENGTH_SHORT
                             ).show()
                         } else {
+                            proxyVerifiedOk = false
                             tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
                             tunnelFallbackNotified.set(true)
                             Toast.makeText(
                                 context,
-                                "البروكسي المضاف لا يمرر تصفح الويب ($detail) — تم التحويل التلقائي مؤقتاً",
+                                "تعذر الاتصال عبر البروكسي ($detail) — تم التحويل التلقائي مؤقتاً",
                                 Toast.LENGTH_LONG
                             ).show()
                         }
+                        runCatching { webViewRef.get()?.clearCache(false) }
                         webViewRef.get()?.reload()
                     }
                 } else if (localVps.isNotBlank()) {
+                    isProxyChecking = false
+                    proxyVerifiedOk = true
                     Toast.makeText(context, "تم تفعيل بروكسي VPS المحلي", Toast.LENGTH_SHORT).show()
+                    runCatching { webViewRef.get()?.clearCache(false) }
                     webViewRef.get()?.reload()
                 } else {
+                    isProxyChecking = false
+                    proxyVerifiedOk = false
                     Toast.makeText(
                         context,
-                        "تم تفعيل البروكسي الافتراضي (يمكنك إضافة بروكسي HTTP/SOCKS5 من تطبيق الأدمن)",
-                        Toast.LENGTH_SHORT
+                        if (fetchOk) {
+                            "لا يوجد بروكسي مفعّل في تطبيق الأدمن حالياً — افتح الأدمن وفعّل مفتاح التشغيل بجانب البروكسي"
+                        } else {
+                            "تعذر جلب إعدادات البروكسي من الخادم — تأكد من الاتصال وتحديث الخادم"
+                        },
+                        Toast.LENGTH_LONG
                     ).show()
                     webViewRef.get()?.reload()
                 }
             }
         } else {
             isProxyEnabled = false
+            isProxyChecking = false
+            proxyVerifiedOk = null
             proxyEnabledRef.set(false)
             tunnelProxyFailureCount.set(0)
             tunnelProxyTrippedUntilMs.set(0L)
             tunnelFallbackNotified.set(false)
             Toast.makeText(context, "تم إيقاف البروكسي", Toast.LENGTH_SHORT).show()
+            runCatching { webViewRef.get()?.clearCache(false) }
             webViewRef.get()?.reload()
         }
     }
@@ -4430,8 +4464,11 @@ private fun M3uWebBrowserSnifferDialog(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     val shieldTint = when {
+                                        isProxyChecking -> Color(0xFFF59E0B)
+                                        isProxyEnabled && proxyVerifiedOk == true && (customVpsProxyUrl.isNotBlank() || activeAdminProxy != null) -> Color(0xFF0EA5E9)
+                                        isProxyEnabled && proxyVerifiedOk == false -> Color(0xFFEF4444)
                                         isProxyEnabled && (customVpsProxyUrl.isNotBlank() || activeAdminProxy != null) -> Color(0xFF0EA5E9)
-                                        isProxyEnabled -> Color(0xFF10B981)
+                                        isProxyEnabled -> Color(0xFFF59E0B)
                                         else -> textSecondary
                                     }
                                     Box(
@@ -4444,12 +4481,20 @@ private fun M3uWebBrowserSnifferDialog(
                                             ),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(
-                                            imageVector = if (isProxyEnabled) Icons.Default.Shield else Icons.Default.Security,
-                                            contentDescription = "تبديل البروكسي",
-                                            tint = shieldTint,
-                                            modifier = Modifier.size(19.dp)
-                                        )
+                                        if (isProxyChecking) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                color = shieldTint,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = if (isProxyEnabled) Icons.Default.Shield else Icons.Default.Security,
+                                                contentDescription = "تبديل البروكسي",
+                                                tint = shieldTint,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
                                     }
 
                                     Box(
