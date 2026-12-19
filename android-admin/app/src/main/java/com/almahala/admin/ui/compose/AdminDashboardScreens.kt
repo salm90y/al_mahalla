@@ -3569,30 +3569,26 @@ private fun AdminProxyManagerTab(
                                     onClick = {
                                         testingProxyId = px.id
                                         scope.launch(Dispatchers.IO) {
-                                            val startMs = System.currentTimeMillis()
-                                            val tcpRes: Pair<Boolean, String> = if (px.type == "vps") {
+                                            if (px.type == "vps") {
                                                 withContext(Dispatchers.Main) {
                                                     AdminApiClient.testBrowserProxy(context, px.id) { _, ok, lat, detail, list ->
                                                         testingProxyId = null
                                                         if (list.isNotEmpty()) onProxiesChanged(list)
-                                                        localTestStatusMap = localTestStatusMap + (px.id to (ok to (if (ok) "متاح ($lat ms)" else detail)))
+                                                        localTestStatusMap = localTestStatusMap + (px.id to (ok to (if (ok) "متاح ويمرر الويب ($lat ms)" else detail)))
                                                     }
                                                 }
                                                 return@launch
-                                            } else {
-                                                try {
-                                                    val sock = java.net.Socket()
-                                                    sock.connect(java.net.InetSocketAddress(px.host, px.port), 3500)
-                                                    sock.close()
-                                                    val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                                                    true to "متاح مباشر ($ms ms)"
-                                                } catch (e: Throwable) {
-                                                    false to "تعذر الوصول (${e.message ?: "Timeout"})"
-                                                }
                                             }
+                                            val tunnelRes = probeAdminProxyEndToEnd(
+                                                type = px.type,
+                                                proxyHost = px.host,
+                                                proxyPort = px.port,
+                                                username = px.username,
+                                                password = px.password
+                                            )
                                             withContext(Dispatchers.Main) {
                                                 testingProxyId = null
-                                                localTestStatusMap = localTestStatusMap + (px.id to tcpRes)
+                                                localTestStatusMap = localTestStatusMap + (px.id to tunnelRes)
                                             }
                                         }
                                     },
@@ -3647,3 +3643,203 @@ private fun AdminProxyManagerTab(
         }
     }
 }
+
+private fun probeAdminProxyEndToEnd(
+    type: String,
+    proxyHost: String,
+    proxyPort: Int,
+    username: String,
+    password: String
+): Pair<Boolean, String> {
+    val cleanHost = proxyHost.trim()
+    if (cleanHost.isEmpty() || proxyPort !in 1..65535) {
+        return false to "بيانات المضيف أو المنفذ غير صالحة"
+    }
+    val targetHost = "www.google.com"
+    val targetPort = 443
+    val startMs = System.currentTimeMillis()
+    var rawSocket: java.net.Socket? = null
+    var tlsSocket: javax.net.ssl.SSLSocket? = null
+
+    try {
+        val baseSock = java.net.Socket()
+        baseSock.connect(java.net.InetSocketAddress(cleanHost, proxyPort), 4000)
+        baseSock.soTimeout = 6000
+        rawSocket = baseSock
+
+        val tunnelBaseSocket: java.net.Socket = if (type.equals("socks5", ignoreCase = true)) {
+            val out = baseSock.getOutputStream()
+            val inp = java.io.DataInputStream(baseSock.getInputStream())
+            val hasAuth = username.isNotBlank()
+            if (hasAuth) {
+                out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+            } else {
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+            }
+            out.flush()
+
+            val ver = inp.readUnsignedByte()
+            val method = inp.readUnsignedByte()
+            if (ver != 0x05) {
+                return false to "الخادم لا يدعم SOCKS5"
+            }
+            if (method == 0x02) {
+                val uBytes = username.toByteArray(Charsets.UTF_8)
+                val pBytes = password.toByteArray(Charsets.UTF_8)
+                if (uBytes.isEmpty() || uBytes.size > 255 || pBytes.size > 255) {
+                    return false to "بيانات الدخول غير صالحة"
+                }
+                val authPkt = ByteArray(3 + uBytes.size + pBytes.size)
+                authPkt[0] = 0x01
+                authPkt[1] = uBytes.size.toByte()
+                System.arraycopy(uBytes, 0, authPkt, 2, uBytes.size)
+                authPkt[2 + uBytes.size] = pBytes.size.toByte()
+                System.arraycopy(pBytes, 0, authPkt, 3 + uBytes.size, pBytes.size)
+                out.write(authPkt)
+                out.flush()
+
+                val authVer = inp.readUnsignedByte()
+                val authStatus = inp.readUnsignedByte()
+                if (authVer != 0x01 || authStatus != 0x00) {
+                    return false to "اسم المستخدم أو كلمة المرور غير صحيحة"
+                }
+            } else if (method == 0xFF) {
+                return false to "البروكسي يطلب مصادقة (اسم مستخدم وكلمة مرور)"
+            } else if (method != 0x00) {
+                return false to "طريقة مصادقة SOCKS5 غير مدعومة"
+            }
+
+            // Use ATYP=0x03 DOMAINNAME for remote DNS (socks5h)
+            val hBytes = targetHost.toByteArray(Charsets.UTF_8)
+            val req = ByteArray(7 + hBytes.size)
+            req[0] = 0x05
+            req[1] = 0x01
+            req[2] = 0x00
+            req[3] = 0x03
+            req[4] = hBytes.size.toByte()
+            System.arraycopy(hBytes, 0, req, 5, hBytes.size)
+            req[5 + hBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+            req[6 + hBytes.size] = (targetPort and 0xFF).toByte()
+            out.write(req)
+            out.flush()
+
+            val rVer = inp.readUnsignedByte()
+            val rRep = inp.readUnsignedByte()
+            inp.readUnsignedByte() // RSV
+            val rAtyp = inp.readUnsignedByte()
+            if (rVer != 0x05) {
+                return false to "استجابة SOCKS5 غير صالحة"
+            }
+            if (rRep != 0x00) {
+                val reason = when (rRep) {
+                    0x02 -> "محظور: قد يكون مخصصاً لتيليجرام فقط"
+                    0x03 -> "الشبكة غير متاحة عبر البروكسي"
+                    0x04 -> "فشل الوصول للإنترنت عبر البروكسي (DNS/Host)"
+                    0x05 -> "رفض البروكسي منفذ الويب 443 (مخصص لتيليجرام؟)"
+                    0x06 -> "انتهت مهلة البروكسي"
+                    else -> "رفض الاتصال (SOCKS5: $rRep)"
+                }
+                return false to reason
+            }
+            when (rAtyp) {
+                0x01 -> inp.readFully(ByteArray(4))
+                0x03 -> inp.readFully(ByteArray(inp.readUnsignedByte()))
+                0x04 -> inp.readFully(ByteArray(16))
+            }
+            inp.readFully(ByteArray(2))
+            baseSock
+        } else {
+            val proxyConn: java.net.Socket = if (type.equals("https", ignoreCase = true)) {
+                val sslFactory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+                (sslFactory.createSocket(baseSock, cleanHost, proxyPort, true) as javax.net.ssl.SSLSocket).also {
+                    it.soTimeout = 6000
+                    it.startHandshake()
+                    rawSocket = it
+                }
+            } else {
+                baseSock
+            }
+
+            val connectReq = buildString {
+                append("CONNECT $targetHost:$targetPort HTTP/1.1\r\n")
+                append("Host: $targetHost:$targetPort\r\n")
+                if (username.isNotBlank()) {
+                    val token = android.util.Base64.encodeToString(
+                        "$username:$password".toByteArray(Charsets.UTF_8),
+                        android.util.Base64.NO_WRAP
+                    )
+                    append("Proxy-Authorization: Basic $token\r\n")
+                }
+                append("Connection: keep-alive\r\n\r\n")
+            }
+            val pOut = proxyConn.getOutputStream()
+            pOut.write(connectReq.toByteArray(Charsets.ISO_8859_1))
+            pOut.flush()
+
+            val statusLine = readHttpAsciiLine(proxyConn.getInputStream())
+            // Consume remaining headers until blank line
+            while (true) {
+                val h = readHttpAsciiLine(proxyConn.getInputStream())
+                if (h.isEmpty()) break
+            }
+            if (statusLine.contains(" 407")) {
+                return false to "البروكسي يطلب اسم مستخدم وكلمة مرور صحيحة (407)"
+            }
+            if (!statusLine.contains(" 200")) {
+                return false to "رفض البروكسي نفق الويب (${statusLine.take(40).ifBlank { "بدون استجابة" }})"
+            }
+            proxyConn
+        }
+
+        // Layer TLS to www.google.com:443 and verify real HTTPS forwarding
+        val targetSslFactory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+        val wrappedTls = targetSslFactory.createSocket(tunnelBaseSocket, targetHost, targetPort, true) as javax.net.ssl.SSLSocket
+        tlsSocket = wrappedTls
+        wrappedTls.soTimeout = 6000
+        wrappedTls.startHandshake()
+
+        val httpGet = "GET /generate_204 HTTP/1.1\r\nHost: $targetHost\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+        val wOut = wrappedTls.getOutputStream()
+        wOut.write(httpGet.toByteArray(Charsets.ISO_8859_1))
+        wOut.flush()
+
+        val respLine = readHttpAsciiLine(wrappedTls.getInputStream())
+        val code = Regex("""\s(\d{3})(?:\s|$)""").find(respLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        return if (code == 204 || (code != null && code in 200..399)) {
+            true to "متاح ويمرر الويب ($elapsedMs ms)"
+        } else {
+            false to "البروكسي لا يمرر تصفح الويب (${respLine.take(40).ifBlank { "بدون رد" }})"
+        }
+    } catch (e: java.net.SocketTimeoutException) {
+        return false to "انتهت مهلة الاتصال — البروكسي بطيء أو لا يمرر الويب"
+    } catch (e: java.net.ConnectException) {
+        return false to "تعذر الاتصال بمنفذ البروكسي (${e.message ?: "مرفوض"})"
+    } catch (e: javax.net.ssl.SSLException) {
+        return false to "فشل التحقق الآمن عبر البروكسي (قد يحجب HTTPS)"
+    } catch (e: Throwable) {
+        return false to "فشل فحص البروكسي (${e.message?.take(55) ?: "خطأ غير معروف"})"
+    } finally {
+        runCatching { tlsSocket?.close() }
+        runCatching { rawSocket?.close() }
+    }
+}
+
+private fun readHttpAsciiLine(input: java.io.InputStream): String {
+    val buf = StringBuilder()
+    var prev = -1
+    while (buf.length < 4096) {
+        val b = input.read()
+        if (b == -1) break
+        if (b == '\n'.code) {
+            if (prev == '\r'.code && buf.isNotEmpty()) {
+                buf.setLength(buf.length - 1)
+            }
+            break
+        }
+        buf.append(b.toChar())
+        prev = b
+    }
+    return buf.toString()
+}
+

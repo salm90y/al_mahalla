@@ -425,6 +425,104 @@ const isolateLastFriendsCacheSig = new Map<string, string>();
 const isolateAppConfigCache = new Map<string, string>();
 const isolateProxyCookieJarCache = new Map<string, string>();
 let isolateAppConfigTableReady = false;
+let isolateKvPutQuotaExceededUntil = 0;
+
+function isKvQuotaError(err: any): boolean {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return msg.includes("limit exceeded") || msg.includes("quota") || msg.includes("kv put") || msg.includes("too many requests");
+}
+
+async function safeKvPut(
+  env: Env | undefined,
+  key: string,
+  value: string,
+  options?: any
+): Promise<boolean> {
+  if (!env?.SESSIONS || !key) return false;
+  if (Date.now() < isolateKvPutQuotaExceededUntil) return false;
+  try {
+    await env.SESSIONS.put(key, value, options);
+    return true;
+  } catch (err: any) {
+    if (isKvQuotaError(err)) {
+      // Back off KV writes in this isolate for 5 minutes so remaining requests stay fast and never throw 500
+      isolateKvPutQuotaExceededUntil = Date.now() + 5 * 60_000;
+    }
+    return false;
+  }
+}
+
+async function ensureAppConfigTableGlobal(db: any): Promise<boolean> {
+  if (!db) return false;
+  if (isolateAppConfigTableReady) return true;
+  try {
+    await db.prepare(
+      "CREATE TABLE IF NOT EXISTS app_config_store (config_key TEXT PRIMARY KEY, config_value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)"
+    ).run();
+    isolateAppConfigTableReady = true;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function readAppConfigGlobal(env: Env, key: string): Promise<string> {
+  if (isolateAppConfigCache.has(key)) {
+    return isolateAppConfigCache.get(key) || "";
+  }
+  if (env.DB) {
+    try {
+      await ensureAppConfigTableGlobal(env.DB);
+      const row: any = await env.DB.prepare(
+        "SELECT config_value FROM app_config_store WHERE config_key = ? LIMIT 1"
+      ).bind(key).first().catch(() => null);
+      if (row && typeof row.config_value === "string") {
+        isolateAppConfigCache.set(key, row.config_value);
+        return row.config_value;
+      }
+    } catch (_) {}
+  }
+  if (env.SESSIONS) {
+    try {
+      const legacy = await env.SESSIONS.get(key).catch(() => null);
+      if (typeof legacy === "string" && legacy.length > 0) {
+        isolateAppConfigCache.set(key, legacy);
+        if (env.DB) {
+          try {
+            await ensureAppConfigTableGlobal(env.DB);
+            await env.DB.prepare(
+              "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+            ).bind(key, legacy, Date.now()).run();
+          } catch (_) {}
+        }
+        return legacy;
+      }
+    } catch (_) {}
+  }
+  return "";
+}
+
+async function writeAppConfigGlobal(env: Env, key: string, value: string): Promise<boolean> {
+  isolateAppConfigCache.set(key, value);
+  if (env.DB) {
+    try {
+      await ensureAppConfigTableGlobal(env.DB);
+      if (value === "") {
+        await env.DB.prepare("DELETE FROM app_config_store WHERE config_key = ?").bind(key).run();
+      } else {
+        await env.DB.prepare(
+          "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+        ).bind(key, value, Date.now()).run();
+      }
+      return true;
+    } catch (_) {}
+  }
+  if (value === "") {
+    if (env.SESSIONS) await env.SESSIONS.delete(key).catch(() => {});
+    return true;
+  }
+  return await safeKvPut(env, key, value);
+}
 
 function isD1SchemaColumnError(err: any): boolean {
   const msg = String(err?.message || err || "").toLowerCase();
@@ -458,9 +556,7 @@ function isD1QuotaOrLockError(err: any): boolean {
     msg.includes("storage limit") ||
     msg.includes("sqlite_busy") ||
     msg.includes("database is locked") ||
-    msg.includes("d1_exec_error") ||
-    msg.includes("overloaded") ||
-    msg.includes("timeout")
+    msg.includes("d1_exec_error")
   );
 }
 
@@ -763,10 +859,10 @@ async function upsertDirectoryEntryKv(env: Env, cleanUser: any, writeDirKey = fa
     const cleanEmail = String(cleanUser.email || "").trim().toLowerCase();
     if (writeDirKey) {
       const meta = buildUserDirMetadata(cleanUser);
-      await env.SESSIONS.put(`user_dir:${lowerId}`, "1", { metadata: meta }).catch(() => {});
+      await safeKvPut(env, `user_dir:${lowerId}`, "1", { metadata: meta });
     }
 
-    const dirRaw = await env.SESSIONS.get("users_directory_v1");
+    const dirRaw = await env.SESSIONS.get("users_directory_v1").catch(() => null);
     const arr: any[] = dirRaw ? JSON.parse(dirRaw) : [];
     const safeArr = Array.isArray(arr) ? arr : [];
     const filtered = safeArr.filter((u: any) =>
@@ -777,8 +873,8 @@ async function upsertDirectoryEntryKv(env: Env, cleanUser: any, writeDirKey = fa
     const { password_hash: _ph, ...directoryEntry } = cleanUser;
     filtered.unshift(directoryEntry);
     const trimmed = filtered.slice(0, 5000);
-    await env.SESSIONS.put("users_directory_v1", JSON.stringify(trimmed));
-    await env.SESSIONS.put("admin_users_cache", JSON.stringify(trimmed)).catch(() => {});
+    await safeKvPut(env, "users_directory_v1", JSON.stringify(trimmed));
+    await safeKvPut(env, "admin_users_cache", JSON.stringify(trimmed));
     invalidateUnifiedUsersCache();
   } catch (_) {}
 }
@@ -814,10 +910,10 @@ async function removeDirectoryEntryKv(env: Env, userId: string, username?: strin
     const nextCache = filterList(cacheRaw);
     const writes: Promise<any>[] = [];
     if (nextDir) {
-      writes.push(env.SESSIONS.put("users_directory_v1", JSON.stringify(nextDir)).catch(() => {}));
-      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextDir)).catch(() => {}));
+      writes.push(safeKvPut(env, "users_directory_v1", JSON.stringify(nextDir)).catch(() => {}));
+      writes.push(safeKvPut(env, "admin_users_cache", JSON.stringify(nextDir)).catch(() => {}));
     } else if (nextCache) {
-      writes.push(env.SESSIONS.put("admin_users_cache", JSON.stringify(nextCache)).catch(() => {}));
+      writes.push(safeKvPut(env, "admin_users_cache", JSON.stringify(nextCache)).catch(() => {}));
     }
     await Promise.all(writes);
     invalidateUnifiedUsersCache();
@@ -889,6 +985,7 @@ async function cacheUserProfileKv(
   writeDirEntry = true
 ): Promise<boolean> {
   if (!env?.SESSIONS || !user?.id) return false;
+  if (Date.now() < isolateKvPutQuotaExceededUntil) return false;
   try {
     const cleanUser = buildCompactUserSnapshot(user, provider, sub);
     const fullProfile = passwordHash
@@ -899,63 +996,51 @@ async function cacheUserProfileKv(
     const lowerUname = String(cleanUser.username || "").trim().toLowerCase();
     const lowerEmail = String(cleanUser.email || "").trim().toLowerCase();
     const permsPayloadJson = JSON.stringify(buildUserPermsKvPayload(cleanUser));
+    const d1Synced = !cleanUser.needs_d1_sync;
 
     let coreWriteOk = false;
     const criticalWrites: Promise<void>[] = [
-      env.SESSIONS.put(`user_profile:${cleanUser.id}`, JSON.stringify(fullProfile)).then(() => { coreWriteOk = true; }).catch(() => {}),
-      env.SESSIONS.put(`user_perms:${lowerId}`, permsPayloadJson).then(() => { coreWriteOk = true; }).catch(() => {})
+      safeKvPut(env, `user_profile:${cleanUser.id}`, JSON.stringify(fullProfile)).then((ok) => { if (ok) coreWriteOk = true; })
     ];
-    if (lowerId && lowerId !== cleanUser.id) {
+    // When D1 failed or admin explicitly updates perms/directory, write secondary index keys;
+    // on routine logins when D1 is healthy, avoid burning 10+ KV puts per login.
+    if (!d1Synced || writeDirEntry) {
       criticalWrites.push(
-        env.SESSIONS.put(`user_profile:${lowerId}`, JSON.stringify(fullProfile)).then(() => { coreWriteOk = true; }).catch(() => {})
+        safeKvPut(env, `user_perms:${lowerId}`, permsPayloadJson).then((ok) => { if (ok) coreWriteOk = true; })
       );
-    }
-    if (lowerUname) {
-      criticalWrites.push(
-        env.SESSIONS.put(`user_perms_un:${lowerUname}`, permsPayloadJson).then(() => { coreWriteOk = true; }).catch(() => {})
-      );
-    }
-    if (lowerEmail) {
-      criticalWrites.push(
-        env.SESSIONS.put(`user_perms_em:${lowerEmail}`, permsPayloadJson).then(() => { coreWriteOk = true; }).catch(() => {})
-      );
+      if (lowerUname) {
+        criticalWrites.push(
+          safeKvPut(env, `user_perms_un:${lowerUname}`, permsPayloadJson).then((ok) => { if (ok) coreWriteOk = true; })
+        );
+      }
+      if (lowerEmail) {
+        criticalWrites.push(
+          safeKvPut(env, `user_perms_em:${lowerEmail}`, permsPayloadJson).then((ok) => { if (ok) coreWriteOk = true; })
+        );
+      }
     }
 
-    const auxWrites: Promise<any>[] = [
-      env.SESSIONS.put(`user_dir:${lowerId}`, "1", { metadata: buildUserDirMetadata(cleanUser) }).catch(() => {})
-    ];
-    if (cleanUser.username) {
-      auxWrites.push(
-        env.SESSIONS.put(
-          `username_map:${lowerUname}`,
-          JSON.stringify({ id: cleanUser.id, username: cleanUser.username })
-        ).catch(() => {})
-      );
-    }
-    if (provider && sub) {
-      auxWrites.push(env.SESSIONS.put(`oauth_user:${provider}:${sub}`, JSON.stringify(cleanUser)).catch(() => {}));
-    } else if (cleanUser.auth_provider && cleanUser.oauth_sub && cleanUser.auth_provider !== "local") {
-      auxWrites.push(env.SESSIONS.put(`oauth_user:${cleanUser.auth_provider}:${cleanUser.oauth_sub}`, JSON.stringify(cleanUser)).catch(() => {}));
-    }
-    if (cleanUser.email) {
-      auxWrites.push(env.SESSIONS.put(`email_user:${lowerEmail}`, JSON.stringify(cleanUser)).catch(() => {}));
+    const auxWrites: Promise<any>[] = [];
+    if (!d1Synced || writeDirEntry) {
+      if (cleanUser.username) {
+        auxWrites.push(
+          safeKvPut(env, `username_map:${lowerUname}`, JSON.stringify({ id: cleanUser.id, username: cleanUser.username }))
+        );
+      }
+      if (provider && sub) {
+        auxWrites.push(safeKvPut(env, `oauth_user:${provider}:${sub}`, JSON.stringify(cleanUser)));
+      } else if (cleanUser.auth_provider && cleanUser.oauth_sub && cleanUser.auth_provider !== "local") {
+        auxWrites.push(safeKvPut(env, `oauth_user:${cleanUser.auth_provider}:${cleanUser.oauth_sub}`, JSON.stringify(cleanUser)));
+      }
+      if (cleanUser.email) {
+        auxWrites.push(safeKvPut(env, `email_user:${lowerEmail}`, JSON.stringify(cleanUser)));
+      }
     }
     if (cleanUser.is_banned === 1) {
-      auxWrites.push(env.SESSIONS.put(`banned_user:${lowerId}`, cleanUser.ban_reason || "تم حظر الحساب من الإدارة").catch(() => {}));
-    }
-    if (String(cleanUser.status || "").toLowerCase() === "online") {
-      const presPayload = JSON.stringify({
-        user_id: cleanUser.id,
-        username: cleanUser.username,
-        display_name: cleanUser.display_name,
-        avatar_url: cleanUser.avatar_url,
-        status: "online",
-        last_seen: Number(cleanUser.last_seen || Date.now())
-      });
-      auxWrites.push(env.SESSIONS.put(`presence:${lowerId}`, presPayload, { expirationTtl: 1800 }).catch(() => {}));
+      auxWrites.push(safeKvPut(env, `banned_user:${lowerId}`, cleanUser.ban_reason || "تم حظر الحساب من الإدارة"));
     }
     await Promise.all([...criticalWrites, ...auxWrites]);
-    if (writeDirEntry) {
+    if (writeDirEntry && !d1Synced) {
       await upsertDirectoryEntryKv(env, cleanUser, false);
     }
     invalidateUnifiedUsersCache();
@@ -1480,7 +1565,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     } catch (e: any) {
       if (isD1QuotaOrLockError(e)) {
         d1Healthy = false;
-        isolateD1CooldownUntil = Date.now() + 60_000;
+        isolateD1CooldownUntil = Date.now() + 15_000;
       } else if (isD1SchemaColumnError(e)) {
         await ensureAllTables(env.DB, env, true).catch(() => {});
         try {
@@ -1490,7 +1575,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
         } catch (e2: any) {
           if (isD1QuotaOrLockError(e2)) {
             d1Healthy = false;
-            isolateD1CooldownUntil = Date.now() + 60_000;
+            isolateD1CooldownUntil = Date.now() + 15_000;
           } else {
             try {
               const rowsCore = await env.DB.prepare("SELECT * FROM users ORDER BY created_at DESC LIMIT 5000").all();
@@ -1498,7 +1583,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
               readDone = true;
             } catch (e3: any) {
               d1Healthy = false;
-              if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 60_000;
+              if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 15_000;
             }
           }
         }
@@ -1509,7 +1594,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
           readDone = true;
         } catch (e3: any) {
           d1Healthy = false;
-          if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 60_000;
+          if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 15_000;
         }
       }
     }
@@ -1555,7 +1640,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
   }
 
   // Run lightweight KV presence check normally; only run full 8-prefix KV discovery on sync or recovery to stay strictly under 50 subrequests
-  const needsDeepDiscovery = forceFresh || allowBackfill || !d1ReadDone || byKey.size <= 1 || (!cachedDirRaw && !cachedAdminRaw);
+  const needsDeepDiscovery = forceFresh || allowBackfill || !d1ReadDone || (byKey.size <= 1 && (!cachedDirRaw && !cachedAdminRaw));
   if (env.SESSIONS) {
     try {
       const emptyList = { keys: [], list_complete: true };
@@ -1820,9 +1905,9 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       await Promise.all(
         missingDir.map(async (u) => {
           const lid = String(u.id).toLowerCase();
-          await env.SESSIONS!.put(`user_dir:${lid}`, "1", { metadata: buildUserDirMetadata(u) }).catch(() => {});
+          await safeKvPut(env, `user_dir:${lid}`, "1", { metadata: buildUserDirMetadata(u) }).catch(() => {});
           if (!kvProfileExistingIds.has(lid)) {
-            await env.SESSIONS!.put(`user_profile:${u.id}`, JSON.stringify(u)).catch(() => {});
+            await safeKvPut(env, `user_profile:${u.id}`, JSON.stringify(u)).catch(() => {});
           }
         })
       );
@@ -1843,7 +1928,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       (previousCachedCount === 0 && !cachedDirRaw && !cachedAdminRaw && finalList.length > 1)
     );
 
-  if (env.SESSIONS && canSafelyWriteDirectory) {
+  if (env.SESSIONS && canSafelyWriteDirectory && (allowBackfill || didNewSync || !d1ReadDone)) {
     const structSig = finalList
       .map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.hidden_from_search || 0}|${JSON.stringify(u.room_permissions || {})}|${u.auth_provider}`)
       .join(";");
@@ -1852,15 +1937,13 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       !cachedDirRaw ||
       !cachedAdminRaw ||
       didNewSync ||
-      (isolateLastDirKvWrite.sig !== structSig && nowWrite - isolateLastDirKvWrite.ts > 15_000);
+      (isolateLastDirKvWrite.sig !== structSig && nowWrite - isolateLastDirKvWrite.ts > 60_000);
     if (needsDirWrite) {
       isolateLastDirKvWrite.sig = structSig;
       isolateLastDirKvWrite.ts = nowWrite;
       const dirJson = JSON.stringify(finalList.slice(0, 5000));
-      try {
-        await env.SESSIONS.put("users_directory_v1", dirJson);
-        await env.SESSIONS.put("admin_users_cache", dirJson);
-      } catch (_) {}
+      await safeKvPut(env, "users_directory_v1", dirJson);
+      await safeKvPut(env, "admin_users_cache", dirJson);
     }
   }
 
@@ -2004,12 +2087,10 @@ async function getZegoRuntimeConfig(env: Env): Promise<{
   source: "kv" | "env" | "default";
 }> {
   let kvCfg: any = null;
-  if (env?.SESSIONS) {
-    try {
-      const raw = await env.SESSIONS.get("zego_runtime_config_v1");
-      if (raw) kvCfg = JSON.parse(raw);
-    } catch (_) {}
-  }
+  try {
+    const raw = await readAppConfigGlobal(env, "zego_runtime_config_v1");
+    if (raw) kvCfg = JSON.parse(raw);
+  } catch (_) {}
 
   const envAppId = Number(env?.ZEGO_APP_ID || 0);
   const envAppSign = String(env?.ZEGO_APP_SIGN || "").trim();
@@ -2121,12 +2202,10 @@ async function getAgoraRuntimeConfig(env: Env): Promise<{
   updatedAt: number;
 }> {
   let kvCfg: any = null;
-  if (env?.SESSIONS) {
-    try {
-      const raw = await env.SESSIONS.get("agora_runtime_config_v1");
-      if (raw) kvCfg = JSON.parse(raw);
-    } catch (_) {}
-  }
+  try {
+    const raw = await readAppConfigGlobal(env, "agora_runtime_config_v1");
+    if (raw) kvCfg = JSON.parse(raw);
+  } catch (_) {}
 
   const envAppId = String(env?.AGORA_APP_ID || "").trim();
   const envCert = String(env?.AGORA_APP_CERTIFICATE || "").trim();
@@ -2473,7 +2552,7 @@ async function createOAuthState(
   const state = `${payload}.${sig}`;
   if (env.SESSIONS) {
     try {
-      await env.SESSIONS.put(
+      await safeKvPut(env, 
         `oauth_state:${state}`,
         JSON.stringify({ provider, redirectUri, appTarget: safeTarget, createdAt: Date.now() }),
         { expirationTtl: 600 }
@@ -2674,12 +2753,12 @@ async function upsertVerifiedOAuthUser(
     const legacyIdLower = legacyId.toLowerCase();
     if (env.SESSIONS && legacyIdLower) {
       try {
-        await env.SESSIONS.put(`alias_map:${legacyIdLower}`, JSON.stringify({ id: "u_ahmed_1986", username: "ahmed" }));
+        await safeKvPut(env, `alias_map:${legacyIdLower}`, JSON.stringify({ id: "u_ahmed_1986", username: "ahmed" }));
         const prevLegRaw = await env.SESSIONS.get("manager_legacy_aliases").catch(() => null);
         const prevLeg: string[] = prevLegRaw ? (JSON.parse(prevLegRaw) || []) : [];
         if (!prevLeg.includes(legacyIdLower)) {
           prevLeg.push(legacyIdLower);
-          await env.SESSIONS.put("manager_legacy_aliases", JSON.stringify(prevLeg.slice(-20)));
+          await safeKvPut(env, "manager_legacy_aliases", JSON.stringify(prevLeg.slice(-20)));
         }
         await removeDirectoryEntryKv(env, legacyId, existingUser.username);
       } catch (_) {}
@@ -2835,21 +2914,20 @@ async function upsertVerifiedOAuthUser(
     } catch (_) {}
   }
 
-  await cacheUserProfileKv(env, existingUser, params.provider, params.sub);
-  if (env.SESSIONS) {
-    try {
-      await env.SESSIONS.put(
-        `session:${token}`,
-        JSON.stringify({
-          id: existingUser.id,
-          username: existingUser.username,
-          display_name: existingUser.display_name || existingUser.username,
-          email: existingUser.email || "",
-          role: existingUser.role || "member"
-        }),
-        { expirationTtl: 30 * 86400 }
-      );
-    } catch (_) {}
+  await cacheUserProfileKv(env, existingUser, params.provider, params.sub, undefined, !d1Available || isNew);
+  if (!d1Available && env.SESSIONS) {
+    await safeKvPut(
+      env,
+      `session:${token}`,
+      JSON.stringify({
+        id: existingUser.id,
+        username: existingUser.username,
+        display_name: existingUser.display_name || existingUser.username,
+        email: existingUser.email || "",
+        role: existingUser.role || "member"
+      }),
+      { expirationTtl: 30 * 86400 }
+    );
   }
 
   return { token, user: existingUser, isNew };
@@ -3106,12 +3184,12 @@ async function saveAdminRoomMediaRecord(env: Env, item: any) {
       ).run();
     } catch (_) {}
   }
-  if (env.SESSIONS) {
+  if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
     try {
       const raw = await env.SESSIONS.get("admin_room_media_v1");
       const existing: any[] = raw ? (JSON.parse(raw) || []) : [];
       const next = [item, ...existing.filter((x: any) => String(x?.id || "") !== String(item.id))].slice(0, 120);
-      await env.SESSIONS.put("admin_room_media_v1", JSON.stringify(next));
+      await safeKvPut(env, "admin_room_media_v1", JSON.stringify(next));
     } catch (_) {}
   }
 }
@@ -3585,7 +3663,7 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   isolateSchemaReady = true;
   if (env?.SESSIONS && !kvSchemaCached) {
     try {
-      await env.SESSIONS.put("schema_ready_v16", "1", { expirationTtl: 30 * 86400 });
+      await safeKvPut(env, "schema_ready_v16", "1", { expirationTtl: 30 * 86400 });
     } catch (_) {}
   }
 }
@@ -4136,7 +4214,7 @@ export default {
             const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
             const filtered = existing.filter((i: any) => i?.id !== inviteId && !(i?.roomId === cleanRoomId && i?.status === "pending"));
             filtered.unshift(invitePayload);
-            await env.SESSIONS.put(kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 604800 });
+            await safeKvPut(env, kvKey, JSON.stringify(filtered.slice(0, 30)), { expirationTtl: 604800 });
           } catch (_) {}
         }
       }
@@ -4327,9 +4405,9 @@ export default {
           needs_d1_sync: !d1Available
         };
 
-        await cacheUserProfileKv(env, finalUser, "local", undefined, passHash);
-        if (env.SESSIONS) {
-          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: userId, username: finalUser.username, display_name: cleanDisplayName, email: cleanEmail || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
+        await cacheUserProfileKv(env, finalUser, "local", undefined, passHash, !d1Available);
+        if (!d1Available && env.SESSIONS) {
+          await safeKvPut(env, `session:${token}`, JSON.stringify({ id: userId, username: finalUser.username, display_name: cleanDisplayName, email: cleanEmail || "", role: resolvedRole }), { expirationTtl: 30 * 86400 });
         }
 
         return json({
@@ -4396,11 +4474,9 @@ export default {
               ).bind(token, adminId, expiry, now).run();
             }
           } catch (_) {}
-          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now }, "local", undefined, passHash);
-          if (env.SESSIONS) {
-            try {
-              await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: adminId, username: "ahmed", display_name: adminUserObj.display_name, email: ADMIN_MANAGER_EMAIL, role: "admin" }), { expirationTtl: 30 * 86400 });
-            } catch (_) {}
+          await cacheUserProfileKv(env, { ...adminUserObj, last_seen: now }, "local", undefined, passHash, false);
+          if (env.SESSIONS && !env.DB) {
+            await safeKvPut(env, `session:${token}`, JSON.stringify({ id: adminId, username: "ahmed", display_name: adminUserObj.display_name, email: ADMIN_MANAGER_EMAIL, role: "admin" }), { expirationTtl: 30 * 86400 });
           }
 
           return json({
@@ -4498,11 +4574,9 @@ export default {
           } catch (_) {}
         }
 
-        await cacheUserProfileKv(env, finalUser);
-        if (env.SESSIONS) {
-          try {
-            await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username, display_name: finalUser.display_name, email: user.email || "", role: resolvedRole }), { expirationTtl: 30 * 86400 });
-          } catch (_) {}
+        await cacheUserProfileKv(env, finalUser, undefined, undefined, undefined, false);
+        if (env.SESSIONS && !env.DB) {
+          await safeKvPut(env, `session:${token}`, JSON.stringify({ id: user.id, username: user.username, display_name: finalUser.display_name, email: user.email || "", role: resolvedRole }), { expirationTtl: 30 * 86400 });
         }
 
         return json({
@@ -5082,7 +5156,7 @@ export default {
         };
 
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`wa_otp:${digits}`, JSON.stringify(record), { expirationTtl: 180 });
+          await safeKvPut(env, `wa_otp:${digits}`, JSON.stringify(record), { expirationTtl: 180 });
         }
         if (env.DB) {
           try {
@@ -5165,7 +5239,7 @@ export default {
           record.attempts_left = nextAttempts;
           const remainingTtl = Math.max(10, Math.ceil((Number(record.expires_at) - now) / 1000));
           if (env.SESSIONS) {
-            await env.SESSIONS.put(`wa_otp:${digits}`, JSON.stringify(record), { expirationTtl: remainingTtl });
+            await safeKvPut(env, `wa_otp:${digits}`, JSON.stringify(record), { expirationTtl: remainingTtl });
           }
           try {
             await env.DB.prepare("UPDATE whatsapp_otps SET attempts_left = ? WHERE phone = ?").bind(nextAttempts, digits).run();
@@ -5270,8 +5344,8 @@ export default {
         };
         await cacheUserProfileKv(env, finalWaUser, "whatsapp", digits, passHashForKv || undefined);
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`phone_user:${digits}`, JSON.stringify(finalWaUser)).catch(() => {});
-          await env.SESSIONS.put(`session:${token}`, JSON.stringify({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
+          await safeKvPut(env, `phone_user:${digits}`, JSON.stringify(finalWaUser)).catch(() => {});
+          await safeKvPut(env, `session:${token}`, JSON.stringify({ id: user.id, username: user.username, email: user.email || "", role: resolvedRole }), { expirationTtl: 30 * 86400 }).catch(() => {});
         }
 
         return json({
@@ -5333,7 +5407,7 @@ export default {
           } catch (e: any) {
             if (isD1QuotaOrLockError(e)) {
               d1Healthy = false;
-              isolateD1CooldownUntil = now + 60_000;
+              isolateD1CooldownUntil = now + 15_000;
             }
           }
         }
@@ -5371,7 +5445,7 @@ export default {
           } catch (e: any) {
             if (isD1QuotaOrLockError(e)) {
               d1Healthy = false;
-              isolateD1CooldownUntil = now + 60_000;
+              isolateD1CooldownUntil = now + 15_000;
             }
           }
         }
@@ -6010,7 +6084,7 @@ export default {
               delMap[`${String(target.auth_provider).toLowerCase()}:${String(target.oauth_sub).toLowerCase()}`] = delTs;
             }
             for (const oKey of extraTombstones) delMap[oKey] = delTs;
-            await env.SESSIONS.put("admin_deleted_users_v1", JSON.stringify(delMap)).catch(() => {});
+            await safeKvPut(env, "admin_deleted_users_v1", JSON.stringify(delMap)).catch(() => {});
           } catch (_) {}
         }
 
@@ -6183,7 +6257,7 @@ export default {
               const nextJson = JSON.stringify(broadcasts);
               if (isolateLastAdminBroadcastSig.sig !== nextJson) {
                 isolateLastAdminBroadcastSig.sig = nextJson;
-                await env.SESSIONS.put("admin_broadcasts_cache", nextJson, { expirationTtl: 7 * 86400 }).catch(() => {});
+                await safeKvPut(env, "admin_broadcasts_cache", nextJson, { expirationTtl: 7 * 86400 }).catch(() => {});
               }
             }
           } catch (e: any) {
@@ -6230,7 +6304,7 @@ export default {
             const raw = await env.SESSIONS.get("admin_broadcasts_cache");
             const arr = raw ? JSON.parse(raw) : [];
             const next = [item, ...(Array.isArray(arr) ? arr.filter((x: any) => x.id !== id) : [])].slice(0, 50);
-            await env.SESSIONS.put("admin_broadcasts_cache", JSON.stringify(next), { expirationTtl: 7 * 86400 });
+            await safeKvPut(env, "admin_broadcasts_cache", JSON.stringify(next), { expirationTtl: 7 * 86400 });
           } catch (_) {}
         }
 
@@ -6253,7 +6327,7 @@ export default {
             if (raw) {
               const arr = JSON.parse(raw);
               if (Array.isArray(arr)) {
-                await env.SESSIONS.put("admin_broadcasts_cache", JSON.stringify(arr.filter((x: any) => x.id !== targetId)), { expirationTtl: 7 * 86400 });
+                await safeKvPut(env, "admin_broadcasts_cache", JSON.stringify(arr.filter((x: any) => x.id !== targetId)), { expirationTtl: 7 * 86400 });
               }
             }
           } catch (_) {}
@@ -6396,8 +6470,8 @@ export default {
                 return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
               })
               .slice(0, 15);
-            await env.SESSIONS.put("app_updates_history_v1", JSON.stringify(nextHist));
-            await env.SESSIONS.put("latest_app_update_v1", JSON.stringify(nextHist[0] || record));
+            await safeKvPut(env, "app_updates_history_v1", JSON.stringify(nextHist));
+            await safeKvPut(env, "latest_app_update_v1", JSON.stringify(nextHist[0] || record));
           } catch (_) {}
         }
       };
@@ -6707,9 +6781,9 @@ export default {
               }
               return true;
             }) : [];
-            await env.SESSIONS.put("app_updates_history_v1", JSON.stringify(filtered));
+            await safeKvPut(env, "app_updates_history_v1", JSON.stringify(filtered));
             if (filtered.length > 0) {
-              await env.SESSIONS.put("latest_app_update_v1", JSON.stringify(filtered[0]));
+              await safeKvPut(env, "latest_app_update_v1", JSON.stringify(filtered[0]));
             } else {
               await env.SESSIONS.delete("latest_app_update_v1");
             }
@@ -7242,7 +7316,7 @@ export default {
           } catch (_) {}
         }
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`deleted_msg_global:${msgId}`, "1").catch(() => {});
+          await safeKvPut(env, `deleted_msg_global:${msgId}`, "1").catch(() => {});
           if (convId) await kvRemoveConvMessages([convId], new Set([msgId]));
         }
         if (env.MEDIA_BUCKET && mediaUrl) {
@@ -7450,7 +7524,7 @@ export default {
                   }
                   return true;
                 });
-                await env.SESSIONS.put(listKey, JSON.stringify(filtered), { expirationTtl: 86400 }).catch(() => {});
+                await safeKvPut(env, listKey, JSON.stringify(filtered), { expirationTtl: 86400 }).catch(() => {});
               }
             } catch (_) {}
           }
@@ -8015,10 +8089,9 @@ export default {
             d1Updated = true;
           }
 
-          // Write KV presence sparingly (every 90s when D1 works, or 15s fallback if D1 fails)
-          const kvThrottleMs = d1Updated ? 90_000 : 15_000;
+          // Skip KV presence writes entirely when D1 is healthy to protect daily KV quota
           const lastKvWrite = isolateHeartbeatWrite.get(`kv:${primaryKey}`) || 0;
-          if (now - lastKvWrite > kvThrottleMs && env.SESSIONS) {
+          if (!d1Updated && now - lastKvWrite > 60_000 && env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
             isolateHeartbeatWrite.set(`kv:${primaryKey}`, now);
             const presPayload = JSON.stringify({
               user_id: finalId,
@@ -8033,7 +8106,7 @@ export default {
                 .filter((k) => k && k !== "user_me" && k !== "أنا")
             ));
             await Promise.all(
-              presKeys.map((k) => env.SESSIONS!.put(`presence:${k}`, presPayload, { expirationTtl: 600 }).catch(() => {}))
+              presKeys.map((k) => safeKvPut(env, `presence:${k}`, presPayload, { expirationTtl: 600 }).catch(() => {}))
             );
           }
         }
@@ -8068,7 +8141,7 @@ export default {
               last_seen: now
             });
             await Promise.all(
-              aliases.map((a) => env.SESSIONS!.put(`presence:${a}`, offPayload, { expirationTtl: 3600 }).catch(() => {}))
+              aliases.map((a) => safeKvPut(env, `presence:${a}`, offPayload, { expirationTtl: 3600 }).catch(() => {}))
             );
             try {
               const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`) || await env.SESSIONS.get(`user_profile:${finalId.toLowerCase()}`);
@@ -8076,7 +8149,7 @@ export default {
                 const prof = JSON.parse(rawProf);
                 prof.status = "offline";
                 prof.last_seen = now;
-                await env.SESSIONS.put(`user_profile:${finalId}`, JSON.stringify(prof));
+                await safeKvPut(env, `user_profile:${finalId}`, JSON.stringify(prof));
               }
             } catch (_) {}
           }
@@ -8197,7 +8270,7 @@ export default {
               const sorted = Array.from(byId.values())
                 .sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0))
                 .slice(-300);
-              await env.SESSIONS!.put(kvKey, JSON.stringify(sorted));
+              await safeKvPut(env, kvKey, JSON.stringify(sorted));
               anySaved = true;
             } catch (_) {}
           })
@@ -8221,7 +8294,7 @@ export default {
               const arr = JSON.parse(raw);
               if (Array.isArray(arr)) {
                 const next = arr.filter((m: any) => !idsToRemove.has(String(m?.id || "")));
-                await env.SESSIONS!.put(kvKey, JSON.stringify(next)).catch(() => {});
+                await safeKvPut(env, kvKey, JSON.stringify(next)).catch(() => {});
               }
             } catch (_) {}
           })
@@ -8458,7 +8531,7 @@ export default {
                     String(c?.id || "").toLowerCase() !== String(entry.id).toLowerCase()
                   );
                   next.unshift(nextEntry);
-                  await env.SESSIONS!.put(key, JSON.stringify(next.slice(0, 80))).catch(() => {});
+                  await safeKvPut(env, key, JSON.stringify(next.slice(0, 80))).catch(() => {});
                 };
                 for (const sa of senderAliases) isolateLastConvCacheSig.delete(sa);
                 for (const ra of receiverAliases) isolateLastConvCacheSig.delete(ra);
@@ -8564,7 +8637,7 @@ export default {
                     return m;
                   });
                   if (changed) {
-                    await env.SESSIONS.put(`conv_msgs:${cid}`, JSON.stringify(next)).catch(() => {});
+                    await safeKvPut(env, `conv_msgs:${cid}`, JSON.stringify(next)).catch(() => {});
                   }
                 }
               }
@@ -8645,13 +8718,13 @@ export default {
               const raw = await env.SESSIONS!.get(kvKey).catch(() => null);
               const existing: string[] = raw ? (JSON.parse(raw) || []) : [];
               const merged = Array.from(new Set([...existing, ...idsToAdd])).slice(-2000);
-              await env.SESSIONS!.put(kvKey, JSON.stringify(merged));
+              await safeKvPut(env, kvKey, JSON.stringify(merged));
             } catch (_) {}
           };
           if (scope === "everyone") {
             await Promise.all([
               ...convList.map((cid) => appendTombstone(`deleted_msgs_global:${cid}`, rawIds)),
-              ...rawIds.map((mid) => env.SESSIONS!.put(`deleted_msg_global:${mid}`, "1").catch(() => {})),
+              ...rawIds.map((mid) => safeKvPut(env, `deleted_msg_global:${mid}`, "1").catch(() => {})),
               kvRemoveConvMessages(convList, new Set(rawIds))
             ]);
           } else {
@@ -8757,12 +8830,12 @@ export default {
         if (env.SESSIONS) {
           await Promise.all(
             myAliases.flatMap((ma) =>
-              convList.map((cid) => env.SESSIONS!.put(`conv_cleared_user:${ma}:${cid}`, String(now)).catch(() => {}))
+              convList.map((cid) => safeKvPut(env, `conv_cleared_user:${ma}:${cid}`, String(now)).catch(() => {}))
             )
           );
           if (scope === "everyone") {
             await Promise.all([
-              ...convList.map((cid) => env.SESSIONS!.put(`conv_cleared_global:${cid}`, String(now)).catch(() => {})),
+              ...convList.map((cid) => safeKvPut(env, `conv_cleared_global:${cid}`, String(now)).catch(() => {})),
               kvRemoveConvMessages(convList, null)
             ]);
           }
@@ -8776,7 +8849,7 @@ export default {
                 for (const k of keysToHide) {
                   if (k) mapObj[k.toLowerCase()] = now;
                 }
-                await env.SESSIONS!.put(kvKey, JSON.stringify(mapObj));
+                await safeKvPut(env, kvKey, JSON.stringify(mapObj));
               } catch (_) {}
             };
             const updateConvStore = async (alias: string, keysToRemove: string[]) => {
@@ -8792,7 +8865,7 @@ export default {
                       !lowerSet.has(String(c?.other_username || "").toLowerCase()) &&
                       !convList.includes(String(c?.id || "").toLowerCase())
                     );
-                    await env.SESSIONS!.put(prefix, JSON.stringify(next));
+                    await safeKvPut(env, prefix, JSON.stringify(next));
                   }
                 } catch (_) {}
               }
@@ -8971,10 +9044,10 @@ export default {
                 await ensureAllTables(env.DB, env, true);
                 d1Messages = await queryD1Messages();
               } catch (e2) {
-                if (isD1QuotaOrLockError(e2)) isolateD1CooldownUntil = Date.now() + 60_000;
+                if (isD1QuotaOrLockError(e2)) isolateD1CooldownUntil = Date.now() + 15_000;
               }
             } else if (isD1QuotaOrLockError(e)) {
-              isolateD1CooldownUntil = Date.now() + 60_000;
+              isolateD1CooldownUntil = Date.now() + 15_000;
             }
           }
         }
@@ -9247,7 +9320,7 @@ export default {
               const curCall: any = await env.DB.prepare("SELECT status FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
               if (curCall && (curCall.status === "ended" || curCall.status === "declined")) {
                 if (env.SESSIONS) {
-                  await env.SESSIONS.put(`ended_call:${roomId}`, curCall.status, { expirationTtl: 180 }).catch(() => {});
+                  await safeKvPut(env, `ended_call:${roomId}`, curCall.status, { expirationTtl: 180 }).catch(() => {});
                 }
                 return json({ success: true, room_id: roomId, ignored: "already_ended" });
               }
@@ -9305,9 +9378,9 @@ export default {
           try {
             if (roomId) {
               if (signalType === "call_declined" || signalType === "call_ended") {
-                await env.SESSIONS.put(`ended_call:${roomId}`, signalType, { expirationTtl: 180 }).catch(() => {});
+                await safeKvPut(env, `ended_call:${roomId}`, signalType, { expirationTtl: 180 }).catch(() => {});
               }
-              await env.SESSIONS.put(`active_call_status:${roomId}`, mappedStatus, { expirationTtl: 180 }).catch(() => {});
+              await safeKvPut(env, `active_call_status:${roomId}`, mappedStatus, { expirationTtl: 180 }).catch(() => {});
             }
             const kvKeysSet = new Set<string>();
             const addAliases = async (uid: string, uname = "") => {
@@ -9334,7 +9407,7 @@ export default {
             }
             const kvKeys = Array.from(kvKeysSet);
             if (signalType === "call_init") {
-              await Promise.all(kvKeys.map((k) => env.SESSIONS!.put(k, JSON.stringify(callRecord), { expirationTtl: 70 }).catch(() => {})));
+              await Promise.all(kvKeys.map((k) => safeKvPut(env, k, JSON.stringify(callRecord), { expirationTtl: 70 }).catch(() => {})));
             } else if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
               await Promise.all(kvKeys.map((k) => env.SESSIONS!.delete(k).catch(() => {})));
             }
@@ -9525,16 +9598,16 @@ export default {
           if (action === "ringing") {
             const curSt = await env.SESSIONS.get(`active_call_status:${room_id}`).catch(() => null);
             if (!curSt || curSt === "calling") {
-              await env.SESSIONS.put(`active_call_status:${room_id}`, "ringing", { expirationTtl: 180 }).catch(() => {});
+              await safeKvPut(env, `active_call_status:${room_id}`, "ringing", { expirationTtl: 180 }).catch(() => {});
             }
           } else {
-            await env.SESSIONS.put(`active_call_status:${room_id}`, newStatus, { expirationTtl: 180 }).catch(() => {});
+            await safeKvPut(env, `active_call_status:${room_id}`, newStatus, { expirationTtl: 180 }).catch(() => {});
           }
         }
 
         if (env.SESSIONS && (action === "accept" || action === "decline" || action === "end")) {
           if (room_id && (action === "decline" || action === "end")) {
-            await env.SESSIONS.put(`ended_call:${room_id}`, action, { expirationTtl: 180 }).catch(() => {});
+            await safeKvPut(env, `ended_call:${room_id}`, action, { expirationTtl: 180 }).catch(() => {});
           }
           const delKeys = new Set<string>();
           const addPartyAliases = async (uid: string, uname = "", email = "") => {
@@ -9689,10 +9762,10 @@ export default {
                 convRows = await queryD1Conversations();
                 d1Worked = true;
               } catch (d1Err2: any) {
-                if (isD1QuotaOrLockError(d1Err2)) isolateD1CooldownUntil = Date.now() + 60_000;
+                if (isD1QuotaOrLockError(d1Err2)) isolateD1CooldownUntil = Date.now() + 15_000;
               }
             } else if (isD1QuotaOrLockError(d1Err)) {
-              isolateD1CooldownUntil = Date.now() + 60_000;
+              isolateD1CooldownUntil = Date.now() + 15_000;
             }
           }
           for (const row of convRows) {
@@ -9741,7 +9814,7 @@ export default {
             }
             d1Worked = true;
           } catch (pmErr: any) {
-            if (isD1QuotaOrLockError(pmErr)) isolateD1CooldownUntil = Date.now() + 60_000;
+            if (isD1QuotaOrLockError(pmErr)) isolateD1CooldownUntil = Date.now() + 15_000;
           }
         }
 
@@ -9856,12 +9929,12 @@ export default {
         await overlayLivePresenceKv(env, enrichedList, "other_user_id", "other_username", "other_status", "other_last_seen");
         enrichedList.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0));
 
-        // Always keep conv_cache asynchronously warm on change (shrink-protected so D1 glitches never shrink KV cache)
-        if (env.SESSIONS && enrichedList.length > 0 && (d1Worked || enrichedList.length >= prevConvCacheCount)) {
+        // Only write conv_cache asynchronously when D1 failed (avoid burning KV write quota on every read)
+        if (!d1Worked && env.SESSIONS && enrichedList.length > 0 && enrichedList.length >= prevConvCacheCount) {
           const convSig = enrichedList.map((c: any) => `${c.other_user_id}:${c.last_message_id}:${c.last_message_at}:${c.unread_count || 0}`).join("|");
           if (isolateLastConvCacheSig.get(userIds[0]) !== convSig) {
             isolateLastConvCacheSig.set(userIds[0], convSig);
-            ctx.waitUntil(env.SESSIONS.put(`conv_cache:${userIds[0]}`, JSON.stringify(enrichedList.slice(0, 80))).catch(() => {}));
+            ctx.waitUntil(safeKvPut(env, `conv_cache:${userIds[0]}`, JSON.stringify(enrichedList.slice(0, 80))));
           }
         }
         return json({ conversations: enrichedList, server_now: Date.now() });
@@ -10071,7 +10144,7 @@ export default {
               });
             }
           } catch (e: any) {
-            if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 60_000;
+            if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 15_000;
           }
         }
 
@@ -10084,15 +10157,15 @@ export default {
           return Number(b.last_seen || 0) - Number(a.last_seen || 0);
         });
 
-        // Shrink-protected KV mirror write
-        if (env.SESSIONS && finalFriends.length > 0 && (d1FriendsWorked || finalFriends.length >= prevKvFriendsCount)) {
+        // Only write KV friend mirror when D1 failed (D1 is authoritative; avoid burning KV writes on reads)
+        if (!d1FriendsWorked && env.SESSIONS && finalFriends.length > 0 && finalFriends.length >= prevKvFriendsCount) {
           const friendsSig = finalFriends.map((f: any) => `${f.id}:${f.is_blocked}:${f.mute_type}`).join("|");
           if (isolateLastFriendsCacheSig.get(primaryKey) !== friendsSig) {
             isolateLastFriendsCacheSig.set(primaryKey, friendsSig);
             ctx.waitUntil(
               Promise.all([
-                env.SESSIONS.put(`friends_store:${primaryKey}`, JSON.stringify(finalFriends)).catch(() => {}),
-                env.SESSIONS.put(`friends_cache:${auth.id.toLowerCase()}`, JSON.stringify(finalFriends)).catch(() => {})
+                safeKvPut(env, `friends_store:${primaryKey}`, JSON.stringify(finalFriends)),
+                safeKvPut(env, `friends_cache:${auth.id.toLowerCase()}`, JSON.stringify(finalFriends))
               ])
             );
           }
@@ -10211,9 +10284,9 @@ export default {
             avatar_url: targetUser.avatar_url || ""
           };
           const targetIn = await readKvArray(`friend_req_in:${targetUserId.toLowerCase()}`);
-          await env.SESSIONS.put(`friend_req_in:${targetUserId.toLowerCase()}`, JSON.stringify([inEntry, ...targetIn.filter((r: any) => r.id !== requestId)].slice(0, 100))).catch(() => {});
-          await env.SESSIONS.put(`friend_req_out:${myPrimaryId.toLowerCase()}`, JSON.stringify([outEntry, ...kvOut.filter((r: any) => r.id !== requestId)].slice(0, 100))).catch(() => {});
-          await env.SESSIONS.put(`friend_req_meta:${requestId}`, JSON.stringify(inEntry), { expirationTtl: 30 * 86400 }).catch(() => {});
+          await safeKvPut(env, `friend_req_in:${targetUserId.toLowerCase()}`, JSON.stringify([inEntry, ...targetIn.filter((r: any) => r.id !== requestId)].slice(0, 100))).catch(() => {});
+          await safeKvPut(env, `friend_req_out:${myPrimaryId.toLowerCase()}`, JSON.stringify([outEntry, ...kvOut.filter((r: any) => r.id !== requestId)].slice(0, 100))).catch(() => {});
+          await safeKvPut(env, `friend_req_meta:${requestId}`, JSON.stringify(inEntry), { expirationTtl: 30 * 86400 }).catch(() => {});
         }
 
         return json({ success: true, request_id: requestId, message: "تم إرسال طلب الصداقة بنجاح" });
@@ -10349,9 +10422,9 @@ export default {
           const toLow = String(reqItem.to_user_id || "").toLowerCase();
           const fromLow = String(reqItem.from_user_id || "").toLowerCase();
           const curIn = await readKvArray(`friend_req_in:${toLow}`);
-          await env.SESSIONS.put(`friend_req_in:${toLow}`, JSON.stringify(curIn.filter((r: any) => r.id !== request_id))).catch(() => {});
+          await safeKvPut(env, `friend_req_in:${toLow}`, JSON.stringify(curIn.filter((r: any) => r.id !== request_id))).catch(() => {});
           const curOut = await readKvArray(`friend_req_out:${fromLow}`);
-          await env.SESSIONS.put(`friend_req_out:${fromLow}`, JSON.stringify(curOut.filter((r: any) => r.id !== request_id))).catch(() => {});
+          await safeKvPut(env, `friend_req_out:${fromLow}`, JSON.stringify(curOut.filter((r: any) => r.id !== request_id))).catch(() => {});
         }
 
         if (action === "accept") {
@@ -10392,10 +10465,10 @@ export default {
             isolateLastFriendsCacheSig.delete(toLow);
             isolateLastFriendsCacheSig.delete(fromLow);
             await Promise.all([
-              env.SESSIONS.put(`friends_store:${toLow}`, JSON.stringify(nextToList)).catch(() => {}),
-              env.SESSIONS.put(`friends_cache:${toLow}`, JSON.stringify(nextToList)).catch(() => {}),
-              env.SESSIONS.put(`friends_store:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {}),
-              env.SESSIONS.put(`friends_cache:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {})
+              safeKvPut(env, `friends_store:${toLow}`, JSON.stringify(nextToList)).catch(() => {}),
+              safeKvPut(env, `friends_cache:${toLow}`, JSON.stringify(nextToList)).catch(() => {}),
+              safeKvPut(env, `friends_store:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {}),
+              safeKvPut(env, `friends_cache:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {})
             ]);
           }
           return json({ success: true, message: "تم قبول طلب الصداقة" });
@@ -10431,7 +10504,7 @@ export default {
                 try {
                   const arr = JSON.parse(raw);
                   if (Array.isArray(arr)) {
-                    writes.push(env.SESSIONS.put(kName, JSON.stringify(arr.filter((f: any) => String(f?.id || "").toLowerCase() !== targetId.toLowerCase()))).catch(() => {}));
+                    writes.push(safeKvPut(env, kName, JSON.stringify(arr.filter((f: any) => String(f?.id || "").toLowerCase() !== targetId.toLowerCase()))).catch(() => {}));
                   }
                 } catch (_) {}
               }
@@ -10439,7 +10512,7 @@ export default {
             const rawDel = kvMap.get(`deleted_friends:${myA}`);
             const delMapObj: Record<string, number> = rawDel ? (JSON.parse(rawDel) || {}) : {};
             delMapObj[targetId.toLowerCase()] = delTs;
-            writes.push(env.SESSIONS.put(`deleted_friends:${myA}`, JSON.stringify(delMapObj)).catch(() => {}));
+            writes.push(safeKvPut(env, `deleted_friends:${myA}`, JSON.stringify(delMapObj)).catch(() => {}));
           }
           await Promise.all(writes);
         }
@@ -10460,7 +10533,7 @@ export default {
         if (env.SESSIONS) {
           for (const myA of myAliases) {
             const arr = await readKvArray(`friends_store:${myA}`);
-            await env.SESSIONS.put(`friends_store:${myA}`, JSON.stringify(arr.map((f: any) => String(f?.id || "").toLowerCase() === targetId.toLowerCase() ? { ...f, is_blocked: 1, blocked_by: auth.id } : f))).catch(() => {});
+            await safeKvPut(env, `friends_store:${myA}`, JSON.stringify(arr.map((f: any) => String(f?.id || "").toLowerCase() === targetId.toLowerCase() ? { ...f, is_blocked: 1, blocked_by: auth.id } : f))).catch(() => {});
           }
         }
         return json({ success: true });
@@ -10480,7 +10553,7 @@ export default {
         if (env.SESSIONS) {
           for (const myA of myAliases) {
             const arr = await readKvArray(`friends_store:${myA}`);
-            await env.SESSIONS.put(`friends_store:${myA}`, JSON.stringify(arr.map((f: any) => String(f?.id || "").toLowerCase() === targetId.toLowerCase() ? { ...f, is_blocked: 0, blocked_by: "" } : f))).catch(() => {});
+            await safeKvPut(env, `friends_store:${myA}`, JSON.stringify(arr.map((f: any) => String(f?.id || "").toLowerCase() === targetId.toLowerCase() ? { ...f, is_blocked: 0, blocked_by: "" } : f))).catch(() => {});
           }
         }
         return json({ success: true });
@@ -10540,23 +10613,23 @@ export default {
 
           if (env.SESSIONS) {
             try {
-              await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 86400 });
-              await env.SESSIONS.put(`yt_code:${codeDigits}`, roomId, { expirationTtl: 86400 });
+              await safeKvPut(env, `yt_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 86400 });
+              await safeKvPut(env, `yt_code:${codeDigits}`, roomId, { expirationTtl: 86400 });
               if (codeAlpha && codeAlpha !== codeDigits) {
-                await env.SESSIONS.put(`yt_code:${codeAlpha}`, roomId, { expirationTtl: 86400 });
+                await safeKvPut(env, `yt_code:${codeAlpha}`, roomId, { expirationTtl: 86400 });
               }
               const allListRaw = await env.SESSIONS.get("yt_all_rooms");
               const allList: string[] = allListRaw ? JSON.parse(allListRaw) : [];
               if (!allList.includes(roomId)) {
                 allList.unshift(roomId);
-                await env.SESSIONS.put("yt_all_rooms", JSON.stringify(allList.slice(0, 100)), { expirationTtl: 86400 });
+                await safeKvPut(env, "yt_all_rooms", JSON.stringify(allList.slice(0, 100)), { expirationTtl: 86400 });
               }
               if (privacyMode === "PUBLIC") {
                 const currentListRaw = await env.SESSIONS.get("yt_public_rooms");
                 const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
                 if (!currentList.includes(roomId)) {
                   currentList.unshift(roomId);
-                  await env.SESSIONS.put("yt_public_rooms", JSON.stringify(currentList.slice(0, 50)), { expirationTtl: 86400 });
+                  await safeKvPut(env, "yt_public_rooms", JSON.stringify(currentList.slice(0, 50)), { expirationTtl: 86400 });
                 }
               }
             } catch (_) {}
@@ -10808,7 +10881,7 @@ export default {
                 }
               }
               if (updatedRoom) {
-                await env.SESSIONS.put(`yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
+                await safeKvPut(env, `yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
               }
             } catch (e) {}
           }
@@ -10898,7 +10971,7 @@ export default {
               const invRaw = await env.SESSIONS.get(kvKey);
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
-                await env.SESSIONS.put(kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
+                await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             for (const key of ["yt_public_rooms", "yt_all_rooms"]) {
@@ -10906,7 +10979,7 @@ export default {
               if (currentListRaw) {
                 const currentList: string[] = JSON.parse(currentListRaw);
                 const updatedList = currentList.filter((id: string) => id !== roomId);
-                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+                await safeKvPut(env, key, JSON.stringify(updatedList), { expirationTtl: 86400 });
               }
             }
           } catch (e) {}
@@ -11019,7 +11092,7 @@ export default {
                 } catch (_) {}
               }
               if (env.SESSIONS) {
-                await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(m3uRoom), { expirationTtl: 604800 }).catch(() => {});
+                await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(m3uRoom), { expirationTtl: 604800 }).catch(() => {});
               }
             }
           }
@@ -11164,7 +11237,7 @@ export default {
               if (raw) {
                 const arr: any[] = JSON.parse(raw);
                 const updated = arr.map((item: any) => item?.id === inviteId ? { ...item, status: action, updatedAt: now } : item);
-                await env.SESSIONS.put(kvKey, JSON.stringify(updated), { expirationTtl: 86400 });
+                await safeKvPut(env, kvKey, JSON.stringify(updated), { expirationTtl: 86400 });
               }
             } catch (_) {}
           }
@@ -11441,7 +11514,7 @@ export default {
         };
 
         if (env.SESSIONS) {
-          await env.SESSIONS.put(cacheKey, JSON.stringify(resultPayload), { expirationTtl: 1500 }).catch(() => {});
+          await safeKvPut(env, cacheKey, JSON.stringify(resultPayload), { expirationTtl: 1500 }).catch(() => {});
         }
         return json({ success: true, ...resultPayload });
       }
@@ -12143,7 +12216,7 @@ export default {
                 }
               }
               if (updatedRoom) {
-                await env.SESSIONS.put(`mov_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
+                await safeKvPut(env, `mov_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
               }
             } catch (e) {}
           }
@@ -12159,7 +12232,7 @@ export default {
                 ).bind(official.roomId, official.roomCode, official.title, official.hostId, official.hostName, JSON.stringify(official), now, now).run().catch(() => {});
               }
               if (env.SESSIONS) {
-                await env.SESSIONS.put(`mov_room:${roomId}`, JSON.stringify(official), { expirationTtl: 86400 }).catch(() => {});
+                await safeKvPut(env, `mov_room:${roomId}`, JSON.stringify(official), { expirationTtl: 86400 }).catch(() => {});
               }
             }
           }
@@ -12242,7 +12315,7 @@ export default {
               const invRaw = await env.SESSIONS.get(kvKey);
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
-                await env.SESSIONS.put(kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
+                await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
@@ -12250,7 +12323,7 @@ export default {
               if (currentListRaw) {
                 const currentList: string[] = JSON.parse(currentListRaw);
                 const updatedList = currentList.filter((id: string) => id !== roomId);
-                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+                await safeKvPut(env, key, JSON.stringify(updatedList), { expirationTtl: 86400 });
               }
             }
           } catch (e) {}
@@ -12882,7 +12955,7 @@ export default {
                 }
               }
               if (updatedRoom) {
-                await env.SESSIONS.put(`tv_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
+                await safeKvPut(env, `tv_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
               }
             } catch (e) {}
           }
@@ -12900,7 +12973,7 @@ export default {
                 ).bind(baseRoom.roomId, baseRoom.roomCode, baseRoom.title, baseRoom.hostId, baseRoom.hostName, JSON.stringify(baseRoom), now, now).run().catch(() => {});
               }
               if (env.SESSIONS) {
-                await env.SESSIONS.put(`tv_room:${roomId}`, JSON.stringify(baseRoom), { expirationTtl: 86400 }).catch(() => {});
+                await safeKvPut(env, `tv_room:${roomId}`, JSON.stringify(baseRoom), { expirationTtl: 86400 }).catch(() => {});
               }
             }
           }
@@ -12980,7 +13053,7 @@ export default {
               const invRaw = await env.SESSIONS.get(kvKey);
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
-                await env.SESSIONS.put(kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
+                await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             for (const key of ["tv_public_rooms", "tv_all_rooms"]) {
@@ -12988,7 +13061,7 @@ export default {
               if (currentListRaw) {
                 const currentList: string[] = JSON.parse(currentListRaw);
                 const updatedList = currentList.filter((id: string) => id !== roomId);
-                await env.SESSIONS.put(key, JSON.stringify(updatedList), { expirationTtl: 86400 });
+                await safeKvPut(env, key, JSON.stringify(updatedList), { expirationTtl: 86400 });
               }
             }
           } catch (_) {}
@@ -13065,7 +13138,7 @@ export default {
             const raw = await env.SESSIONS.get("admin_m3u_playlists_v1");
             const arr: any[] = raw ? (JSON.parse(raw) || []) : [];
             const next = [item, ...arr.filter((p: any) => String(p?.id || "") !== id)].slice(0, 50);
-            await env.SESSIONS.put("admin_m3u_playlists_v1", JSON.stringify(next));
+            await safeKvPut(env, "admin_m3u_playlists_v1", JSON.stringify(next));
           } catch (_) {}
         }
         return json({ success: true, playlist: item });
@@ -13089,7 +13162,7 @@ export default {
             if (raw) {
               const arr = JSON.parse(raw);
               if (Array.isArray(arr)) {
-                await env.SESSIONS.put("admin_m3u_playlists_v1", JSON.stringify(arr.filter((p: any) => String(p?.id || "") !== id)));
+                await safeKvPut(env, "admin_m3u_playlists_v1", JSON.stringify(arr.filter((p: any) => String(p?.id || "") !== id)));
               }
             }
           } catch (_) {}
@@ -13232,12 +13305,12 @@ export default {
 
           if (env.SESSIONS) {
             try {
-              await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 604800 });
-              if (codeAlpha) await env.SESSIONS.put(`m3u_code:${codeAlpha}`, roomId, { expirationTtl: 604800 });
+              await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 604800 });
+              if (codeAlpha) await safeKvPut(env, `m3u_code:${codeAlpha}`, roomId, { expirationTtl: 604800 });
               const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
               const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
               const nextIdx = [roomId, ...idxList.filter((id: string) => id !== roomId)].slice(0, 80);
-              await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
+              await safeKvPut(env, "m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
             } catch (_) {}
           }
 
@@ -13469,7 +13542,7 @@ export default {
           } catch (_) {}
         }
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
+          await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
         }
         for (const invRawId of invitedUserIds) {
           await upsertRoomInviteRecord({
@@ -13496,7 +13569,7 @@ export default {
                 const invRaw = await env.SESSIONS.get(kvKey);
                 if (invRaw) {
                   const arr: any[] = JSON.parse(invRaw);
-                  await env.SESSIONS.put(kvKey, JSON.stringify(arr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 604800 });
+                  await safeKvPut(env, kvKey, JSON.stringify(arr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 604800 });
                 }
               } catch (_) {}
             }
@@ -13562,7 +13635,7 @@ export default {
           } catch (_) {}
         }
         if (env.SESSIONS) {
-          await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
+          await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
         }
         return json({ success: true, room: existing });
       }
@@ -13644,19 +13717,19 @@ export default {
               const invRaw = await env.SESSIONS.get(kvKey);
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
-                await env.SESSIONS.put(kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
+                await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
             if (idxRaw) {
               const nextIdx = (JSON.parse(idxRaw) as string[]).filter((id: string) => id !== roomId);
-              await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
+              await safeKvPut(env, "m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
             }
             const armRaw = await env.SESSIONS.get("admin_room_media_v1");
             if (armRaw) {
               const armArr = JSON.parse(armRaw);
               if (Array.isArray(armArr)) {
-                await env.SESSIONS.put("admin_room_media_v1", JSON.stringify(armArr.filter((x: any) => String(x?.linked_room_id || "") !== roomId && String(x?.id || "") !== roomId.replace(/^m3u_room_/, ""))));
+                await safeKvPut(env, "admin_room_media_v1", JSON.stringify(armArr.filter((x: any) => String(x?.linked_room_id || "") !== roomId && String(x?.id || "") !== roomId.replace(/^m3u_room_/, ""))));
               }
             }
           } catch (_) {}
@@ -13722,7 +13795,7 @@ export default {
                 ).bind(officialTv.roomId, officialTv.roomCode, officialTv.title, officialTv.hostId, officialTv.hostName, JSON.stringify(officialTv), now, now).run().catch(() => {});
               }
               if (env.SESSIONS) {
-                await env.SESSIONS.put(`tv_room:${officialTv.roomId}`, JSON.stringify(officialTv), { expirationTtl: 86400 }).catch(() => {});
+                await safeKvPut(env, `tv_room:${officialTv.roomId}`, JSON.stringify(officialTv), { expirationTtl: 86400 }).catch(() => {});
               }
             }
           }
@@ -13743,7 +13816,7 @@ export default {
                 ).bind(officialMov.roomId, officialMov.roomCode, officialMov.title, officialMov.hostId, officialMov.hostName, JSON.stringify(officialMov), now, now).run().catch(() => {});
               }
               if (env.SESSIONS) {
-                await env.SESSIONS.put(`mov_room:${officialMov.roomId}`, JSON.stringify(officialMov), { expirationTtl: 86400 }).catch(() => {});
+                await safeKvPut(env, `mov_room:${officialMov.roomId}`, JSON.stringify(officialMov), { expirationTtl: 86400 }).catch(() => {});
               }
             }
           }
@@ -13783,13 +13856,13 @@ export default {
             ).bind(roomId, roomCode, roomData.title, roomData.hostId, roomData.hostName, roomData.privacyMode, JSON.stringify(roomData), roomData.createdAt, now).run().catch(() => {});
           }
           if (env.SESSIONS) {
-            await env.SESSIONS.put(`m3u_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 604800 }).catch(() => {});
-            await env.SESSIONS.put(`m3u_code:M3U${codeDigits}`, roomId, { expirationTtl: 604800 }).catch(() => {});
+            await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 604800 }).catch(() => {});
+            await safeKvPut(env, `m3u_code:M3U${codeDigits}`, roomId, { expirationTtl: 604800 }).catch(() => {});
             try {
               const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
               const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
               const nextIdx = [roomId, ...idxList.filter((x: string) => x !== roomId)].slice(0, 80);
-              await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
+              await safeKvPut(env, "m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
             } catch (_) {}
           }
           for (const invRawId of invited) {
@@ -14255,13 +14328,13 @@ export default {
                   const invRaw = await env.SESSIONS.get(kvKey);
                   if (invRaw) {
                     const invArr: any[] = JSON.parse(invRaw);
-                    await env.SESSIONS.put(kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== rId)), { expirationTtl: 86400 });
+                    await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== rId)), { expirationTtl: 86400 });
                   }
                 }
                 const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
                 if (idxRaw) {
                   const nextIdx = (JSON.parse(idxRaw) as string[]).filter((x: string) => x !== rId);
-                  await env.SESSIONS.put("m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
+                  await safeKvPut(env, "m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
                 }
               } catch (_) {}
             }
@@ -14281,7 +14354,7 @@ export default {
               if (raw) {
                 const arr = JSON.parse(raw);
                 if (Array.isArray(arr)) {
-                  await env.SESSIONS.put("admin_room_media_v1", JSON.stringify(arr.filter((x: any) => String(x?.id || "") !== id)));
+                  await safeKvPut(env, "admin_room_media_v1", JSON.stringify(arr.filter((x: any) => String(x?.id || "") !== id)));
                 }
               }
             } catch (_) {}
@@ -14376,12 +14449,10 @@ export default {
         if (!adminCheck.allowed) {
           return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
         }
-        if (!env.SESSIONS) {
-          return json({ error: "خدمة KV غير متصلة" }, 500);
-        }
         const body = await request.json<any>().catch(() => ({}));
         if (body.reset === true) {
-          await env.SESSIONS.delete("agora_runtime_config_v1").catch(() => {});
+          await writeAppConfigGlobal(env, "agora_runtime_config_v1", "");
+          if (env.SESSIONS) await env.SESSIONS.delete("agora_runtime_config_v1").catch(() => {});
           const cfg = await getAgoraRuntimeConfig(env);
           const certMasked = cfg.appCertificate.length >= 8
             ? `${cfg.appCertificate.slice(0, 4)}****${cfg.appCertificate.slice(-4)}`
@@ -14413,7 +14484,8 @@ export default {
           if (cand.length > 0) nextCert = cand;
         }
 
-        await env.SESSIONS.put(
+        await writeAppConfigGlobal(
+          env,
           "agora_runtime_config_v1",
           JSON.stringify({
             appId: nextAppId,
@@ -14466,12 +14538,10 @@ export default {
         if (!adminCheck.allowed) {
           return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
         }
-        if (!env.SESSIONS) {
-          return json({ error: "خدمة KV غير متصلة" }, 500);
-        }
         const body = await request.json<any>().catch(() => ({}));
         if (body.reset === true) {
-          await env.SESSIONS.delete("zego_runtime_config_v1").catch(() => {});
+          await writeAppConfigGlobal(env, "zego_runtime_config_v1", "");
+          if (env.SESSIONS) await env.SESSIONS.delete("zego_runtime_config_v1").catch(() => {});
           const cfg = await getZegoRuntimeConfig(env);
           return json({
             success: true,
@@ -14508,7 +14578,8 @@ export default {
           return json({ error: "يجب إدخال AppSign أو ServerSecret على الأقل" }, 400);
         }
 
-        await env.SESSIONS.put(
+        await writeAppConfigGlobal(
+          env,
           "zego_runtime_config_v1",
           JSON.stringify({
             appId: Math.trunc(nextAppId),
@@ -14636,7 +14707,7 @@ export default {
             const rawKv = await env.SESSIONS.get("zego_diag_logs_cache_v1");
             const existing: any[] = rawKv ? JSON.parse(rawKv) : [];
             const nextList = [entry, ...(Array.isArray(existing) ? existing : [])].slice(0, 150);
-            await env.SESSIONS.put("zego_diag_logs_cache_v1", JSON.stringify(nextList), { expirationTtl: 172800 });
+            await safeKvPut(env, "zego_diag_logs_cache_v1", JSON.stringify(nextList), { expirationTtl: 172800 });
           } catch (_) {}
         }
 
@@ -15154,51 +15225,54 @@ export default {
 
         const started = Date.now();
         let ok = false;
+        let requiresDeviceTest = false;
         let detail = "";
         try {
           if (target.type === "vps" && target.vpsUrl) {
-            const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 5000);
-            const r = await fetch(`${target.vpsUrl}/health`, { signal: ctrl.signal }).catch(() => null);
-            clearTimeout(t);
-            ok = Boolean(r && r.status < 500);
-            detail = r ? `HTTP ${r.status}` : "تعذر الوصول إلى خادم VPS";
-          } else {
-            const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(target.host);
-            if (isIp) {
-              ok = true;
-              detail = `عنوان IP جاهز (${target.host}:${target.port})`;
+            const ctrl1 = new AbortController();
+            const t1 = setTimeout(() => ctrl1.abort(), 5000);
+            const hRes = await fetch(`${target.vpsUrl}/health`, { signal: ctrl1.signal }).catch(() => null);
+            clearTimeout(t1);
+            if (!hRes || hRes.status >= 500) {
+              ok = false;
+              detail = hRes ? `خادم VPS أرجع HTTP ${hRes.status}` : "تعذر الوصول إلى خادم VPS";
             } else {
-              const ctrl = new AbortController();
-              const t = setTimeout(() => ctrl.abort(), 4500);
-              const doh = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(target.host)}&type=A`, {
-                headers: { Accept: "application/dns-json" },
-                signal: ctrl.signal
-              }).catch(() => null);
-              clearTimeout(t);
-              if (doh && doh.ok) {
-                const dohJson: any = await doh.json().catch(() => ({}));
-                const hasAnswer = Array.isArray(dohJson?.Answer) && dohJson.Answer.length > 0;
-                ok = hasAnswer;
-                detail = hasAnswer ? `DNS صالح (${dohJson.Answer[0]?.data || target.host})` : "تعذر حل اسم النطاق";
+              const ctrl2 = new AbortController();
+              const t2 = setTimeout(() => ctrl2.abort(), 7000);
+              const fwdHeaders = new Headers();
+              if (env.EXTERNAL_PROXY_TOKEN) fwdHeaders.set("X-Proxy-Token", env.EXTERNAL_PROXY_TOKEN);
+              const pRes = await fetch(
+                `${target.vpsUrl}/proxy?url=${encodeURIComponent("https://www.google.com/generate_204")}&raw=1`,
+                { headers: fwdHeaders, signal: ctrl2.signal }
+              ).catch(() => null);
+              clearTimeout(t2);
+              if (pRes && (pRes.status === 204 || (pRes.status >= 200 && pRes.status < 400))) {
+                ok = true;
+                detail = `تمرير HTTPS يعمل بنجاح (HTTP ${pRes.status})`;
               } else {
                 ok = false;
-                detail = "فشل فحص DNS";
+                detail = pRes ? `الخادم متصل لكن التمرير فشل (HTTP ${pRes.status})` : "الخادم متصل لكن تمرير المواقع انتهت مهلته";
               }
             }
+          } else {
+            requiresDeviceTest = true;
+            ok = false;
+            detail = "فحص نفق HTTPS الفعلي يتم مباشرة من تطبيق الأدمن لأن السيرفر لا يمرر بروكسي SOCKS5/TCP مباشرة";
           }
         } catch (err: any) {
           ok = false;
           detail = err?.message || "فشل الاختبار";
         }
         const latencyMs = Math.max(1, Date.now() - started);
-        store.proxies = store.proxies.map((p) =>
-          p.id === target.id
-            ? { ...p, lastLatencyMs: latencyMs, lastCheckOk: ok, lastCheckedAt: Date.now() }
-            : p
-        );
-        await saveBrowserProxyStore(store.proxies, store.activeId);
-        return json({ success: true, ok, latencyMs, detail, proxies: store.proxies });
+        if (!requiresDeviceTest) {
+          store.proxies = store.proxies.map((p) =>
+            p.id === target.id
+              ? { ...p, lastLatencyMs: latencyMs, lastCheckOk: ok, lastCheckedAt: Date.now() }
+              : p
+          );
+          await saveBrowserProxyStore(store.proxies, store.activeId);
+        }
+        return json({ success: true, ok, requires_device_test: requiresDeviceTest, latencyMs, detail, proxies: store.proxies });
       }
 
       if ((url.pathname === "/api/admin/proxies" || url.pathname === "/api/admin/proxies/delete") && (method === "DELETE" || method === "POST")) {
@@ -15369,7 +15443,8 @@ export default {
               method,
               headers: vpsHdrs,
               body: requestBodyBuffer,
-              redirect: manualRedirect ? "manual" : "follow"
+              redirect: manualRedirect ? "manual" : "follow",
+              signal: AbortSignal.timeout(12000)
             });
           };
 
@@ -15383,7 +15458,8 @@ export default {
               method,
               headers: reqHeaders,
               body: requestBodyBuffer,
-              redirect: manualRedirect ? "manual" : "follow"
+              redirect: manualRedirect ? "manual" : "follow",
+              signal: AbortSignal.timeout(12000)
             });
           }
 
@@ -15582,7 +15658,10 @@ export default {
             headers: outHeaders
           });
         } catch (err: any) {
-          return json({ error: err?.message || "تعذر الجلب عبر البروكسي" }, 502);
+          return new Response(JSON.stringify({ error: err?.message || "تعذر الجلب عبر البروكسي" }), {
+            status: 502,
+            headers: { "Content-Type": "application/json", "X-Proxy-Failed": "1", ...corsHeaders }
+          });
         }
       }
 

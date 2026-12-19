@@ -100,14 +100,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.DataInputStream
 import java.io.File
-import java.net.Authenticator
+import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.PasswordAuthentication
 import java.net.Proxy
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.URI
+import javax.net.SocketFactory
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -3857,31 +3862,15 @@ private fun M3uWebBrowserSnifferDialog(
         activeAdminProxyRef.set(activeAdminProxy)
     }
 
-    fun syncAdminProxyAuthenticator(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
-        if (cfg != null &&
-            (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https") &&
-            cfg.username.isNotBlank()
-        ) {
-            Authenticator.setDefault(object : Authenticator() {
-                override fun getPasswordAuthentication(): PasswordAuthentication? {
-                    val reqHost = requestingHost.orEmpty()
-                    if (reqHost.equals(cfg.host, ignoreCase = true) || requestingPort == cfg.port) {
-                        return PasswordAuthentication(cfg.username, cfg.password.toCharArray())
-                    }
-                    return null
-                }
-            })
-        } else {
-            Authenticator.setDefault(null)
-        }
-    }
+    val tunnelProxyFailureCount = remember { AtomicInteger(0) }
+    val tunnelProxyTrippedUntilMs = remember { AtomicLong(0L) }
+    val tunnelFallbackNotified = remember { AtomicBoolean(false) }
 
     fun loadAdminProxyFromServer(onResult: ((CloudflareClient.RemoteBrowserProxyConfig?) -> Unit)? = null) {
         CloudflareClient.fetchActiveBrowserProxy(context) { ok, cfg ->
             if (ok) {
                 activeAdminProxy = cfg
                 activeAdminProxyRef.set(cfg)
-                syncAdminProxyAuthenticator(cfg)
             }
             onResult?.invoke(if (ok) cfg else activeAdminProxyRef.get())
         }
@@ -3890,6 +3879,9 @@ private fun M3uWebBrowserSnifferDialog(
     LaunchedEffect(Unit) {
         loadAdminProxyFromServer { cfg ->
             if (isProxyEnabled && cfg != null) {
+                tunnelProxyFailureCount.set(0)
+                tunnelProxyTrippedUntilMs.set(0L)
+                tunnelFallbackNotified.set(false)
                 webViewRef.get()?.reload()
             }
         }
@@ -3917,16 +3909,18 @@ private fun M3uWebBrowserSnifferDialog(
 
     val directHttpClient = remember {
         OkHttpClient.Builder()
-            .connectTimeout(18, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
     }
     val noRedirectDirectHttpClient = remember {
         OkHttpClient.Builder()
-            .connectTimeout(18, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -3936,25 +3930,103 @@ private fun M3uWebBrowserSnifferDialog(
     fun getTunnelClientsForProxy(cfg: CloudflareClient.RemoteBrowserProxyConfig): Pair<OkHttpClient, OkHttpClient> {
         val key = "${cfg.type}|${cfg.host}|${cfg.port}|${cfg.username}|${cfg.password}"
         return tunnelClientCache.getOrPut(key) {
-            val javaProxyType = if (cfg.type == "socks5") Proxy.Type.SOCKS else Proxy.Type.HTTP
-            val javaProxy = Proxy(javaProxyType, InetSocketAddress(cfg.host, cfg.port))
             val builder = OkHttpClient.Builder()
-                .proxy(javaProxy)
-                .connectTimeout(18, TimeUnit.SECONDS)
-                .readTimeout(25, TimeUnit.SECONDS)
-            if (cfg.type != "socks5" && cfg.username.isNotBlank()) {
-                builder.proxyAuthenticator { _, response ->
-                    if (response.request.header("Proxy-Authorization") != null) {
-                        null
-                    } else {
-                        val cred = Credentials.basic(cfg.username, cfg.password)
-                        response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .callTimeout(12, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+
+            if (cfg.type == "socks5") {
+                val socksFactory = createSocks5hSocketFactory(
+                    proxyHost = cfg.host,
+                    proxyPort = cfg.port,
+                    username = cfg.username,
+                    password = cfg.password
+                )
+                // Pass-through synthetic address preserves target hostname with zero local DNS lookup
+                val remoteDns = Dns { hostname ->
+                    listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
+                }
+                builder.proxy(Proxy.NO_PROXY)
+                    .dns(remoteDns)
+                    .socketFactory(socksFactory)
+            } else {
+                val javaProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(cfg.host, cfg.port))
+                builder.proxy(javaProxy)
+                if (cfg.username.isNotBlank()) {
+                    builder.proxyAuthenticator { _, response ->
+                        if (response.request.header("Proxy-Authorization") != null) {
+                            null
+                        } else {
+                            val cred = Credentials.basic(cfg.username, cfg.password)
+                            response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                        }
                     }
                 }
             }
             val redirectClient = builder.followRedirects(true).followSslRedirects(true).build()
             val noRedirectClient = builder.followRedirects(false).followSslRedirects(false).build()
             redirectClient to noRedirectClient
+        }
+    }
+
+    fun probeActiveProxyConnectivity(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        onDone: (Boolean, Long, String) -> Unit
+    ) {
+        coroutineScope.launch(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
+            val result: Pair<Boolean, String> = try {
+                if (cfg.type == "vps") {
+                    val vpsBase = cfg.vpsUrl.trim().trimEnd('/')
+                    if (vpsBase.isBlank()) {
+                        false to "رابط VPS غير مضبوط"
+                    } else {
+                        val req = Request.Builder()
+                            .url("$vpsBase/proxy?url=${Uri.encode("https://www.google.com/generate_204")}&raw=1")
+                            .get()
+                            .build()
+                        val probeClient = directHttpClient.newBuilder()
+                            .connectTimeout(5, TimeUnit.SECONDS)
+                            .readTimeout(7, TimeUnit.SECONDS)
+                            .callTimeout(9, TimeUnit.SECONDS)
+                            .build()
+                        probeClient.newCall(req).execute().use { r ->
+                            if (r.code == 204 || r.code in 200..399) {
+                                true to "متصل"
+                            } else {
+                                false to "خادم VPS أعاد رمز ${r.code}"
+                            }
+                        }
+                    }
+                } else {
+                    val (redirClient, _) = getTunnelClientsForProxy(cfg)
+                    val probeClient = redirClient.newBuilder()
+                        .connectTimeout(5, TimeUnit.SECONDS)
+                        .readTimeout(6, TimeUnit.SECONDS)
+                        .callTimeout(8, TimeUnit.SECONDS)
+                        .build()
+                    val req = Request.Builder()
+                        .url("https://www.google.com/generate_204")
+                        .header("User-Agent", "Mozilla/5.0")
+                        .get()
+                        .build()
+                    probeClient.newCall(req).execute().use { r ->
+                        if (r.code == 204 || r.code in 200..399) {
+                            true to "متصل"
+                        } else {
+                            false to "رمز الاستجابة ${r.code}"
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                false to (e.message?.take(60) ?: "انتهت مهلة الاتصال")
+            }
+            val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            withContext(Dispatchers.Main) {
+                onDone(result.first, elapsed, result.second)
+            }
         }
     }
 
@@ -4127,24 +4199,57 @@ private fun M3uWebBrowserSnifferDialog(
         val next = !isProxyEnabled
         if (next) {
             cfBlockedHosts.clear()
+            tunnelProxyFailureCount.set(0)
+            tunnelProxyTrippedUntilMs.set(0L)
+            tunnelFallbackNotified.set(false)
             isProxyEnabled = true
             proxyEnabledRef.set(true)
             loadAdminProxyFromServer { cfg ->
                 val localVps = customVpsProxyUrlRef.get().trim()
-                val msg = when {
-                    cfg != null && cfg.type == "vps" -> "تم تفعيل البروكسي: ${cfg.label.ifBlank { cfg.vpsUrl }} (VPS)"
-                    cfg != null && (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https") ->
-                        "تم تفعيل البروكسي: ${cfg.label.ifBlank { "${cfg.host}:${cfg.port}" }} (${cfg.type.uppercase()})"
-                    localVps.isNotBlank() -> "تم تفعيل بروكسي VPS المحلي"
-                    else -> "تم تفعيل البروكسي الافتراضي (يمكنك إضافة بروكسي تيليجرام من تطبيق الأدمن)"
+                if (cfg != null && (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https" || cfg.type == "vps")) {
+                    Toast.makeText(
+                        context,
+                        "جاري التحقق من البروكسي (${cfg.type.uppercase()})...",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    probeActiveProxyConnectivity(cfg) { ok, ms, detail ->
+                        if (ok) {
+                            tunnelProxyFailureCount.set(0)
+                            tunnelProxyTrippedUntilMs.set(0L)
+                            Toast.makeText(
+                                context,
+                                "تم تفعيل البروكسي ومتصل (${cfg.label.ifBlank { "${cfg.host}:${cfg.port}" }} - $ms ms)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
+                            tunnelFallbackNotified.set(true)
+                            Toast.makeText(
+                                context,
+                                "البروكسي المضاف لا يمرر تصفح الويب ($detail) — تم التحويل التلقائي مؤقتاً",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        webViewRef.get()?.reload()
+                    }
+                } else if (localVps.isNotBlank()) {
+                    Toast.makeText(context, "تم تفعيل بروكسي VPS المحلي", Toast.LENGTH_SHORT).show()
+                    webViewRef.get()?.reload()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "تم تفعيل البروكسي الافتراضي (يمكنك إضافة بروكسي HTTP/SOCKS5 من تطبيق الأدمن)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    webViewRef.get()?.reload()
                 }
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                webViewRef.get()?.reload()
             }
         } else {
             isProxyEnabled = false
             proxyEnabledRef.set(false)
-            syncAdminProxyAuthenticator(null)
+            tunnelProxyFailureCount.set(0)
+            tunnelProxyTrippedUntilMs.set(0L)
+            tunnelFallbackNotified.set(false)
             Toast.makeText(context, "تم إيقاف البروكسي", Toast.LENGTH_SHORT).show()
             webViewRef.get()?.reload()
         }
@@ -4170,7 +4275,6 @@ private fun M3uWebBrowserSnifferDialog(
 
     DisposableEffect(Unit) {
         onDispose {
-            syncAdminProxyAuthenticator(null)
             try {
                 webViewRef.get()?.apply {
                     stopLoading()
@@ -4866,19 +4970,20 @@ private fun M3uWebBrowserSnifferDialog(
                                                             val activeVps = customVpsProxyUrlRef.get().trim().trimEnd('/')
                                                                 .ifBlank { if (adminCfg?.type == "vps") adminCfg.vpsUrl.trim().trimEnd('/') else "" }
 
+                                                            val activeTunnelUsable = isTunnelProxy &&
+                                                                System.currentTimeMillis() >= tunnelProxyTrippedUntilMs.get()
                                                             if (
                                                                 proxyEnabledRef.get() &&
                                                                 (reqMethod.equals("GET", ignoreCase = true) || reqMethod.equals("HEAD", ignoreCase = true)) &&
                                                                 (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) &&
                                                                 !u.startsWith(workerBaseUrl, ignoreCase = true) &&
                                                                 (activeVps.isBlank() || !u.startsWith(activeVps, ignoreCase = true)) &&
-                                                                (isTunnelProxy || activeVps.isNotBlank() || !shouldBypassWebProxyForHost(u)) &&
-                                                                (isTunnelProxy || activeVps.isNotBlank() || !cfBlockedHosts.contains(reqHost))
+                                                                (activeTunnelUsable || activeVps.isNotBlank() || !shouldBypassWebProxyForHost(u)) &&
+                                                                (activeTunnelUsable || activeVps.isNotBlank() || !cfBlockedHosts.contains(reqHost))
                                                             ) {
                                                                 val isMainFrame = request?.isForMainFrame == true
                                                                 try {
-                                                                    if (isTunnelProxy && adminCfg != null) {
-                                                                        syncAdminProxyAuthenticator(adminCfg)
+                                                                    if (activeTunnelUsable && adminCfg != null) {
                                                                         val (redirClient, noRedirClient) = getTunnelClientsForProxy(adminCfg)
                                                                         val directReq = Request.Builder().url(u).apply {
                                                                             if (reqMethod.equals("HEAD", ignoreCase = true)) head() else get()
@@ -4895,6 +5000,7 @@ private fun M3uWebBrowserSnifferDialog(
                                                                         }.build()
                                                                         val client = if (isMainFrame) noRedirClient else redirClient
                                                                         val resp = client.newCall(directReq).execute()
+                                                                        tunnelProxyFailureCount.set(0)
                                                                         val respSetCookies = resp.headers("Set-Cookie")
                                                                         if (respSetCookies.isNotEmpty()) {
                                                                             runCatching {
@@ -4969,6 +5075,10 @@ private fun M3uWebBrowserSnifferDialog(
                                                                             }
                                                                             return super.shouldInterceptRequest(view, request)
                                                                         }
+                                                                        if (resp.header("X-Proxy-Failed") == "1") {
+                                                                            resp.close()
+                                                                            return super.shouldInterceptRequest(view, request)
+                                                                        }
                                                                         val isRedirectCode = resp.code == 301 || resp.code == 302 || resp.code == 303 || resp.code == 307 || resp.code == 308
                                                                         if (isMainFrame && isRedirectCode) {
                                                                             val loc = resp.header("Location")?.trim().orEmpty()
@@ -5000,13 +5110,27 @@ private fun M3uWebBrowserSnifferDialog(
                                                                         if (webResp != null) return webResp
                                                                     }
                                                                 } catch (_: Throwable) {
-                                                                    if (isMainFrame && isTunnelProxy) {
-                                                                        mainHandler.post {
-                                                                            Toast.makeText(
-                                                                                context,
-                                                                                "تعذر الاتصال عبر البروكسي، جاري التحميل المباشر...",
-                                                                                Toast.LENGTH_SHORT
-                                                                            ).show()
+                                                                    if (activeTunnelUsable) {
+                                                                        val fails = tunnelProxyFailureCount.incrementAndGet()
+                                                                        if (fails >= 3) {
+                                                                            tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
+                                                                            if (tunnelFallbackNotified.compareAndSet(false, true)) {
+                                                                                mainHandler.post {
+                                                                                    Toast.makeText(
+                                                                                        context,
+                                                                                        "البروكسي غير مستجيب — تم التحويل التلقائي لمدة 30 ثانية",
+                                                                                        Toast.LENGTH_SHORT
+                                                                                    ).show()
+                                                                                }
+                                                                            }
+                                                                        } else if (isMainFrame) {
+                                                                            mainHandler.post {
+                                                                                Toast.makeText(
+                                                                                    context,
+                                                                                    "تعذر الاتصال عبر البروكسي، جاري التحميل المباشر...",
+                                                                                    Toast.LENGTH_SHORT
+                                                                                ).show()
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
@@ -5353,3 +5477,164 @@ private fun M3uWebBrowserSnifferDialog(
         }
     }
 }
+
+private fun parseIpv4LiteralBytes(host: String): ByteArray? {
+    val parts = host.trim().split('.')
+    if (parts.size != 4) return null
+    val out = ByteArray(4)
+    for (i in 0..3) {
+        val v = parts[i].toIntOrNull() ?: return null
+        if (v !in 0..255) return null
+        out[i] = v.toByte()
+    }
+    return out
+}
+
+private fun createSocks5hSocketFactory(
+    proxyHost: String,
+    proxyPort: Int,
+    username: String,
+    password: String
+): SocketFactory {
+    return object : SocketFactory() {
+        private fun newTunnelSocket(): Socket = object : Socket() {
+            override fun connect(endpoint: SocketAddress, timeout: Int) {
+                val targetAddr = endpoint as? InetSocketAddress
+                    ?: throw IOException("عنوان الوجهة غير صالح")
+                val destHost = (targetAddr.hostString ?: targetAddr.hostName ?: "").trim()
+                val destPort = targetAddr.port
+                if (destHost.isEmpty() || destPort !in 1..65535) {
+                    throw IOException("بيانات الوجهة غير صالحة للبروكسي")
+                }
+
+                val connectMs = if (timeout > 0) timeout.coerceIn(1500, 10_000) else 5000
+                super.connect(InetSocketAddress(proxyHost, proxyPort), connectMs)
+
+                val savedSoTimeout = runCatching { super.getSoTimeout() }.getOrDefault(0)
+                try {
+                    super.setSoTimeout(connectMs.coerceIn(3000, 8000))
+                    val out = super.getOutputStream()
+                    val inp = DataInputStream(super.getInputStream())
+
+                    val hasAuth = username.isNotBlank()
+                    if (hasAuth) {
+                        out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+                    } else {
+                        out.write(byteArrayOf(0x05, 0x01, 0x00))
+                    }
+                    out.flush()
+
+                    val ver = inp.readUnsignedByte()
+                    val method = inp.readUnsignedByte()
+                    if (ver != 0x05) {
+                        throw IOException("الخادم لا يدعم بروتوكول SOCKS5")
+                    }
+                    if (method == 0x02) {
+                        val uBytes = username.toByteArray(Charsets.UTF_8)
+                        val pBytes = password.toByteArray(Charsets.UTF_8)
+                        if (uBytes.isEmpty() || uBytes.size > 255 || pBytes.size > 255) {
+                            throw IOException("بيانات مصادقة البروكسي غير صالحة")
+                        }
+                        val authPkt = ByteArray(3 + uBytes.size + pBytes.size)
+                        authPkt[0] = 0x01
+                        authPkt[1] = uBytes.size.toByte()
+                        System.arraycopy(uBytes, 0, authPkt, 2, uBytes.size)
+                        authPkt[2 + uBytes.size] = pBytes.size.toByte()
+                        System.arraycopy(pBytes, 0, authPkt, 3 + uBytes.size, pBytes.size)
+                        out.write(authPkt)
+                        out.flush()
+
+                        val authVer = inp.readUnsignedByte()
+                        val authStatus = inp.readUnsignedByte()
+                        if (authVer != 0x01 || authStatus != 0x00) {
+                            throw IOException("اسم المستخدم أو كلمة مرور البروكسي غير صحيحة")
+                        }
+                    } else if (method == 0xFF) {
+                        throw IOException("البروكسي يرفض الاتصال بدون مصادقة")
+                    } else if (method != 0x00) {
+                        throw IOException("طريقة مصادقة SOCKS5 غير مدعومة ($method)")
+                    }
+
+                    val ipv4 = parseIpv4LiteralBytes(destHost)
+                    val reqBytes: ByteArray = if (ipv4 != null) {
+                        byteArrayOf(
+                            0x05, 0x01, 0x00, 0x01,
+                            ipv4[0], ipv4[1], ipv4[2], ipv4[3],
+                            ((destPort ushr 8) and 0xFF).toByte(),
+                            (destPort and 0xFF).toByte()
+                        )
+                    } else {
+                        val hostBytes = destHost.toByteArray(Charsets.UTF_8)
+                        if (hostBytes.size > 255) {
+                            throw IOException("اسم النطاق طويل جداً")
+                        }
+                        ByteArray(7 + hostBytes.size).also { pkt ->
+                            pkt[0] = 0x05
+                            pkt[1] = 0x01
+                            pkt[2] = 0x00
+                            pkt[3] = 0x03
+                            pkt[4] = hostBytes.size.toByte()
+                            System.arraycopy(hostBytes, 0, pkt, 5, hostBytes.size)
+                            pkt[5 + hostBytes.size] = ((destPort ushr 8) and 0xFF).toByte()
+                            pkt[6 + hostBytes.size] = (destPort and 0xFF).toByte()
+                        }
+                    }
+                    out.write(reqBytes)
+                    out.flush()
+
+                    val rVer = inp.readUnsignedByte()
+                    val rRep = inp.readUnsignedByte()
+                    inp.readUnsignedByte() // RSV
+                    val rAtyp = inp.readUnsignedByte()
+                    if (rVer != 0x05) {
+                        throw IOException("رد غير صالح من بروكسي SOCKS5")
+                    }
+                    if (rRep != 0x00) {
+                        val reason = when (rRep) {
+                            0x02 -> "الاتصال محظور من البروكسي"
+                            0x03 -> "الشبكة غير متاحة عبر البروكسي"
+                            0x04 -> "تعذر الوصول للموقع عبر البروكسي"
+                            0x05 -> "رفض البروكسي فتح المنفذ (قد يكون لتيليجرام فقط)"
+                            0x06 -> "انتهت مهلة البروكسي"
+                            else -> "رمز خطأ SOCKS5: $rRep"
+                        }
+                        throw IOException(reason)
+                    }
+                    when (rAtyp) {
+                        0x01 -> inp.readFully(ByteArray(4))
+                        0x03 -> inp.readFully(ByteArray(inp.readUnsignedByte()))
+                        0x04 -> inp.readFully(ByteArray(16))
+                        else -> throw IOException("نوع عنوان غير معروف من البروكسي")
+                    }
+                    inp.readFully(ByteArray(2)) // bound port
+                    super.setSoTimeout(savedSoTimeout)
+                } catch (e: Throwable) {
+                    runCatching { close() }
+                    if (e is IOException) throw e
+                    throw IOException(e.message ?: "فشل نفق SOCKS5", e)
+                }
+            }
+        }
+
+        override fun createSocket(): Socket = newTunnelSocket()
+
+        override fun createSocket(host: String, port: Int): Socket =
+            newTunnelSocket().apply { connect(InetSocketAddress(host, port), 5000) }
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            newTunnelSocket().apply {
+                bind(InetSocketAddress(localHost, localPort))
+                connect(InetSocketAddress(host, port), 5000)
+            }
+
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            newTunnelSocket().apply { connect(InetSocketAddress(host, port), 5000) }
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            newTunnelSocket().apply {
+                bind(InetSocketAddress(localAddress, localPort))
+                connect(InetSocketAddress(address, port), 5000)
+            }
+    }
+}
+

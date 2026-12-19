@@ -1874,7 +1874,7 @@ override fun onResponse(call: Call, response: Response) {
                     if (resp.isSuccessful) {
                         try {
                             val json = JSONObject(resp.body?.string() ?: "{}")
-val userObj = json.optJSONObject("user")
+                            val userObj = json.optJSONObject("user")
                             if (userObj != null) {
                                 val profile = buildUserProfileFromJson(context, userObj)
                                 saveCurrentUserIdentity(context, profile.id, profile.username)
@@ -1883,10 +1883,20 @@ val userObj = json.optJSONObject("user")
                                 return
                             }
                         } catch (_: Exception) {}
+                        // Transient parse issue on 2xx: preserve existing cached session
+                        val cached = UserManager.getCurrentUser(context)
+                        mainHandler.post { callback(cached != null, cached) }
+                        return
                     }
-                    // Token expired or invalid
-clearAuthToken(context)
-                    mainHandler.post { callback(false, null) }
+                    // ONLY log out on explicit invalid/unauthorized token (401/403)
+                    if (resp.code == 401 || resp.code == 403) {
+                        clearAuthToken(context)
+                        mainHandler.post { callback(false, null) }
+                        return
+                    }
+                    // Preserve session and cached profile on 404 / 429 / 5xx server errors
+                    val cached = UserManager.getCurrentUser(context)
+                    mainHandler.post { callback(cached != null, cached) }
                 }
             }
         })
