@@ -104,7 +104,7 @@ jobs:
           if [ -x "$AAPT2" ]; then
             echo "=== Modern Badging ==="
             MODERN_BADGING=$("$AAPT2" dump badging "$MODERN_APK")
-            echo "$MODERN_BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|densities:" || true
+            echo "$MODERN_BADGING" | grep -iE "package:|sdkVersion:|native-code:|densities:" || true
             if ! echo "$MODERN_BADGING" | grep -q "native-code:.*'arm64-v8a'"; then
               echo "ERROR: Modern APK is missing arm64-v8a native-code!"
               exit 1
@@ -112,11 +112,16 @@ jobs:
 
             echo "=== Legacy (Galaxy J6) Badging ==="
             LEGACY_BADGING=$("$AAPT2" dump badging "$LEGACY_APK")
-            echo "$LEGACY_BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|densities:" || true
+            echo "$LEGACY_BADGING" | grep -iE "package:|sdkVersion:|native-code:|densities:" || true
 
-            LEGACY_SDK=$(echo "$LEGACY_BADGING" | sed -n "s/^sdkVersion:'\([0-9]*\)'.*/\1/p" | head -n 1)
+            LEGACY_XMLTREE=$("$AAPT2" dump xmltree "$LEGACY_APK" --file AndroidManifest.xml)
+            echo "=== Legacy uses-sdk (xmltree) ==="
+            echo "$LEGACY_XMLTREE" | grep -A 4 "E: uses-sdk" || true
+
+            LEGACY_SDK=$(python3 -c 'import re, sys; b, x = sys.argv[1], sys.argv[2]; m = re.search(r"(?m)^(?:minSdkVersion|sdkVersion):\x27(\d+)\x27", b, re.I) or re.search(r"android:minSdkVersion(?:\([^)]*\))?=(?:\(type [^)]*\))?(0x[0-9a-fA-F]+|\d+)", x); v = m.group(1) if m else ""; print(int(v, 16) if v.startswith("0x") else v)' "$LEGACY_BADGING" "$LEGACY_XMLTREE")
+            echo "Detected Legacy minSdkVersion=${LEGACY_SDK:-<empty>}"
             if [ -z "$LEGACY_SDK" ] || [ "$LEGACY_SDK" -gt 26 ]; then
-              echo "ERROR: Legacy APK sdkVersion ($LEGACY_SDK) must be <= 26 for Galaxy J6 (Android 8.0/9.0/10)!"
+              echo "ERROR: Legacy APK minSdkVersion (${LEGACY_SDK:-<empty>}) must be <= 26 for Galaxy J6 (Android 8.0/9.0/10)!"
               exit 1
             fi
             if ! echo "$LEGACY_BADGING" | grep -q "native-code:.*'armeabi-v7a'"; then
@@ -127,7 +132,7 @@ jobs:
               echo "ERROR: Legacy APK unexpectedly contains arm64-v8a!"
               exit 1
             fi
-            if "$AAPT2" dump xmltree "$LEGACY_APK" --file AndroidManifest.xml | grep -q "compatible-screens"; then
+            if echo "$LEGACY_XMLTREE" | grep -q "compatible-screens"; then
               echo "ERROR: Legacy APK contains restrictive compatible-screens tag!"
               exit 1
             fi
