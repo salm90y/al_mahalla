@@ -64,14 +64,96 @@ export class ChatRoomDO {
     this.state = state;
     this.sessions = new Map();
     this.authorizedUserIds = new Set();
+    this.state.blockConcurrencyWhile(async () => {
+      try {
+        const storedVideo = await this.state.storage.get<any>("currentVideo");
+        const storedSeq = await this.state.storage.get<number>("syncSeq");
+        if (storedVideo && typeof storedVideo.videoId === "string" && storedVideo.videoId) {
+          this.currentVideo = storedVideo;
+        }
+        if (typeof storedSeq === "number" && Number.isFinite(storedSeq) && storedSeq > 0) {
+          this.syncSeq = storedSeq;
+        }
+      } catch (_) {}
+    });
+  }
+
+  private persistVideoState(writeStorage: boolean) {
+    if (!writeStorage) return;
+    try {
+      if (this.currentVideo) {
+        this.state.storage.put("currentVideo", this.currentVideo).catch(() => {});
+        this.state.storage.put("syncSeq", this.syncSeq).catch(() => {});
+      } else {
+        this.state.storage.delete("currentVideo").catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  private buildSnapshotPayload(serverTimeMs: number = Date.now(), explicitControl: boolean = false) {
+    if (!this.currentVideo) return null;
+    const lastUpdated = this.currentVideo.updatedAt || serverTimeMs;
+    const rate = this.currentVideo.isPlaying ? (this.currentVideo.playbackRate || 1.0) : 0.0;
+    const elapsedSec = this.currentVideo.isPlaying
+      ? Math.max(0, (serverTimeMs - lastUpdated) / 1000) * rate
+      : 0;
+    const livePosSec = Number((this.currentVideo.positionSec + elapsedSec).toFixed(3));
+    const masterPosSec = Number(this.currentVideo.positionSec.toFixed(3));
+    return {
+      type: "yt_sync_v2",
+      action: "SNAPSHOT",
+      seq: this.currentVideo.seq,
+      explicitControl,
+      videoId: this.currentVideo.videoId,
+      videoTitle: this.currentVideo.videoTitle,
+      isPlaying: this.currentVideo.isPlaying,
+      positionSec: livePosSec,
+      masterPosition: masterPosSec,
+      lastUpdatedServerTime: lastUpdated,
+      serverTime: serverTimeMs,
+      playbackRate: rate,
+      senderId: "server"
+    };
   }
 
   async fetch(request: Request) {
     const url = new URL(request.url);
+    if (url.pathname === "/sync-video" && request.method === "POST") {
+      try {
+        const body: any = await request.json().catch(() => ({}));
+        const incomingVid = String(body?.videoId || "").trim();
+        if (incomingVid) {
+          const nowMs = Date.now();
+          const isSame = this.currentVideo?.videoId === incomingVid;
+          const incomingPos = typeof body?.positionSec === "number" && Number.isFinite(body.positionSec)
+            ? Math.max(0, body.positionSec)
+            : (isSame && this.currentVideo ? this.currentVideo.positionSec : 0);
+          const nextPlaying = body?.isPlaying !== undefined
+            ? !!body.isPlaying
+            : (isSame && this.currentVideo ? this.currentVideo.isPlaying : true);
+          this.syncSeq++;
+          this.currentVideo = {
+            seq: this.syncSeq,
+            action: isSame ? "SNAPSHOT" : "CHANGE_VIDEO",
+            videoId: incomingVid,
+            videoTitle: String(body?.videoTitle || this.currentVideo?.videoTitle || "فيديو متزامن"),
+            isPlaying: nextPlaying,
+            positionSec: Number(incomingPos.toFixed(3)),
+            updatedAt: nowMs,
+            playbackRate: nextPlaying ? 1.0 : 0.0
+          };
+          this.persistVideoState(true);
+        }
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      } catch (_) {
+        return new Response(JSON.stringify({ success: false }), { status: 500 });
+      }
+    }
     if (url.pathname === "/room-closed") {
       this.currentVideo = null;
       this.currentMovie = null;
       this.authorizedUserIds.clear();
+      this.persistVideoState(true);
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
         try { ws.close(1000, "Room closed"); } catch {}
@@ -106,31 +188,10 @@ export class ChatRoomDO {
       }
 
       // Immediately send ONE authoritative snapshot with server timing to newly connected client
-      if (this.currentVideo) {
+      const initSnap = this.buildSnapshotPayload(Date.now(), false);
+      if (initSnap) {
         try {
-          const nowMs = Date.now();
-          const lastUpdated = this.currentVideo.updatedAt || nowMs;
-          const rate = this.currentVideo.isPlaying ? (this.currentVideo.playbackRate || 1.0) : 0.0;
-          const elapsedSec = this.currentVideo.isPlaying
-            ? Math.max(0, (nowMs - lastUpdated) / 1000) * rate
-            : 0;
-          const livePosSec = Number((this.currentVideo.positionSec + elapsedSec).toFixed(3));
-          const masterPosSec = Number(this.currentVideo.positionSec.toFixed(3));
-          server.send(JSON.stringify({
-            type: "yt_sync_v2",
-            action: "SNAPSHOT",
-            seq: this.currentVideo.seq,
-            explicitControl: false,
-            videoId: this.currentVideo.videoId,
-            videoTitle: this.currentVideo.videoTitle,
-            isPlaying: this.currentVideo.isPlaying,
-            positionSec: livePosSec,
-            masterPosition: masterPosSec,
-            lastUpdatedServerTime: lastUpdated,
-            serverTime: nowMs,
-            playbackRate: rate,
-            senderId: "server"
-          }));
+          server.send(JSON.stringify(initSnap));
         } catch (_) {}
       }
 
@@ -175,6 +236,22 @@ export class ChatRoomDO {
                     senderId: "server"
                   }));
                 } catch {}
+                return;
+              }
+
+              // Allow all sessions (including stealth) to request authoritative live room state
+              if (data.type === "yt_request_state") {
+                const snap = this.buildSnapshotPayload(nowMs, false);
+                if (snap) {
+                  try { server.send(JSON.stringify(snap)); } catch {}
+                }
+                const forwardedReq = {
+                  ...data,
+                  requesterId: userId,
+                  senderId: userId,
+                  senderName: username
+                };
+                this.broadcast(JSON.stringify(forwardedReq), server);
                 return;
               }
 
@@ -229,6 +306,7 @@ export class ChatRoomDO {
                     updatedAt: nowMs,
                     playbackRate: nextPlaying ? 1.0 : 0.0
                   };
+                  this.persistVideoState(true);
                 } else if (action === "PLAY" || action === "PAUSE" || action === "SEEK" || action === "SNAPSHOT") {
                   const vid = incomingVid || this.currentVideo?.videoId || "";
                   if (!vid) return;
@@ -250,6 +328,7 @@ export class ChatRoomDO {
                       updatedAt: nowMs,
                       playbackRate: nextPlaying ? 1.0 : 0.0
                     };
+                    this.persistVideoState(true);
                   }
                 } else if (action === "HEARTBEAT") {
                   const vid = incomingVid || this.currentVideo?.videoId || "";
@@ -354,10 +433,19 @@ export class ChatRoomDO {
               const targetUid = typeof data.targetUserId === "string" ? data.targetUserId.trim() : "";
               if (isSyncEvent && targetUid) {
                 const payloadStr = JSON.stringify(outPayload);
+                let matched = 0;
                 for (const [ws, sess] of this.sessions) {
                   if (ws !== server && sess.userId.toLowerCase() === targetUid.toLowerCase()) {
-                    try { ws.send(payloadStr); } catch { this.sessions.delete(ws); }
+                    try {
+                      ws.send(payloadStr);
+                      matched++;
+                    } catch {
+                      this.sessions.delete(ws);
+                    }
                   }
+                }
+                if (matched === 0) {
+                  this.broadcast(payloadStr, server);
                 }
               } else {
                 this.broadcast(JSON.stringify(outPayload), server);
@@ -10844,13 +10932,17 @@ export default {
         return json({ success: false, error: "رمز الغرفة غير صحيح أو الغرفة غير موجودة" }, 404);
       }
 
-      // 4. Update room video and state in real-time
+      // 4. Update room video and state in real-time (D1 + KV + Durable Object live sync state)
       if ((url.pathname === "/api/youtube/rooms/update" || url.pathname === "/youtube/rooms/update") && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = body.roomId;
-        const videoId = body.videoId;
+        const roomId = String(body.roomId || "").trim();
+        const videoId = String(body.videoId || "").trim();
         const videoTitle = body.videoTitle;
+        const hasIsPlaying = body.isPlaying !== undefined;
+        const nextIsPlaying = hasIsPlaying ? !!body.isPlaying : undefined;
+        const hasPos = typeof body.positionSec === "number" && Number.isFinite(body.positionSec);
+        const nextPos = hasPos ? Math.max(0, body.positionSec) : undefined;
         const now = Date.now();
         if (roomId && videoId) {
           let updatedRoom: any = null;
@@ -10861,6 +10953,9 @@ export default {
                 updatedRoom = JSON.parse(row.payload_json);
                 updatedRoom.videoId = videoId;
                 if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
+                if (nextIsPlaying !== undefined) updatedRoom.isPlaying = nextIsPlaying;
+                if (nextPos !== undefined) updatedRoom.positionSec = Number(nextPos.toFixed(2));
+                updatedRoom.playbackUpdatedAt = now;
                 updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
                 updatedRoom.lastActive = now;
                 await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
@@ -10876,6 +10971,9 @@ export default {
                   updatedRoom = JSON.parse(rRaw);
                   updatedRoom.videoId = videoId;
                   if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
+                  if (nextIsPlaying !== undefined) updatedRoom.isPlaying = nextIsPlaying;
+                  if (nextPos !== undefined) updatedRoom.positionSec = Number(nextPos.toFixed(2));
+                  updatedRoom.playbackUpdatedAt = now;
                   updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
                   updatedRoom.lastActive = now;
                 }
@@ -10885,6 +10983,20 @@ export default {
               }
             } catch (e) {}
           }
+          try {
+            const doId = env.CHAT_ROOM.idFromName(roomId);
+            const doStub = env.CHAT_ROOM.get(doId);
+            await doStub.fetch("https://room/sync-video", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                videoId,
+                videoTitle: videoTitle || updatedRoom?.currentVideoTitle || "",
+                isPlaying: nextIsPlaying !== undefined ? nextIsPlaying : true,
+                positionSec: nextPos !== undefined ? nextPos : 0
+              })
+            });
+          } catch (_) {}
         }
         return json({ success: true });
       }

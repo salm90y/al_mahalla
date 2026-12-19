@@ -3094,9 +3094,67 @@ private fun copyCapturedStreamUrl(context: Context, url: String) {
     } catch (_: Throwable) {}
 }
 
+private fun isLikelyAudioOnlyUrl(url: String): Boolean {
+    val lower = url.trim().lowercase()
+    val pathOnly = lower.substringBefore('?').substringBefore('#')
+    val lastSeg = pathOnly.substringAfterLast('/')
+    if (pathOnly.endsWith(".m4a") ||
+        pathOnly.endsWith(".aac") ||
+        pathOnly.endsWith(".mp3") ||
+        pathOnly.endsWith(".opus") ||
+        pathOnly.endsWith(".ogg") ||
+        pathOnly.endsWith(".flac") ||
+        pathOnly.endsWith(".wav")
+    ) {
+        return true
+    }
+    if (lower.contains("audio_only") ||
+        lower.contains("audio-only") ||
+        lower.contains("mime=audio") ||
+        lower.contains("mime=audio%2f") ||
+        lower.contains("type=audio") ||
+        lower.contains("only_audio=1") ||
+        lower.contains("itag=139") ||
+        lower.contains("itag=140") ||
+        lower.contains("itag=141") ||
+        lower.contains("itag=249") ||
+        lower.contains("itag=250") ||
+        lower.contains("itag=251")
+    ) {
+        return true
+    }
+    if (pathOnly.contains("/audio/") ||
+        pathOnly.contains("/sound/") ||
+        pathOnly.contains("_audio") ||
+        pathOnly.contains("-audio") ||
+        Regex("""(^|[-_/])a\d{1,2}\.m3u8$""").containsMatchIn(lastSeg) ||
+        Regex("""(^|[-_/])audio[-_a-z0-9]*\.m3u8$""").containsMatchIn(lastSeg) ||
+        Regex("""^index-a\d+.*\.m3u8$""").containsMatchIn(lastSeg) ||
+        Regex("""^tracks-a\d+.*\.m3u8$""").containsMatchIn(lastSeg)
+    ) {
+        return true
+    }
+    return false
+}
+
+private fun buildSiblingMasterPlaylistCandidates(streamUrl: String): List<String> {
+    if (!streamUrl.contains(".m3u8", ignoreCase = true)) return emptyList()
+    return runCatching {
+        val clean = streamUrl.substringBefore('#')
+        val query = clean.substringAfter('?', "")
+        val pathPart = clean.substringBefore('?')
+        val lastSlash = pathPart.lastIndexOf('/')
+        if (lastSlash <= 8) return emptyList()
+        val baseDir = pathPart.substring(0, lastSlash + 1)
+        val qSuffix = if (query.isNotBlank()) "?$query" else ""
+        listOf("master.m3u8", "playlist.m3u8", "index.m3u8")
+            .map { "$baseDir$it$qSuffix" }
+            .filter { !it.equals(clean, ignoreCase = true) }
+    }.getOrDefault(emptyList())
+}
+
 private fun isCapturedAudioAndVideoValid(item: M3uCapturedStreamItem): Boolean {
-    val lower = item.url.lowercase()
-    if (lower.contains("audio_only") || lower.contains("mime=audio") || lower.contains("type=audio")) return false
+    if (isLikelyAudioOnlyUrl(item.url)) return false
     if (item.hasVideo == false || item.hasAudio == false) return false
     return true
 }
@@ -3181,14 +3239,27 @@ private suspend fun probeCapturedStreamMetadata(
                 var detectedAudio: Boolean? = null
                 var detectedVideo: Boolean? = null
 
+                val audioGroupIds = mutableSetOf<String>()
+                var hasAnyAudioMediaTag = false
                 if (rootText.contains("#EXT-X-MEDIA:", ignoreCase = true) &&
                     rootText.contains("TYPE=AUDIO", ignoreCase = true)
                 ) {
-                    detectedAudio = true
+                    hasAnyAudioMediaTag = true
+                    val linesForMedia = rootText.lines()
+                    for (rawLn in linesForMedia) {
+                        val ln = rawLn.trim()
+                        if (ln.startsWith("#EXT-X-MEDIA:", ignoreCase = true) && ln.contains("TYPE=AUDIO", ignoreCase = true)) {
+                            Regex("""GROUP-ID="([^"]*)"""", RegexOption.IGNORE_CASE)
+                                .find(ln)?.groupValues?.getOrNull(1)?.trim()
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { audioGroupIds.add(it) }
+                        }
+                    }
                 }
 
                 val lines = rootText.lines().map { it.trim() }
                 if (rootText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    var bestVariantScore = -1L
                     for (i in lines.indices) {
                         val ln = lines[i]
                         if (ln.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
@@ -3197,15 +3268,21 @@ private suspend fun probeCapturedStreamMetadata(
                             val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
                             val bw = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE).find(ln)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                             val codecs = Regex("""CODECS="([^"]*)"""", RegexOption.IGNORE_CASE).find(ln)?.groupValues?.getOrNull(1).orEmpty().lowercase()
-                            val hasAudioAttr = Regex("""AUDIO="([^"]*)"""", RegexOption.IGNORE_CASE).find(ln)?.groupValues?.getOrNull(1)?.isNotBlank() == true
-                            if (codecs.isNotBlank()) {
-                                val cHasAudio = codecs.contains("mp4a") || codecs.contains("aac") || codecs.contains("ac-3") || codecs.contains("ec-3") || codecs.contains("opus") || codecs.contains("mp3")
-                                val cHasVideo = codecs.contains("avc1") || codecs.contains("hvc1") || codecs.contains("hev1") || codecs.contains("vp9") || codecs.contains("vp09") || codecs.contains("av01") || w > 0 || h > 0
-                                if (cHasAudio) detectedAudio = true
-                                if (cHasVideo) detectedVideo = true else if (!codecs.contains("avc") && !codecs.contains("hvc") && !codecs.contains("hev") && !codecs.contains("vp") && !codecs.contains("av01") && w == 0) detectedVideo = false
+                            val audioGroupRef = Regex("""AUDIO="([^"]*)"""", RegexOption.IGNORE_CASE).find(ln)?.groupValues?.getOrNull(1).orEmpty().trim()
+                            val hasLinkedAudio = audioGroupRef.isNotBlank() && (audioGroupIds.isEmpty() || audioGroupIds.contains(audioGroupRef))
+                            val cHasAudio = codecs.contains("mp4a") || codecs.contains("aac") || codecs.contains("ac-3") || codecs.contains("ec-3") || codecs.contains("opus") || codecs.contains("mp3")
+                            val cHasVideo = codecs.contains("avc1") || codecs.contains("hvc1") || codecs.contains("hev1") || codecs.contains("vp9") || codecs.contains("vp09") || codecs.contains("av01") || w > 0 || h > 0
+
+                            val variantHasVideo: Boolean? = when {
+                                cHasVideo || w > 0 || h > 0 -> true
+                                codecs.isNotBlank() && cHasAudio && !cHasVideo -> false
+                                else -> null
                             }
-                            if (hasAudioAttr) detectedAudio = true
-                            if (w > 0 || h > 0) detectedVideo = true
+                            val variantHasAudio: Boolean? = when {
+                                cHasAudio || hasLinkedAudio || hasAnyAudioMediaTag -> true
+                                codecs.isNotBlank() && cHasVideo && !cHasAudio && !hasLinkedAudio -> false
+                                else -> null
+                            }
 
                             var nextUrl = ""
                             for (j in (i + 1) until lines.size) {
@@ -3215,10 +3292,16 @@ private suspend fun probeCapturedStreamMetadata(
                                     break
                                 }
                             }
-                            if (h > bestH || (h == bestH && bw > bestBandwidth)) {
+                            val isMuxedAV = (variantHasVideo == true && variantHasAudio == true)
+                            val score = (if (isMuxedAV) 1_000_000_000L else if (variantHasVideo == true) 100_000_000L else 0L) +
+                                (h.toLong() * 100_000L) + (bw / 1000L).coerceAtMost(99_999L)
+                            if (score > bestVariantScore) {
+                                bestVariantScore = score
                                 if (w > 0) bestW = w
                                 if (h > 0) bestH = h
                                 bestBandwidth = bw
+                                detectedVideo = variantHasVideo
+                                detectedAudio = variantHasAudio
                                 if (nextUrl.isNotBlank()) bestVariantUrl = nextUrl
                             }
                         }
@@ -3243,6 +3326,19 @@ private suspend fun probeCapturedStreamMetadata(
                     }
                 }
 
+                // Detect audio-only media playlists strictly by segment extension/path
+                if (firstSegmentUrl.isNotBlank()) {
+                    val segLower = firstSegmentUrl.lowercase().substringBefore('?').substringBefore('#')
+                    if (segLower.endsWith(".aac") || segLower.endsWith(".m4a") || segLower.endsWith(".mp3") || segLower.endsWith(".opus") || segLower.endsWith(".ogg")) {
+                        detectedVideo = false
+                        detectedAudio = true
+                    }
+                }
+                if (isLikelyAudioOnlyUrl(mediaBaseUrl) || isLikelyAudioOnlyUrl(item.url)) {
+                    detectedVideo = false
+                    detectedAudio = true
+                }
+
                 val hasEndList = mediaText.contains("#EXT-X-ENDLIST", ignoreCase = true) ||
                     mediaText.contains("#EXT-X-PLAYLIST-TYPE:VOD", ignoreCase = true)
                 val isLive = !hasEndList && extInfTotal < 120.0
@@ -3251,7 +3347,7 @@ private suspend fun probeCapturedStreamMetadata(
                 if ((bestW == 0 && bestH == 0) || detectedAudio == null || detectedVideo == null) {
                     val segTarget = if (firstSegmentUrl.isNotBlank() && !firstSegmentUrl.endsWith(".m3u8", true)) firstSegmentUrl else ""
                     if (segTarget.isNotBlank()) {
-                        val segMeta = withTimeoutOrNull(3200L) { probeMediaWithRetriever(segTarget, headers) }
+                        val segMeta = withTimeoutOrNull(3500L) { probeMediaWithRetriever(segTarget, headers) }
                         if (segMeta != null) {
                             if (bestW == 0 && segMeta.widthPx > 0) bestW = segMeta.widthPx
                             if (bestH == 0 && segMeta.heightPx > 0) bestH = segMeta.heightPx
@@ -3374,6 +3470,9 @@ private fun detectCapturedMediaFormat(url: String): String? {
         pathOnly.endsWith(".woff") || pathOnly.endsWith(".woff2") || pathOnly.endsWith(".ttf") ||
         pathOnly.endsWith(".ico")
     ) {
+        return null
+    }
+    if (isLikelyAudioOnlyUrl(lower)) {
         return null
     }
     return when {
@@ -4073,10 +4172,7 @@ private fun M3uWebBrowserSnifferDialog(
     }
 
     fun isAudioAndVideoValid(s: M3uCapturedStreamItem): Boolean {
-        val lower = s.url.lowercase()
-        if (lower.contains("audio_only") || lower.contains("mime=audio") || lower.contains("type=audio")) return false
-        if (s.hasVideo == false || s.hasAudio == false) return false
-        return true
+        return isCapturedAudioAndVideoValid(s)
     }
 
     fun isDurationAcceptable(s: M3uCapturedStreamItem): Boolean {
@@ -4090,7 +4186,8 @@ private fun M3uWebBrowserSnifferDialog(
         capturedStreams
             .filter { isAudioAndVideoValid(it) && isDurationAcceptable(it) }
             .sortedWith(
-                compareByDescending<M3uCapturedStreamItem> { (it.durationSec ?: 0L) >= 600L || it.isLive }
+                compareByDescending<M3uCapturedStreamItem> { (it.hasVideo == true && it.hasAudio == true) }
+                    .thenByDescending { (it.durationSec ?: 0L) >= 600L || it.isLive }
                     .thenByDescending { it.heightPx }
                     .thenByDescending { it.durationSec ?: 0L }
             )
@@ -4101,27 +4198,108 @@ private fun M3uWebBrowserSnifferDialog(
 
     fun launchDirectStreamToPlayer(rawUrl: String, explicitTitle: String = "") {
         val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
-        val format = detectCapturedMediaFormat(cleanUrl) ?: return
-        if (!isDirectPlayableVideoFormat(format)) return
-        if (isLikelyHlsSegmentChunk(cleanUrl)) return
-        if (!directLaunchLock.compareAndSet(false, true)) return
-        lastUserVideoTapAtMs.set(0L)
-        runCatching {
-            webViewRef.get()?.evaluateJavascript(
-                "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(e){}",
-                null
-            )
+        val initialFmt = detectCapturedMediaFormat(cleanUrl)
+        val title = explicitTitle.ifBlank { pageTitleState }.ifBlank { "فيديو ${initialFmt ?: "مباشر"}" }.take(64)
+
+        // Build prioritized list of candidate URLs: prefer current page master M3U8 / muxed streams, never audio-only
+        val candidateUrls = LinkedHashSet<String>()
+        if (initialFmt != null && isDirectPlayableVideoFormat(initialFmt) && !isLikelyHlsSegmentChunk(cleanUrl) && !isLikelyAudioOnlyUrl(cleanUrl)) {
+            candidateUrls.add(cleanUrl)
         }
-        val title = explicitTitle.ifBlank { pageTitleState }.ifBlank { "فيديو $format" }.take(64)
-        val directItem = M3uCapturedStreamItem(
-            url = cleanUrl,
-            formatLabel = format,
-            title = title
-        )
-        onStreamCaptured(directItem)
-        showCapturedDrawer = false
-        onConfirmConvertToPlayer(directItem)
-        mainHandler.postDelayed({ directLaunchLock.set(false) }, 1400L)
+        val otherPageUrls = currentPageDetectedUrls
+            .filter { u ->
+                !stalePreviousPageUrls.contains(u) &&
+                    !rejectedUrls.contains(u) &&
+                    !isLikelyAudioOnlyUrl(u) &&
+                    isDirectPlayableVideoFormat(detectCapturedMediaFormat(u)) &&
+                    !isLikelyHlsSegmentChunk(u)
+            }
+            .sortedByDescending { u ->
+                val lower = u.lowercase()
+                when {
+                    lower.contains("master.m3u8") || lower.contains("playlist.m3u8") -> 100
+                    detectCapturedMediaFormat(u) == "M3U8" -> 80
+                    detectCapturedMediaFormat(u) == "MP4" -> 60
+                    else -> 40
+                }
+            }
+        candidateUrls.addAll(otherPageUrls)
+        // If an HLS variant or audio-only playlist was hit, also check sibling master/playlist URLs in the same directory
+        if (cleanUrl.contains(".m3u8", ignoreCase = true)) {
+            candidateUrls.addAll(buildSiblingMasterPlaylistCandidates(cleanUrl))
+        }
+        if (candidateUrls.isEmpty()) {
+            if (isLikelyAudioOnlyUrl(cleanUrl)) {
+                Toast.makeText(context, "تم تجاهل رابط صوت فقط — جاري انتظار رابط فيديو وصوت معاً", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        if (!directLaunchLock.compareAndSet(false, true)) return
+        val refUrl = pageUrlState
+        val genAtStart = currentPageGeneration.get()
+        Toast.makeText(context, "جاري التحقق من رابط فيديو وصوت معاً...", Toast.LENGTH_SHORT).show()
+
+        coroutineScope.launch {
+            var verifiedMuxedItem: M3uCapturedStreamItem? = null
+            var bestFallbackItem: M3uCapturedStreamItem? = null
+            var sawAudioOnlyOrVideoOnly = false
+            try {
+                for (candUrl in candidateUrls.take(6)) {
+                    if (currentPageGeneration.get() != genAtStart) break
+                    val candFmt = detectCapturedMediaFormat(candUrl) ?: continue
+                    if (!isDirectPlayableVideoFormat(candFmt) || isLikelyHlsSegmentChunk(candUrl) || isLikelyAudioOnlyUrl(candUrl)) continue
+                    val cookieStr = runCatching { CookieManager.getInstance().getCookie(candUrl).orEmpty() }.getOrDefault("")
+                    val existing = capturedRef.firstOrNull { it.url == candUrl && it.probeCompleted }
+                    val probed = if (existing != null && existing.hasVideo != null && existing.hasAudio != null) {
+                        existing
+                    } else {
+                        withTimeoutOrNull(4800L) {
+                            probeCapturedStreamMetadata(
+                                M3uCapturedStreamItem(url = candUrl, formatLabel = candFmt, title = title),
+                                refUrl,
+                                cookieStr
+                            )
+                        } ?: M3uCapturedStreamItem(url = candUrl, formatLabel = candFmt, title = title, probeCompleted = false)
+                    }
+
+                    onStreamCaptured(probed)
+                    if (probed.hasVideo == false || probed.hasAudio == false) {
+                        sawAudioOnlyOrVideoOnly = true
+                        onRejectStream(candUrl)
+                        continue
+                    }
+                    if (probed.hasVideo == true && probed.hasAudio == true) {
+                        verifiedMuxedItem = probed
+                        break
+                    }
+                    if (bestFallbackItem == null && probed.hasVideo != false && probed.hasAudio != false && candFmt == "M3U8") {
+                        bestFallbackItem = probed
+                    }
+                }
+
+                val finalItem = verifiedMuxedItem ?: if (!sawAudioOnlyOrVideoOnly) bestFallbackItem else null
+                if (finalItem == null) {
+                    Toast.makeText(
+                        context,
+                        "لم يتم العثور على رابط يجمع الصوت والصورة معاً بعد (تم تجاهل الروابط الصوتية)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+
+                lastUserVideoTapAtMs.set(0L)
+                runCatching {
+                    webViewRef.get()?.evaluateJavascript(
+                        "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(e){}",
+                        null
+                    )
+                }
+                showCapturedDrawer = false
+                onConfirmConvertToPlayer(finalItem)
+            } finally {
+                mainHandler.postDelayed({ directLaunchLock.set(false) }, 1200L)
+            }
+        }
     }
 
     fun handleDetectedUrl(rawUrl: String, fromHistoryPerf: Boolean = false, explicitFromVisibleTap: Boolean = false) {

@@ -49,7 +49,10 @@ data class PublicYouTubeRoom(
     val createdAt: Long = System.currentTimeMillis(),
     val isInvited: Boolean = false,
     val invitedByName: String = "",
-    val isFriendRoom: Boolean = false
+    val isFriendRoom: Boolean = false,
+    val isPlaying: Boolean = true,
+    val positionSec: Float = 0f,
+    val playbackUpdatedAt: Long = 0L
 )
 
 data class VisitedYouTubeRoom(
@@ -177,15 +180,30 @@ object YouTubeRoomManager {
     /**
      * Update room's currently playing video in memory, local storage and backend
      */
-    fun updateRoomVideo(context: Context, roomId: String, videoId: String, videoTitle: String) {
+    fun updateRoomVideo(
+        context: Context,
+        roomId: String,
+        videoId: String,
+        videoTitle: String,
+        isPlaying: Boolean = true,
+        positionSec: Float = 0f
+    ) {
         val thumb = "https://img.youtube.com/vi/$videoId/hqdefault.jpg"
+        val nowMs = System.currentTimeMillis()
 
         // 1. In-memory thread-safe update
         synchronized(roomsLock) {
             val inMemIndex = activeRealRooms.indexOfFirst { it.roomId == roomId }
             if (inMemIndex >= 0) {
                 val r = activeRealRooms[inMemIndex]
-                val updated = r.copy(videoId = videoId, currentVideoTitle = videoTitle, thumbnailUrl = thumb)
+                val updated = r.copy(
+                    videoId = videoId,
+                    currentVideoTitle = videoTitle,
+                    thumbnailUrl = thumb,
+                    isPlaying = isPlaying,
+                    positionSec = positionSec.coerceAtLeast(0f),
+                    playbackUpdatedAt = nowMs
+                )
                 activeRealRooms[inMemIndex] = updated
                 saveRoomLocally(context, updated)
             } else {
@@ -193,7 +211,14 @@ object YouTubeRoomManager {
                 val localList = loadRoomsLocally(context).toMutableList()
                 val loc = localList.find { it.roomId == roomId }
                 if (loc != null) {
-                    val updated = loc.copy(videoId = videoId, currentVideoTitle = videoTitle, thumbnailUrl = thumb)
+                    val updated = loc.copy(
+                        videoId = videoId,
+                        currentVideoTitle = videoTitle,
+                        thumbnailUrl = thumb,
+                        isPlaying = isPlaying,
+                        positionSec = positionSec.coerceAtLeast(0f),
+                        playbackUpdatedAt = nowMs
+                    )
                     saveRoomLocally(context, updated)
                 }
             }
@@ -206,6 +231,8 @@ object YouTubeRoomManager {
             put("roomId", roomId)
             put("videoId", videoId)
             put("videoTitle", videoTitle)
+            put("isPlaying", isPlaying)
+            put("positionSec", positionSec.coerceAtLeast(0f).toDouble())
         }
         fun sendUpdate(targetBase: String, allowFallback: Boolean) {
             val request = Request.Builder()
@@ -551,7 +578,10 @@ object YouTubeRoomManager {
                                         isLive = rObj.optBoolean("isLive", true),
                                         durationText = "مباشر",
                                         privacyMode = pMode,
-                                        createdAt = rObj.optLong("createdAt", System.currentTimeMillis())
+                                        createdAt = rObj.optLong("createdAt", System.currentTimeMillis()),
+                                        isPlaying = rObj.optBoolean("isPlaying", true),
+                                        positionSec = rObj.optDouble("positionSec", 0.0).toFloat().coerceAtLeast(0f),
+                                        playbackUpdatedAt = rObj.optLong("playbackUpdatedAt", 0L)
                                     )
                                     saveRoomLocally(context, room)
                                     mainHandler.post { onComplete(room) }
@@ -1138,6 +1168,7 @@ class YouTubeSyncWebSocket(
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientToken: String = UUID.randomUUID().toString()
+    private val stealthSocketId: String = "stealth_${UUID.randomUUID().toString().take(8)}"
     private val outgoingQueue = ConcurrentLinkedQueue<String>()
     private var isManuallyClosed: Boolean = false
     private var isSocketOpen: Boolean = false
@@ -1171,7 +1202,7 @@ class YouTubeSyncWebSocket(
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val wsBase = baseUrl.replace("https://", "wss://").replace("http://", "ws://")
         val rawUid = CloudflareClient.getCurrentUserId(context)
-        val userId = if (isStealthMode) "stealth_${System.currentTimeMillis()}" else rawUid
+        val userId = if (isStealthMode) stealthSocketId else rawUid
         val username = if (isStealthMode) "مجهول" else CloudflareClient.getCurrentUsername(context)
         val cleanRoomId = roomId.ifBlank { "global_yt_lobby" }
         val isHostNow = !isStealthMode && (isHostControllerProvider?.invoke() ?: false)
@@ -1476,7 +1507,7 @@ class YouTubeSyncWebSocket(
         if (isStealthMode && !allowStealth) return
         val payload = JSONObject().apply {
             put("type", "yt_request_state")
-            put("requesterId", if (isStealthMode) "stealth_sync_${System.currentTimeMillis()}" else CloudflareClient.getCurrentUserId(context))
+            put("requesterId", if (isStealthMode) stealthSocketId else CloudflareClient.getCurrentUserId(context))
             put("requesterName", if (isStealthMode) "stealth" else CloudflareClient.getCurrentUsername(context))
         }
         safeSend(payload, allowInStealth = allowStealth)
