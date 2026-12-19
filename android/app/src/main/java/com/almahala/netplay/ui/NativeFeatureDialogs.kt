@@ -478,8 +478,8 @@ val btnPtt = Button(context).apply {
             }
             setOnClickListener {
                 if (context is android.app.Activity) {
-                    if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                        context.requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 101)
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        androidx.core.app.ActivityCompat.requestPermissions(context, arrayOf(android.Manifest.permission.RECORD_AUDIO), 101)
                         Toast.makeText(context, "يرجى منح صلاحية الميكروفون لاستخدام الهوكي توكي", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }

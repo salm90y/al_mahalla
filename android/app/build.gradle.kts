@@ -32,11 +32,37 @@ android {
             cmake {
                 cppFlags += "-std=c++17 -Oz -fvisibility=hidden -fdata-sections -ffunction-sections -fexceptions -frtti"
                 arguments += "-DANDROID_STL=c++_shared"
+            }
+        }
+    }
+
+    flavorDimensions += "device"
+    productFlavors {
+        create("modern") {
+            dimension = "device"
+            minSdk = 26
+            externalNativeBuild {
+                cmake {
+                    abiFilters += listOf("arm64-v8a")
+                }
+            }
+            ndk {
                 abiFilters += listOf("arm64-v8a")
             }
         }
-        ndk {
-            abiFilters += listOf("arm64-v8a")
+        create("legacy") {
+            dimension = "device"
+            minSdk = 21
+            multiDexEnabled = true
+            versionNameSuffix = "-legacy"
+            externalNativeBuild {
+                cmake {
+                    abiFilters += listOf("armeabi-v7a")
+                }
+            }
+            ndk {
+                abiFilters += listOf("armeabi-v7a")
+            }
         }
     }
 
@@ -151,7 +177,6 @@ android {
         jniLibs {
             excludes += listOf(
                 "lib/armeabi/**",
-                "lib/armeabi-v7a/**",
                 "lib/mips/**",
                 "lib/mips64/**",
                 "lib/x86/**",

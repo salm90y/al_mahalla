@@ -461,7 +461,13 @@ val chunkIndex = json.optInt("chunkIndex", 0)
 val totalChunks = json.optInt("totalChunks", 1)
 val data = json.optString("data", "")
                     if (transferId.isNotEmpty()) {
-                        val buffer = chunkBuffers.computeIfAbsent(transferId) { arrayOfNulls(totalChunks) }
+                        val existing = chunkBuffers[transferId]
+                        val buffer = if (existing != null) {
+                            existing
+                        } else {
+                            val fresh = arrayOfNulls<String?>(totalChunks)
+                            chunkBuffers.putIfAbsent(transferId, fresh) ?: fresh
+                        }
                         if (chunkIndex in buffer.indices) {
                             buffer[chunkIndex] = data
                         }

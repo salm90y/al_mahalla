@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Allow installation on older and weak devices with OpenGL ES 2.0 -->
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
+
+    <!-- Provide extra heap headroom on low-RAM older ART devices -->
+    <application android:largeHeap="true" />
+</manifest>

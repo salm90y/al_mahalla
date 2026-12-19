@@ -108,12 +108,25 @@ private fun downloadCoreSync(targetFile: File, abi: String): Boolean {
         return false
     }
 private fun selectSupportedAbi(): String {
+        val is64BitProcess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            android.os.Process.is64Bit()
+        } else {
+            runCatching { context.applicationInfo.nativeLibraryDir?.contains("arm64") == true }.getOrDefault(false)
+        }
         val supported = Build.SUPPORTED_ABIS.map { it.lowercase() }
-        return when {
-            supported.contains("arm64-v8a") -> "arm64-v8a"
-            supported.contains("armeabi-v7a") -> "armeabi-v7a"
-            supported.contains("x86_64") -> "x86_64"
-            else -> supported.firstOrNull() ?: "arm64-v8a"
+        return if (is64BitProcess) {
+            when {
+                supported.contains("arm64-v8a") -> "arm64-v8a"
+                supported.contains("x86_64") -> "x86_64"
+                supported.contains("armeabi-v7a") -> "armeabi-v7a"
+                else -> supported.firstOrNull() ?: "arm64-v8a"
+            }
+        } else {
+            when {
+                supported.contains("armeabi-v7a") -> "armeabi-v7a"
+                supported.contains("x86") -> "x86"
+                else -> "armeabi-v7a"
+            }
         }
     }
 fun loadGame(romPath: String): Boolean {

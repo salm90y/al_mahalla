@@ -77,7 +77,7 @@ jobs:
             echo "Using persistent committed keystore android/app/almahala-release.keystore for upgrade-compatible signing."
           fi
 
-      - name: Build Android APK
+      - name: Build Modern & Legacy Android APKs
         working-directory: ./android
         env:
           KEYSTORE_FILE: ${{ github.workspace }}/android/app/release.keystore
@@ -85,17 +85,27 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          ./gradlew :app:assembleModernRelease :app:assembleLegacyRelease --no-daemon --stacktrace
 
-      - name: Verify Generated APK
+      - name: Verify Generated APKs
         run: |
-          echo "=== Generated Single APK File ==="
-          ls -lh android/app/build/outputs/apk/release/*.apk || ls -lh android/app/build/outputs/apk/debug/*.apk || true
+          echo "=== Modern APK (Android 8.0+ / arm64-v8a) ==="
+          ls -lh android/app/build/outputs/apk/modern/release/*.apk
+          echo "=== Legacy APK (Android 5.0+ / Weak & Old Devices / armeabi-v7a) ==="
+          ls -lh android/app/build/outputs/apk/legacy/release/*.apk
 
-      - name: Upload Single APK Artifact
+      - name: Upload Modern APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AlMahalla-v1.6.${{ github.run_number }}-APK
-          path: android/app/build/outputs/apk/*/*.apk
+          name: AlMahalla-v1.6.${{ github.run_number }}-Modern-arm64-APK
+          path: android/app/build/outputs/apk/modern/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Legacy APK Artifact (Weak & Old Devices)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlMahalla-v1.6.${{ github.run_number }}-Legacy-OldDevices-APK
+          path: android/app/build/outputs/apk/legacy/release/*.apk
           if-no-files-found: error
           retention-days: 14
