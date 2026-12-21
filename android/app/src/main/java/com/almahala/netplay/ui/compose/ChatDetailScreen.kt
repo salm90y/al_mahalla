@@ -1725,8 +1725,22 @@ fun ChatDetailScreen(
                             isTargetOnline = isTargetOnline,
                             replyToSender = message.replyToSender,
                             replyToText = message.replyToText,
+                            replyToType = message.replyToType,
                             isEdited = message.isEdited,
-                            onReplyQuoteClick = { scrollToMessageById(message.replyToId) },
+                            onReplyQuoteClick = {
+                                val parsedStory = StoryManager.parseStoryReply(message.replyToType)
+                                if (parsedStory != null) {
+                                    val found = StoryManager.findStoryById(context, message.replyToId)
+                                    if (found != null) {
+                                        activeStoryToView = found
+                                        showStoryDialog = true
+                                    } else {
+                                        Toast.makeText(context, "انتهت مدة هذه الحالة", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    scrollToMessageById(message.replyToId)
+                                }
+                            },
                             onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
                             onRetry = if (message.isOutgoing && message.status == MessageStatus.FAILED) {
                                 { sendOrRetryText(message.content.text, message.clientMessageId.ifEmpty { message.id }) }
@@ -1747,7 +1761,21 @@ fun ChatDetailScreen(
                                     isTargetOnline = isTargetOnline,
                                     replyToSender = message.replyToSender,
                                     replyToText = message.replyToText,
-                                    onReplyQuoteClick = { scrollToMessageById(message.replyToId) },
+                                    replyToType = message.replyToType,
+                                    onReplyQuoteClick = {
+                                        val parsedStory = StoryManager.parseStoryReply(message.replyToType)
+                                        if (parsedStory != null) {
+                                            val found = StoryManager.findStoryById(context, message.replyToId)
+                                            if (found != null) {
+                                                activeStoryToView = found
+                                                showStoryDialog = true
+                                            } else {
+                                                Toast.makeText(context, "انتهت مدة هذه الحالة", Toast.LENGTH_SHORT).show()
+                                            }
+                                        } else {
+                                            scrollToMessageById(message.replyToId)
+                                        }
+                                    },
                                     onPhotoClick = { clickedUrl ->
                                         if (isSelectionMode) {
                                             toggleMessageSelection(message)
@@ -1803,7 +1831,21 @@ fun ChatDetailScreen(
                             isTargetOnline = isTargetOnline,
                             replyToSender = message.replyToSender,
                             replyToText = message.replyToText,
-                            onReplyQuoteClick = { scrollToMessageById(message.replyToId) },
+                            replyToType = message.replyToType,
+                            onReplyQuoteClick = {
+                                val parsedStory = StoryManager.parseStoryReply(message.replyToType)
+                                if (parsedStory != null) {
+                                    val found = StoryManager.findStoryById(context, message.replyToId)
+                                    if (found != null) {
+                                        activeStoryToView = found
+                                        showStoryDialog = true
+                                    } else {
+                                        Toast.makeText(context, "انتهت مدة هذه الحالة", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    scrollToMessageById(message.replyToId)
+                                }
+                            },
                             onClickOverride = if (isSelectionMode) { { toggleMessageSelection(message) } } else null,
                             onLongClick = { toggleMessageSelection(message) }
                         )
@@ -2966,8 +3008,12 @@ fun StoryViewerDialog(
                 CloudflareClient.sendCloudflareMessage(
                     context = context,
                     receiverId = target.userId,
-                    text = "رد على حالتك: $text",
-                    type = "text"
+                    text = text.trim(),
+                    type = "text",
+                    replyToId = target.id,
+                    replyToSender = "حالة • ${target.userName.ifBlank { "مستخدم" }}",
+                    replyToText = StoryManager.summarizeStoryForReply(target),
+                    replyToType = StoryManager.encodeStoryReplyType(target)
                 ) { ok, _ ->
                     Toast.makeText(
                         context,
@@ -3121,6 +3167,7 @@ fun MessageReplyQuoteHeader(
     replyToSender: String,
     replyToText: String,
     isOutgoing: Boolean,
+    replyToType: String = "",
     onClick: () -> Unit = {}
 ) {
     val tokens = appTokens()
@@ -3128,10 +3175,11 @@ fun MessageReplyQuoteHeader(
     val barColor = if (isOutgoing) Color.White else tokens.primary
     val senderColor = if (isOutgoing) Color.White else tokens.primary
     val previewColor = if (isOutgoing) Color.White.copy(alpha = 0.92f) else tokens.textSecondary
+    val parsedStory = remember(replyToType) { StoryManager.parseStoryReply(replyToType) }
 
     Row(
         modifier = Modifier
-            .widthIn(min = 100.dp, max = 238.dp)
+            .widthIn(min = 120.dp, max = 250.dp)
             .padding(bottom = 5.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(containerBg)
@@ -3142,22 +3190,35 @@ fun MessageReplyQuoteHeader(
         Box(
             modifier = Modifier
                 .width(3.dp)
-                .height(28.dp)
+                .height(if (parsedStory != null) 40.dp else 28.dp)
                 .clip(RoundedCornerShape(2.dp))
                 .background(barColor)
         )
         Spacer(modifier = Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f, fill = false)) {
             if (replyToSender.isNotBlank()) {
-                Text(
-                    text = replyToSender,
-                    color = senderColor,
-                    fontFamily = TajawalFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    if (parsedStory != null) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = senderColor,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                    Text(
+                        text = replyToSender,
+                        color = senderColor,
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Text(
                 text = replyToText,
@@ -3167,6 +3228,78 @@ fun MessageReplyQuoteHeader(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+        if (parsedStory != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            val gradient = StoryManager.textGradients[parsedStory.bgIndex.coerceIn(0, StoryManager.textGradients.lastIndex)]
+            when {
+                parsedStory.type == StoryType.PHOTO && parsedStory.mediaUrl.isNotBlank() -> {
+                    SubcomposeAsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(parsedStory.mediaUrl)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Brush.linearGradient(gradient)),
+                        error = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Brush.linearGradient(gradient)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    )
+                }
+                parsedStory.type == StoryType.AUDIO -> {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Brush.linearGradient(gradient)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Brush.linearGradient(gradient))
+                            .padding(3.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = replyToText.take(12),
+                            color = Color.White,
+                            fontSize = 7.5.sp,
+                            lineHeight = 9.sp,
+                            fontFamily = TajawalFontFamily,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -3186,6 +3319,7 @@ fun TextBubble(
     isTargetOnline: Boolean = false,
     replyToSender: String = "",
     replyToText: String = "",
+    replyToType: String = "",
     isEdited: Boolean = false,
     onReplyQuoteClick: () -> Unit = {},
     onClickOverride: (() -> Unit)? = null,
@@ -3271,6 +3405,7 @@ fun TextBubble(
                             replyToSender = replyToSender,
                             replyToText = replyToText,
                             isOutgoing = isOutgoing,
+                            replyToType = replyToType,
                             onClick = onReplyQuoteClick
                         )
                     }
@@ -3321,6 +3456,7 @@ fun SinglePhotoBubble(
     isTargetOnline: Boolean = false,
     replyToSender: String = "",
     replyToText: String = "",
+    replyToType: String = "",
     onReplyQuoteClick: () -> Unit = {},
     onPhotoClick: (String) -> Unit = {},
     onLongClick: () -> Unit = {}
@@ -3364,6 +3500,7 @@ fun SinglePhotoBubble(
                     replyToSender = replyToSender,
                     replyToText = replyToText,
                     isOutgoing = false,
+                    replyToType = replyToType,
                     onClick = onReplyQuoteClick
                 )
             }
@@ -3915,6 +4052,7 @@ fun DocumentBubble(
     isTargetOnline: Boolean = false,
     replyToSender: String = "",
     replyToText: String = "",
+    replyToType: String = "",
     onReplyQuoteClick: () -> Unit = {},
     onClickOverride: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
@@ -4013,6 +4151,7 @@ fun DocumentBubble(
                     replyToSender = replyToSender,
                     replyToText = replyToText,
                     isOutgoing = false,
+                    replyToType = replyToType,
                     onClick = onReplyQuoteClick
                 )
             }

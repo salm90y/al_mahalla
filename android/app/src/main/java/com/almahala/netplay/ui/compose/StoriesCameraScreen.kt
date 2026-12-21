@@ -223,35 +223,99 @@ fun StoriesCameraScreen(
     val recentUpdates = otherGroups.filter { it.hasUnviewed }
     val viewedUpdates = otherGroups.filterNot { it.hasUnviewed }
     val currentPrivacy = remember(rev) { StoryManager.getPrivacyMode(context) }
+    val currentAudience = remember(rev) {
+        StoryAudienceSelection(
+            mode = StoryManager.getPrivacyMode(context),
+            excludedIds = StoryManager.getPrivacyExcludedIds(context),
+            onlyIds = StoryManager.getPrivacyOnlyIds(context)
+        )
+    }
 
-    fun publishPhotoStory(uri: Uri, caption: String) {
+    fun copyAndUploadAudioSync(uri: Uri): String {
+        var localSavedUri = uri.toString()
+        var audioBytes: ByteArray? = null
+        try {
+            val dir = File(context.filesDir, "stories_media").apply { mkdirs() }
+            val localFile = File(dir, "story_audio_${System.currentTimeMillis()}.m4a")
+            val inputStream = if (uri.scheme == "file") {
+                uri.path?.let { File(it).inputStream() }
+            } else {
+                context.contentResolver.openInputStream(uri)
+            }
+            inputStream?.use { input ->
+                FileOutputStream(localFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (localFile.exists() && localFile.length() > 0L) {
+                localSavedUri = Uri.fromFile(localFile).toString()
+                if (localFile.length() <= 8 * 1024 * 1024L) {
+                    audioBytes = localFile.readBytes()
+                }
+            }
+        } catch (_: Exception) {}
+
+        var finalAudioUrl = localSavedUri
+        if (audioBytes != null && audioBytes!!.isNotEmpty()) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            CloudflareClient.uploadMedia(
+                context = context,
+                bytes = audioBytes!!,
+                fileName = "story_audio_${System.currentTimeMillis()}.m4a",
+                mimeType = "audio/mp4"
+            ) { remoteUrl ->
+                if (!remoteUrl.isNullOrBlank()) {
+                    finalAudioUrl = remoteUrl
+                }
+                latch.countDown()
+            }
+            runCatching { latch.await(15, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        return finalAudioUrl
+    }
+
+    fun publishPhotoStory(
+        uri: Uri,
+        caption: String,
+        strokes: List<StoryDrawStroke> = emptyList(),
+        texts: List<StoryTextOverlay> = emptyList(),
+        emojis: List<StoryEmojiOverlay> = emptyList(),
+        musicUri: Uri? = null,
+        musicTitle: String = "",
+        audience: StoryAudienceSelection = currentAudience
+    ) {
         if (isUploadingStory) return
         isUploadingStory = true
         scope.launch(Dispatchers.IO) {
             var localSavedUri = uri.toString()
             var compressedBytes: ByteArray? = null
             try {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, bounds)
+                val hasEdits = strokes.isNotEmpty() || texts.isNotEmpty() || emojis.isNotEmpty()
+                if (hasEdits) {
+                    val bakedFile = renderEditedPhotoToFile(
+                        context = context,
+                        sourceUri = uri,
+                        strokes = strokes,
+                        texts = texts,
+                        emojis = emojis
+                    )
+                    if (bakedFile != null && bakedFile.exists()) {
+                        compressedBytes = bakedFile.readBytes()
+                        localSavedUri = Uri.fromFile(bakedFile).toString()
+                    }
                 }
-                var sample = 1
-                while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) {
-                    sample *= 2
-                }
-                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                val bmp = context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, opts)
-                }
-                if (bmp != null) {
-                    val dir = File(context.filesDir, "stories_media").apply { mkdirs() }
-                    val localFile = File(dir, "story_${System.currentTimeMillis()}.jpg")
-                    val baos = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, baos)
-                    bmp.recycle()
-                    compressedBytes = baos.toByteArray()
-                    FileOutputStream(localFile).use { it.write(compressedBytes) }
-                    localSavedUri = Uri.fromFile(localFile).toString()
+                if (compressedBytes == null) {
+                    val bmp = decodeOrientedBitmap(context, uri, 1280)
+                    if (bmp != null) {
+                        val dir = File(context.filesDir, "stories_media").apply { mkdirs() }
+                        val localFile = File(dir, "story_${System.currentTimeMillis()}.jpg")
+                        val baos = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 86, baos)
+                        bmp.recycle()
+                        compressedBytes = baos.toByteArray()
+                        FileOutputStream(localFile).use { it.write(compressedBytes) }
+                        localSavedUri = Uri.fromFile(localFile).toString()
+                    }
                 }
             } catch (_: Exception) {}
 
@@ -272,6 +336,8 @@ fun StoriesCameraScreen(
                 runCatching { latch.await(15, java.util.concurrent.TimeUnit.SECONDS) }
             }
 
+            val finalMusicUrl = if (musicUri != null) copyAndUploadAudioSync(musicUri) else ""
+
             withContext(Dispatchers.Main) {
                 StoryManager.saveStory(
                     context = context,
@@ -281,7 +347,11 @@ fun StoriesCameraScreen(
                     mediaUrl = finalMediaUrl,
                     caption = caption.trim(),
                     type = StoryType.PHOTO,
-                    privacyMode = StoryManager.getPrivacyMode(context)
+                    privacyMode = audience.mode,
+                    musicUrl = finalMusicUrl,
+                    musicTitle = if (finalMusicUrl.isNotBlank()) musicTitle.ifBlank { "موسيقى" } else "",
+                    excludedIds = if (audience.mode == StoryPrivacyMode.EXCEPT) audience.excludedIds.toList() else emptyList(),
+                    allowedIds = if (audience.mode == StoryPrivacyMode.ONLY) audience.onlyIds.toList() else emptyList()
                 )
                 isUploadingStory = false
                 pendingPhotoUri = null
@@ -291,50 +361,71 @@ fun StoriesCameraScreen(
         }
     }
 
-    fun publishAudioStory(uri: Uri, title: String, bgIndex: Int) {
+    fun publishTextStory(
+        text: String,
+        bgIndex: Int,
+        fontIndex: Int,
+        musicUri: Uri?,
+        musicTitle: String,
+        audience: StoryAudienceSelection
+    ) {
+        if (isUploadingStory) return
+        if (musicUri == null) {
+            StoryManager.saveStory(
+                context = context,
+                userId = myUserId,
+                userName = myUserName,
+                avatarUrl = myAvatarUrl,
+                mediaUrl = "",
+                caption = text.trim(),
+                type = StoryType.TEXT,
+                bgStyleIndex = bgIndex,
+                fontStyleIndex = fontIndex,
+                privacyMode = audience.mode,
+                excludedIds = if (audience.mode == StoryPrivacyMode.EXCEPT) audience.excludedIds.toList() else emptyList(),
+                allowedIds = if (audience.mode == StoryPrivacyMode.ONLY) audience.onlyIds.toList() else emptyList()
+            )
+            showTextComposer = false
+            Toast.makeText(context, "تم نشر حالتك النصية", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isUploadingStory = true
+        scope.launch(Dispatchers.IO) {
+            val finalMusicUrl = copyAndUploadAudioSync(musicUri)
+            withContext(Dispatchers.Main) {
+                StoryManager.saveStory(
+                    context = context,
+                    userId = myUserId,
+                    userName = myUserName,
+                    avatarUrl = myAvatarUrl,
+                    mediaUrl = "",
+                    caption = text.trim(),
+                    type = StoryType.TEXT,
+                    bgStyleIndex = bgIndex,
+                    fontStyleIndex = fontIndex,
+                    privacyMode = audience.mode,
+                    musicUrl = finalMusicUrl,
+                    musicTitle = musicTitle.ifBlank { "موسيقى" },
+                    excludedIds = if (audience.mode == StoryPrivacyMode.EXCEPT) audience.excludedIds.toList() else emptyList(),
+                    allowedIds = if (audience.mode == StoryPrivacyMode.ONLY) audience.onlyIds.toList() else emptyList()
+                )
+                isUploadingStory = false
+                showTextComposer = false
+                Toast.makeText(context, "تم نشر حالتك النصية مع الموسيقى", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun publishAudioStory(
+        uri: Uri,
+        title: String,
+        bgIndex: Int,
+        audience: StoryAudienceSelection = currentAudience
+    ) {
         if (isUploadingStory) return
         isUploadingStory = true
         scope.launch(Dispatchers.IO) {
-            var localSavedUri = uri.toString()
-            var audioBytes: ByteArray? = null
-            try {
-                val dir = File(context.filesDir, "stories_media").apply { mkdirs() }
-                val localFile = File(dir, "story_audio_${System.currentTimeMillis()}.m4a")
-                val inputStream = if (uri.scheme == "file") {
-                    uri.path?.let { File(it).inputStream() }
-                } else {
-                    context.contentResolver.openInputStream(uri)
-                }
-                inputStream?.use { input ->
-                    FileOutputStream(localFile).use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                if (localFile.exists() && localFile.length() > 0L) {
-                    localSavedUri = Uri.fromFile(localFile).toString()
-                    if (localFile.length() <= 8 * 1024 * 1024L) {
-                        audioBytes = localFile.readBytes()
-                    }
-                }
-            } catch (_: Exception) {}
-
-            var finalMediaUrl = localSavedUri
-            if (audioBytes != null && audioBytes!!.isNotEmpty()) {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                CloudflareClient.uploadMedia(
-                    context = context,
-                    bytes = audioBytes!!,
-                    fileName = "story_audio_${System.currentTimeMillis()}.m4a",
-                    mimeType = "audio/mp4"
-                ) { remoteUrl ->
-                    if (!remoteUrl.isNullOrBlank()) {
-                        finalMediaUrl = remoteUrl
-                    }
-                    latch.countDown()
-                }
-                runCatching { latch.await(15, java.util.concurrent.TimeUnit.SECONDS) }
-            }
-
+            val finalMediaUrl = copyAndUploadAudioSync(uri)
             withContext(Dispatchers.Main) {
                 StoryManager.saveStory(
                     context = context,
@@ -345,7 +436,9 @@ fun StoriesCameraScreen(
                     caption = title.trim().ifBlank { "حالة صوتية" },
                     type = StoryType.AUDIO,
                     bgStyleIndex = bgIndex,
-                    privacyMode = StoryManager.getPrivacyMode(context)
+                    privacyMode = audience.mode,
+                    excludedIds = if (audience.mode == StoryPrivacyMode.EXCEPT) audience.excludedIds.toList() else emptyList(),
+                    allowedIds = if (audience.mode == StoryPrivacyMode.ONLY) audience.onlyIds.toList() else emptyList()
                 )
                 isUploadingStory = false
                 pendingAudioUri = null
@@ -688,134 +781,39 @@ fun StoriesCameraScreen(
         )
     }
 
-    // Photo Story Preview & Publish Dialog
-    if (pendingPhotoUri != null) {
-        Dialog(
-            onDismissRequest = { if (!isUploadingStory) pendingPhotoUri = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xFF060B14))
-            ) {
-                SubcomposeAsyncImage(
-                    model = pendingPhotoUri,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+    // Full WhatsApp-Style Photo Story Editor (Draw, Text Overlays, Emojis, Music, Privacy)
+    pendingPhotoUri?.let { uri ->
+        PhotoStoryEditorDialog(
+            photoUri = uri,
+            friends = friendsList,
+            initialAudience = currentAudience,
+            isUploading = isUploadingStory,
+            onDismiss = { if (!isUploadingStory) pendingPhotoUri = null },
+            onResolveFileName = { ctx, u -> resolveDisplayFileName(ctx, u) },
+            onPublish = { caption, strokes, texts, emojis, musicUri, musicTitle, audience ->
+                publishPhotoStory(
+                    uri = uri,
+                    caption = caption,
+                    strokes = strokes,
+                    texts = texts,
+                    emojis = emojis,
+                    musicUri = musicUri,
+                    musicTitle = musicTitle,
+                    audience = audience
                 )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = { if (!isUploadingStory) pendingPhotoUri = null },
-                        modifier = Modifier
-                            .size(40.dp)
-                            .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = Color.Black.copy(alpha = 0.45f)
-                    ) {
-                        Text(
-                            text = currentPrivacy.label,
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontFamily = TajawalFontFamily,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .imePadding()
-                        .padding(horizontal = 14.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(26.dp))
-                            .background(Color.White.copy(alpha = 0.16f))
-                            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(26.dp))
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        BasicTextField(
-                            value = pendingPhotoCaption,
-                            onValueChange = { pendingPhotoCaption = it },
-                            textStyle = TextStyle(color = Color.White, fontSize = 15.sp, fontFamily = TajawalFontFamily),
-                            cursorBrush = SolidColor(Color.White),
-                            maxLines = 3,
-                            decorationBox = { inner ->
-                                if (pendingPhotoCaption.isEmpty()) {
-                                    Text(
-                                        text = "أضف تعليقاً لحالتك...",
-                                        color = Color.White.copy(alpha = 0.65f),
-                                        fontSize = 14.sp,
-                                        fontFamily = TajawalFontFamily
-                                    )
-                                }
-                                inner()
-                            }
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(CircleShape)
-                            .background(Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark)))
-                            .clickable(enabled = !isUploadingStory) {
-                                pendingPhotoUri?.let { publishPhotoStory(it, pendingPhotoCaption) }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (isUploadingStory) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        } else {
-                            Icon(Icons.Default.Send, contentDescription = "نشر", tint = Color.White, modifier = Modifier.size(22.dp))
-                        }
-                    }
-                }
             }
-        }
+        )
     }
 
-    // Text Status Composer Dialog (WhatsApp style with gradients & fonts)
+    // Text Status Composer Dialog (WhatsApp style with gradients, fonts, MUSIC & privacy)
     if (showTextComposer) {
         TextStoryComposerDialog(
-            privacyLabel = currentPrivacy.label,
-            onDismiss = { showTextComposer = false },
-            onPublish = { text, bgIndex, fontIndex ->
-                StoryManager.saveStory(
-                    context = context,
-                    userId = myUserId,
-                    userName = myUserName,
-                    avatarUrl = myAvatarUrl,
-                    mediaUrl = "",
-                    caption = text.trim(),
-                    type = StoryType.TEXT,
-                    bgStyleIndex = bgIndex,
-                    fontStyleIndex = fontIndex,
-                    privacyMode = StoryManager.getPrivacyMode(context)
-                )
-                showTextComposer = false
-                Toast.makeText(context, "تم نشر حالتك النصية", Toast.LENGTH_SHORT).show()
+            friends = friendsList,
+            initialAudience = currentAudience,
+            isUploading = isUploadingStory,
+            onDismiss = { if (!isUploadingStory) showTextComposer = false },
+            onPublish = { text, bgIndex, fontIndex, musicUri, musicTitle, audience ->
+                publishTextStory(text, bgIndex, fontIndex, musicUri, musicTitle, audience)
             }
         )
     }
@@ -825,7 +823,8 @@ fun StoriesCameraScreen(
         AudioStoryPublishDialog(
             audioUri = uri,
             initialTitle = pendingAudioTitle,
-            privacyLabel = currentPrivacy.label,
+            friends = friendsList,
+            initialAudience = currentAudience,
             isUploading = isUploadingStory,
             onDismiss = {
                 if (!isUploadingStory) {
@@ -833,8 +832,8 @@ fun StoriesCameraScreen(
                     pendingAudioTitle = ""
                 }
             },
-            onPublish = { title, bgIndex ->
-                publishAudioStory(uri, title, bgIndex)
+            onPublish = { title, bgIndex, audience ->
+                publishAudioStory(uri, title, bgIndex, audience)
             }
         )
     }
@@ -842,13 +841,14 @@ fun StoriesCameraScreen(
     // Voice Recording Status Dialog
     if (showVoiceRecorder) {
         VoiceStoryRecorderDialog(
-            privacyLabel = currentPrivacy.label,
+            friends = friendsList,
+            initialAudience = currentAudience,
             isUploading = isUploadingStory,
             onDismiss = {
                 if (!isUploadingStory) showVoiceRecorder = false
             },
-            onPublish = { recordedUri, title, bgIndex ->
-                publishAudioStory(recordedUri, title, bgIndex)
+            onPublish = { recordedUri, title, bgIndex, audience ->
+                publishAudioStory(recordedUri, title, bgIndex, audience)
             }
         )
     }
@@ -884,12 +884,16 @@ fun StoriesCameraScreen(
                     CloudflareClient.sendCloudflareMessage(
                         context = context,
                         receiverId = story.userId,
-                        text = "رد على حالتك: $replyText",
-                        type = "text"
+                        text = replyText.trim(),
+                        type = "text",
+                        replyToId = story.id,
+                        replyToSender = "حالة • ${story.userName.ifBlank { "مستخدم" }}",
+                        replyToText = StoryManager.summarizeStoryForReply(story),
+                        replyToType = StoryManager.encodeStoryReplyType(story)
                     ) { ok, _ ->
                         Toast.makeText(
                             context,
-                            if (ok) "تم إرسال ردك إلى ${story.userName}" else "تعذر إرسال الرد حالياً",
+                            if (ok) "تم إرسال ردك على حالة ${story.userName}" else "تعذر إرسال الرد حالياً",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -1115,13 +1119,62 @@ private fun StoryUserAvatar(
 
 @Composable
 private fun TextStoryComposerDialog(
-    privacyLabel: String,
+    friends: List<FriendItem>,
+    initialAudience: StoryAudienceSelection,
+    isUploading: Boolean,
     onDismiss: () -> Unit,
-    onPublish: (text: String, bgIndex: Int, fontIndex: Int) -> Unit
+    onPublish: (
+        text: String,
+        bgIndex: Int,
+        fontIndex: Int,
+        musicUri: Uri?,
+        musicTitle: String,
+        audience: StoryAudienceSelection
+    ) -> Unit
 ) {
+    val context = LocalContext.current
     var statusText by remember { mutableStateOf("") }
     var bgIndex by remember { mutableIntStateOf(0) }
     var fontIndex by remember { mutableIntStateOf(0) }
+    var attachedMusicUri by remember { mutableStateOf<Uri?>(null) }
+    var attachedMusicTitle by remember { mutableStateOf("") }
+    var isMusicPlaying by remember { mutableStateOf(false) }
+    var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var audience by remember { mutableStateOf(initialAudience) }
+    var showPrivacyPicker by remember { mutableStateOf(false) }
+
+    val musicPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            attachedMusicUri = uri
+            attachedMusicTitle = resolveDisplayFileName(context, uri).ifBlank { "مقطع موسيقي" }
+        }
+    }
+
+    DisposableEffect(attachedMusicUri) {
+        var mp: MediaPlayer? = null
+        val uri = attachedMusicUri
+        if (uri != null) {
+            runCatching {
+                mp = MediaPlayer().apply {
+                    setDataSource(context, uri)
+                    isLooping = true
+                    setOnPreparedListener { p ->
+                        previewPlayer = p
+                    }
+                    prepareAsync()
+                }
+            }
+        }
+        onDispose {
+            runCatching { mp?.stop() }
+            runCatching { mp?.release() }
+            previewPlayer = null
+            isMusicPlaying = false
+        }
+    }
+
     val gradients = StoryManager.textGradients
     val currentGradient = gradients[bgIndex % gradients.size]
 
@@ -1134,7 +1187,7 @@ private fun TextStoryComposerDialog(
     val fontSizeSp = if (fontIndex % 4 == 3) 34.sp else 27.sp
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isUploading) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -1143,51 +1196,132 @@ private fun TextStoryComposerDialog(
                     .fillMaxSize()
                     .background(Brush.linearGradient(currentGradient))
             ) {
-                // Top controls
-                Row(
+                // Top controls (Close, Music, Font, Palette)
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .background(Color.Black.copy(alpha = 0.25f), CircleShape)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Surface(
-                            onClick = { fontIndex = (fontIndex + 1) % storyFontStyles.size },
-                            shape = RoundedCornerShape(18.dp),
-                            color = Color.Black.copy(alpha = 0.25f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(Icons.Default.Title, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = storyFontStyles[fontIndex],
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontFamily = TajawalFontFamily
-                                )
-                            }
-                        }
                         IconButton(
-                            onClick = { bgIndex = (bgIndex + 1) % gradients.size },
+                            onClick = { if (!isUploading) onDismiss() },
                             modifier = Modifier
                                 .size(40.dp)
                                 .background(Color.Black.copy(alpha = 0.25f), CircleShape)
                         ) {
-                            Icon(Icons.Default.Palette, contentDescription = "تغيير الخلفية", tint = Color.White)
+                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            IconButton(
+                                onClick = { musicPicker.launch("audio/*") },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .background(
+                                        if (attachedMusicUri != null) Color.White.copy(alpha = 0.9f) else Color.Black.copy(alpha = 0.25f),
+                                        CircleShape
+                                    )
+                            ) {
+                                Icon(
+                                    Icons.Default.MusicNote,
+                                    contentDescription = "إضافة موسيقى",
+                                    tint = if (attachedMusicUri != null) currentGradient.first() else Color.White
+                                )
+                            }
+                            Surface(
+                                onClick = { fontIndex = (fontIndex + 1) % storyFontStyles.size },
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.Black.copy(alpha = 0.25f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.Default.Title, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = storyFontStyles[fontIndex],
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { bgIndex = (bgIndex + 1) % gradients.size },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .background(Color.Black.copy(alpha = 0.25f), CircleShape)
+                            ) {
+                                Icon(Icons.Default.Palette, contentDescription = "تغيير الخلفية", tint = Color.White)
+                            }
+                        }
+                    }
+
+                    // Attached Music Pill on Text Story
+                    if (attachedMusicUri != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = Color.Black.copy(alpha = 0.34f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isMusicPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = "معاينة",
+                                        tint = Color.White,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clickable {
+                                                previewPlayer?.let { mp ->
+                                                    runCatching {
+                                                        if (mp.isPlaying) {
+                                                            mp.pause()
+                                                            isMusicPlaying = false
+                                                        } else {
+                                                            mp.start()
+                                                            isMusicPlaying = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    )
+                                    Text(
+                                        text = attachedMusicTitle.ifBlank { "موسيقى مرفقة" },
+                                        color = Color.White,
+                                        fontSize = 12.5.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "إزالة الموسيقى",
+                                        tint = Color.White.copy(alpha = 0.8f),
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable {
+                                                attachedMusicUri = null
+                                                attachedMusicTitle = ""
+                                            }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1232,7 +1366,7 @@ private fun TextStoryComposerDialog(
                     )
                 }
 
-                // Bottom Palette Strip & Publish Button
+                // Bottom Palette Strip, Privacy Chip & Publish Button
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1268,16 +1402,24 @@ private fun TextStoryComposerDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Surface(
+                            onClick = { showPrivacyPicker = true },
                             shape = RoundedCornerShape(18.dp),
-                            color = Color.Black.copy(alpha = 0.25f)
+                            color = Color.Black.copy(alpha = 0.3f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
                         ) {
-                            Text(
-                                text = privacyLabel,
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontFamily = TajawalFontFamily,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                Text(
+                                    text = formatAudienceChipLabel(audience),
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontFamily = TajawalFontFamily
+                                )
+                            }
                         }
 
                         Box(
@@ -1285,36 +1427,58 @@ private fun TextStoryComposerDialog(
                                 .size(52.dp)
                                 .shadow(8.dp, CircleShape)
                                 .clip(CircleShape)
-                                .background(if (statusText.isNotBlank()) Color.White else Color.White.copy(alpha = 0.4f))
-                                .clickable(enabled = statusText.isNotBlank()) {
-                                    onPublish(statusText, bgIndex, fontIndex)
+                                .background(if (statusText.isNotBlank() && !isUploading) Color.White else Color.White.copy(alpha = 0.4f))
+                                .clickable(enabled = statusText.isNotBlank() && !isUploading) {
+                                    onPublish(statusText, bgIndex, fontIndex, attachedMusicUri, attachedMusicTitle, audience)
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Send,
-                                contentDescription = "نشر الحالة",
-                                tint = currentGradient.first(),
-                                modifier = Modifier.size(22.dp)
-                            )
+                            if (isUploading) {
+                                CircularProgressIndicator(
+                                    color = currentGradient.first(),
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Send,
+                                    contentDescription = "نشر الحالة",
+                                    tint = currentGradient.first(),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    if (showPrivacyPicker) {
+        StoryPrivacyDialog(
+            friends = friends,
+            initialAudience = audience,
+            onDismiss = { showPrivacyPicker = false },
+            onConfirmAudience = { chosen ->
+                audience = chosen
+                showPrivacyPicker = false
+            }
+        )
+    }
 }
 
 @Composable
-private fun StoryPrivacyDialog(
+internal fun StoryPrivacyDialog(
     friends: List<FriendItem>,
-    onDismiss: () -> Unit
+    initialAudience: StoryAudienceSelection? = null,
+    onDismiss: () -> Unit,
+    onConfirmAudience: ((StoryAudienceSelection) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val tokens = appTokens()
-    var mode by remember { mutableStateOf(StoryManager.getPrivacyMode(context)) }
-    var excluded by remember { mutableStateOf(StoryManager.getPrivacyExcludedIds(context)) }
-    var onlyIds by remember { mutableStateOf(StoryManager.getPrivacyOnlyIds(context)) }
+    var mode by remember { mutableStateOf(initialAudience?.mode ?: StoryManager.getPrivacyMode(context)) }
+    var excluded by remember { mutableStateOf(initialAudience?.excludedIds ?: StoryManager.getPrivacyExcludedIds(context)) }
+    var onlyIds by remember { mutableStateOf(initialAudience?.onlyIds ?: StoryManager.getPrivacyOnlyIds(context)) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1322,7 +1486,7 @@ private fun StoryPrivacyDialog(
         shape = RoundedCornerShape(24.dp),
         title = {
             Text(
-                text = "خصوصية الحالة",
+                text = "من يمكنه رؤية الحالة؟",
                 fontFamily = TajawalFontFamily,
                 fontWeight = FontWeight.Bold,
                 color = tokens.textPrimary
@@ -1369,48 +1533,57 @@ private fun StoryPrivacyDialog(
                     }
                 }
 
-                if ((mode == StoryPrivacyMode.EXCEPT || mode == StoryPrivacyMode.ONLY) && friends.isNotEmpty()) {
+                if (mode == StoryPrivacyMode.EXCEPT || mode == StoryPrivacyMode.ONLY) {
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (mode == StoryPrivacyMode.EXCEPT) "اختر المستثنين:" else "اختر المسموح لهم:",
-                        fontFamily = TajawalFontFamily,
-                        fontSize = 12.5.sp,
-                        color = tokens.textSecondary
-                    )
-                    LazyColumn(modifier = Modifier.heightIn(max = 170.dp)) {
-                        items(friends, key = { it.id }) { f ->
-                            val activeSet = if (mode == StoryPrivacyMode.EXCEPT) excluded else onlyIds
-                            val isChecked = activeSet.contains(f.id)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        if (mode == StoryPrivacyMode.EXCEPT) {
-                                            excluded = if (isChecked) excluded - f.id else excluded + f.id
-                                        } else {
-                                            onlyIds = if (isChecked) onlyIds - f.id else onlyIds + f.id
+                    if (friends.isEmpty()) {
+                        Text(
+                            text = "لا توجد جهات اتصال محفوظة بعد لتخصيص القائمة.",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.5.sp,
+                            color = tokens.textSecondary
+                        )
+                    } else {
+                        Text(
+                            text = if (mode == StoryPrivacyMode.EXCEPT) "اختر الأشخاص المستثنين:" else "اختر الأشخاص المسموح لهم فقط:",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.5.sp,
+                            color = tokens.textSecondary
+                        )
+                        LazyColumn(modifier = Modifier.heightIn(max = 170.dp)) {
+                            items(friends, key = { it.id }) { f ->
+                                val activeSet = if (mode == StoryPrivacyMode.EXCEPT) excluded else onlyIds
+                                val isChecked = activeSet.contains(f.id)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (mode == StoryPrivacyMode.EXCEPT) {
+                                                excluded = if (isChecked) excluded - f.id else excluded + f.id
+                                            } else {
+                                                onlyIds = if (isChecked) onlyIds - f.id else onlyIds + f.id
+                                            }
                                         }
-                                    }
-                                    .padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(
-                                    checked = isChecked,
-                                    onCheckedChange = {
-                                        if (mode == StoryPrivacyMode.EXCEPT) {
-                                            excluded = if (it) excluded + f.id else excluded - f.id
-                                        } else {
-                                            onlyIds = if (it) onlyIds + f.id else onlyIds - f.id
-                                        }
-                                    },
-                                    colors = CheckboxDefaults.colors(checkedColor = tokens.primary)
-                                )
-                                Text(
-                                    text = f.name,
-                                    fontFamily = TajawalFontFamily,
-                                    fontSize = 13.5.sp,
-                                    color = tokens.textPrimary
-                                )
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = {
+                                            if (mode == StoryPrivacyMode.EXCEPT) {
+                                                excluded = if (it) excluded + f.id else excluded - f.id
+                                            } else {
+                                                onlyIds = if (it) onlyIds + f.id else onlyIds - f.id
+                                            }
+                                        },
+                                        colors = CheckboxDefaults.colors(checkedColor = tokens.primary)
+                                    )
+                                    Text(
+                                        text = f.name,
+                                        fontFamily = TajawalFontFamily,
+                                        fontSize = 13.5.sp,
+                                        color = tokens.textPrimary
+                                    )
+                                }
                             }
                         }
                     }
@@ -1422,11 +1595,20 @@ private fun StoryPrivacyDialog(
                 text = "حفظ",
                 height = 40.dp,
                 onClick = {
-                    StoryManager.setPrivacyMode(context, mode)
-                    StoryManager.setPrivacyExcludedIds(context, excluded)
-                    StoryManager.setPrivacyOnlyIds(context, onlyIds)
-                    Toast.makeText(context, "تم تحديث خصوصية الحالة", Toast.LENGTH_SHORT).show()
-                    onDismiss()
+                    val chosen = StoryAudienceSelection(
+                        mode = mode,
+                        excludedIds = excluded,
+                        onlyIds = onlyIds
+                    )
+                    if (onConfirmAudience != null) {
+                        onConfirmAudience(chosen)
+                    } else {
+                        StoryManager.setPrivacyMode(context, mode)
+                        StoryManager.setPrivacyExcludedIds(context, excluded)
+                        StoryManager.setPrivacyOnlyIds(context, onlyIds)
+                        Toast.makeText(context, "تم تحديث خصوصية الحالة", Toast.LENGTH_SHORT).show()
+                        onDismiss()
+                    }
                 }
             )
         },
@@ -1476,7 +1658,12 @@ fun WhatsAppStoryViewerDialog(
         val stepMs = 50L
         while (progress < 1f) {
             delay(stepMs)
-            val totalMs = if (story.type == StoryType.AUDIO) {
+            val activeAudioSource = when {
+                story.type == StoryType.AUDIO -> story.mediaUrl
+                story.musicUrl.isNotBlank() -> story.musicUrl
+                else -> ""
+            }
+            val totalMs = if (activeAudioSource.isNotBlank()) {
                 val dur = runCatching { audioPlayer?.duration ?: 0 }.getOrDefault(0).toLong()
                 if (dur > 0L) dur.coerceIn(5000L, 30000L) else 15000L
             } else {
@@ -1501,14 +1688,21 @@ fun WhatsAppStoryViewerDialog(
     }
     val textStyle = if (story.fontStyleIndex % 4 == 2) FontStyle.Italic else FontStyle.Normal
     val fontSizeSp = if (story.fontStyleIndex % 4 == 3) 34.sp else 27.sp
-
+    val viewerAudioUrl = when {
+        story.type == StoryType.AUDIO -> story.mediaUrl
+        story.musicUrl.isNotBlank() -> story.musicUrl
+        else -> ""
+    }
 
     DisposableEffect(story.id) {
         var mp: MediaPlayer? = null
-        if (story.type == StoryType.AUDIO && story.mediaUrl.isNotBlank()) {
+        if (viewerAudioUrl.isNotBlank()) {
             try {
                 mp = MediaPlayer().apply {
-                    setDataSource(context, Uri.parse(story.mediaUrl))
+                    setDataSource(context, Uri.parse(viewerAudioUrl))
+                    if (story.type != StoryType.AUDIO) {
+                        isLooping = true
+                    }
                     setOnPreparedListener { player ->
                         audioPlayer = player
                         runCatching {
@@ -1538,7 +1732,7 @@ fun WhatsAppStoryViewerDialog(
     }
 
     LaunchedEffect(isPaused, showViewersSheet, replyText, story.id) {
-        if (story.type == StoryType.AUDIO) {
+        if (viewerAudioUrl.isNotBlank()) {
             val player = audioPlayer ?: return@LaunchedEffect
             if (isPaused || showViewersSheet) {
                 runCatching {
@@ -1794,6 +1988,50 @@ fun WhatsAppStoryViewerDialog(
                                     contentDescription = "إغلاق",
                                     tint = Color.White,
                                     modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Attached Music Floating Badge on Photo/Text Stories
+                    if (story.type != StoryType.AUDIO && story.musicUrl.isNotBlank()) {
+                        Surface(
+                            onClick = {
+                                audioPlayer?.let { player ->
+                                    runCatching {
+                                        if (player.isPlaying) {
+                                            player.pause()
+                                            isAudioPlaying = false
+                                        } else {
+                                            player.start()
+                                            isAudioPlaying = true
+                                        }
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color.Black.copy(alpha = 0.42f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isAudioPlaying) Icons.Default.MusicNote else Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = story.musicTitle.ifBlank { "موسيقى مرفقة" },
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 200.dp)
                                 )
                             }
                         }
@@ -2649,16 +2887,19 @@ private fun AddStoryQuickActionCircle(
 private fun AudioStoryPublishDialog(
     audioUri: Uri,
     initialTitle: String,
-    privacyLabel: String,
+    friends: List<FriendItem>,
+    initialAudience: StoryAudienceSelection,
     isUploading: Boolean,
     onDismiss: () -> Unit,
-    onPublish: (String, Int) -> Unit
+    onPublish: (String, Int, StoryAudienceSelection) -> Unit
 ) {
     val context = LocalContext.current
     var bgIndex by remember { mutableIntStateOf(0) }
     var title by remember { mutableStateOf(initialTitle) }
     var isPlaying by remember { mutableStateOf(false) }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
+    var audience by remember { mutableStateOf(initialAudience) }
+    var showPrivacyPicker by remember { mutableStateOf(false) }
 
     DisposableEffect(audioUri) {
         var mp: MediaPlayer? = null
@@ -2803,16 +3044,24 @@ private fun AudioStoryPublishDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
+                        onClick = { showPrivacyPicker = true },
                         shape = RoundedCornerShape(20.dp),
-                        color = Color.Black.copy(alpha = 0.35f)
+                        color = Color.Black.copy(alpha = 0.35f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
                     ) {
-                        Text(
-                            text = privacyLabel,
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontFamily = TajawalFontFamily,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = formatAudienceChipLabel(audience),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
@@ -2820,7 +3069,7 @@ private fun AudioStoryPublishDialog(
                             .clip(CircleShape)
                             .background(Color.White)
                             .clickable(enabled = !isUploading) {
-                                onPublish(title.trim().ifBlank { "حالة موسيقية" }, bgIndex)
+                                onPublish(title.trim().ifBlank { "حالة موسيقية" }, bgIndex, audience)
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -2843,14 +3092,27 @@ private fun AudioStoryPublishDialog(
             }
         }
     }
+
+    if (showPrivacyPicker) {
+        StoryPrivacyDialog(
+            friends = friends,
+            initialAudience = audience,
+            onDismiss = { showPrivacyPicker = false },
+            onConfirmAudience = { chosen ->
+                audience = chosen
+                showPrivacyPicker = false
+            }
+        )
+    }
 }
 
 @Composable
 private fun VoiceStoryRecorderDialog(
-    privacyLabel: String,
+    friends: List<FriendItem>,
+    initialAudience: StoryAudienceSelection,
     isUploading: Boolean,
     onDismiss: () -> Unit,
-    onPublish: (Uri, String, Int) -> Unit
+    onPublish: (Uri, String, Int, StoryAudienceSelection) -> Unit
 ) {
     val context = LocalContext.current
     var bgIndex by remember { mutableIntStateOf(0) }
@@ -2861,6 +3123,8 @@ private fun VoiceStoryRecorderDialog(
     var caption by remember { mutableStateOf("") }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var audience by remember { mutableStateOf(initialAudience) }
+    var showPrivacyPicker by remember { mutableStateOf(false) }
 
     fun stopRecordingSafely() {
         val r = recorder
@@ -3098,16 +3362,24 @@ private fun VoiceStoryRecorderDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
+                        onClick = { showPrivacyPicker = true },
                         shape = RoundedCornerShape(20.dp),
-                        color = Color.Black.copy(alpha = 0.35f)
+                        color = Color.Black.copy(alpha = 0.35f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
                     ) {
-                        Text(
-                            text = privacyLabel,
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontFamily = TajawalFontFamily,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = formatAudienceChipLabel(audience),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
                     }
                     val canPublish = !isRecording && recordedFile != null && (recordedFile?.length() ?: 0L) > 0L && !isUploading
                     Box(
@@ -3120,7 +3392,8 @@ private fun VoiceStoryRecorderDialog(
                                     onPublish(
                                         Uri.fromFile(file),
                                         caption.trim().ifBlank { "رسالة صوتية" },
-                                        bgIndex
+                                        bgIndex,
+                                        audience
                                     )
                                 }
                             },
@@ -3144,6 +3417,18 @@ private fun VoiceStoryRecorderDialog(
                 }
             }
         }
+    }
+
+    if (showPrivacyPicker) {
+        StoryPrivacyDialog(
+            friends = friends,
+            initialAudience = audience,
+            onDismiss = { showPrivacyPicker = false },
+            onConfirmAudience = { chosen ->
+                audience = chosen
+                showPrivacyPicker = false
+            }
+        )
     }
 }
 

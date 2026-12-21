@@ -32,7 +32,17 @@ data class UserStory(
     val bgStyleIndex: Int = 0,
     val fontStyleIndex: Int = 0,
     val privacyMode: String = StoryPrivacyMode.ALL.name,
-    val viewerNames: List<String> = emptyList()
+    val viewerNames: List<String> = emptyList(),
+    val musicUrl: String = "",
+    val musicTitle: String = "",
+    val excludedIds: List<String> = emptyList(),
+    val allowedIds: List<String> = emptyList()
+)
+
+data class ParsedStoryReply(
+    val type: StoryType,
+    val bgIndex: Int,
+    val mediaUrl: String
 )
 
 data class StoryUserGroup(
@@ -75,12 +85,88 @@ object StoryManager {
         storyRevision++
     }
 
+    private fun jsonArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i).trim()
+            if (v.isNotBlank()) out.add(v)
+        }
+        return out
+    }
+
+    private fun listToJsonArray(items: List<String>): JSONArray {
+        return JSONArray().apply {
+            items.forEach { put(it) }
+        }
+    }
+
+    fun encodeStoryReplyType(story: UserStory): String {
+        val safeUrl = if (story.type == StoryType.PHOTO) {
+            story.mediaUrl.replace("|", "")
+        } else {
+            ""
+        }
+        return "STORY:${story.type.name}|${story.bgStyleIndex}|$safeUrl"
+    }
+
+    fun parseStoryReply(replyToType: String): ParsedStoryReply? {
+        if (!replyToType.startsWith("STORY:")) return null
+        val payload = replyToType.removePrefix("STORY:")
+        val parts = payload.split("|", limit = 3)
+        val type = runCatching { StoryType.valueOf(parts.getOrNull(0).orEmpty()) }
+            .getOrDefault(StoryType.PHOTO)
+        val bgIndex = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val mediaUrl = parts.getOrNull(2).orEmpty()
+        return ParsedStoryReply(type = type, bgIndex = bgIndex, mediaUrl = mediaUrl)
+    }
+
+    fun summarizeStoryForReply(story: UserStory): String {
+        return when (story.type) {
+            StoryType.PHOTO -> story.caption.trim().ifBlank { "صورة" }
+            StoryType.TEXT -> story.caption.trim().ifBlank { "حالة نصية" }
+            StoryType.AUDIO -> story.caption.trim().ifBlank { "حالة صوتية" }
+        }
+    }
+
+    fun canUserViewStory(
+        context: Context,
+        story: UserStory,
+        viewerId: String,
+        viewerName: String
+    ): Boolean {
+        val cleanViewerId = viewerId.trim()
+        val cleanViewerName = viewerName.trim()
+        val isOwner = (cleanViewerId.isNotBlank() && story.userId.equals(cleanViewerId, ignoreCase = true)) ||
+            (cleanViewerName.isNotBlank() && story.userName.equals(cleanViewerName, ignoreCase = true))
+        if (isOwner) return true
+        val mode = runCatching { StoryPrivacyMode.valueOf(story.privacyMode) }
+            .getOrDefault(StoryPrivacyMode.ALL)
+        return when (mode) {
+            StoryPrivacyMode.ALL -> true
+            StoryPrivacyMode.EXCEPT -> {
+                val blocked = story.excludedIds.ifEmpty { emptyList() }.map { it.trim().lowercase() }.toSet()
+                if (blocked.isEmpty()) true
+                else {
+                    val matchesId = cleanViewerId.isNotBlank() && blocked.contains(cleanViewerId.lowercase())
+                    val matchesName = cleanViewerName.isNotBlank() && blocked.contains(cleanViewerName.lowercase())
+                    !matchesId && !matchesName
+                }
+            }
+            StoryPrivacyMode.ONLY -> {
+                val allowed = story.allowedIds.map { it.trim().lowercase() }.toSet()
+                if (allowed.isEmpty()) false
+                else {
+                    (cleanViewerId.isNotBlank() && allowed.contains(cleanViewerId.lowercase())) ||
+                        (cleanViewerName.isNotBlank() && allowed.contains(cleanViewerName.lowercase()))
+                }
+            }
+        }
+    }
+
     private fun persistStories(context: Context, list: List<UserStory>) {
         val array = JSONArray()
         list.forEach { s ->
-            val viewersJson = JSONArray().apply {
-                s.viewerNames.forEach { put(it) }
-            }
             val obj = JSONObject().apply {
                 put("id", s.id)
                 put("userId", s.userId)
@@ -93,7 +179,11 @@ object StoryManager {
                 put("bgStyleIndex", s.bgStyleIndex)
                 put("fontStyleIndex", s.fontStyleIndex)
                 put("privacyMode", s.privacyMode)
-                put("viewerNames", viewersJson)
+                put("viewerNames", listToJsonArray(s.viewerNames))
+                put("musicUrl", s.musicUrl)
+                put("musicTitle", s.musicTitle)
+                put("excludedIds", listToJsonArray(s.excludedIds))
+                put("allowedIds", listToJsonArray(s.allowedIds))
             }
             array.put(obj)
         }
@@ -114,14 +204,6 @@ object StoryManager {
                 if (time == 0L || now - time < EXPIRY_LIMIT_MS) {
                     val typeStr = obj.optString("type", StoryType.PHOTO.name)
                     val parsedType = runCatching { StoryType.valueOf(typeStr) }.getOrDefault(StoryType.PHOTO)
-                    val viewersArr = obj.optJSONArray("viewerNames")
-                    val viewers = mutableListOf<String>()
-                    if (viewersArr != null) {
-                        for (v in 0 until viewersArr.length()) {
-                            val name = viewersArr.optString(v).trim()
-                            if (name.isNotBlank()) viewers.add(name)
-                        }
-                    }
                     list.add(
                         UserStory(
                             id = obj.optString("id"),
@@ -135,7 +217,11 @@ object StoryManager {
                             bgStyleIndex = obj.optInt("bgStyleIndex", 0),
                             fontStyleIndex = obj.optInt("fontStyleIndex", 0),
                             privacyMode = obj.optString("privacyMode", StoryPrivacyMode.ALL.name),
-                            viewerNames = viewers
+                            viewerNames = jsonArrayToList(obj.optJSONArray("viewerNames")),
+                            musicUrl = obj.optString("musicUrl", ""),
+                            musicTitle = obj.optString("musicTitle", ""),
+                            excludedIds = jsonArrayToList(obj.optJSONArray("excludedIds")),
+                            allowedIds = jsonArrayToList(obj.optJSONArray("allowedIds"))
                         )
                     )
                 } else {
@@ -159,7 +245,11 @@ object StoryManager {
         type: StoryType = StoryType.PHOTO,
         bgStyleIndex: Int = 0,
         fontStyleIndex: Int = 0,
-        privacyMode: StoryPrivacyMode = getPrivacyMode(context)
+        privacyMode: StoryPrivacyMode = getPrivacyMode(context),
+        musicUrl: String = "",
+        musicTitle: String = "",
+        excludedIds: List<String> = if (privacyMode == StoryPrivacyMode.EXCEPT) getPrivacyExcludedIds(context).toList() else emptyList(),
+        allowedIds: List<String> = if (privacyMode == StoryPrivacyMode.ONLY) getPrivacyOnlyIds(context).toList() else emptyList()
     ): UserStory {
         val current = getAllStories(context).toMutableList()
         val newStory = UserStory(
@@ -174,11 +264,20 @@ object StoryManager {
             bgStyleIndex = bgStyleIndex,
             fontStyleIndex = fontStyleIndex,
             privacyMode = privacyMode.name,
-            viewerNames = emptyList()
+            viewerNames = emptyList(),
+            musicUrl = musicUrl,
+            musicTitle = musicTitle,
+            excludedIds = excludedIds,
+            allowedIds = allowedIds
         )
         current.add(0, newStory)
         persistStories(context, current)
         return newStory
+    }
+
+    fun findStoryById(context: Context, storyId: String): UserStory? {
+        if (storyId.isBlank()) return null
+        return getAllStories(context).firstOrNull { it.id == storyId }
     }
 
     fun deleteStory(context: Context, storyId: String) {
@@ -222,15 +321,21 @@ object StoryManager {
         }
     }
 
+    private fun visibleStories(context: Context): List<UserStory> {
+        val viewerId = com.almahala.netplay.network.CloudflareClient.getCurrentUserId(context)
+        val viewerName = com.almahala.netplay.AppSettingsManager.userNameState.value
+        return getAllStories(context).filter { canUserViewStory(context, it, viewerId, viewerName) }
+    }
+
     fun getStoriesForUser(context: Context, userId: String, userName: String): List<UserStory> {
-        return getAllStories(context).filter {
+        return visibleStories(context).filter {
             (userId.isNotBlank() && it.userId.equals(userId, ignoreCase = true)) ||
                 (userName.isNotBlank() && it.userName.equals(userName, ignoreCase = true))
         }.sortedBy { it.timestamp }
     }
 
     fun getStoryForUser(context: Context, userId: String, userName: String): UserStory? {
-        return getAllStories(context).firstOrNull {
+        return visibleStories(context).firstOrNull {
             (userId.isNotBlank() && it.userId.equals(userId, ignoreCase = true)) ||
                 (userName.isNotBlank() && it.userName.equals(userName, ignoreCase = true))
         }
@@ -250,7 +355,7 @@ object StoryManager {
 
     fun getStoriesGroupedByUser(context: Context): List<StoryUserGroup> {
         val viewed = getViewedIds(context)
-        val all = getAllStories(context)
+        val all = visibleStories(context)
         val grouped = LinkedHashMap<String, MutableList<UserStory>>()
         all.forEach { story ->
             val key = story.userId.trim().lowercase().ifBlank { story.userName.trim().lowercase() }
