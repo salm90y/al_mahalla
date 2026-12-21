@@ -10,7 +10,8 @@ import org.json.JSONObject
 
 enum class StoryType {
     PHOTO,
-    TEXT
+    TEXT,
+    AUDIO
 }
 
 enum class StoryPrivacyMode(val label: String, val subtitle: String) {
