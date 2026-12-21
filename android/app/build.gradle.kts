@@ -245,4 +245,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0")
     implementation("androidx.navigation:navigation-compose:2.7.7")
     implementation("io.coil-kt:coil-compose:2.6.0")
+    // Pure-Java QR code generation & decoding (works on both modern arm64 and legacy Galaxy J6 arm32)
+    implementation("com.google.zxing:core:3.5.3")
 }

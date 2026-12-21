@@ -1166,7 +1166,12 @@ fun clearAuthToken(context: Context) {
             allowYoutubeRoom = allowYoutube,
             allowMoviesRoom = allowMovies,
             allowTvRoom = allowTv,
-            allowM3uRoom = allowM3u
+            allowM3uRoom = allowM3u,
+            phone = userObj.optString("phone", "").takeIf { !it.contains("@") }.orEmpty(),
+            countryCode = userObj.optString("country_code", "").trim().uppercase(),
+            countryName = userObj.optString("country_name", "").trim(),
+            countryFlag = userObj.optString("country_flag", "").trim(),
+            geoCity = userObj.optString("geo_city", "").trim()
         )
     }
 
@@ -2783,7 +2788,11 @@ val request = Request.Builder().url(url).post(body).apply {
             createdAt = obj.optLong("friendship_date", 0L),
             displayName = if (!isCrypticIdentifier(rawDisplay)) rawDisplay else "",
             preventChatScreenshot = preventChat,
-            preventRoomScreenshot = preventRoom
+            preventRoomScreenshot = preventRoom,
+            phone = obj.optString("phone", "").takeIf { !it.contains("@") }.orEmpty(),
+            countryCode = obj.optString("country_code", "").trim().uppercase(),
+            countryName = obj.optString("country_name", "").trim(),
+            countryFlag = obj.optString("country_flag", "").trim()
         )
     }
     fun getLocalFriends(context: Context): List<FriendItem> {
@@ -3052,9 +3061,14 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
         avatarUrl: String? = null,
         username: String? = null,
         phone: String? = null,
+        email: String? = null,
         bio: String? = null,
         region: String? = null,
         location: String? = null,
+        countryCode: String? = null,
+        countryName: String? = null,
+        countryFlag: String? = null,
+        geoCity: String? = null,
         callback: (Boolean, com.almahala.netplay.UserProfile?) -> Unit
     ) {
         val token = getAuthToken(context)
@@ -3067,10 +3081,15 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
             if (displayName.isNotBlank()) put("display_name", displayName.trim())
             if (avatarUrl != null) put("avatar_url", avatarUrl.trim())
             if (!username.isNullOrBlank()) put("username", username.trim())
-            if (!phone.isNullOrBlank()) put("phone", phone.trim())
+            if (phone != null && !phone.contains("@")) put("phone", phone.trim())
+            if (!email.isNullOrBlank()) put("email", email.trim())
             if (bio != null) put("bio", bio.trim())
             if (region != null) put("region", region.trim())
             if (location != null) put("location", location.trim())
+            if (!countryCode.isNullOrBlank()) put("country_code", countryCode.trim().uppercase())
+            if (!countryName.isNullOrBlank()) put("country_name", countryName.trim())
+            if (!countryFlag.isNullOrBlank()) put("country_flag", countryFlag.trim())
+            if (geoCity != null) put("geo_city", geoCity.trim())
         }
         val body = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
         val request = Request.Builder()
@@ -4674,6 +4693,101 @@ override fun onResponse(call: Call, response: Response) {
                         } catch (_: Exception) {}
                     }
                     mainHandler.post { callback("", "", "", false) }
+                }
+            }
+        })
+    }
+
+    fun fetchUserCountryInfo(
+        context: Context,
+        userQuery: String,
+        callback: (countryCode: String, countryName: String, countryFlag: String, geoCity: String) -> Unit
+    ) {
+        val queryKey = userQuery.trim()
+        if (queryKey.isBlank()) {
+            mainHandler.post { callback("", "", "", "") }
+            return
+        }
+        val token = getAuthToken(context)
+        val url = "${effectiveApiBaseUrl(context)}/users/status?userId=${Uri.encode(queryKey)}"
+        val reqBuilder = Request.Builder().url(url)
+        if (!token.isNullOrEmpty()) reqBuilder.addHeader("Authorization", "Bearer $token")
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback("", "", "", "") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val cc = json.optString("country_code", "").trim().uppercase()
+                            val cn = json.optString("country_name", "").trim()
+                            val cf = json.optString("country_flag", "").trim()
+                            val city = json.optString("geo_city", "").trim()
+                            mainHandler.post { callback(cc, cn, cf, city) }
+                            return
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback("", "", "", "") }
+                }
+            }
+        })
+    }
+
+    /**
+     * Checks which normalized phone numbers belong to real registered accounts on the server.
+     * Falls back strictly to phone numbers already present on real friends (never marks unknown numbers as registered).
+     */
+    fun checkRegisteredPhoneNumbers(
+        context: Context,
+        normalizedPhones: List<String>,
+        callback: (Map<String, com.almahala.netplay.UserProfile>) -> Unit
+    ) {
+        val cleanList = normalizedPhones.map { it.trim() }.filter { it.length >= 7 }.distinct()
+        if (cleanList.isEmpty()) {
+            mainHandler.post { callback(emptyMap()) }
+            return
+        }
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(emptyMap()) }
+            return
+        }
+        val bodyObj = JSONObject().apply {
+            val arr = JSONArray()
+            cleanList.take(250).forEach { arr.put(it) }
+            put("phones", arr)
+        }
+        val url = "${effectiveApiBaseUrl(context)}/users/match-contacts"
+        val req = Request.Builder()
+            .url(url)
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(emptyMap()) }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val map = mutableMapOf<String, com.almahala.netplay.UserProfile>()
+                    if (resp.isSuccessful) {
+                        try {
+                            val json = JSONObject(resp.body?.string() ?: "{}")
+                            val arr = json.optJSONArray("matches") ?: json.optJSONArray("users") ?: JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val u = arr.optJSONObject(i) ?: continue
+                                val profile = buildUserProfileFromJson(context, u)
+                                val p = profile.phone.replace(Regex("[^0-9]"), "")
+                                if (p.length >= 7) {
+                                    map[p.takeLast(10)] = profile
+                                    if (p.length >= 9) map[p.takeLast(9)] = profile
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    mainHandler.post { callback(map) }
                 }
             }
         })

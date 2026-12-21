@@ -158,6 +158,7 @@ const val KEY_APP_LANGUAGE = "app_language"
 const val KEY_USER_NAME = "user_display_name"
     const val KEY_USER_STATUS = "user_status_text"
     const val KEY_USER_PHONE = "user_phone_number"
+    const val KEY_USER_EMAIL = "user_email_address"
     const val KEY_USER_AVATAR = "user_avatar_url"
     const val KEY_USER_REGION = "user_region_area"
     const val KEY_USER_LOCATION = "user_location_text"
@@ -217,7 +218,8 @@ val lastBackupTimeState = mutableStateOf("")
     // Profile
     val userNameState = mutableStateOf("أحمد المحلة")
 val userStatusState = mutableStateOf("متاح • جاهز لتحديات PS1 NetPlay 🎮")
-val userPhoneState = mutableStateOf("+964 770 123 4567")
+val userPhoneState = mutableStateOf("")
+val userEmailState = mutableStateOf("")
 val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop")
 val userRegionState = mutableStateOf("")
 val userLocationState = mutableStateOf("")
@@ -296,7 +298,9 @@ val userLocationState = mutableStateOf("")
         lastBackupTimeState.value = p.getString(KEY_LAST_BACKUP_TIME, "") ?: ""
         userNameState.value = p.getString(KEY_USER_NAME, "أحمد المحلة") ?: "أحمد المحلة"
         userStatusState.value = p.getString(KEY_USER_STATUS, "متاح • جاهز لتحديات PS1 NetPlay 🎮") ?: "متاح • جاهز لتحديات PS1 NetPlay 🎮"
-        userPhoneState.value = p.getString(KEY_USER_PHONE, "+964 770 123 4567") ?: "+964 770 123 4567"
+        val rawSavedPhone = p.getString(KEY_USER_PHONE, "") ?: ""
+        userPhoneState.value = if (rawSavedPhone.contains("@") || rawSavedPhone.startsWith("+964 770 123") || rawSavedPhone == "حساب محلي") "" else rawSavedPhone
+        userEmailState.value = p.getString(KEY_USER_EMAIL, "") ?: ""
         userAvatarState.value = p.getString(KEY_USER_AVATAR, "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop") ?: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop"
         userRegionState.value = p.getString(KEY_USER_REGION, "") ?: ""
         userLocationState.value = p.getString(KEY_USER_LOCATION, "") ?: ""
@@ -1251,11 +1255,22 @@ fun setUserStatus(context: Context, status: String) {
     }
 fun getUserPhone(context: Context): String {
         initIfNeeded(context)
-        return userPhoneState.value
+        val v = userPhoneState.value.trim()
+        return if (v.contains("@") || v.startsWith("+964 770 123") || v == "حساب محلي") "" else v
     }
 fun setUserPhone(context: Context, phone: String) {
-        userPhoneState.value = phone
-        getPrefs(context).edit().putString(KEY_USER_PHONE, phone).apply()
+        val clean = phone.trim().let { if (it.contains("@")) "" else it }
+        userPhoneState.value = clean
+        getPrefs(context).edit().putString(KEY_USER_PHONE, clean).apply()
+    }
+fun getUserEmail(context: Context): String {
+        initIfNeeded(context)
+        return userEmailState.value
+    }
+fun setUserEmail(context: Context, email: String) {
+        val clean = email.trim()
+        userEmailState.value = clean
+        getPrefs(context).edit().putString(KEY_USER_EMAIL, clean).apply()
     }
 fun getUserAvatar(context: Context): String {
         initIfNeeded(context)
@@ -1343,6 +1358,7 @@ fun setUserAvatar(context: Context, url: String) {
                 put("role", curr?.role.orEmpty())
                 put("status", userStatusState.value)
                 put("phoneOrHandle", userPhoneState.value)
+                put("emailSeparate", userEmailState.value)
                 put("region", userRegionState.value)
                 put("location", userLocationState.value)
                 put("avatarUrl", userAvatarState.value)

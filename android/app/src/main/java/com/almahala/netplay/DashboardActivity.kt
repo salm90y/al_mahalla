@@ -143,6 +143,7 @@ class DashboardActivity : AppCompatActivity() {
         AppSettingsManager.markActivityResumed(this)
         CallSignalingManager.pollIncomingCallOnce(this)
         MessageNotificationHelper.checkNewIncomingMessagesAndNotify(this)
+        AutoGeoLocationManager.startLiveLocationTracking(this)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -154,6 +155,7 @@ class DashboardActivity : AppCompatActivity() {
 
     override fun onPause() {
         isInForeground = false
+        AutoGeoLocationManager.stopLiveLocationTracking(this)
         super.onPause()
     }
 

@@ -56,6 +56,7 @@ import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.AppUpdateActivity
 import com.almahala.netplay.AuthActivity
+import com.almahala.netplay.AutoGeoLocationManager
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.network.AppInfoHelper
 import com.almahala.netplay.network.AppUpdateManager
@@ -209,15 +210,32 @@ fun WhatsAppSettingsScreen(
     }
     var userPhone by remember {
         mutableStateOf(
-            AppSettingsManager.getUserPhone(context).takeIf { it.isNotBlank() && !it.startsWith("+964 770 123") }
-                ?: currentUser?.email?.takeIf { it.isNotBlank() }
-                ?: accountUsername.takeIf { it.isNotBlank() }?.let { "@$it" }
-                ?: "حساب محلي"
+            currentUser?.phone?.takeIf { it.isNotBlank() && !it.contains("@") }
+                ?: AppSettingsManager.getUserPhone(context)
+        )
+    }
+    var userEmail by remember {
+        mutableStateOf(
+            currentUser?.email?.takeIf { it.isNotBlank() }
+                ?: AppSettingsManager.getUserEmail(context)
         )
     }
     var userAvatar by remember { mutableStateOf(currentUser?.avatar ?: "") }
-    var userRegion by remember { mutableStateOf(AppSettingsManager.getUserRegion(context)) }
-    var userLocation by remember { mutableStateOf(AppSettingsManager.getUserLocation(context)) }
+    val autoGeoInfo by AutoGeoLocationManager.currentGeoState
+    val isDetectingGeo by AutoGeoLocationManager.isDetectingState
+    val resolvedAutoGeoDisplay = remember(autoGeoInfo, currentUser) {
+        autoGeoInfo?.formattedDisplay?.takeIf { it.isNotBlank() }
+            ?: run {
+                val f = currentUser?.countryFlag.orEmpty()
+                val n = currentUser?.countryName.orEmpty()
+                val c = currentUser?.geoCity.orEmpty()
+                when {
+                    n.isBlank() -> AppSettingsManager.getUserLocation(context)
+                    c.isNotBlank() && !c.equals(n, ignoreCase = true) -> "$f $n • $c".trim()
+                    else -> "$f $n".trim()
+                }
+            }
+    }
 
     // Permissions refresh trigger
     var permissionsRefreshTick by remember { mutableStateOf(0) }
@@ -230,16 +248,16 @@ fun WhatsAppSettingsScreen(
     LaunchedEffect(Unit) {
         storageUsage = withContext(Dispatchers.IO) { AppSettingsManager.getStorageDetails(context) }
         AppUpdateManager.checkForUpdate(context)
+        AutoGeoLocationManager.loadCached(context)
+        AutoGeoLocationManager.detectAndSyncAutoLocation(context)
         CloudflareClient.checkAuth(context) { ok, refreshed ->
             if (ok && refreshed != null) {
                 currentUser = refreshed
                 userName = refreshed.fullName.ifEmpty { refreshed.username }
                 userStatus = refreshed.role
-                userPhone = AppSettingsManager.getUserPhone(context).takeIf {
-                    it.isNotBlank() && !it.startsWith("+964 770 123")
-                } ?: refreshed.email.takeIf { it.isNotBlank() }
-                    ?: refreshed.username.takeIf { it.isNotBlank() }?.let { "@$it" }
-                    ?: "حساب محلي"
+                userEmail = refreshed.email.takeIf { it.isNotBlank() } ?: AppSettingsManager.getUserEmail(context)
+                val serverPhone = refreshed.phone.takeIf { it.isNotBlank() && !it.contains("@") }
+                userPhone = serverPhone ?: AppSettingsManager.getUserPhone(context)
                 if (refreshed.avatar.isNotBlank()) {
                     userAvatar = refreshed.avatar
                 }
@@ -250,6 +268,7 @@ fun WhatsAppSettingsScreen(
     // Dialog states
     var showProfileEditDialog by remember { mutableStateOf(false) }
     var showShareAccountDialog by remember { mutableStateOf(false) }
+    var showQrScannerDialog by remember { mutableStateOf(false) }
     var showTonePickerSheet by remember { mutableStateOf<String?>(null) }
     var showVibrateDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
@@ -489,25 +508,34 @@ fun WhatsAppSettingsScreen(
                                         }
                                     }
                                     Spacer(modifier = Modifier.height(3.dp))
+                                    val contactMeta = listOf(
+                                        userStatus,
+                                        userPhone.ifBlank { userEmail }
+                                    ).filter { it.isNotBlank() }.joinToString(" • ")
                                     Text(
-                                        text = "$userStatus • $userPhone",
+                                        text = contactMeta,
                                         color = tokens.textSecondary,
                                         fontSize = 11.5.sp,
                                         fontFamily = TajawalFontFamily,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val locationMeta = listOf(userRegion, userLocation).filter { it.isNotBlank() }.joinToString(" • ")
-                                    if (locationMeta.isNotBlank()) {
+                                    if (resolvedAutoGeoDisplay.isNotBlank()) {
                                         Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = locationMeta,
-                                            color = tokens.primaryDark.copy(alpha = 0.85f),
-                                            fontSize = 11.sp,
-                                            fontFamily = TajawalFontFamily,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = resolvedAutoGeoDisplay,
+                                                color = tokens.primaryDark.copy(alpha = 0.9f),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                fontFamily = TajawalFontFamily,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                                 Surface(
@@ -2286,7 +2314,7 @@ fun WhatsAppSettingsScreen(
         )
     }
 
-    // 15. Profile Edit Dialog (Full account editing + 3/month name change limit + verified password change)
+    // 15. Profile Edit Dialog (Separate Email, Country-Code Phone without leading zero, Locked Auto Geo-Location)
     if (showProfileEditDialog) {
         val currentUserId = currentUser?.id?.ifBlank { currentUser?.username.orEmpty() }.orEmpty().ifBlank { "default" }
         val remainingNameChanges = remember(showProfileEditDialog, currentUserId) {
@@ -2294,14 +2322,34 @@ fun WhatsAppSettingsScreen(
         }
         val canEditName = remainingNameChanges > 0
 
+        val initialParsedPhone = remember(showProfileEditDialog, userPhone, autoGeoInfo?.countryCode) {
+            parsePhoneWithCountry(userPhone, fallbackIso = autoGeoInfo?.countryCode?.ifBlank { "IQ" } ?: "IQ")
+        }
+
         var tempName by remember { mutableStateOf(userName) }
         var tempUsername by remember { mutableStateOf(accountUsername) }
-        var tempPhone by remember { mutableStateOf(userPhone) }
-        var tempRegion by remember { mutableStateOf(userRegion) }
-        var tempLocation by remember { mutableStateOf(userLocation) }
+        var tempEmail by remember { mutableStateOf(userEmail) }
+        var selectedPhoneCountry by remember { mutableStateOf(initialParsedPhone.first) }
+        var tempPhoneDigits by remember { mutableStateOf(initialParsedPhone.second) }
+        var showCountryPicker by remember { mutableStateOf(false) }
         var tempStatus by remember { mutableStateOf(userStatus) }
         var selectedAvatarUri by remember { mutableStateOf<Uri?>(null) }
         var isSavingProfile by remember { mutableStateOf(false) }
+
+        LaunchedEffect(showProfileEditDialog) {
+            AutoGeoLocationManager.detectAndSyncAutoLocation(context, force = false)
+        }
+
+        if (showCountryPicker) {
+            CountryCodePickerDialog(
+                selectedCountry = selectedPhoneCountry,
+                onSelect = { chosen ->
+                    selectedPhoneCountry = chosen
+                    showCountryPicker = false
+                },
+                onDismiss = { showCountryPicker = false }
+            )
+        }
 
         // Change password section state
         var showPasswordSection by remember { mutableStateOf(false) }
@@ -2316,6 +2364,9 @@ fun WhatsAppSettingsScreen(
             contract = ActivityResultContracts.GetContent()
         ) { uri: Uri? -> if (uri != null) selectedAvatarUri = uri }
 
+        val cleanLocalDigits = stripLeadingZeros(tempPhoneDigits)
+        val combinedPhoneE164 = if (cleanLocalDigits.isNotBlank()) "${selectedPhoneCountry.dialCode}$cleanLocalDigits" else ""
+
         AlertDialog(
             onDismissRequest = { if (!isSavingProfile && !isChangingPassword) showProfileEditDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
@@ -2324,14 +2375,16 @@ fun WhatsAppSettingsScreen(
                     onClick = {
                         val trimmedName = tempName.trim()
                         val trimmedUsername = tempUsername.trim().removePrefix("@")
-                        val trimmedPhone = tempPhone.trim()
-                        val trimmedRegion = tempRegion.trim()
-                        val trimmedLocation = tempLocation.trim()
+                        val trimmedEmail = tempEmail.trim()
                         val trimmedStatus = tempStatus.trim()
                         val nameChanged = trimmedName != userName.trim()
 
                         if (trimmedName.isBlank()) {
                             Toast.makeText(context, "يرجى إدخال الاسم الكامل", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        if (trimmedEmail.isNotBlank() && !android.util.Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
+                            Toast.makeText(context, "يرجى إدخال بريد إلكتروني صحيح", Toast.LENGTH_SHORT).show()
                             return@Button
                         }
                         if (nameChanged && !AppSettingsManager.canChangeNameThisMonth(context, currentUserId)) {
@@ -2383,23 +2436,28 @@ fun WhatsAppSettingsScreen(
                                 if (nameChanged) {
                                     AppSettingsManager.recordNameChange(context, currentUserId)
                                 }
+                                val latestGeo = AutoGeoLocationManager.currentGeoState.value
                                 userName = trimmedName
                                 userStatus = trimmedStatus
-                                userPhone = trimmedPhone
-                                userRegion = trimmedRegion
-                                userLocation = trimmedLocation
+                                userPhone = combinedPhoneE164
+                                userEmail = trimmedEmail
                                 userAvatar = finalAvatarUrl
                                 AppSettingsManager.setUserName(context, trimmedName)
                                 AppSettingsManager.setUserStatus(context, trimmedStatus)
-                                AppSettingsManager.setUserPhone(context, trimmedPhone)
-                                AppSettingsManager.setUserRegion(context, trimmedRegion)
-                                AppSettingsManager.setUserLocation(context, trimmedLocation)
+                                AppSettingsManager.setUserPhone(context, combinedPhoneE164)
+                                AppSettingsManager.setUserEmail(context, trimmedEmail)
                                 AppSettingsManager.setUserAvatar(context, finalAvatarUrl)
                                 currentUser?.let { curr ->
                                     val updatedProfile = curr.copy(
                                         fullName = trimmedName,
                                         username = trimmedUsername.ifBlank { curr.username },
-                                        avatar = finalAvatarUrl
+                                        email = trimmedEmail.ifBlank { curr.email },
+                                        phone = combinedPhoneE164,
+                                        avatar = finalAvatarUrl,
+                                        countryCode = latestGeo?.countryCode ?: curr.countryCode,
+                                        countryName = latestGeo?.countryName ?: curr.countryName,
+                                        countryFlag = latestGeo?.flagEmoji ?: curr.countryFlag,
+                                        geoCity = latestGeo?.city ?: curr.geoCity
                                     )
                                     currentUser = updatedProfile
                                     UserManager.saveCurrentUserProfile(context, updatedProfile)
@@ -2408,10 +2466,14 @@ fun WhatsAppSettingsScreen(
                                         displayName = trimmedName,
                                         avatarUrl = finalAvatarUrl,
                                         username = trimmedUsername.ifBlank { null },
-                                        phone = trimmedPhone.ifBlank { null },
+                                        phone = combinedPhoneE164,
+                                        email = trimmedEmail.ifBlank { null },
                                         bio = trimmedStatus,
-                                        region = trimmedRegion,
-                                        location = trimmedLocation
+                                        location = latestGeo?.formattedDisplay,
+                                        countryCode = latestGeo?.countryCode,
+                                        countryName = latestGeo?.countryName,
+                                        countryFlag = latestGeo?.flagEmoji,
+                                        geoCity = latestGeo?.city
                                     ) { ok, serverProfile ->
                                         if (ok && serverProfile != null) {
                                             currentUser = serverProfile
@@ -2458,7 +2520,7 @@ fun WhatsAppSettingsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 460.dp)
+                        .heightIn(max = 480.dp)
                         .verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -2513,33 +2575,158 @@ fun WhatsAppSettingsScreen(
                         shape = RoundedCornerShape(14.dp)
                     )
 
+                    // Dedicated Email Field (completely separate from phone number!)
                     OutlinedTextField(
-                        value = tempPhone,
-                        onValueChange = { tempPhone = it },
-                        label = { Text("رقم الهاتف", fontFamily = TajawalFontFamily) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        value = tempEmail,
+                        onValueChange = { tempEmail = it },
+                        label = { Text("البريد الإلكتروني", fontFamily = TajawalFontFamily) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        leadingIcon = { Icon(Icons.Default.Email, contentDescription = null, tint = tokens.primary, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp)
                     )
 
-                    OutlinedTextField(
-                        value = tempRegion,
-                        onValueChange = { tempRegion = it },
-                        label = { Text("منطقة السكن", fontFamily = TajawalFontFamily) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp)
-                    )
+                    // Dedicated Phone Number Field with Country Dial Code Picker & Auto-strip leading zero
+                    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "رقم الهاتف (بدون صفر في البداية)",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.sp,
+                            color = tokens.textSecondary,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                // Compact Country Code Picker Box
+                                Surface(
+                                    onClick = { showCountryPicker = true },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = tokens.primarySoft,
+                                    border = BorderStroke(1.2.dp, tokens.borderStrong),
+                                    modifier = Modifier.height(56.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(text = selectedPhoneCountry.flag, fontSize = 18.sp)
+                                        Text(
+                                            text = selectedPhoneCountry.dialCode,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = tokens.primaryDark
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDropDown,
+                                            contentDescription = "اختر مفتاح الدولة",
+                                            tint = tokens.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                // Phone digits field (auto-strips leading zero)
+                                OutlinedTextField(
+                                    value = tempPhoneDigits,
+                                    onValueChange = { input ->
+                                        if (input.trim().startsWith("+") || input.trim().startsWith("00")) {
+                                            val parsed = parsePhoneWithCountry(input, selectedPhoneCountry.iso)
+                                            selectedPhoneCountry = parsed.first
+                                            tempPhoneDigits = parsed.second
+                                        } else {
+                                            tempPhoneDigits = stripLeadingZeros(input).take(15)
+                                        }
+                                    },
+                                    placeholder = { Text("7701234567", fontSize = 13.5.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                            }
+                        }
+                        if (combinedPhoneE164.isNotBlank()) {
+                            Text(
+                                text = "الرقم الكامل: $combinedPhoneE164",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 11.sp,
+                                color = tokens.primaryDark,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+                    }
 
-                    OutlinedTextField(
-                        value = tempLocation,
-                        onValueChange = { tempLocation = it },
-                        label = { Text("الموقع", fontFamily = TajawalFontFamily) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp)
-                    )
+                    // Automatic Read-Only Geographic Location Card (Country + Flag, NOT manually editable!)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.primarySoft.copy(alpha = 0.6f),
+                        border = BorderStroke(1.dp, tokens.borderStrong),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.LocationOn,
+                                    contentDescription = null,
+                                    tint = tokens.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "الموقع الجغرافي (تلقائي ومقفول)",
+                                        fontFamily = TajawalFontFamily,
+                                        fontSize = 11.sp,
+                                        color = tokens.textSecondary
+                                    )
+                                    Text(
+                                        text = if (resolvedAutoGeoDisplay.isNotBlank()) resolvedAutoGeoDisplay else if (isDetectingGeo) "جارٍ تحديد الموقع تلقائياً..." else "لم يُحدد الموقع بعد",
+                                        fontFamily = TajawalFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.5.sp,
+                                        color = tokens.textPrimary
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = "مقفول",
+                                    tint = tokens.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                IconButton(
+                                    onClick = { AutoGeoLocationManager.detectAndSyncAutoLocation(context, force = true) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    if (isDetectingGeo) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp, color = tokens.primary)
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "تحديث تلقائي",
+                                            tint = tokens.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     OutlinedTextField(
                         value = tempStatus,
@@ -2740,16 +2927,20 @@ fun WhatsAppSettingsScreen(
         )
     }
 
-    // 17. Share Account Card Dialog
+    // 17. Share Account QR Code Dialog (Real ZXing QR + Scan Friend QR)
     if (showShareAccountDialog) {
         val shareHandle = accountUsername.ifBlank { userName }
+        val shareUserId = currentUser?.id.orEmpty()
+        val qrPayload = remember(shareHandle, shareUserId) {
+            generateAccountQrPayload(shareHandle, shareUserId)
+        }
         AlertDialog(
             onDismissRequest = { showShareAccountDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             containerColor = tokens.dialogContainer,
             shape = RoundedCornerShape(24.dp),
             title = {
-                Text("بطاقة الحساب والإضافة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+                Text("باركود الحساب والإضافة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
             },
             text = {
                 Column(
@@ -2757,27 +2948,21 @@ fun WhatsAppSettingsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(72.dp)
-                            .clip(CircleShape)
-                            .background(tokens.primarySoft)
-                            .border(2.dp, tokens.primary, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (userAvatar.isNotEmpty()) {
-                            AsyncImage(model = userAvatar, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        } else {
-                            Text(
-                                text = userName.take(1).uppercase().ifEmpty { "م" },
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = tokens.primary,
-                                fontFamily = TajawalFontFamily
-                            )
-                        }
-                    }
                     Text(userName, fontSize = 18.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = tokens.textPrimary)
+                    if (resolvedAutoGeoDisplay.isNotBlank()) {
+                        Text(
+                            text = resolvedAutoGeoDisplay,
+                            fontSize = 12.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = tokens.textSecondary
+                        )
+                    }
+                    AccountQrCodeCard(
+                        username = shareHandle,
+                        userId = shareUserId,
+                        displayName = userName,
+                        sizeDp = 196
+                    )
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = tokens.primarySoft,
@@ -2785,11 +2970,31 @@ fun WhatsAppSettingsScreen(
                     ) {
                         Text(
                             text = "@$shareHandle",
-                            fontSize = 16.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = tokens.primaryDark,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                         )
+                    }
+                    Text(
+                        text = "يمكن لأصدقائك مسح هذا الباركود لإضافتك مباشرة",
+                        fontSize = 11.5.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = tokens.textSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showShareAccountDialog = false
+                            showQrScannerDialog = true
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, tokens.primary),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, tint = tokens.primary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("مسح باركود صديق لإضافته", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
                     }
                 }
             },
@@ -2800,7 +3005,7 @@ fun WhatsAppSettingsScreen(
                         cb?.setPrimaryClip(ClipData.newPlainText("username", shareHandle))
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, "أضفني على تطبيق $appName عبر اليوزر: @$shareHandle")
+                            putExtra(Intent.EXTRA_TEXT, "أضفني على تطبيق $appName عبر اليوزر: @$shareHandle\nأو افتح الرابط: $qrPayload")
                         }
                         runCatching { context.startActivity(Intent.createChooser(shareIntent, "مشاركة حسابك")) }
                         showShareAccountDialog = false
@@ -2818,6 +3023,12 @@ fun WhatsAppSettingsScreen(
                     Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
                 }
             }
+        )
+    }
+
+    if (showQrScannerDialog) {
+        AccountQrScannerDialog(
+            onDismiss = { showQrScannerDialog = false }
         )
     }
 }

@@ -79,4 +79,6 @@
 -dontwarn androidx.compose.**
 -keep class androidx.compose.** { *; }
 
-
+# ZXing QR code generation & scanning
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.zxing.**

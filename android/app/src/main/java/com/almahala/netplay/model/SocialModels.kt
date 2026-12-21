@@ -16,7 +16,11 @@ data class FriendItem(
     val createdAt: Long = 0L,
     val displayName: String = "",
     val preventChatScreenshot: Boolean = false,
-    val preventRoomScreenshot: Boolean = false
+    val preventRoomScreenshot: Boolean = false,
+    val phone: String = "",
+    val countryCode: String = "",
+    val countryName: String = "",
+    val countryFlag: String = ""
 ) {
     val name: String get() = displayName.ifBlank { username }
     val isOnline: Boolean get() = CloudflareClient.isUserStrictlyOnline(status, lastSeen)

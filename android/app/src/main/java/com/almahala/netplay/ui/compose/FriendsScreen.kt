@@ -32,9 +32,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -64,6 +64,7 @@ import com.almahala.netplay.UserManager
 import com.almahala.netplay.UserProfile
 import com.almahala.netplay.model.FriendItem
 import com.almahala.netplay.model.FriendRequestItem
+import com.almahala.netplay.network.AppUpdateManager
 import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -141,7 +142,9 @@ fun FriendsScreen(
         )
     }
     var deviceContacts by remember { mutableStateOf<List<DeviceContactItem>>(emptyList()) }
+    var registeredByPhone by remember { mutableStateOf<Map<String, UserProfile>>(emptyMap()) }
     var isLoadingContacts by remember { mutableStateOf(false) }
+    var showQrScannerDialog by remember { mutableStateOf(false) }
 
     val contactsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -155,8 +158,19 @@ fun FriendsScreen(
     LaunchedEffect(selectedTab, hasContactsPermission) {
         if (selectedTab == 2 && hasContactsPermission && deviceContacts.isEmpty()) {
             isLoadingContacts = true
-            deviceContacts = withContext(Dispatchers.IO) { loadRealDeviceContacts(context) }
+            val loaded = withContext(Dispatchers.IO) { loadRealDeviceContacts(context) }
+            deviceContacts = loaded
             isLoadingContacts = false
+            if (loaded.isNotEmpty()) {
+                CloudflareClient.checkRegisteredPhoneNumbers(
+                    context = context,
+                    normalizedPhones = loaded.map { it.normalizedPhone }
+                ) { matched ->
+                    if (matched.isNotEmpty()) {
+                        registeredByPhone = registeredByPhone + matched
+                    }
+                }
+            }
         }
     }
 
@@ -282,12 +296,12 @@ fun FriendsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // 1. Unified Top Bar: Title "الأصدقاء"
+            // 1. Unified Top Bar: Title "الأصدقاء" + QR Scanner button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.Start,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -297,6 +311,32 @@ fun FriendsScreen(
                     fontFamily = TajawalFontFamily,
                     color = friendsTokens.textPrimary
                 )
+                Surface(
+                    onClick = { showQrScannerDialog = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = friendsTokens.primarySoft,
+                    border = BorderStroke(1.dp, friendsTokens.borderStrong)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCodeScanner,
+                            contentDescription = "مسح باركود صديق",
+                            tint = friendsTokens.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "إضافة بالباركود",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = TajawalFontFamily,
+                            color = friendsTokens.primaryDark
+                        )
+                    }
+                }
             }
 
             // 2. Category Tabs (الأصدقاء / طلبات الصداقة)
@@ -779,6 +819,17 @@ fun FriendsScreen(
                         contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp)
                     ) {
                         items(filteredDeviceContacts, key = { it.id + "_" + it.normalizedPhone }) { contact ->
+                            val tail10 = normalizePhoneTail(contact.normalizedPhone)
+                            val tail9 = tail10.takeLast(9)
+                            val matchedFriend = friendsList.firstOrNull { f ->
+                                val fDigits = normalizePhoneTail(f.phone)
+                                fDigits.length >= 7 && (fDigits == tail10 || fDigits.takeLast(9) == tail9)
+                            }
+                            val matchedServerUser = registeredByPhone[tail10] ?: registeredByPhone[tail9]
+                            val isRegisteredInApp = matchedFriend != null || matchedServerUser != null
+                            val appDownloadUrl = AppUpdateManager.latestUpdateState.value?.apkUrl?.takeIf { it.startsWith("https://") }
+                                ?: "https://ooki-game.ahmed1986y5.workers.dev"
+
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Row(
                                     modifier = Modifier
@@ -790,14 +841,14 @@ fun FriendsScreen(
                                         modifier = Modifier
                                             .size(46.dp)
                                             .clip(CircleShape)
-                                            .background(friendsTokens.primarySoft),
+                                            .background(if (isRegisteredInApp) friendsTokens.primarySoft else Color(0xFFF1F5F9)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = contact.name.take(1).uppercase().ifEmpty { "#" },
                                             fontSize = 17.sp,
                                             fontWeight = FontWeight.Normal,
-                                            color = friendsTokens.primary,
+                                            color = if (isRegisteredInApp) friendsTokens.primary else Color(0xFF64748B),
                                             fontFamily = TajawalFontFamily
                                         )
                                     }
@@ -815,59 +866,116 @@ fun FriendsScreen(
                                         Spacer(modifier = Modifier.height(2.dp))
                                         Text(
                                             text = contact.phone,
-                                            fontSize = 12.5.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.Light,
                                             color = friendsTokens.textSecondary,
                                             fontFamily = TajawalFontFamily,
                                             maxLines = 1
                                         )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = if (isRegisteredInApp) "مشترك في التطبيق" else "غير مشترك في التطبيق",
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isRegisteredInApp) FontWeight.Medium else FontWeight.Light,
+                                            color = if (isRegisteredInApp) Color(0xFF059669) else Color(0xFFD97706),
+                                            fontFamily = TajawalFontFamily
+                                        )
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Surface(
-                                            onClick = {
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${contact.normalizedPhone}")))
+                                    if (isRegisteredInApp) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            if (matchedFriend != null) {
+                                                val encodedFriendName = try {
+                                                    java.net.URLEncoder.encode(matchedFriend.name.ifEmpty { matchedFriend.username }, "UTF-8")
+                                                } catch (_: Exception) { matchedFriend.name }
+                                                Surface(
+                                                    onClick = {
+                                                        val myUserId = CloudflareClient.getCurrentUserId(context)
+                                                        val callRoomId = "call_" + listOf(myUserId, matchedFriend.id.ifBlank { "partner" }).sorted().joinToString("_") + "_" + System.currentTimeMillis()
+                                                        val intent = Intent(context, CallActivity::class.java).apply {
+                                                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                                                            putExtra("callID", callRoomId)
+                                                            putExtra("isVideo", false)
+                                                            putExtra("isIncoming", false)
+                                                            putExtra("targetUserId", matchedFriend.id)
+                                                            putExtra("targetUserName", matchedFriend.name)
+                                                            putExtra("targetUserAvatar", matchedFriend.avatarUrl)
+                                                        }
+                                                        runCatching { context.startActivity(intent) }
+                                                    },
+                                                    shape = CircleShape,
+                                                    color = friendsTokens.primarySoft,
+                                                    border = BorderStroke(1.dp, friendsTokens.border),
+                                                    modifier = Modifier.size(36.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(Icons.Default.Call, contentDescription = "اتصال", tint = friendsTokens.primary, modifier = Modifier.size(17.dp))
+                                                    }
                                                 }
-                                            },
-                                            shape = CircleShape,
-                                            color = friendsTokens.primarySoft,
-                                            border = BorderStroke(1.dp, friendsTokens.border),
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(Icons.Default.Call, contentDescription = "اتصال", tint = friendsTokens.primary, modifier = Modifier.size(17.dp))
+                                                Button(
+                                                    onClick = { navController.navigate("chat_detail/${matchedFriend.id}/$encodedFriendName") },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = friendsTokens.primarySoft),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text("مراسلة", color = friendsTokens.primary, fontFamily = TajawalFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            } else if (matchedServerUser != null) {
+                                                val targetHandle = matchedServerUser.username.ifBlank { matchedServerUser.id }
+                                                val alreadySent = sentRequests.contains(matchedServerUser.id) || sentRequests.contains(matchedServerUser.username)
+                                                Button(
+                                                    onClick = {
+                                                        if (!alreadySent) {
+                                                            CloudflareClient.sendFriendRequest(context, targetHandle) { ok, msg ->
+                                                                if (ok) sentRequests = sentRequests + matchedServerUser.id + matchedServerUser.username
+                                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                                loadData()
+                                                            }
+                                                        }
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = if (alreadySent) Color(0xFFDCFCE7) else friendsTokens.primary),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (alreadySent) "تم الطلب" else "إضافة",
+                                                        color = if (alreadySent) Color(0xFF15803D) else Color.White,
+                                                        fontFamily = TajawalFontFamily,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
                                             }
                                         }
-                                        Surface(
-                                            onClick = {
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${contact.normalizedPhone}")))
-                                                }
-                                            },
-                                            shape = CircleShape,
-                                            color = friendsTokens.primarySoft,
-                                            border = BorderStroke(1.dp, friendsTokens.border),
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(Icons.Default.Sms, contentDescription = "رسالة", tint = friendsTokens.primary, modifier = Modifier.size(17.dp))
-                                            }
-                                        }
+                                    } else {
+                                        // Strictly hide Call & Message for non-registered numbers: only Invite / Share App Link
                                         Surface(
                                             onClick = {
                                                 val share = Intent(Intent.ACTION_SEND).apply {
                                                     type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, "انضم إليّ في تطبيق المحلة للمحادثات والمشاهدة الجماعية!")
+                                                    putExtra(
+                                                        Intent.EXTRA_TEXT,
+                                                        "حمّل تطبيق المحلة للمحادثات والمشاهدة الجماعية من هنا:\n$appDownloadUrl"
+                                                    )
                                                 }
-                                                runCatching { context.startActivity(Intent.createChooser(share, "دعوة ${contact.name}")) }
+                                                runCatching { context.startActivity(Intent.createChooser(share, "إرسال رابط التطبيق إلى ${contact.name}")) }
                                             },
-                                            shape = CircleShape,
+                                            shape = RoundedCornerShape(14.dp),
                                             color = friendsTokens.primarySoft,
-                                            border = BorderStroke(1.dp, friendsTokens.border),
-                                            modifier = Modifier.size(36.dp)
+                                            border = BorderStroke(1.dp, friendsTokens.borderStrong)
                                         ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(Icons.Default.Share, contentDescription = "دعوة", tint = friendsTokens.primary, modifier = Modifier.size(16.dp))
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(Icons.Default.Share, contentDescription = "إرسال رابط التطبيق", tint = friendsTokens.primary, modifier = Modifier.size(15.dp))
+                                                Text(
+                                                    text = "رابط التطبيق",
+                                                    color = friendsTokens.primaryDark,
+                                                    fontFamily = TajawalFontFamily,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
                                             }
                                         }
                                     }
@@ -1271,5 +1379,14 @@ fun FriendsScreen(
             }
             }
         }
+    }
+
+    if (showQrScannerDialog) {
+        AccountQrScannerDialog(
+            onDismiss = { showQrScannerDialog = false },
+            onFriendAdded = {
+                loadData()
+            }
+        )
     }
 }

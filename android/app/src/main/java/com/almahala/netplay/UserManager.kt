@@ -26,7 +26,12 @@ data class UserProfile(
     val allowYoutubeRoom: Boolean = true,
     val allowMoviesRoom: Boolean = false,
     val allowTvRoom: Boolean = false,
-    val allowM3uRoom: Boolean = false
+    val allowM3uRoom: Boolean = false,
+    val phone: String = "",
+    val countryCode: String = "",
+    val countryName: String = "",
+    val countryFlag: String = "",
+    val geoCity: String = ""
 ) {
     val avatarUrl: String
         get() = avatar
@@ -66,6 +71,11 @@ private fun getPrefs(context: Context): SharedPreferences {
             put("allowMoviesRoom", user.allowMoviesRoom)
             put("allowTvRoom", user.allowTvRoom)
             put("allowM3uRoom", user.allowM3uRoom)
+            put("phone", user.phone)
+            put("countryCode", user.countryCode)
+            put("countryName", user.countryName)
+            put("countryFlag", user.countryFlag)
+            put("geoCity", user.geoCity)
         }
         getPrefs(context).edit()
             .putString(KEY_AUTH_USER_JSON, userObj.toString())
@@ -115,7 +125,12 @@ val userJson = prefs.getString(KEY_AUTH_USER_JSON, null) ?: return null
                 allowYoutubeRoom = isSuper || (if (obj.has("allowYoutubeRoom")) obj.optBoolean("allowYoutubeRoom", true) else true),
                 allowMoviesRoom = isSuper || obj.optBoolean("allowMoviesRoom", false),
                 allowTvRoom = isSuper || obj.optBoolean("allowTvRoom", false),
-                allowM3uRoom = isSuper || obj.optBoolean("allowM3uRoom", false)
+                allowM3uRoom = isSuper || obj.optBoolean("allowM3uRoom", false),
+                phone = obj.optString("phone", ""),
+                countryCode = obj.optString("countryCode", ""),
+                countryName = obj.optString("countryName", ""),
+                countryFlag = obj.optString("countryFlag", ""),
+                geoCity = obj.optString("geoCity", "")
             )
         } catch (e: Exception) {
             null

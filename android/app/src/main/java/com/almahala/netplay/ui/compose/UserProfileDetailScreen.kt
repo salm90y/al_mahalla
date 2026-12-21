@@ -113,9 +113,31 @@ fun UserProfileDetailScreen(
         )
     }
 
+    var resolvedCountryCode by remember(userId) { mutableStateOf(matchedFriend?.countryCode.orEmpty()) }
+    var resolvedCountryName by remember(userId) { mutableStateOf(matchedFriend?.countryName.orEmpty()) }
+    var resolvedCountryFlag by remember(userId) { mutableStateOf(matchedFriend?.countryFlag.orEmpty()) }
+    var resolvedGeoCity by remember(userId) { mutableStateOf("") }
+
     LaunchedEffect(userId, userName) {
         val targetQuery = userId.ifBlank { userName }
         if (targetQuery.isNotBlank()) {
+            val isSelf = CloudflareClient.isSelfUserIdentifier(context, userId, userName)
+            if (isSelf) {
+                com.almahala.netplay.AutoGeoLocationManager.loadCached(context)?.let { g ->
+                    resolvedCountryCode = g.countryCode
+                    resolvedCountryName = g.countryName
+                    resolvedCountryFlag = g.flagEmoji
+                    resolvedGeoCity = g.city
+                }
+            }
+            CloudflareClient.fetchUserCountryInfo(context, targetQuery) { cc, cn, cf, city ->
+                if (cn.isNotBlank() || cc.isNotBlank()) {
+                    resolvedCountryCode = cc
+                    resolvedCountryName = cn
+                    resolvedCountryFlag = cf.ifBlank { countryCodeToFlagEmoji(cc) }
+                    resolvedGeoCity = city
+                }
+            }
             CloudflareClient.fetchUserPublicProfile(context, targetQuery) { uname, dName, fetchedAvatar, online ->
                 val bestUname = CloudflareClient.pickBestHumanName(uname, dName)
                 if (bestUname != "مستخدم" && !CloudflareClient.isCrypticIdentifier(bestUname)) resolvedUsername = bestUname
@@ -588,6 +610,32 @@ fun UserProfileDetailScreen(
                             fontWeight = FontWeight.Medium,
                             color = if (isUserOnline) Color(0xFF10B981) else Color(0xFFEF4444)
                         )
+                        val autoCountryLabel = remember(resolvedCountryCode, resolvedCountryName, resolvedCountryFlag, resolvedGeoCity) {
+                            val flag = resolvedCountryFlag.ifBlank { if (resolvedCountryCode.length == 2) countryCodeToFlagEmoji(resolvedCountryCode) else "" }
+                            val name = resolvedCountryName.ifBlank { findCountryByIso(resolvedCountryCode)?.nameAr.orEmpty() }
+                            when {
+                                name.isBlank() -> ""
+                                resolvedGeoCity.isNotBlank() && !resolvedGeoCity.equals(name, ignoreCase = true) -> "$flag $name • $resolvedGeoCity".trim()
+                                else -> "$flag $name".trim()
+                            }
+                        }
+                        if (autoCountryLabel.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFFEFF6FF),
+                                border = BorderStroke(1.dp, Color(0xFFBFDBFE))
+                            ) {
+                                Text(
+                                    text = autoCountryLabel,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color(0xFF1D4ED8),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
 
                         Spacer(modifier = Modifier.height(16.dp))
 
@@ -876,6 +924,23 @@ fun UserProfileDetailScreen(
                             title = "الحالة والنبذة",
                             value = "عضو في تطبيق المحله جات • متاح للتواصل والألعاب"
                         )
+                        val countryInfoText = remember(resolvedCountryCode, resolvedCountryName, resolvedCountryFlag, resolvedGeoCity) {
+                            val flag = resolvedCountryFlag.ifBlank { if (resolvedCountryCode.length == 2) countryCodeToFlagEmoji(resolvedCountryCode) else "" }
+                            val name = resolvedCountryName.ifBlank { findCountryByIso(resolvedCountryCode)?.nameAr.orEmpty() }
+                            when {
+                                name.isBlank() -> ""
+                                resolvedGeoCity.isNotBlank() && !resolvedGeoCity.equals(name, ignoreCase = true) -> "$flag $name • $resolvedGeoCity".trim()
+                                else -> "$flag $name".trim()
+                            }
+                        }
+                        if (countryInfoText.isNotBlank()) {
+                            Divider(color = Color(0xFFF1F5F9), thickness = 1.dp)
+                            ProfileInfoItem(
+                                icon = Icons.Outlined.Public,
+                                title = "الدولة / الموقع الجغرافي (تلقائي)",
+                                value = countryInfoText
+                            )
+                        }
                     }
                 }
             }
