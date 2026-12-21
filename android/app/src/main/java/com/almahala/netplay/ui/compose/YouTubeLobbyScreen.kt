@@ -170,11 +170,12 @@ fun YouTubeLobbyScreen(
     }
 
     // Full RTL Layout matching the app theme 100%
+    val lobbyTokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(getAppScreenBackground())
+                .background(if (lobbyTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
@@ -198,13 +199,13 @@ fun YouTubeLobbyScreen(
                         onClick = onBack,
                         modifier = Modifier
                             .size(36.dp)
-                            .background(Color.White, CircleShape)
-                            .border(1.dp, Color(0xFFE2E8F0), CircleShape)
+                            .background(lobbyTokens.surface, CircleShape)
+                            .border(1.dp, lobbyTokens.border, CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Default.ArrowForward,
                             contentDescription = "رجوع",
-                            tint = Color(0xFF1E3A8A),
+                            tint = if (lobbyTokens.isBlueGlass) lobbyTokens.primaryDark else Color(0xFF1E3A8A),
                             modifier = Modifier.size(18.dp)
                         )
                     }

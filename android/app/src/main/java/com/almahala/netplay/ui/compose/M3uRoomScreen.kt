@@ -340,15 +340,16 @@ fun M3uLobbyScreen(
     val isAdmin = remember { AppSettingsManager.isCurrentUserManagerOnly(context) }
 
     val isDark = isAppInDarkTheme()
-    val screenBg = if (isDark) DarkBg else getAppScreenBackground()
-    val surfaceBg = if (isDark) DarkSurface else Color.White
-    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
-    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
-    val cardBorderColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
-    val primaryBlue = if (isDark) DarkPrimaryBlue else Color(0xFF2563EB)
-    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
-    val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-    val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+    val lobbyTokens = appTokens()
+    val screenBg = if (lobbyTokens.isBlueGlass) Color.Transparent else if (isDark) DarkBg else getAppScreenBackground()
+    val surfaceBg = lobbyTokens.surface
+    val subtleBg = lobbyTokens.surfaceVariant
+    val borderColor = lobbyTokens.border
+    val cardBorderColor = if (lobbyTokens.isBlueGlass) lobbyTokens.border else if (isDark) DarkBorder else Color(0xFFE2EAFD)
+    val primaryBlue = lobbyTokens.primary
+    val primarySoft = lobbyTokens.primarySoft
+    val textPrimary = lobbyTokens.textPrimary
+    val textSecondary = lobbyTokens.textSecondary
 
     var searchQuery by remember { mutableStateOf("") }
     var isSearchActive by remember { mutableStateOf(false) }
@@ -1946,7 +1947,8 @@ fun M3uRoomScreen(
     }
 
     val isDark = isAppInDarkTheme()
-    val roomScreenBg = if (isDark) DarkBg else if (AppSettingsManager.bgThemeState.value == "default") Color(0xFFF4F8FD) else getAppScreenBackground()
+    val roomTokens = appTokens()
+    val roomScreenBg = if (roomTokens.isBlueGlass) Color.Transparent else if (isDark) DarkBg else if (AppSettingsManager.bgThemeState.value == "default") Color(0xFFF4F8FD) else getAppScreenBackground()
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         val density = LocalDensity.current

@@ -161,25 +161,27 @@ fun AppUpdateScreen(
         )
     }
 
+    val updateTokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Scaffold(
-            containerColor = getAppScreenBackground(),
-            topBar = {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "تحديث التطبيق",
-                        fontSize = 23.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
-                    )
+        BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                containerColor = Color.Transparent,
+                topBar = {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "تحديث التطبيق",
+                            fontSize = 23.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = updateTokens.textPrimary
+                        )
 
                     IconButton(
                         onClick = onNavigateBack,
@@ -509,10 +511,11 @@ fun AppUpdateScreen(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
+                        color = updateTokens.textPrimary
                     )
                 }
             }
+        }
         }
     }
 }

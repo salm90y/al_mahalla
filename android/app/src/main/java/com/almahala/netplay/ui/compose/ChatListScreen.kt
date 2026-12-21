@@ -333,7 +333,7 @@ fun ChatListScreen(
                     Text("لوحة إدارة النظام والحسابات نشطة ومهيأة بأعلى معايير الأداء والسرعة.", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -351,7 +351,7 @@ fun ChatListScreen(
         AlertDialog(
             onDismissRequest = { photoPreviewConv = null },
             properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(24.dp),
             title = {
                 Text(
@@ -438,7 +438,7 @@ fun ChatListScreen(
         AlertDialog(
             onDismissRequest = { groupTargetConv = null },
             properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text(
@@ -489,7 +489,7 @@ fun ChatListScreen(
         AlertDialog(
             onDismissRequest = { blockTargetConv = null },
             properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text("حظر ${bConv.name}", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
@@ -528,7 +528,7 @@ fun ChatListScreen(
         AlertDialog(
             onDismissRequest = { deleteTargetConv = null },
             properties = DialogProperties(securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()),
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(22.dp),
             title = {
                 Text("حذف الدردشة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
@@ -575,7 +575,7 @@ fun ChatListScreen(
         ModalBottomSheet(
             onDismissRequest = { selectedAvatarSheetConv = null },
             sheetState = sheetState,
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             dragHandle = {
                 Box(
@@ -799,12 +799,13 @@ fun ChatListScreen(
         }
     }
 
+    val chatTokens = appTokens()
     Scaffold(
         modifier = modifier
             .fillMaxSize()
-            .background(getAppScreenBackground())
+            .background(if (chatTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
             .statusBarsPadding(),
-        containerColor = getAppScreenBackground()
+        containerColor = if (chatTokens.isBlueGlass) Color.Transparent else getAppScreenBackground()
     ) { innerPadding ->
         Column(
             modifier = Modifier

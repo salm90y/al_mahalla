@@ -163,13 +163,14 @@ fun NotificationsScreen(
         }
     }
 
+    val notifTokens = appTokens()
     Scaffold(
-        containerColor = getAppScreenBackground(),
+        containerColor = if (notifTokens.isBlueGlass) Color.Transparent else getAppScreenBackground(),
         topBar = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
+                    .background(notifTokens.surface)
                     .statusBarsPadding()
             ) {
                 // Unified Top Bar: Title "الإشعارات" on Right (Start in RTL), Actions on Left

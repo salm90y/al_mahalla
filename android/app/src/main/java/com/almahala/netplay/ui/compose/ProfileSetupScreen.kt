@@ -183,26 +183,30 @@ fun ProfileSetupScreen(
         }
     }
 
+    val setupTokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xFFF0F6FF))
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(
-                    color = Color(0xFFE2EDFE),
-                    radius = 190.dp.toPx(),
-                    center = Offset(size.width * 0.88f, size.height * 0.14f)
-                )
-                drawCircle(
-                    color = Color(0xFFEBF3FF),
-                    radius = 165.dp.toPx(),
-                    center = Offset(size.width * 0.12f, size.height * 0.86f)
-                )
-            }
+        BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(if (setupTokens.isBlueGlass) Color.Transparent else Color(0xFFF0F6FF))
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                if (!setupTokens.isBlueGlass) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = Color(0xFFE2EDFE),
+                            radius = 190.dp.toPx(),
+                            center = Offset(size.width * 0.88f, size.height * 0.14f)
+                        )
+                        drawCircle(
+                            color = Color(0xFFEBF3FF),
+                            radius = 165.dp.toPx(),
+                            center = Offset(size.width * 0.12f, size.height * 0.86f)
+                        )
+                    }
+                }
 
             Column(
                 modifier = Modifier
@@ -458,6 +462,7 @@ fun ProfileSetupScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

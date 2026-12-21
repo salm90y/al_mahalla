@@ -8,7 +8,9 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -73,6 +75,7 @@ val MessengerTypography = Typography(
     )
 )
 
+// Classic Theme Palette Tokens (preserved 100%)
 val PrimaryBlue = Color(0xFF2563EB)
 val DarkPrimaryBlue = Color(0xFF3B82F6)
 val LightBg = Color(0xFFFFFFFF) // Default clean white background
@@ -96,6 +99,20 @@ val DarkTextPrimary = Color(0xFFF8FAFC)
 val DarkTextSecondary = Color(0xFF94A3B8)
 val DarkBorder = Color(0xFF334155) // Slate-700 border
 
+// Blue Glass Theme Tokens (الثيم الأزرق الزجاجي)
+val BlueGlassPrimary = Color(0xFF0878F9)
+val BlueGlassLight = Color(0xFF55B7FF)
+val BlueGlassDark = Color(0xFF0645B5)
+val BlueGlassBg = Color(0xFFF4F8FF)
+val BlueGlassSurface = Color(0xDEFFFFFF)
+val BlueGlassSurfaceSolid = Color(0xF5FFFFFF)
+val BlueGlassSurfaceSoft = Color(0xFFE8F2FF)
+val BlueGlassBorder = Color(0xFFBFD9FC)
+val BlueGlassBorderStrong = Color(0xFF7CC0FF)
+val BlueGlassTextPrimary = Color(0xFF101B35)
+val BlueGlassTextSecondary = Color(0xFF58749C)
+val BlueGlassGlow = Color(0x470878F9)
+
 val PrimaryAccent = Color(0xFF2563EB)
 val SecondaryAccent = Color(0xFF3B82F6)
 val OnlineIndicator = Color(0xFF10B981)
@@ -108,13 +125,130 @@ val HeaderGradientEnd = Color(0xFF1D4ED8)
 val PrimaryHeaderGradient = Brush.verticalGradient(
     colors = listOf(HeaderGradientStart, HeaderGradientEnd)
 )
+val BlueGlassActionGradient = Brush.linearGradient(
+    colors = listOf(BlueGlassLight, BlueGlassPrimary, BlueGlassDark)
+)
+
+/**
+ * Central Design Tokens provided via CompositionLocal so all screens,
+ * dialogs, navigation bars, and cards stay synchronized with the active theme.
+ */
+data class AppDesignTokens(
+    val isDark: Boolean,
+    val isBlueGlass: Boolean,
+    val primary: Color,
+    val primaryLight: Color,
+    val primaryDark: Color,
+    val primarySoft: Color,
+    val background: Color,
+    val surface: Color,
+    val surfaceSolid: Color,
+    val surfaceVariant: Color,
+    val pillBg: Color,
+    val border: Color,
+    val borderStrong: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val glow: Color,
+    val dialogContainer: Color,
+    val navBarBg: Color,
+    val navBarBorder: Color
+)
+
+fun buildAppTokens(isDark: Boolean, isBlueGlass: Boolean, lightBg: Color): AppDesignTokens {
+    return when {
+        isDark -> AppDesignTokens(
+            isDark = true,
+            isBlueGlass = false,
+            primary = DarkPrimaryBlue,
+            primaryLight = Color(0xFF60A5FA),
+            primaryDark = Color(0xFF1D4ED8),
+            primarySoft = Color(0xFF1E3A8A).copy(alpha = 0.32f),
+            background = DarkBg,
+            surface = DarkSurface,
+            surfaceSolid = DarkSurface,
+            surfaceVariant = DarkSurfaceVariant,
+            pillBg = DarkSurfaceVariant,
+            border = DarkBorder,
+            borderStrong = Color(0xFF475569),
+            textPrimary = DarkTextPrimary,
+            textSecondary = DarkTextSecondary,
+            glow = Color(0x333B82F6),
+            dialogContainer = DarkSurface,
+            navBarBg = DarkSurface,
+            navBarBorder = DarkBorder
+        )
+        isBlueGlass -> AppDesignTokens(
+            isDark = false,
+            isBlueGlass = true,
+            primary = BlueGlassPrimary,
+            primaryLight = BlueGlassLight,
+            primaryDark = BlueGlassDark,
+            primarySoft = BlueGlassSurfaceSoft,
+            background = BlueGlassBg,
+            surface = BlueGlassSurface,
+            surfaceSolid = BlueGlassSurfaceSolid,
+            surfaceVariant = Color(0xCCEAF3FF),
+            pillBg = Color(0xE6FFFFFF),
+            border = BlueGlassBorder,
+            borderStrong = BlueGlassBorderStrong,
+            textPrimary = BlueGlassTextPrimary,
+            textSecondary = BlueGlassTextSecondary,
+            glow = BlueGlassGlow,
+            dialogContainer = Color(0xF8F7FAFF),
+            navBarBg = Color(0xEBFFFFFF),
+            navBarBorder = Color(0xFFC5DDFE)
+        )
+        else -> AppDesignTokens(
+            isDark = false,
+            isBlueGlass = false,
+            primary = PrimaryBlue,
+            primaryLight = Color(0xFF60A5FA),
+            primaryDark = Color(0xFF1D4ED8),
+            primarySoft = Color(0xFFEFF6FF),
+            background = lightBg,
+            surface = LightSurface,
+            surfaceSolid = LightSurface,
+            surfaceVariant = SlateLightBg,
+            pillBg = Color(0xFFEEF4FB),
+            border = LightBorder,
+            borderStrong = Color(0xFFCBD5E1),
+            textPrimary = TextPrimary,
+            textSecondary = TextSecondary,
+            glow = Color(0x1F2563EB),
+            dialogContainer = Color.White,
+            navBarBg = Color.White,
+            navBarBorder = LightBorder
+        )
+    }
+}
+
+val LocalAppTokens = compositionLocalOf {
+    buildAppTokens(isDark = false, isBlueGlass = false, lightBg = PureWhiteBg)
+}
+
+@Composable
+fun appTokens(): AppDesignTokens = LocalAppTokens.current
+
+@Composable
+fun isBlueGlassTheme(): Boolean {
+    val mode = AppSettingsManager.themeModeState.value
+    val bg = AppSettingsManager.bgThemeState.value
+    val systemDark = isSystemInDarkTheme()
+    return when (mode) {
+        "blue_glass" -> true
+        "dark" -> false
+        "system" -> !systemDark && bg == "blue_glass"
+        else -> bg == "blue_glass"
+    }
+}
 
 @Composable
 fun isAppInDarkTheme(): Boolean {
     val currentThemeSetting = AppSettingsManager.themeModeState.value
     return when (currentThemeSetting) {
         "dark" -> true
-        "light" -> false
+        "light", "blue_glass" -> false
         else -> isSystemInDarkTheme()
     }
 }
@@ -124,6 +258,9 @@ fun getAppScreenBackground(): Color {
     val currentThemeSetting = AppSettingsManager.themeModeState.value
     if (currentThemeSetting == "dark" || (currentThemeSetting == "system" && isSystemInDarkTheme())) {
         return DarkBg
+    }
+    if (currentThemeSetting == "blue_glass" || AppSettingsManager.bgThemeState.value == "blue_glass") {
+        return BlueGlassBg
     }
     return when (AppSettingsManager.bgThemeState.value) {
         "login" -> LoginBg
@@ -146,9 +283,20 @@ fun NetPlayTheme(
     val currentThemeSetting = AppSettingsManager.themeModeState.value
     val isDark = when (currentThemeSetting) {
         "dark" -> true
-        "light" -> false
+        "light", "blue_glass" -> false
         else -> isSystemInDarkTheme() || darkTheme
     }
+    val isBlueGlass = !isDark && (
+        currentThemeSetting == "blue_glass" || AppSettingsManager.bgThemeState.value == "blue_glass"
+    )
+    val resolvedLightBg = when {
+        isBlueGlass -> BlueGlassBg
+        AppSettingsManager.bgThemeState.value == "login" -> LoginBg
+        AppSettingsManager.bgThemeState.value == "stories" -> StoriesBg
+        AppSettingsManager.bgThemeState.value == "slate_light" -> SlateLightBg
+        else -> PureWhiteBg
+    }
+    val tokens = buildAppTokens(isDark = isDark, isBlueGlass = isBlueGlass, lightBg = resolvedLightBg)
 
     if (!view.isInEditMode) {
         SideEffect {
@@ -167,27 +315,38 @@ fun NetPlayTheme(
 
     val colorScheme = if (isDark) {
         darkColorScheme(
-            primary = PrimaryBlue,
-            background = DarkBg,
-            surface = DarkSurface,
+            primary = tokens.primary,
+            secondary = tokens.primaryLight,
+            background = tokens.background,
+            surface = tokens.surface,
+            surfaceVariant = tokens.surfaceVariant,
+            outline = tokens.border,
             onPrimary = Color.White,
-            onBackground = DarkTextPrimary,
-            onSurface = DarkTextPrimary
+            onBackground = tokens.textPrimary,
+            onSurface = tokens.textPrimary,
+            onSurfaceVariant = tokens.textSecondary
         )
     } else {
         lightColorScheme(
-            primary = PrimaryBlue,
-            background = getAppScreenBackground(),
-            surface = LightSurface,
+            primary = tokens.primary,
+            primaryContainer = tokens.primarySoft,
+            secondary = tokens.primaryLight,
+            background = tokens.background,
+            surface = tokens.surfaceSolid,
+            surfaceVariant = tokens.surfaceVariant,
+            outline = tokens.border,
             onPrimary = Color.White,
-            onBackground = TextPrimary,
-            onSurface = TextPrimary
+            onBackground = tokens.textPrimary,
+            onSurface = tokens.textPrimary,
+            onSurfaceVariant = tokens.textSecondary
         )
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = MessengerTypography,
-        content = content
-    )
+    CompositionLocalProvider(LocalAppTokens provides tokens) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = MessengerTypography,
+            content = content
+        )
+    }
 }

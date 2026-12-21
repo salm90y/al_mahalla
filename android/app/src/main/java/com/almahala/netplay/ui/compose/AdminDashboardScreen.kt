@@ -95,13 +95,14 @@ fun AdminDashboardScreen(
         refreshUsers()
     }
 
+    val adminTokens = appTokens()
     Scaffold(
-        containerColor = getAppScreenBackground(),
+        containerColor = if (adminTokens.isBlueGlass) Color.Transparent else getAppScreenBackground(),
         topBar = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
+                    .background(adminTokens.surface)
                     .statusBarsPadding()
             ) {
                 // Main Header Row

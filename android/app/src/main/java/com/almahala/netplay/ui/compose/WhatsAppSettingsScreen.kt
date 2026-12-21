@@ -198,66 +198,69 @@ fun WhatsAppSettingsScreen(
         }
     }
 
+    val tokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Scaffold(
-            containerColor = getAppScreenBackground(),
-            topBar = {
-                // Unified Top Bar matching Chats, Friends, Calls, Stories
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Right: Title "الإعدادات"
-                    Text(
-                        text = "الإعدادات",
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
-                    )
-
-                    // Left: Back button
-                    IconButton(
-                        onClick = onNavigateBack,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .background(Color.White, CircleShape)
-                            .border(1.dp, Color(0xFFE2E8F0), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowBack,
-                            contentDescription = "رجوع",
-                            tint = Color(0xFF0F172A),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-        ) { paddingValues ->
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(paddingValues),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // 1. Search Bar (Unified design)
-                item {
-                    Box(
+        BlueGlassWaveBackground {
+            Scaffold(
+                containerColor = Color.Transparent,
+                topBar = {
+                    // Unified Top Bar matching Chats, Friends, Calls, Stories
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(Color(0xFFEEF4FB))
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.CenterStart
+                            .statusBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
+                        // Right: Title "الإعدادات"
+                        Text(
+                            text = "الإعدادات",
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = tokens.textPrimary
+                        )
+
+                        // Left: Back button
+                        IconButton(
+                            onClick = onNavigateBack,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .background(tokens.surface, CircleShape)
+                                .border(1.dp, tokens.border, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ArrowBack,
+                                contentDescription = "رجوع",
+                                tint = tokens.textPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+            ) { paddingValues ->
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(paddingValues),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // 1. Search Bar (Unified design)
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(tokens.pillBg)
+                                .border(1.dp, tokens.border, RoundedCornerShape(24.dp))
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Row(
                             modifier = Modifier.fillMaxSize(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Start
@@ -446,6 +449,7 @@ fun WhatsAppSettingsScreen(
                             SettingsSubItem(
                                 title = "وضع الثيم العام",
                                 subtitle = when (theme) {
+                                    "blue_glass" -> "الثيم الأزرق الزجاجي (Blue Glass)"
                                     "dark" -> "داكن"
                                     "light" -> "فاتح (افتراضي)"
                                     else -> "تلقائي حسب النظام"
@@ -453,39 +457,57 @@ fun WhatsAppSettingsScreen(
                                 onClick = { showThemeDialog = true }
                             )
 
-                            // Real Theme Background Selector (ثيم وخلفية الواجهات)
+                            // Real Theme Selector with Live Previews
                             Text(
-                                text = "خلفية الواجهات (الوضع الفاتح)",
+                                text = "الثيمات المتاحة ومعاينتها",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
-                                color = Color(0xFF0F172A),
+                                color = tokens.textPrimary,
                                 modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
                             )
 
-                            // Background Options Cards
                             val bgOptions = listOf(
-                                Triple("pure_white", "الأبيض النقي (Pure White) - الافتراضي", Color(0xFFFFFFFF)),
-                                Triple("stories", "النمط الهادئ (Soft Azure)", Color(0xFFF0F6FF)),
-                                Triple("login", "خلفية واجهة تسجيل الدخول", Color(0xFFF0F6FF)),
-                                Triple("slate_light", "السماوي الهادئ (Azure Sky)", Color(0xFFEBF3FE))
+                                Triple("blue_glass", "الثيم الأزرق الزجاجي (Blue Glass)", "زجاجي متدرج وموجات زرقاء ناعمة لكل الواجهات"),
+                                Triple("pure_white", "الأبيض النقي (Pure White) - الافتراضي", "اللون الأبيض الكلاسيكي النظيف والأنيق"),
+                                Triple("stories", "النمط الهادئ (Soft Azure)", "اللون الأزرق الهادئ الموحد لجميع شاشات التطبيق"),
+                                Triple("login", "خلفية واجهة تسجيل الدخول", "الخلفية المستخدمة في شاشة تسجيل الدخول"),
+                                Triple("slate_light", "السماوي الهادئ (Azure Sky)", "خلفية سماوية فاتحة مريحة للعين")
                             )
 
-                            bgOptions.forEach { (key, label, previewColor) ->
-                                val isSelected = bgTheme == key
+                            bgOptions.forEach { (key, label, desc) ->
+                                val isSelected = if (key == "blue_glass") {
+                                    theme == "blue_glass" || (theme != "dark" && bgTheme == "blue_glass")
+                                } else {
+                                    theme != "dark" && theme != "blue_glass" && bgTheme == key
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (isSelected) Color(0xFFEFF6FF) else Color(0xFFF8FAFC))
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (isSelected) tokens.primarySoft
+                                            else tokens.surfaceVariant
+                                        )
                                         .border(
-                                            width = if (isSelected) 1.5.dp else 1.dp,
-                                            color = if (isSelected) Color(0xFF2563EB) else Color(0xFFE2E8F0),
-                                            shape = RoundedCornerShape(12.dp)
+                                            width = if (isSelected) 1.6.dp else 1.dp,
+                                            color = if (isSelected) tokens.primary else tokens.border,
+                                            shape = RoundedCornerShape(14.dp)
                                         )
                                         .clickable {
-                                            bgTheme = key
-                                            AppSettingsManager.setBgTheme(context, key)
+                                            if (key == "blue_glass") {
+                                                theme = "blue_glass"
+                                                bgTheme = "blue_glass"
+                                                AppSettingsManager.setTheme(context, "blue_glass")
+                                                AppSettingsManager.setBgTheme(context, "blue_glass")
+                                            } else {
+                                                if (theme == "blue_glass" || theme == "dark") {
+                                                    theme = "light"
+                                                    AppSettingsManager.setTheme(context, "light")
+                                                }
+                                                bgTheme = key
+                                                AppSettingsManager.setBgTheme(context, key)
+                                            }
                                             Toast.makeText(context, "تم تطبيق: $label", Toast.LENGTH_SHORT).show()
                                         }
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -496,56 +518,46 @@ fun WhatsAppSettingsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(24.dp)
-                                                .clip(CircleShape)
-                                                .background(previewColor)
-                                                .border(1.dp, Color(0xFFCBD5E1), CircleShape)
-                                        )
-                                        Spacer(modifier = Modifier.width(10.dp))
+                                        ThemePreviewSwatch(themeKey = key)
+                                        Spacer(modifier = Modifier.width(12.dp))
                                         Column {
                                             Text(
                                                 text = label,
                                                 fontSize = 13.sp,
                                                 fontFamily = TajawalFontFamily,
-                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (isSelected) Color(0xFF2563EB) else Color(0xFF0F172A)
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                color = if (isSelected) tokens.primary else tokens.textPrimary
                                             )
-                                            if (key == "login") {
-                                                Text(
-                                                    text = "الخلفية المستخدمة في شاشة تسجيل الدخول",
-                                                    fontSize = 11.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = Color(0xFF64748B)
-                                                )
-                                            } else if (key == "stories") {
-                                                Text(
-                                                    text = "اللون الأزرق الهادئ الموحد لجميع شاشات التطبيق",
-                                                    fontSize = 11.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = Color(0xFF64748B)
-                                                )
-                                            } else if (key == "pure_white") {
-                                                Text(
-                                                    text = "اللون الأبيض الكلاسيكي النظيف والأنيق",
-                                                    fontSize = 11.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = Color(0xFF64748B)
-                                                )
-                                            }
+                                            Text(
+                                                text = desc,
+                                                fontSize = 11.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = tokens.textSecondary
+                                            )
                                         }
                                     }
 
                                     RadioButton(
                                         selected = isSelected,
                                         onClick = {
-                                            bgTheme = key
-                                            AppSettingsManager.setBgTheme(context, key)
+                                            if (key == "blue_glass") {
+                                                theme = "blue_glass"
+                                                bgTheme = "blue_glass"
+                                                AppSettingsManager.setTheme(context, "blue_glass")
+                                                AppSettingsManager.setBgTheme(context, "blue_glass")
+                                            } else {
+                                                if (theme == "blue_glass" || theme == "dark") {
+                                                    theme = "light"
+                                                    AppSettingsManager.setTheme(context, "light")
+                                                }
+                                                bgTheme = key
+                                                AppSettingsManager.setBgTheme(context, key)
+                                            }
                                             Toast.makeText(context, "تم تطبيق: $label", Toast.LENGTH_SHORT).show()
                                         },
                                         colors = RadioButtonDefaults.colors(
-                                            selectedColor = Color(0xFF2563EB)
+                                            selectedColor = tokens.primary,
+                                            unselectedColor = tokens.textSecondary
                                         )
                                     )
                                 }
@@ -555,16 +567,21 @@ fun WhatsAppSettingsScreen(
 
                             SettingsSubItem(
                                 title = "لون التمييز الأساسي",
-                                subtitle = "أزرق ملكي عصري (#2563EB)",
+                                subtitle = if (tokens.isBlueGlass) "أزرق زجاجي (#0878F9)" else "أزرق ملكي عصري (#2563EB)",
                                 trailing = {
                                     Box(
                                         modifier = Modifier
                                             .size(20.dp)
-                                            .background(Color(0xFF2563EB), CircleShape)
+                                            .background(tokens.primary, CircleShape)
+                                            .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
                                     )
                                 },
                                 onClick = {
-                                    Toast.makeText(context, "اللون الافتراضي موحد للأزرق الملكي", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        if (tokens.isBlueGlass) "اللون المعتمد للثيم الأزرق الزجاجي (#0878F9)" else "اللون الافتراضي موحد للأزرق الملكي",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                             )
 
@@ -952,7 +969,7 @@ fun WhatsAppSettingsScreen(
                             context.startActivity(Intent(context, AppUpdateActivity::class.java))
                         },
                         shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        colors = CardDefaults.cardColors(containerColor = appTokens().surface),
                         modifier = Modifier
                             .fillMaxWidth()
                             .border(
@@ -1104,18 +1121,19 @@ fun WhatsAppSettingsScreen(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = TajawalFontFamily,
-                            color = Color(0xFF64748B)
+                            color = tokens.textSecondary
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = "رقم البناء: $appVersionCode",
                             fontSize = 11.sp,
                             fontFamily = TajawalFontFamily,
-                            color = Color(0xFF94A3B8)
+                            color = tokens.textSecondary.copy(alpha = 0.8f)
                         )
                     }
                 }
             }
+        }
         }
     }
 
@@ -1130,47 +1148,83 @@ fun WhatsAppSettingsScreen(
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 TextButton(onClick = { showThemeDialog = false }) {
-                    Text("إغلاق", fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
                 }
             },
             title = {
-                Text("اختر مظهر التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                Text("اختر مظهر التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
             },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(
+                        "blue_glass" to "الثيم الأزرق الزجاجي (Blue Glass)",
                         "light" to "فاتح (افتراضي وموصى به)",
                         "dark" to "داكن",
                         "system" to "تلقائي حسب النظام"
                     ).forEach { (mode, label) ->
+                        val selected = theme == mode
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) tokens.primarySoft else Color.Transparent)
+                                .border(
+                                    width = if (selected) 1.2.dp else 0.75.dp,
+                                    color = if (selected) tokens.primary else tokens.border.copy(alpha = 0.6f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
                                 .clickable {
                                     theme = mode
                                     AppSettingsManager.setTheme(context, mode)
+                                    if (mode == "blue_glass") {
+                                        bgTheme = "blue_glass"
+                                        AppSettingsManager.setBgTheme(context, "blue_glass")
+                                    } else if (mode == "light" && bgTheme == "blue_glass") {
+                                        bgTheme = "pure_white"
+                                        AppSettingsManager.setBgTheme(context, "pure_white")
+                                    }
                                     showThemeDialog = false
                                     Toast.makeText(context, "تم تطبيق الثيم: $label", Toast.LENGTH_SHORT).show()
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            ThemePreviewSwatch(
+                                themeKey = if (mode == "system") "pure_white" else mode,
+                                modifier = Modifier.size(width = 38.dp, height = 30.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                label,
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) tokens.primary else tokens.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
                             RadioButton(
-                                selected = theme == mode,
+                                selected = selected,
                                 onClick = {
                                     theme = mode
                                     AppSettingsManager.setTheme(context, mode)
+                                    if (mode == "blue_glass") {
+                                        bgTheme = "blue_glass"
+                                        AppSettingsManager.setBgTheme(context, "blue_glass")
+                                    } else if (mode == "light" && bgTheme == "blue_glass") {
+                                        bgTheme = "pure_white"
+                                        AppSettingsManager.setBgTheme(context, "pure_white")
+                                    }
                                     showThemeDialog = false
-                                }
+                                    Toast.makeText(context, "تم تطبيق الثيم: $label", Toast.LENGTH_SHORT).show()
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = tokens.primary)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(label, fontFamily = TajawalFontFamily, fontSize = 15.sp)
                         }
                     }
                 }
             },
-            containerColor = Color.White,
-            shape = RoundedCornerShape(20.dp)
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
         )
     }
 
@@ -1216,7 +1270,7 @@ fun WhatsAppSettingsScreen(
                     }
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1301,7 +1355,7 @@ fun WhatsAppSettingsScreen(
                     }
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1496,7 +1550,7 @@ fun WhatsAppSettingsScreen(
                     )
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1540,7 +1594,7 @@ fun WhatsAppSettingsScreen(
                     )
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1586,7 +1640,7 @@ fun WhatsAppSettingsScreen(
                     )
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1618,7 +1672,7 @@ fun WhatsAppSettingsScreen(
             text = {
                 Text("تحذير: سيؤدي حذف الحساب إلى مسح جميع المحادثات والوسائط والمجموعات نهائياً ولن تتمكن من استعادتها.", fontFamily = TajawalFontFamily, fontSize = 13.sp, color = Color(0xFF64748B))
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1658,7 +1712,7 @@ fun WhatsAppSettingsScreen(
                     Text("• جهات الاتصال: للمزامنة مع أصدقائك", fontFamily = TajawalFontFamily, fontSize = 13.sp)
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1744,7 +1798,7 @@ fun WhatsAppSettingsScreen(
                     )
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
@@ -1755,7 +1809,7 @@ fun WhatsAppSettingsScreen(
         AlertDialog(
             onDismissRequest = { showShareAccountDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(24.dp),
             title = {
                 Text(
@@ -1888,12 +1942,13 @@ fun SettingsAccordionCard(
 ) {
     val rotationState by animateFloatAsState(targetValue = if (isExpanded) 180f else 0f)
 
+    val tokens = appTokens()
     Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = tokens.surface),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
+            .border(1.dp, tokens.border, RoundedCornerShape(18.dp))
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Header: Clicking it toggles accordion
@@ -1915,13 +1970,14 @@ fun SettingsAccordionCard(
                     Box(
                         modifier = Modifier
                             .size(38.dp)
-                            .background(Color(0xFFEEF4FB), RoundedCornerShape(10.dp)),
+                            .background(tokens.primarySoft, RoundedCornerShape(12.dp))
+                            .border(if (tokens.isBlueGlass) 1.dp else 0.dp, if (tokens.isBlueGlass) tokens.border else Color.Transparent, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = icon,
                             contentDescription = title,
-                            tint = Color(0xFF2563EB),
+                            tint = tokens.primary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -1931,14 +1987,14 @@ fun SettingsAccordionCard(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
+                        color = tokens.textPrimary
                     )
                 }
 
                 Icon(
                     imageVector = Icons.Default.KeyboardArrowDown,
                     contentDescription = if (isExpanded) "طي" else "توسيع",
-                    tint = Color(0xFF64748B),
+                    tint = tokens.textSecondary,
                     modifier = Modifier
                         .size(22.dp)
                         .rotate(rotationState)
@@ -1957,7 +2013,7 @@ fun SettingsAccordionCard(
                         .padding(horizontal = 16.dp)
                         .padding(bottom = 16.dp, top = 4.dp)
                 ) {
-                    Divider(color = Color(0xFFF1F5F9), thickness = 1.dp)
+                    Divider(color = tokens.border.copy(alpha = 0.65f), thickness = 1.dp)
                     Spacer(modifier = Modifier.height(12.dp))
                     content()
                 }
@@ -1970,10 +2026,12 @@ fun SettingsAccordionCard(
 fun SettingsSubItem(
     title: String,
     subtitle: String? = null,
-    titleColor: Color = Color(0xFF0F172A),
+    titleColor: Color = Color.Unspecified,
     trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val tokens = appTokens()
+    val resolvedTitleColor = if (titleColor == Color.Unspecified) tokens.textPrimary else titleColor
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1991,7 +2049,7 @@ fun SettingsSubItem(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = TajawalFontFamily,
-                color = titleColor
+                color = resolvedTitleColor
             )
             if (subtitle != null) {
                 Spacer(modifier = Modifier.height(2.dp))
@@ -1999,7 +2057,7 @@ fun SettingsSubItem(
                     text = subtitle,
                     fontSize = 12.sp,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF64748B)
+                    color = tokens.textSecondary
                 )
             }
         }
@@ -2010,7 +2068,7 @@ fun SettingsSubItem(
             Icon(
                 imageVector = Icons.Default.ChevronLeft,
                 contentDescription = "فتح",
-                tint = Color(0xFF94A3B8),
+                tint = tokens.textSecondary,
                 modifier = Modifier.size(18.dp)
             )
         }
@@ -2023,6 +2081,7 @@ fun SettingsSwitchSubItem(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val tokens = appTokens()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2035,7 +2094,7 @@ fun SettingsSwitchSubItem(
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = TajawalFontFamily,
-            color = Color(0xFF0F172A),
+            color = tokens.textPrimary,
             modifier = Modifier.weight(1f)
         )
 
@@ -2044,9 +2103,9 @@ fun SettingsSwitchSubItem(
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
-                checkedTrackColor = Color(0xFF2563EB),
+                checkedTrackColor = tokens.primary,
                 uncheckedThumbColor = Color.White,
-                uncheckedTrackColor = Color(0xFFCBD5E1)
+                uncheckedTrackColor = tokens.borderStrong
             )
         )
     }

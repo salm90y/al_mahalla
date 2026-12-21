@@ -231,15 +231,16 @@ fun CallsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
 
+    val callsTokens = appTokens()
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(getAppScreenBackground())
+            .background(if (callsTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
             .statusBarsPadding()
     ) {
         // 1. Unified Top Bar: Title "المكالمات"
@@ -256,7 +257,7 @@ fun CallsScreen(
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = TajawalFontFamily,
-                color = Color(0xFF0F172A)
+                color = callsTokens.textPrimary
             )
         }
 

@@ -54,14 +54,15 @@ fun TvChannelsLobbyScreen(
     val haptics = LocalHapticFeedback.current
     val isDark = isAppInDarkTheme()
 
-    val surfaceBg = if (isDark) DarkSurface else Color.White
-    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
-    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
-    val cardBorderColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
-    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
-    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
-    val textPrimary = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-    val textSecondary = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+    val lobbyTokens = appTokens()
+    val surfaceBg = lobbyTokens.surface
+    val subtleBg = lobbyTokens.surfaceVariant
+    val borderColor = lobbyTokens.border
+    val cardBorderColor = if (lobbyTokens.isBlueGlass) lobbyTokens.border else if (isDark) DarkBorder else Color(0xFFE2EAFD)
+    val primaryBlue = lobbyTokens.primary
+    val primarySoft = lobbyTokens.primarySoft
+    val textPrimary = lobbyTokens.textPrimary
+    val textSecondary = lobbyTokens.textSecondary
 
     val currentUserId = remember { CloudflareClient.getCurrentUserId(context) }
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context) }
@@ -151,7 +152,7 @@ fun TvChannelsLobbyScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(getAppScreenBackground())
+                .background(if (lobbyTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {

@@ -174,12 +174,13 @@ fun FriendsScreen(
         friendsSearchQuery.isEmpty() || it.name.contains(friendsSearchQuery, ignoreCase = true)
     }
 
+    val friendsTokens = appTokens()
     Scaffold(
         modifier = modifier
             .fillMaxSize()
-            .background(getAppScreenBackground())
+            .background(if (friendsTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
             .statusBarsPadding(),
-        containerColor = getAppScreenBackground()
+        containerColor = if (friendsTokens.isBlueGlass) Color.Transparent else getAppScreenBackground()
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -199,7 +200,7 @@ fun FriendsScreen(
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = TajawalFontFamily,
-                    color = Color(0xFF0F172A)
+                    color = friendsTokens.textPrimary
                 )
             }
 

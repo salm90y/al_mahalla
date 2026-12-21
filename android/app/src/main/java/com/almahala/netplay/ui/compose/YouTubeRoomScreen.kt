@@ -1920,7 +1920,10 @@ fun YouTubeRoomScreen(
     // Full RTL Root Layout
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         val isDark = isAppInDarkTheme()
-        val roomScreenBg = if (isDark) {
+        val roomTokens = appTokens()
+        val roomScreenBg = if (roomTokens.isBlueGlass) {
+            Color.Transparent
+        } else if (isDark) {
             DarkBg
         } else if (AppSettingsManager.bgThemeState.value == "default") {
             Color(0xFFF4F8FD)

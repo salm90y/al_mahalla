@@ -9,11 +9,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.ChatBubble
-import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,7 +23,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,14 +50,14 @@ fun AppBottomNavigationBar(
         }
     }
 
-    val isDark = isAppInDarkTheme()
-    val barBg = if (isDark) DarkSurface else Color.White
-    val barBorder = if (isDark) DarkBorder else Color(0xFFE2E8F0)
+    val tokens = appTokens()
+    val isBlueGlass = tokens.isBlueGlass
+    val barShape = if (isBlueGlass) RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp) else RoundedCornerShape(0.dp)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(barBg)
+            .background(if (isBlueGlass) Color.Transparent else tokens.navBarBg)
             .navigationBarsPadding(),
         contentAlignment = Alignment.BottomCenter
     ) {
@@ -71,11 +65,27 @@ fun AppBottomNavigationBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
-                .background(barBg)
+                .height(66.dp)
+                .shadow(
+                    elevation = if (isBlueGlass) 14.dp else 2.dp,
+                    shape = barShape,
+                    ambientColor = if (isBlueGlass) Color(0xFF0878F9).copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.08f),
+                    spotColor = if (isBlueGlass) Color(0xFF0878F9).copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.08f)
+                )
+                .clip(barShape)
+                .background(
+                    if (isBlueGlass) {
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0xF5FFFFFF), Color(0xEBEDF5FF))
+                        )
+                    } else {
+                        Brush.verticalGradient(listOf(tokens.navBarBg, tokens.navBarBg))
+                    }
+                )
                 .border(
                     width = 1.dp,
-                    color = barBorder
+                    color = if (isBlueGlass) Color.White.copy(alpha = 0.92f) else tokens.navBarBorder,
+                    shape = barShape
                 )
         ) {
             Row(
@@ -100,7 +110,7 @@ fun AppBottomNavigationBar(
                 )
 
                 // Space for Center FAB (الغرف)
-                Spacer(modifier = Modifier.width(64.dp))
+                Spacer(modifier = Modifier.width(72.dp))
 
                 // 4. المكالمات (Calls)
                 BottomNavItem(
@@ -118,7 +128,7 @@ fun AppBottomNavigationBar(
             }
         }
 
-        // Center Floating Action Button (الغرف)
+        // Center Floating Glass Orb Button (الغرف)
         val isRoomsSelected = currentRoute == BottomTab.Rooms.route
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -133,78 +143,80 @@ fun AppBottomNavigationBar(
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .shadow(if (isRoomsSelected) 12.dp else 8.dp, CircleShape)
+                    .size(62.dp)
                     .clip(CircleShape)
                     .background(
-                        Brush.linearGradient(
-                            colors = if (isRoomsSelected) {
-                                listOf(Color(0xFF3B82F6), Color(0xFF2563EB), Color(0xFF1E40AF))
-                            } else {
-                                listOf(Color(0xFF3B82F6), Color(0xFF2563EB), Color(0xFF1D4ED8))
-                            }
-                        )
-                    )
-                    .border(
-                        width = 2.5.dp,
-                        color = if (isRoomsSelected) Color(0xFFDBEAFE) else barBg,
-                        shape = CircleShape
+                        if (isBlueGlass) {
+                            Brush.radialGradient(
+                                colors = listOf(Color(0xFF55B7FF).copy(alpha = 0.45f), Color.White.copy(alpha = 0.85f))
+                            )
+                        } else {
+                            Brush.radialGradient(listOf(Color.Transparent, Color.Transparent))
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                // Multi-content Rooms Emblem: 3 room tiles + 1 live broadcast node
-                Canvas(modifier = Modifier.size(24.dp)) {
-                    val w = size.width
-                    val gap = w * 0.14f
-                    val tile = (w - gap) / 2f
-                    val cr = CornerRadius(w * 0.14f, w * 0.14f)
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .shadow(
+                            elevation = if (isRoomsSelected) (if (isBlueGlass) 14.dp else 10.dp) else 8.dp,
+                            shape = CircleShape,
+                            ambientColor = tokens.primary.copy(alpha = 0.55f),
+                            spotColor = tokens.primary.copy(alpha = 0.60f)
+                        )
+                        .clip(CircleShape)
+                        .background(
+                            Brush.linearGradient(
+                                colors = if (isBlueGlass) {
+                                    listOf(Color(0xFF66C2FF), Color(0xFF0878F9), Color(0xFF0645B5))
+                                } else {
+                                    listOf(Color(0xFF3B82F6), Color(0xFF2563EB), Color(0xFF1D4ED8))
+                                }
+                            )
+                        )
+                        .border(
+                            width = if (isBlueGlass) 2.2.dp else 2.5.dp,
+                            color = if (isRoomsSelected) Color.White else tokens.navBarBg,
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    // Crisp 4-tile Rooms emblem matching the reference design
+                    Canvas(modifier = Modifier.size(24.dp)) {
+                        val w = size.width
+                        val gap = w * 0.16f
+                        val tile = (w - gap) / 2f
+                        val cr = CornerRadius(w * 0.18f, w * 0.18f)
 
-                    // Top-left room tile
-                    drawRoundRect(
-                        color = Color.White,
-                        topLeft = Offset(0f, 0f),
-                        size = Size(tile, tile),
-                        cornerRadius = cr
-                    )
-                    // Bottom-left room tile
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.88f),
-                        topLeft = Offset(0f, tile + gap),
-                        size = Size(tile, tile),
-                        cornerRadius = cr
-                    )
-                    // Bottom-right room tile
-                    drawRoundRect(
-                        color = Color.White,
-                        topLeft = Offset(tile + gap, tile + gap),
-                        size = Size(tile, tile),
-                        cornerRadius = cr
-                    )
-                    // Top-right live broadcast / stream node
-                    val liveCenter = Offset(tile + gap + tile / 2f, tile / 2f)
-                    drawCircle(
-                        color = Color.White,
-                        radius = tile * 0.48f,
-                        center = liveCenter,
-                        style = Stroke(width = w * 0.085f)
-                    )
-                    drawCircle(
-                        color = Color.White,
-                        radius = tile * 0.20f,
-                        center = liveCenter
-                    )
+                        drawRoundRect(color = Color.White, topLeft = Offset(0f, 0f), size = Size(tile, tile), cornerRadius = cr)
+                        drawRoundRect(color = Color.White.copy(alpha = 0.92f), topLeft = Offset(tile + gap, 0f), size = Size(tile, tile), cornerRadius = cr)
+                        drawRoundRect(color = Color.White.copy(alpha = 0.92f), topLeft = Offset(0f, tile + gap), size = Size(tile, tile), cornerRadius = cr)
+                        drawRoundRect(color = Color.White, topLeft = Offset(tile + gap, tile + gap), size = Size(tile, tile), cornerRadius = cr)
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.height(2.dp))
 
             Text(
                 text = "الغرف",
-                color = if (isRoomsSelected) Color(0xFF2563EB) else if (isDark) DarkTextSecondary else Color(0xFF64748B),
-                fontSize = 11.sp,
+                color = if (isRoomsSelected) tokens.primary else tokens.textSecondary,
+                fontSize = 11.5.sp,
                 fontFamily = TajawalFontFamily,
                 fontWeight = if (isRoomsSelected) FontWeight.Bold else FontWeight.Medium
             )
+
+            if (isRoomsSelected && isBlueGlass) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Box(
+                    modifier = Modifier
+                        .width(24.dp)
+                        .height(3.dp)
+                        .clip(CircleShape)
+                        .background(tokens.primary)
+                )
+            }
         }
     }
 }
@@ -215,9 +227,9 @@ private fun BottomNavItem(
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    val isDark = isAppInDarkTheme()
+    val tokens = appTokens()
     val contentColor by animateColorAsState(
-        targetValue = if (isSelected) Color(0xFF2563EB) else if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B),
+        targetValue = if (isSelected) tokens.primary else tokens.textSecondary,
         label = "nav_color"
     )
 
@@ -225,19 +237,20 @@ private fun BottomNavItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (isSelected && tokens.isBlueGlass) tokens.primarySoft.copy(alpha = 0.7f) else Color.Transparent)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
         Icon(
             imageVector = tab.icon,
             contentDescription = tab.title,
             tint = contentColor,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.size(23.dp)
         )
 
         Spacer(modifier = Modifier.height(2.dp))

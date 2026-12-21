@@ -54,17 +54,18 @@ fun M3uCreateRoomScreen(
         onDispose { isScreenActive = false }
     }
 
-    // Unified App Theme Tokens (matching YouTubeCreateRoomScreen & ChatListScreen)
-    val screenBg = getAppScreenBackground()
-    val surfaceBg = if (isDark) DarkSurface else Color.White
-    val subtleBg = if (isDark) DarkSurfaceVariant else Color(0xFFF8FAFC)
-    val inputContainerBg = if (isDark) DarkBg else Color(0xFFF4F7FB)
-    val borderColor = if (isDark) DarkBorder else Color(0xFFE2E8F0)
-    val primaryBlue = if (isDark) DarkPrimaryBlue else PrimaryBlue
-    val primarySoft = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.35f) else Color(0xFFEFF6FF)
-    val primarySoftBorder = if (isDark) Color(0xFF3B82F6).copy(alpha = 0.55f) else Color(0xFFBFDBFE)
-    val textPrimary = if (isDark) DarkTextPrimary else TextPrimary
-    val textSecondary = if (isDark) DarkTextSecondary else TextSecondary
+    // Unified App Theme Tokens (synced with global Blue Glass / Light / Dark themes)
+    val tokens = appTokens()
+    val screenBg = if (tokens.isBlueGlass) Color.Transparent else getAppScreenBackground()
+    val surfaceBg = tokens.surface
+    val subtleBg = tokens.surfaceVariant
+    val inputContainerBg = if (tokens.isBlueGlass) tokens.pillBg else if (isDark) DarkBg else Color(0xFFF4F7FB)
+    val borderColor = tokens.border
+    val primaryBlue = tokens.primary
+    val primarySoft = tokens.primarySoft
+    val primarySoftBorder = if (tokens.isBlueGlass) tokens.border else if (isDark) Color(0xFF3B82F6).copy(alpha = 0.55f) else Color(0xFFBFDBFE)
+    val textPrimary = tokens.textPrimary
+    val textSecondary = tokens.textSecondary
 
     val parsedCount = remember(m3uContentInput) {
         if (m3uContentInput.isBlank()) 0

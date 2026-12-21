@@ -44,10 +44,11 @@ fun StoriesCameraScreen(
     var searchQuery by remember { mutableStateOf("") }
     var userStories by remember { mutableStateOf<List<String>>(emptyList()) }
 
+    val storiesTokens = appTokens()
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(getAppScreenBackground())
+            .background(if (storiesTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
             .statusBarsPadding()
     ) {
         // 1. Top Bar: Title "الحالات"
@@ -64,7 +65,7 @@ fun StoriesCameraScreen(
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = TajawalFontFamily,
-                color = Color(0xFF0F172A)
+                color = storiesTokens.textPrimary
             )
         }
 

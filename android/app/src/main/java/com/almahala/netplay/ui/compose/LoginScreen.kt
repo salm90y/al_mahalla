@@ -199,26 +199,30 @@ fun LoginScreen(
         }
     }
 
+    val loginTokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xFFF0F6FF))
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(
-                    color = Color(0xFFE2EDFE),
-                    radius = 180.dp.toPx(),
-                    center = Offset(size.width * 0.9f, size.height * 0.15f)
-                )
-                drawCircle(
-                    color = Color(0xFFEBF3FF),
-                    radius = 160.dp.toPx(),
-                    center = Offset(size.width * 0.1f, size.height * 0.85f)
-                )
-            }
+        BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(if (loginTokens.isBlueGlass) Color.Transparent else Color(0xFFF0F6FF))
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                if (!loginTokens.isBlueGlass) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = Color(0xFFE2EDFE),
+                            radius = 180.dp.toPx(),
+                            center = Offset(size.width * 0.9f, size.height * 0.15f)
+                        )
+                        drawCircle(
+                            color = Color(0xFFEBF3FF),
+                            radius = 160.dp.toPx(),
+                            center = Offset(size.width * 0.1f, size.height * 0.85f)
+                        )
+                    }
+                }
 
             Column(
                 modifier = Modifier
@@ -677,6 +681,7 @@ fun LoginScreen(
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
+            }
             }
         }
     }

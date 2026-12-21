@@ -343,20 +343,21 @@ fun UserProfileDetailScreen(
                     Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
                 }
             },
-            containerColor = Color.White,
+            containerColor = appTokens().dialogContainer,
             shape = RoundedCornerShape(20.dp)
         )
     }
 
+    val profileTokens = appTokens()
     Scaffold(
-        containerColor = getAppScreenBackground(),
+        containerColor = if (profileTokens.isBlueGlass) Color.Transparent else getAppScreenBackground(),
         topBar = {
             // UNIFIED TOP BAR (Fixed with Smooth Sticky Floating Header for User)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .background(getAppScreenBackground())
+                    .background(if (profileTokens.isBlueGlass) Color.Transparent else getAppScreenBackground())
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -366,13 +367,13 @@ fun UserProfileDetailScreen(
                     onClick = onNavigateBack,
                     modifier = Modifier
                         .size(42.dp)
-                        .background(Color.White, CircleShape)
-                        .border(1.dp, Color(0xFFE2E8F0), CircleShape)
+                        .background(profileTokens.surface, CircleShape)
+                        .border(1.dp, profileTokens.border, CircleShape)
                 ) {
                     Icon(
                         imageVector = Icons.Default.ArrowBack,
                         contentDescription = "رجوع",
-                        tint = Color(0xFF0F172A),
+                        tint = profileTokens.textPrimary,
                         modifier = Modifier.size(20.dp)
                     )
                 }

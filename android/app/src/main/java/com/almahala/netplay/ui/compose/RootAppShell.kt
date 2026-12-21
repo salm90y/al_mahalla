@@ -121,11 +121,12 @@ fun RootAppShell() {
     val incomingCall = CallSignalingManager.globalIncomingCall
     val activeCallSession = CallSignalingManager.currentSession
 
+    val tokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
-                containerColor = MaterialTheme.colorScheme.background,
+                containerColor = if (tokens.isBlueGlass) Color.Transparent else MaterialTheme.colorScheme.background,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 topBar = {
                     val isLiveCallState = activeCallSession != null && CallSignalingManager.callState !in listOf(
@@ -725,9 +726,9 @@ fun RootAppShell() {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    colors = CardDefaults.cardColors(containerColor = tokens.surfaceSolid),
                     elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
-                    border = BorderStroke(1.dp, Color(0xFFDBEAFE))
+                    border = BorderStroke(1.dp, tokens.border)
                 ) {
                     Column(
                         modifier = Modifier
@@ -744,18 +745,18 @@ fun RootAppShell() {
                                 fontFamily = TajawalFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp,
-                                color = Color(0xFF0F172A)
+                                color = tokens.textPrimary
                             )
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFFEFF6FF)
+                                color = tokens.primarySoft
                             ) {
                                 Text(
                                     text = "${AccountSyncManager.progressPercent}% (${AccountSyncManager.completedItems}/${AccountSyncManager.totalItems})",
                                     fontFamily = TajawalFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp,
-                                    color = Color(0xFF2563EB),
+                                    color = tokens.primary,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                                 )
                             }
@@ -767,15 +768,15 @@ fun RootAppShell() {
                                 .fillMaxWidth()
                                 .height(7.dp)
                                 .clip(RoundedCornerShape(4.dp)),
-                            color = Color(0xFF2563EB),
-                            trackColor = Color(0xFFE2E8F0)
+                            color = tokens.primary,
+                            trackColor = tokens.border
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = AccountSyncManager.statusMessage,
                             fontFamily = TajawalFontFamily,
                             fontSize = 12.sp,
-                            color = Color(0xFF64748B)
+                            color = tokens.textSecondary
                         )
                     }
                 }
@@ -834,8 +835,8 @@ fun RootAppShell() {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                         Surface(
                             shape = RoundedCornerShape(24.dp),
-                            color = if (isInviteDark) DarkSurface else Color.White,
-                            border = BorderStroke(1.dp, if (isInviteDark) DarkBorder else Color(0xFFBFDBFE)),
+                            color = tokens.dialogContainer,
+                            border = BorderStroke(1.2.dp, tokens.borderStrong.copy(alpha = 0.7f)),
                             shadowElevation = 12.dp,
                             modifier = Modifier
                                 .fillMaxWidth(0.88f)
@@ -850,13 +851,13 @@ fun RootAppShell() {
                                     modifier = Modifier
                                         .size(54.dp)
                                         .clip(CircleShape)
-                                        .background(if (isInviteDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
+                                        .background(tokens.primarySoft),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.LiveTv,
                                         contentDescription = null,
-                                        tint = Color(0xFF2563EB),
+                                        tint = tokens.primary,
                                         modifier = Modifier.size(26.dp)
                                     )
                                 }
@@ -872,7 +873,7 @@ fun RootAppShell() {
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color(0xFF2563EB)
+                                    color = tokens.primary
                                 )
 
                                 Text(
@@ -880,14 +881,14 @@ fun RootAppShell() {
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isInviteDark) DarkTextPrimary else Color(0xFF0F172A),
+                                    color = tokens.textPrimary,
                                     textAlign = TextAlign.Center
                                 )
 
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = if (isInviteDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
-                                    border = BorderStroke(1.dp, if (isInviteDark) DarkBorder else Color(0xFFE2E8F0))
+                                    color = tokens.surfaceVariant,
+                                    border = BorderStroke(1.dp, tokens.border)
                                 ) {
                                     val privLabel = when (activeInvite.privacyMode) {
                                         RoomPrivacyMode.PUBLIC -> "غرفة عامة"
@@ -1094,8 +1095,8 @@ fun RootAppShell() {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                         Surface(
                             shape = RoundedCornerShape(24.dp),
-                            color = if (isUpdateDark) DarkSurface else Color.White,
-                            border = BorderStroke(1.dp, if (isUpdateDark) DarkBorder else Color(0xFFBFDBFE)),
+                            color = tokens.dialogContainer,
+                            border = BorderStroke(1.2.dp, tokens.borderStrong.copy(alpha = 0.7f)),
                             shadowElevation = 12.dp,
                             modifier = Modifier
                                 .fillMaxWidth(0.88f)
@@ -1110,13 +1111,13 @@ fun RootAppShell() {
                                     modifier = Modifier
                                         .size(56.dp)
                                         .clip(CircleShape)
-                                        .background(if (isUpdateDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
+                                        .background(tokens.primarySoft),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.SystemUpdate,
                                         contentDescription = null,
-                                        tint = Color(0xFF2563EB),
+                                        tint = tokens.primary,
                                         modifier = Modifier.size(28.dp)
                                     )
                                 }
@@ -1126,20 +1127,20 @@ fun RootAppShell() {
                                     fontSize = 16.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isUpdateDark) DarkTextPrimary else Color(0xFF0F172A),
+                                    color = tokens.textPrimary,
                                     textAlign = TextAlign.Center
                                 )
 
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = if (isUpdateDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+                                    color = tokens.surfaceVariant
                                 ) {
                                     Text(
                                         text = "الإصدار الجديد: v${availableUpdate.versionName} • الحالي: v$currentVer",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         fontFamily = TajawalFontFamily,
-                                        color = if (isUpdateDark) DarkTextSecondary else Color(0xFF334155),
+                                        color = tokens.textSecondary,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                     )
                                 }
@@ -1150,7 +1151,7 @@ fun RootAppShell() {
                                     },
                                     fontSize = 13.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isUpdateDark) DarkTextSecondary else Color(0xFF475569),
+                                    color = tokens.textSecondary,
                                     textAlign = TextAlign.Center
                                 )
 
@@ -1164,7 +1165,7 @@ fun RootAppShell() {
                                             context.startActivity(Intent(context, AppUpdateActivity::class.java))
                                         },
                                         shape = RoundedCornerShape(12.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                        colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
                                         modifier = Modifier
                                             .weight(1.3f)
                                             .height(44.dp)

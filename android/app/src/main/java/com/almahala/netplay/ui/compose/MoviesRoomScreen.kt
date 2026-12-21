@@ -947,7 +947,8 @@ fun MoviesRoomScreen(
     }
 
     val isDark = isAppInDarkTheme()
-    val roomScreenBg = if (isDark) DarkBg else if (AppSettingsManager.bgThemeState.value == "default") Color(0xFFF4F8FD) else getAppScreenBackground()
+    val roomTokens = appTokens()
+    val roomScreenBg = if (roomTokens.isBlueGlass) Color.Transparent else if (isDark) DarkBg else if (AppSettingsManager.bgThemeState.value == "default") Color(0xFFF4F8FD) else getAppScreenBackground()
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         val density = LocalDensity.current
