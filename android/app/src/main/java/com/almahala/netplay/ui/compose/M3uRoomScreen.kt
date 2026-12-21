@@ -596,72 +596,36 @@ fun M3uLobbyScreen(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
+                            BlueGlassPrimaryButton(
+                                text = "إنشاء غرفة",
+                                icon = Icons.Default.AddCircleOutline,
+                                height = 44.dp,
+                                cornerRadius = 15.dp,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1.1f),
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onOpenCreateRoom()
-                                },
-                                shape = RoundedCornerShape(11.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .weight(1.1f)
-                                    .height(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AddCircleOutline,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = "إنشاء غرفة",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                            }
+                                }
+                            )
 
-                            OutlinedButton(
+                            BlueGlassSecondaryButton(
+                                text = "دخول بكود",
+                                icon = Icons.Default.VpnKey,
+                                height = 44.dp,
+                                cornerRadius = 15.dp,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(0.95f),
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     joinRoomCodeInput = ""
                                     joinErrorMessage = null
                                     isJoinRoomDialogOpen = true
-                                },
-                                shape = RoundedCornerShape(11.dp),
-                                border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.35f)),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = primarySoft,
-                                    contentColor = primaryBlue
-                                ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .weight(0.95f)
-                                    .height(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.VpnKey,
-                                    contentDescription = null,
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = "دخول بكود",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = primaryBlue,
-                                    maxLines = 1
-                                )
-                            }
+                                }
+                            )
                         }
                     }
                 }

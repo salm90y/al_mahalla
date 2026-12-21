@@ -1508,10 +1508,12 @@ fun ChatDetailScreen(
         }
     }
 
+    val chatTokens = appTokens()
+    BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White)
+            .background(if (chatTokens.isBlueGlass) Color.Transparent else chatTokens.background)
     ) {
         // 1. TOP BAR OR WHATSAPP-STYLE MULTI-SELECT HORIZONTAL BAR
         if (isSelectionMode) {
@@ -1521,7 +1523,7 @@ fun ChatDetailScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFFEFF6FF))
+                    .background(if (chatTokens.isBlueGlass) Color(0xEBF2F8FF) else chatTokens.primarySoft)
             ) {
                 Row(
                     modifier = Modifier
@@ -1537,7 +1539,7 @@ fun ChatDetailScreen(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "إلغاء التحديد",
-                            tint = Color(0xFF0F172A),
+                            tint = chatTokens.textPrimary,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -1546,7 +1548,7 @@ fun ChatDetailScreen(
                         fontFamily = TajawalFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp,
-                        color = Color(0xFF006AFF),
+                        color = chatTokens.primary,
                         modifier = Modifier.padding(horizontal = 6.dp)
                     )
                     Spacer(modifier = Modifier.weight(1f))
@@ -1562,7 +1564,7 @@ fun ChatDetailScreen(
                             Icon(
                                 imageVector = Icons.Default.Reply,
                                 contentDescription = "رد",
-                                tint = Color(0xFF006AFF),
+                                tint = chatTokens.primary,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
@@ -1579,7 +1581,7 @@ fun ChatDetailScreen(
                             Icon(
                                 imageVector = Icons.Default.Edit,
                                 contentDescription = "تعديل",
-                                tint = Color(0xFF006AFF),
+                                tint = chatTokens.primary,
                                 modifier = Modifier.size(21.dp)
                             )
                         }
@@ -1610,7 +1612,7 @@ fun ChatDetailScreen(
                         Icon(
                             imageVector = Icons.Default.Share,
                             contentDescription = "مشاركة",
-                            tint = Color(0xFF006AFF),
+                            tint = chatTokens.primary,
                             modifier = Modifier.size(21.dp)
                         )
                     }
@@ -1626,7 +1628,7 @@ fun ChatDetailScreen(
                         )
                     }
                 }
-                HorizontalDivider(thickness = 0.7.dp, color = Color(0xFFDBEAFE))
+                HorizontalDivider(thickness = 0.7.dp, color = chatTokens.border)
             }
         } else {
             ChatTopBar(
@@ -1653,13 +1655,13 @@ fun ChatDetailScreen(
             )
         }
 
-        // 2. SCROLLABLE MESSAGES (Native Arabic RTL Messenger Layout: incoming on Right with avatar, outgoing #006AFF on Left)
+        // 2. SCROLLABLE MESSAGES (Native Arabic RTL layout over soft Blue Glass wave background)
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(Color.White)
+                .background(if (chatTokens.isBlueGlass) Color.Transparent else chatTokens.background)
                 .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
             contentPadding = PaddingValues(top = 10.dp, bottom = 10.dp)
@@ -1858,14 +1860,12 @@ fun ChatDetailScreen(
             }
         }
 
-        // 3. UNIFIED INPUT BAR + REPLY / EDIT BANNER WITH REAL-TIME CLOUDFLARE/R2 SYNC
+        // 3. UNIFIED GLASS INPUT BAR + REPLY / EDIT BANNER (fills behind phone bottom bar)
         var lastTypingSentAt by remember { mutableLongStateOf(0L) }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.White)
-                .navigationBarsPadding()
-                .imePadding()
+                .background(Color.Transparent)
         ) {
             val activeEditMsg = editingMessage
             val activeReplyMsg = replyingToMessage
@@ -1874,7 +1874,7 @@ fun ChatDetailScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFFEFF6FF))
+                        .background(if (chatTokens.isBlueGlass) Color(0xE8EAF4FF) else chatTokens.primarySoft)
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1883,20 +1883,20 @@ fun ChatDetailScreen(
                             .width(3.dp)
                             .height(30.dp)
                             .clip(RoundedCornerShape(2.dp))
-                            .background(Color(0xFF006AFF))
+                            .background(chatTokens.primary)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "تعديل الرسالة",
-                            color = Color(0xFF006AFF),
+                            color = chatTokens.primary,
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
                         Text(
                             text = editPreview,
-                            color = Color(0xFF334155),
+                            color = chatTokens.textPrimary,
                             fontFamily = TajawalFontFamily,
                             fontSize = 12.5.sp,
                             maxLines = 1,
@@ -1910,7 +1910,7 @@ fun ChatDetailScreen(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "إلغاء التعديل",
-                            tint = Color(0xFF64748B),
+                            tint = chatTokens.textSecondary,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -1921,7 +1921,7 @@ fun ChatDetailScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFFF1F5F9))
+                        .background(if (chatTokens.isBlueGlass) Color(0xE8EEF6FF) else chatTokens.surfaceVariant)
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1930,13 +1930,13 @@ fun ChatDetailScreen(
                             .width(3.dp)
                             .height(30.dp)
                             .clip(RoundedCornerShape(2.dp))
-                            .background(Color(0xFF006AFF))
+                            .background(chatTokens.primary)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "الرد على $replySenderName",
-                            color = Color(0xFF006AFF),
+                            color = chatTokens.primary,
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
@@ -1945,7 +1945,7 @@ fun ChatDetailScreen(
                         )
                         Text(
                             text = replyPreviewText,
-                            color = Color(0xFF475569),
+                            color = chatTokens.textSecondary,
                             fontFamily = TajawalFontFamily,
                             fontSize = 12.5.sp,
                             maxLines = 1,
@@ -1959,7 +1959,7 @@ fun ChatDetailScreen(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "إلغاء الرد",
-                            tint = Color(0xFF64748B),
+                            tint = chatTokens.textSecondary,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -1970,8 +1970,9 @@ fun ChatDetailScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFFF8FAFC))
-                        .border(0.8.dp, Color(0xFFE2E8F0))
+                        .background(if (chatTokens.isBlueGlass) Color(0xF0F6FAFF) else chatTokens.surface)
+                        .border(0.8.dp, chatTokens.border)
+                        .navigationBarsPadding()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -2458,6 +2459,7 @@ fun ChatDetailScreen(
             }
         }
     }
+    }
 }
 
 /**
@@ -2546,12 +2548,15 @@ fun ChatTopBar(
         StoryManager.hasActiveStory(context, targetUserId, userName)
     }
     val initialChar = remember(userName) { userName.take(1).uppercase().ifEmpty { "ص" } }
-    val messengerPurple = Color(0xFF5C4DFF)
+    val tokens = appTokens()
+    val messengerPurple = tokens.primary
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color.White)
+            .background(
+                if (tokens.isBlueGlass) Color(0xE8F4F9FF) else tokens.surface
+            )
     ) {
         Row(
             modifier = Modifier
@@ -2674,7 +2679,7 @@ fun ChatTopBar(
             ) {
                 Text(
                     text = userName,
-                    color = Color(0xFF050505),
+                    color = tokens.textPrimary,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
                     fontFamily = TajawalFontFamily,
@@ -2688,7 +2693,7 @@ fun ChatTopBar(
                 }
                 Text(
                     text = statusText,
-                    color = if (isTyping) Color(0xFF006AFF) else Color(0xFF65676B),
+                    color = if (isTyping) tokens.primary else tokens.textSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Normal,
                     fontFamily = TajawalFontFamily,
@@ -3194,10 +3199,11 @@ fun MessageReplyQuoteHeader(
     isOutgoing: Boolean,
     onClick: () -> Unit = {}
 ) {
-    val containerBg = if (isOutgoing) Color.White.copy(alpha = 0.18f) else Color(0xFFE4E6EB)
-    val barColor = if (isOutgoing) Color.White else Color(0xFF006AFF)
-    val senderColor = if (isOutgoing) Color.White else Color(0xFF006AFF)
-    val previewColor = if (isOutgoing) Color.White.copy(alpha = 0.9f) else Color(0xFF4B5563)
+    val tokens = appTokens()
+    val containerBg = if (isOutgoing) Color.White.copy(alpha = 0.20f) else tokens.primarySoft
+    val barColor = if (isOutgoing) Color.White else tokens.primary
+    val senderColor = if (isOutgoing) Color.White else tokens.primary
+    val previewColor = if (isOutgoing) Color.White.copy(alpha = 0.92f) else tokens.textSecondary
 
     Row(
         modifier = Modifier
@@ -3262,10 +3268,21 @@ fun TextBubble(
     onRetry: (() -> Unit)? = null,
     onLongClick: () -> Unit = {}
 ) {
-    val outgoingBg = if (status == MessageStatus.FAILED) Color(0xFFDC2626) else Color(0xFF006AFF)
-    val incomingBg = Color(0xFFF0F0F0)
+    val tokens = appTokens()
+    val outgoingBrush = if (status == MessageStatus.FAILED) {
+        Brush.horizontalGradient(listOf(Color(0xFFEF4444), Color(0xFFDC2626)))
+    } else if (tokens.isBlueGlass) {
+        Brush.horizontalGradient(listOf(tokens.primaryLight, tokens.primary, tokens.primaryDark))
+    } else {
+        Brush.horizontalGradient(listOf(tokens.primary, tokens.primary))
+    }
+    val incomingBrush = if (tokens.isBlueGlass) {
+        Brush.verticalGradient(listOf(Color(0xF6FFFFFF), Color(0xECF1F7FF)))
+    } else {
+        Brush.verticalGradient(listOf(tokens.surfaceVariant, tokens.surfaceVariant))
+    }
 
-    // In RTL: Arrangement.End is LEFT side (outgoing blue), Arrangement.Start is RIGHT side (incoming gray)
+    // In RTL: Arrangement.End is LEFT side (outgoing blue), Arrangement.Start is RIGHT side (incoming frosted glass)
     val bubbleShape = if (isOutgoing) {
         RoundedCornerShape(
             topStart = if (isFirstInGroup) 20.dp else 6.dp,
@@ -3304,7 +3321,14 @@ fun TextBubble(
                 modifier = Modifier
                     .widthIn(max = 268.dp)
                     .clip(bubbleShape)
-                    .background(if (isOutgoing) outgoingBg else incomingBg)
+                    .background(if (isOutgoing) outgoingBrush else incomingBrush)
+                    .then(
+                        if (!isOutgoing && tokens.isBlueGlass) {
+                            Modifier.border(0.9.dp, tokens.border.copy(alpha = 0.85f), bubbleShape)
+                        } else {
+                            Modifier
+                        }
+                    )
                     .combinedClickable(
                         onClick = {
                             if (onClickOverride != null) {
@@ -3329,7 +3353,7 @@ fun TextBubble(
                     val chatFontSp = com.almahala.netplay.AppSettingsManager.chatFontSizeState.value.coerceIn(12f, 24f)
                     Text(
                         text = text,
-                        color = if (isOutgoing) Color.White else Color(0xFF050505),
+                        color = if (isOutgoing) Color.White else tokens.textPrimary,
                         fontFamily = TajawalFontFamily,
                         fontWeight = FontWeight.Normal,
                         fontSize = chatFontSp.sp,

@@ -360,40 +360,20 @@ fun TvChannelsLobbyScreen(
                             }
                         }
 
-                        OutlinedButton(
+                        BlueGlassSecondaryButton(
+                            text = "دخول بكود الغرفة (#TV-)",
+                            icon = Icons.Default.VpnKey,
+                            height = 44.dp,
+                            cornerRadius = 15.dp,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 joinRoomCodeInput = ""
                                 joinErrorMessage = null
                                 isJoinRoomDialogOpen = true
-                            },
-                            shape = RoundedCornerShape(11.dp),
-                            border = BorderStroke(1.dp, primaryBlue.copy(alpha = 0.35f)),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = primarySoft,
-                                contentColor = primaryBlue
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(40.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.VpnKey,
-                                contentDescription = null,
-                                tint = primaryBlue,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "دخول بكود الغرفة (#TV-)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = primaryBlue,
-                                maxLines = 1
-                            )
-                        }
+                            }
+                        )
                     }
                 }
 

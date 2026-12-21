@@ -259,10 +259,10 @@ fun UserProfileDetailScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEEF4FB)),
-                            shape = RoundedCornerShape(12.dp)
+                            colors = ButtonDefaults.buttonColors(containerColor = appTokens().primarySoft),
+                            shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text(label, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                            Text(label, color = appTokens().primary, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -270,11 +270,11 @@ fun UserProfileDetailScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { showMuteDialog = false }) {
-                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = appTokens().textSecondary)
                 }
             },
-            containerColor = Color.White,
-            shape = RoundedCornerShape(20.dp)
+            containerColor = appTokens().dialogContainer,
+            shape = RoundedCornerShape(24.dp)
         )
     }
 
@@ -305,11 +305,11 @@ fun UserProfileDetailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showBlockConfirmDialog = false }) {
-                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = appTokens().textSecondary)
                 }
             },
-            containerColor = Color.White,
-            shape = RoundedCornerShape(20.dp)
+            containerColor = appTokens().dialogContainer,
+            shape = RoundedCornerShape(24.dp)
         )
     }
 

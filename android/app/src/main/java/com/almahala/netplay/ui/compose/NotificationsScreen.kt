@@ -371,15 +371,20 @@ fun NotificationCard(
         else -> Color(0xFF7C3AED)
     }
 
+    val tokens = appTokens()
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() },
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (item.isRead) Color.White else Color(0xFFF0F7FF)
+            containerColor = if (item.isRead) tokens.surface else tokens.primarySoft.copy(alpha = 0.88f)
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
+        border = androidx.compose.foundation.BorderStroke(
+            width = if (tokens.isBlueGlass) 1.dp else 0.6.dp,
+            color = if (item.isRead) tokens.border else tokens.borderStrong
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (tokens.isBlueGlass) 3.dp else 0.5.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -389,7 +394,7 @@ fun NotificationCard(
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .background(iconBgColor.copy(alpha = 0.12f), RoundedCornerShape(10.dp)),
+                        .background(iconBgColor.copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -413,14 +418,14 @@ fun NotificationCard(
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
-                            color = Color(0xFF0F172A)
+                            color = tokens.textPrimary
                         )
 
                         Text(
                             text = item.time,
                             fontFamily = TajawalFontFamily,
                             fontSize = 11.sp,
-                            color = Color(0xFF94A3B8)
+                            color = tokens.textSecondary
                         )
                     }
 
@@ -430,30 +435,28 @@ fun NotificationCard(
                         text = item.description,
                         fontFamily = TajawalFontFamily,
                         fontSize = 13.sp,
-                        color = Color(0xFF475569)
+                        color = tokens.textSecondary
                     )
 
                     if (item.type == "friend_request") {
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = onAcceptFriend,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                modifier = Modifier.height(34.dp)
-                            ) {
-                                Text("قبول", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = Color.White)
-                            }
+                            BlueGlassPrimaryButton(
+                                text = "قبول",
+                                height = 36.dp,
+                                cornerRadius = 11.dp,
+                                fontSize = 12.sp,
+                                onClick = onAcceptFriend
+                            )
 
-                            OutlinedButton(
-                                onClick = onDeclineFriend,
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                modifier = Modifier.height(34.dp)
-                            ) {
-                                Text("تراجع", fontFamily = TajawalFontFamily, fontSize = 12.sp, color = Color(0xFF64748B))
-                            }
+                            BlueGlassSecondaryButton(
+                                text = "تراجع",
+                                height = 36.dp,
+                                cornerRadius = 11.dp,
+                                fontSize = 12.sp,
+                                contentColor = tokens.textSecondary,
+                                onClick = onDeclineFriend
+                            )
                         }
                     }
                 }

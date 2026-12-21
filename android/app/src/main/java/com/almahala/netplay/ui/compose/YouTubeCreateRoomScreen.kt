@@ -5,6 +5,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -17,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -57,7 +59,9 @@ fun YouTubeCreateRoomScreen(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val isDark = isAppInDarkTheme()
+    val tokens = appTokens()
+    val isDark = tokens.isDark
+    val isBlueGlass = tokens.isBlueGlass
     val isAdmin = remember { YouTubeRoomManager.isAppOwner(context) }
     val currentUserName = remember { CloudflareClient.getCurrentUsername(context).ifBlank { "مستخدم" } }
 
@@ -111,35 +115,31 @@ fun YouTubeCreateRoomScreen(
         if (isAdmin) allPrivacyOptions else allPrivacyOptions.filter { it.mode == RoomPrivacyMode.FRIENDS }
     }
 
-    // Unified App Theme Tokens (synced with global Blue Glass / Light / Dark themes)
-    val tokens = appTokens()
-    val screenBg = if (tokens.isBlueGlass) Color.Transparent else getAppScreenBackground()
     val surfaceBg = tokens.surface
     val subtleBg = tokens.surfaceVariant
-    val inputContainerBg = if (tokens.isBlueGlass) tokens.pillBg else if (isDark) DarkBg else Color(0xFFF4F7FB)
+    val inputContainerBg = if (isBlueGlass) tokens.pillBg else if (isDark) DarkBg else Color(0xFFF4F7FB)
     val borderColor = tokens.border
     val primaryBlue = tokens.primary
     val primarySoft = tokens.primarySoft
-    val primarySoftBorder = if (tokens.isBlueGlass) tokens.border else if (isDark) Color(0xFF3B82F6).copy(alpha = 0.55f) else Color(0xFFBFDBFE)
+    val primarySoftBorder = if (isBlueGlass) tokens.borderStrong else if (isDark) Color(0xFF3B82F6).copy(alpha = 0.55f) else Color(0xFFBFDBFE)
     val textPrimary = tokens.textPrimary
     val textSecondary = tokens.textSecondary
+    val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        Scaffold(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(screenBg),
-            containerColor = screenBg,
-            topBar = {
-                Surface(
-                    color = surfaceBg,
-                    shadowElevation = 2.dp,
-                    border = BorderStroke(0.6.dp, borderColor),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+        BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                topBar = {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .background(
+                                if (isBlueGlass) Brush.verticalGradient(listOf(Color(0xB8EAF4FF), Color.Transparent))
+                                else Brush.verticalGradient(listOf(surfaceBg, surfaceBg))
+                            )
                             .statusBarsPadding()
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -148,16 +148,17 @@ fun YouTubeCreateRoomScreen(
                         Surface(
                             onClick = { if (!isCreating) onBack() },
                             shape = CircleShape,
-                            color = subtleBg,
-                            border = BorderStroke(1.dp, borderColor),
-                            modifier = Modifier.size(38.dp)
+                            color = if (isBlueGlass) Color(0xECFFFFFF) else subtleBg,
+                            border = BorderStroke(1.dp, if (isBlueGlass) Color.White else borderColor),
+                            shadowElevation = if (isBlueGlass) 4.dp else 1.dp,
+                            modifier = Modifier.size(40.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.ArrowForward,
                                     contentDescription = "رجوع",
                                     tint = primaryBlue,
-                                    modifier = Modifier.size(19.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
@@ -165,8 +166,8 @@ fun YouTubeCreateRoomScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "إنشاء غرفة يوتيوب",
-                                fontSize = 17.5.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.ExtraBold,
                                 fontFamily = TajawalFontFamily,
                                 color = textPrimary
                             )
@@ -180,330 +181,237 @@ fun YouTubeCreateRoomScreen(
                             )
                         }
 
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(Color(0xFF1D4ED8), Color(0xFF2563EB), Color(0xFF0EA5E9))
-                                    )
-                                ),
-                            contentAlignment = Alignment.Center
+                        BlueGlassHexIconBadge(
+                            icon = Icons.Default.SmartDisplay,
+                            size = 50.dp
+                        )
+                    }
+                },
+                bottomBar = {
+                    val barShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .shadow(
+                                elevation = if (isBlueGlass) 14.dp else 6.dp,
+                                shape = barShape,
+                                ambientColor = primaryBlue.copy(alpha = 0.22f),
+                                spotColor = primaryBlue.copy(alpha = 0.25f)
+                            )
+                            .clip(barShape)
+                            .background(
+                                if (isBlueGlass) Brush.verticalGradient(listOf(Color(0xF5FFFFFF), Color(0xEBEBF4FF)))
+                                else Brush.verticalGradient(listOf(surfaceBg, surfaceBg))
+                            )
+                            .border(1.dp, if (isBlueGlass) Color.White.copy(alpha = 0.92f) else borderColor, barShape)
+                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp + bottomInset)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.SmartDisplay,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
+                            BlueGlassSecondaryButton(
+                                text = "إلغاء",
+                                onClick = { if (!isCreating) onBack() },
+                                enabled = !isCreating,
+                                height = 48.dp,
+                                cornerRadius = 16.dp,
+                                contentColor = textPrimary,
+                                modifier = Modifier.weight(0.42f)
+                            )
+
+                            BlueGlassPrimaryButton(
+                                text = if (isCreating) "جاري الإنشاء..." else "إنشاء وبدء المشاهدة",
+                                icon = if (isCreating) null else Icons.Default.PlayArrow,
+                                loading = isCreating,
+                                enabled = !isCreating,
+                                height = 48.dp,
+                                cornerRadius = 16.dp,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    if (isCreating) return@BlueGlassPrimaryButton
+                                    isCreating = true
+                                    try {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    } catch (_: Throwable) {}
+                                    val appCtx = context.applicationContext
+                                    val initialVideoId = extractedVideoId ?: ""
+                                    val initialVideoTitle = if (extractedVideoId != null) {
+                                        "فيديو يوتيوب مختار"
+                                    } else {
+                                        "بانتظار اختيار فيديو"
+                                    }
+                                    YouTubeRoomManager.createRealRoom(
+                                        context = appCtx,
+                                        title = roomTitle,
+                                        privacyMode = selectedPrivacy,
+                                        initialVideoId = initialVideoId,
+                                        initialVideoTitle = initialVideoTitle
+                                    ) { result ->
+                                        if (!isScreenActive) return@createRealRoom
+                                        isCreating = false
+                                        result.onSuccess { createdRoom ->
+                                            try {
+                                                Toast.makeText(
+                                                    appCtx,
+                                                    "تم إنشاء الغرفة بنجاح (${createdRoom.roomCode})",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } catch (_: Throwable) {}
+                                            try {
+                                                onRoomCreated(createdRoom, false)
+                                            } catch (_: Throwable) {}
+                                        }.onFailure { err ->
+                                            try {
+                                                Toast.makeText(
+                                                    appCtx,
+                                                    err.message ?: "تعذر إنشاء الغرفة",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } catch (_: Throwable) {}
+                                        }
+                                    }
+                                }
                             )
                         }
                     }
                 }
-            },
-            bottomBar = {
-                Surface(
-                    color = surfaceBg,
-                    shadowElevation = 6.dp,
-                    border = BorderStroke(0.75.dp, borderColor),
-                    modifier = Modifier.fillMaxWidth()
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    // Hero Glass Summary Banner
+                    BlueGlassSurfaceCard(
+                        cornerRadius = 22.dp,
+                        elevation = 6.dp,
+                        showCornerWave = true,
+                        accentBorder = true,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        OutlinedButton(
-                            onClick = { if (!isCreating) onBack() },
-                            enabled = !isCreating,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, borderColor),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = subtleBg,
-                                contentColor = textPrimary
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .weight(0.45f)
-                                .height(40.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "إلغاء",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = TajawalFontFamily,
-                                maxLines = 1
-                            )
-                        }
-
-                        Button(
-                            onClick = {
-                                if (isCreating) return@Button
-                                isCreating = true
-                                try {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                } catch (_: Throwable) {}
-                                val appCtx = context.applicationContext
-                                val initialVideoId = extractedVideoId ?: ""
-                                val initialVideoTitle = if (extractedVideoId != null) {
-                                    "فيديو يوتيوب مختار"
-                                } else {
-                                    "بانتظار اختيار فيديو"
-                                }
-                                YouTubeRoomManager.createRealRoom(
-                                    context = appCtx,
-                                    title = roomTitle,
-                                    privacyMode = selectedPrivacy,
-                                    initialVideoId = initialVideoId,
-                                    initialVideoTitle = initialVideoTitle
-                                ) { result ->
-                                    if (!isScreenActive) return@createRealRoom
-                                    isCreating = false
-                                    result.onSuccess { createdRoom ->
-                                        try {
-                                            Toast.makeText(
-                                                appCtx,
-                                                "تم إنشاء الغرفة بنجاح (${createdRoom.roomCode})",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        } catch (_: Throwable) {}
-                                        try {
-                                            onRoomCreated(createdRoom, false)
-                                        } catch (_: Throwable) {}
-                                    }.onFailure { err ->
-                                        try {
-                                            Toast.makeText(
-                                                appCtx,
-                                                err.message ?: "تعذر إنشاء الغرفة",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        } catch (_: Throwable) {}
-                                    }
-                                }
-                            },
-                            enabled = !isCreating,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(40.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = primaryBlue,
-                                disabledContainerColor = primaryBlue.copy(alpha = 0.6f)
-                            )
-                        ) {
-                            if (isCreating) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "جاري الإنشاء...",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                            } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(tokens.primaryLight, tokens.primary, tokens.primaryDark)
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Default.PlayArrow,
+                                    imageVector = Icons.Default.LiveTv,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(22.dp)
                                 )
-                                Spacer(modifier = Modifier.width(5.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "إنشاء وبدء المشاهدة",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    text = "غرفة متزامنة مع الصوت والكاميرا",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    color = textPrimary
+                                )
+                                Text(
+                                    text = "يمكنك دعوة أصدقائك من إعدادات الغرفة بعد الدخول مباشرة.",
+                                    fontSize = 11.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textSecondary
                                 )
                             }
                         }
                     }
-                }
-            }
-        ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                // Sleek Unified Summary Banner matching Messenger-Blue Theme
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = primarySoft,
-                    border = BorderStroke(1.dp, primarySoftBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+
+                    // Card 1: Room Name
+                    BlueGlassSectionHeader(title = "هوية الغرفة", icon = Icons.Default.Edit)
+                    BlueGlassSurfaceCard(
+                        cornerRadius = 22.dp,
+                        elevation = 5.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(primaryBlue),
-                            contentAlignment = Alignment.Center
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.LiveTv,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "غرفة متزامنة مع الصوت والكاميرا",
+                                text = "اسم الغرفة",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = textPrimary
                             )
-                            Text(
-                                text = "يمكنك دعوة أصدقائك من إعدادات الغرفة بعد الدخول مباشرة.",
-                                fontSize = 11.sp,
-                                fontFamily = TajawalFontFamily,
-                                color = textSecondary
-                            )
-                        }
-                    }
-                }
-
-                // Card 1: Room Name
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = surfaceBg,
-                    border = BorderStroke(1.dp, borderColor),
-                    shadowElevation = 1.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(primarySoft),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Edit,
-                                    contentDescription = null,
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            Text(
-                                text = "اسم الغرفة",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = textPrimary
-                            )
-                        }
-
-                        OutlinedTextField(
-                            value = roomTitle,
-                            onValueChange = { roomTitle = it },
-                            placeholder = {
-                                Text(
-                                    text = "مثال: سهرة أفلام الأصدقاء",
-                                    fontSize = 12.5.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textSecondary
-                                )
-                            },
-                            trailingIcon = {
-                                if (roomTitle.isNotEmpty() && !isCreating) {
-                                    IconButton(onClick = { roomTitle = "" }) {
-                                        Icon(
-                                            imageVector = Icons.Default.Close,
-                                            contentDescription = "مسح",
-                                            tint = textSecondary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                            OutlinedTextField(
+                                value = roomTitle,
+                                onValueChange = { roomTitle = it },
+                                placeholder = {
+                                    Text(
+                                        text = "مثال: سهرة أفلام الأصدقاء",
+                                        fontSize = 12.5.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textSecondary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = primaryBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (roomTitle.isNotEmpty() && !isCreating) {
+                                        IconButton(onClick = { roomTitle = "" }) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "مسح",
+                                                tint = textSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            singleLine = true,
-                            enabled = !isCreating,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = textPrimary,
-                                unfocusedTextColor = textPrimary,
-                                focusedBorderColor = primaryBlue,
-                                unfocusedBorderColor = borderColor,
-                                focusedContainerColor = inputContainerBg,
-                                unfocusedContainerColor = inputContainerBg,
-                                cursorColor = primaryBlue
-                            )
-                        )
-                    }
-                }
-
-                // Card 2: Privacy Mode (Balanced 2x2 Grid)
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = surfaceBg,
-                    border = BorderStroke(1.dp, borderColor),
-                    shadowElevation = 1.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(primarySoft),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Shield,
-                                    contentDescription = null,
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(16.dp)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                singleLine = true,
+                                enabled = !isCreating,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = textPrimary,
+                                    unfocusedTextColor = textPrimary,
+                                    focusedBorderColor = primaryBlue,
+                                    unfocusedBorderColor = borderColor,
+                                    focusedContainerColor = inputContainerBg,
+                                    unfocusedContainerColor = inputContainerBg,
+                                    cursorColor = primaryBlue
                                 )
-                            }
-                            Text(
-                                text = "خصوصية الغرفة",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = textPrimary
                             )
                         }
+                    }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Card 2: Privacy Mode (Balanced 2x2 Grid)
+                    BlueGlassSectionHeader(title = "خصوصية الغرفة", icon = Icons.Default.Shield)
+                    BlueGlassSurfaceCard(
+                        cornerRadius = 22.dp,
+                        elevation = 5.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             privacyOptions.chunked(2).forEach { rowItems ->
                                 Row(
                                     modifier = Modifier
@@ -520,12 +428,13 @@ fun YouTubeCreateRoomScreen(
                                                     selectedPrivacy = option.mode
                                                 }
                                             },
-                                            shape = RoundedCornerShape(15.dp),
-                                            color = if (isSelected) primarySoft else subtleBg,
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = if (isSelected) primarySoft else inputContainerBg,
                                             border = BorderStroke(
-                                                width = if (isSelected) 1.5.dp else 1.dp,
+                                                width = if (isSelected) 1.6.dp else 1.dp,
                                                 color = if (isSelected) primaryBlue else borderColor
                                             ),
+                                            shadowElevation = if (isSelected && isBlueGlass) 4.dp else 0.dp,
                                             modifier = Modifier
                                                 .weight(if (rowItems.size == 1) 2f else 1f)
                                                 .fillMaxHeight()
@@ -541,10 +450,14 @@ fun YouTubeCreateRoomScreen(
                                                 ) {
                                                     Box(
                                                         modifier = Modifier
-                                                            .size(32.dp)
-                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .size(34.dp)
+                                                            .clip(RoundedCornerShape(10.dp))
                                                             .background(
-                                                                if (isSelected) primaryBlue else surfaceBg
+                                                                if (isSelected) {
+                                                                    Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark))
+                                                                } else {
+                                                                    Brush.linearGradient(listOf(tokens.surfaceSolid, tokens.surfaceSolid))
+                                                                }
                                                             ),
                                                         contentAlignment = Alignment.Center
                                                     ) {
@@ -552,7 +465,7 @@ fun YouTubeCreateRoomScreen(
                                                             imageVector = option.icon,
                                                             contentDescription = option.title,
                                                             tint = if (isSelected) Color.White else textSecondary,
-                                                            modifier = Modifier.size(17.dp)
+                                                            modifier = Modifier.size(18.dp)
                                                         )
                                                     }
                                                     if (isSelected) {
@@ -560,7 +473,7 @@ fun YouTubeCreateRoomScreen(
                                                             imageVector = Icons.Default.CheckCircle,
                                                             contentDescription = null,
                                                             tint = primaryBlue,
-                                                            modifier = Modifier.size(17.dp)
+                                                            modifier = Modifier.size(18.dp)
                                                         )
                                                     }
                                                 }
@@ -578,7 +491,7 @@ fun YouTubeCreateRoomScreen(
                                                     fontSize = 10.5.sp,
                                                     fontFamily = TajawalFontFamily,
                                                     color = textSecondary,
-                                                    maxLines = 1,
+                                                    maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
@@ -588,143 +501,135 @@ fun YouTubeCreateRoomScreen(
                             }
                         }
                     }
-                }
 
-                // Card 3: Optional Initial YouTube Link
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = surfaceBg,
-                    border = BorderStroke(1.dp, borderColor),
-                    shadowElevation = 1.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    // Card 3: Optional Initial YouTube Link
+                    BlueGlassSectionHeader(title = "فيديو البداية (اختياري)", icon = Icons.Default.Link)
+                    BlueGlassSurfaceCard(
+                        cornerRadius = 22.dp,
+                        elevation = 5.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(primarySoft),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Link,
-                                    contentDescription = null,
-                                    tint = primaryBlue,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            Column {
-                                Text(
-                                    text = "رابط فيديو البداية (اختياري)",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textPrimary
-                                )
-                                Text(
-                                    text = "ألصق رابط يوتيوب الآن أو ابحث داخل الغرفة لاحقاً",
-                                    fontSize = 10.5.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textSecondary
-                                )
-                            }
-                        }
+                            Text(
+                                text = "ألصق رابط يوتيوب الآن أو ابحث داخل الغرفة لاحقاً",
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textSecondary
+                            )
 
-                        OutlinedTextField(
-                            value = videoUrlInput,
-                            onValueChange = { videoUrlInput = it },
-                            placeholder = {
-                                Text(
-                                    text = "https://youtu.be/... أو معرّف الفيديو",
-                                    fontSize = 12.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = textSecondary
-                                )
-                            },
-                            trailingIcon = {
-                                IconButton(
-                                    onClick = {
-                                        try {
-                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            val clip = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                                            if (clip.isNotBlank()) {
-                                                videoUrlInput = clip.trim()
-                                            }
-                                        } catch (_: Exception) {}
-                                    }
-                                ) {
+                            OutlinedTextField(
+                                value = videoUrlInput,
+                                onValueChange = { videoUrlInput = it },
+                                placeholder = {
+                                    Text(
+                                        text = "https://youtu.be/... أو معرّف الفيديو",
+                                        fontSize = 12.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textSecondary
+                                    )
+                                },
+                                leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Default.ContentPaste,
-                                        contentDescription = "لصق",
+                                        imageVector = Icons.Default.PlayCircleOutline,
+                                        contentDescription = null,
                                         tint = primaryBlue,
                                         modifier = Modifier.size(18.dp)
                                     )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            singleLine = true,
-                            enabled = !isCreating,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = textPrimary,
-                                unfocusedTextColor = textPrimary,
-                                focusedBorderColor = primaryBlue,
-                                unfocusedBorderColor = borderColor,
-                                focusedContainerColor = inputContainerBg,
-                                unfocusedContainerColor = inputContainerBg,
-                                cursorColor = primaryBlue
+                                },
+                                trailingIcon = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (videoUrlInput.isNotEmpty() && !isCreating) {
+                                            IconButton(onClick = { videoUrlInput = "" }, modifier = Modifier.size(32.dp)) {
+                                                Icon(Icons.Default.Close, contentDescription = "مسح", tint = textSecondary, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                try {
+                                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    val clip = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                                    if (clip.isNotBlank()) {
+                                                        videoUrlInput = clip.trim()
+                                                    }
+                                                } catch (_: Exception) {}
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ContentPaste,
+                                                contentDescription = "لصق",
+                                                tint = primaryBlue,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                singleLine = true,
+                                enabled = !isCreating,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = textPrimary,
+                                    unfocusedTextColor = textPrimary,
+                                    focusedBorderColor = primaryBlue,
+                                    unfocusedBorderColor = borderColor,
+                                    focusedContainerColor = inputContainerBg,
+                                    unfocusedContainerColor = inputContainerBg,
+                                    cursorColor = primaryBlue
+                                )
                             )
-                        )
 
-                        if (extractedVideoId != null) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = subtleBg,
-                                border = BorderStroke(1.dp, primarySoftBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            if (extractedVideoId != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = primarySoft.copy(alpha = 0.7f),
+                                    border = BorderStroke(1.dp, primarySoftBorder),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    AsyncImage(
-                                        model = "https://img.youtube.com/vi/$extractedVideoId/hqdefault.jpg",
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(width = 76.dp, height = 46.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(Color.Black)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "جاهز للتشغيل عند فتح الغرفة",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = primaryBlue
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = "https://img.youtube.com/vi/$extractedVideoId/hqdefault.jpg",
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(width = 80.dp, height = 48.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color.Black)
                                         )
-                                        Text(
-                                            text = "المعرّف: $extractedVideoId",
-                                            fontSize = 11.sp,
-                                            color = textSecondary
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "جاهز للتشغيل عند فتح الغرفة",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = primaryBlue
+                                            )
+                                            Text(
+                                                text = "المعرّف: $extractedVideoId",
+                                                fontSize = 11.sp,
+                                                color = textSecondary
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = null,
+                                            tint = primaryBlue,
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
             }
         }
     }

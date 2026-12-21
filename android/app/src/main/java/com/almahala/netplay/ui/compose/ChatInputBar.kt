@@ -320,20 +320,31 @@ fun ChatInputBar(
     var showEmojiPicker by remember { mutableStateOf(false) }
     val showAllLeftActions = text.isEmpty() || forceShowActionIcons
 
-    val messengerBlue = Color(0xFF006AFF)
-    val messengerPillBg = Color(0xFFF0F2F5)
+    val tokens = appTokens()
+    val messengerBlue = tokens.primary
+    val messengerPillBg = if (tokens.isBlueGlass) tokens.pillBg else tokens.surfaceVariant
+    val barBg = if (tokens.isBlueGlass) Color(0xF0F6FAFF) else tokens.surface
     val quickEmojis = remember { listOf("👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "👏", "🥰", "🤝", "🌹", "💯") }
+    val sendOnEnterEnabled = com.almahala.netplay.AppSettingsManager.isSendOnEnterState.value
+    val chatFontSp = com.almahala.netplay.AppSettingsManager.chatFontSizeState.value.coerceIn(12f, 24f)
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(Color.White)
+            .background(barBg)
+            .border(
+                width = 0.6.dp,
+                color = if (tokens.isBlueGlass) Color.White.copy(alpha = 0.9f) else tokens.border,
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+            )
+            .navigationBarsPadding()
+            .imePadding()
     ) {
         if (showEmojiPicker && !isRecording) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFFF8FAFC))
+                    .background(if (tokens.isBlueGlass) tokens.primarySoft.copy(alpha = 0.5f) else tokens.surfaceVariant)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -528,13 +539,14 @@ fun ChatInputBar(
                         }
                     }
 
-                    // 2. Center Messenger Pill Input ("رسالة" + smiley button)
+                    // 2. Center Glass Pill Input ("رسالة" + smiley button)
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 38.dp)
+                            .heightIn(min = 40.dp)
                             .clip(RoundedCornerShape(22.dp))
                             .background(messengerPillBg, RoundedCornerShape(22.dp))
+                            .border(1.dp, tokens.border.copy(alpha = if (tokens.isBlueGlass) 0.85f else 0.6f), RoundedCornerShape(22.dp))
                             .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -546,18 +558,35 @@ fun ChatInputBar(
                                 onTyping()
                             },
                             modifier = Modifier.weight(1f),
-                            maxLines = 4,
+                            singleLine = sendOnEnterEnabled,
+                            maxLines = if (sendOnEnterEnabled) 1 else 4,
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                imeAction = if (sendOnEnterEnabled) androidx.compose.ui.text.input.ImeAction.Send else androidx.compose.ui.text.input.ImeAction.Default
+                            ),
+                            keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                                onSend = {
+                                    if (sendOnEnterEnabled) {
+                                        val trimmed = text.trim()
+                                        if (trimmed.isNotEmpty()) {
+                                            onSendText(trimmed)
+                                            text = ""
+                                            forceShowActionIcons = false
+                                            showEmojiPicker = false
+                                        }
+                                    }
+                                }
+                            ),
                             textStyle = TextStyle(
-                                fontSize = 15.5.sp,
+                                fontSize = chatFontSp.sp,
                                 fontFamily = TajawalFontFamily,
-                                color = Color(0xFF050505)
+                                color = tokens.textPrimary
                             ),
                             cursorBrush = SolidColor(messengerBlue),
                             decorationBox = { innerTextField ->
                                 if (text.isEmpty()) {
                                     Text(
                                         text = "رسالة",
-                                        color = Color(0xFF65676B),
+                                        color = tokens.textSecondary,
                                         fontSize = 15.sp,
                                         fontFamily = TajawalFontFamily
                                     )
@@ -635,15 +664,15 @@ fun ChatInputBar(
         ModalBottomSheet(
             onDismissRequest = { showAttachments = false },
             sheetState = sheetState,
-            containerColor = Color.White,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             dragHandle = {
                 Box(
                     modifier = Modifier
                         .padding(vertical = 10.dp)
-                        .width(40.dp)
+                        .width(42.dp)
                         .height(4.dp)
-                        .background(Color(0xFFCBD5E1), CircleShape)
+                        .background(tokens.borderStrong, CircleShape)
                 )
             }
         ) {
@@ -684,6 +713,7 @@ fun AttachmentGrid(
     onDismiss: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val tokens = appTokens()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -694,7 +724,7 @@ fun AttachmentGrid(
             fontFamily = TajawalFontFamily,
             fontWeight = FontWeight.Bold,
             fontSize = 17.sp,
-            color = Color(0xFF0F172A),
+            color = tokens.textPrimary,
             modifier = Modifier.padding(bottom = 16.dp)
         )
 
@@ -776,7 +806,7 @@ fun AttachmentIcon(
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
-            color = Color(0xFF0F172A),
+            color = appTokens().textPrimary,
             fontFamily = TajawalFontFamily,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,

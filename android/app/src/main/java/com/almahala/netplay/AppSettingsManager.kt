@@ -346,11 +346,15 @@ fun applyStatusBar(activity: Activity, edgeToEdge: Boolean) {
             WindowCompat.setDecorFitsSystemWindows(window, false)
             window.statusBarColor = android.graphics.Color.TRANSPARENT
             window.navigationBarColor = android.graphics.Color.TRANSPARENT
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
             insetsController.isAppearanceLightStatusBars = !isDarkNow
             insetsController.isAppearanceLightNavigationBars = !isDarkNow
         } else {
             WindowCompat.setDecorFitsSystemWindows(window, true)
-            val barColor = if (isDarkNow) "#0F172A" else "#F6FAFF"
+            val barColor = if (isDarkNow) "#0F172A" else "#E9F3FF"
             window.statusBarColor = android.graphics.Color.parseColor(barColor)
             window.navigationBarColor = android.graphics.Color.parseColor(barColor)
             insetsController.isAppearanceLightStatusBars = !isDarkNow

@@ -151,11 +151,11 @@ fun BlueGlassWaveBackground(
 
                 if (showBottomWaves) {
                     val bWave = Path().apply {
-                        moveTo(0f, h * 0.91f)
+                        moveTo(0f, h * 0.90f)
                         cubicTo(
-                            w * 0.30f, h * 0.855f,
-                            w * 0.70f, h * 0.96f,
-                            w, h * 0.885f
+                            w * 0.28f, h * 0.84f,
+                            w * 0.68f, h * 0.945f,
+                            w, h * 0.875f
                         )
                         lineTo(w, h)
                         lineTo(0f, h)
@@ -165,11 +165,32 @@ fun BlueGlassWaveBackground(
                         path = bWave,
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color(0xFF77C4FF).copy(alpha = 0.13f),
-                                Color(0xFF3A92FF).copy(alpha = 0.08f)
+                                Color(0xFF77C4FF).copy(alpha = 0.20f),
+                                Color(0xFF3A92FF).copy(alpha = 0.14f)
                             ),
-                            start = Offset(0f, h * 0.89f),
+                            start = Offset(0f, h * 0.87f),
                             end = Offset(w, h)
+                        )
+                    )
+                    val bWave2 = Path().apply {
+                        moveTo(0f, h * 0.94f)
+                        cubicTo(
+                            w * 0.35f, h * 0.985f,
+                            w * 0.72f, h * 0.90f,
+                            w, h * 0.945f
+                        )
+                        lineTo(w, h)
+                        lineTo(0f, h)
+                        close()
+                    }
+                    drawPath(
+                        path = bWave2,
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color(0xFF0878F9).copy(alpha = 0.10f),
+                                Color(0xFF66C2FF).copy(alpha = 0.16f),
+                                Color(0xFF0878F9).copy(alpha = 0.10f)
+                            )
                         )
                     )
                 }
@@ -1132,3 +1153,139 @@ fun ThemePreviewSwatch(
         }
     }
 }
+
+/**
+ * Glossy Blue Glass primary pill button used across room-creation flows, lobbies, and dialogs.
+ */
+@Composable
+fun BlueGlassPrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    height: Dp = 46.dp,
+    fontSize: androidx.compose.ui.unit.TextUnit = 13.5.sp,
+    cornerRadius: Dp = 16.dp
+) {
+    val tokens = appTokens()
+    val shape = RoundedCornerShape(cornerRadius)
+    val canInteract = enabled && !loading
+    Box(
+        modifier = modifier
+            .height(height)
+            .shadow(
+                elevation = if (canInteract && tokens.isBlueGlass) 8.dp else 2.dp,
+                shape = shape,
+                ambientColor = tokens.primary.copy(alpha = 0.35f),
+                spotColor = tokens.primary.copy(alpha = 0.40f)
+            )
+            .clip(shape)
+            .background(
+                if (canInteract) {
+                    Brush.horizontalGradient(
+                        colors = listOf(tokens.primaryLight, tokens.primary, tokens.primaryDark)
+                    )
+                } else {
+                    Brush.horizontalGradient(
+                        colors = listOf(tokens.primary.copy(alpha = 0.48f), tokens.primaryDark.copy(alpha = 0.48f))
+                    )
+                }
+            )
+            .border(1.dp, Color.White.copy(alpha = if (canInteract) 0.55f else 0.25f), shape)
+            .clickable(enabled = canInteract, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (loading) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            } else if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            }
+            Text(
+                text = text,
+                fontSize = fontSize,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = Color.White,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Translucent Blue Glass secondary pill button paired with BlueGlassPrimaryButton.
+ */
+@Composable
+fun BlueGlassSecondaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    height: Dp = 46.dp,
+    fontSize: androidx.compose.ui.unit.TextUnit = 13.sp,
+    cornerRadius: Dp = 16.dp,
+    contentColor: Color? = null
+) {
+    val tokens = appTokens()
+    val shape = RoundedCornerShape(cornerRadius)
+    val fg = contentColor ?: tokens.primary
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(shape)
+            .background(if (tokens.isBlueGlass) tokens.pillBg else tokens.primarySoft)
+            .border(
+                width = 1.dp,
+                color = if (tokens.isBlueGlass) tokens.borderStrong.copy(alpha = 0.72f) else tokens.primary.copy(alpha = 0.35f),
+                shape = shape
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (enabled) fg else fg.copy(alpha = 0.5f),
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            }
+            Text(
+                text = text,
+                fontSize = fontSize,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = if (enabled) fg else fg.copy(alpha = 0.5f),
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+

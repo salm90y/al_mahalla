@@ -3,13 +3,15 @@
         <!-- Keep system status bar visible on all screens -->
         <item name="android:windowFullscreen">false</item>
         <item name="android:windowContentOverlay">@null</item>
-        <!-- Transparent status bar so header gradient flows directly behind system icons -->
+        <!-- Transparent system bars so Blue Glass theme flows edge-to-edge behind top & bottom phone bars -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
-        <!-- Light/white icons (clock, wifi, battery) for dark theme -->
-        <item name="android:windowLightStatusBar" tools:targetApi="m">false</item>
-        <item name="android:windowBackground">#F8FAFC</item>
+        <item name="android:enforceStatusBarContrast" tools:targetApi="q">false</item>
+        <item name="android:enforceNavigationBarContrast" tools:targetApi="q">false</item>
+        <item name="android:windowLightStatusBar" tools:targetApi="m">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">true</item>
+        <item name="android:windowBackground">#F3F8FF</item>
     </style>
     <style name="Theme.PS1Netplay.Fullscreen" parent="Theme.AlMahala.Fullscreen" />
 </resources>

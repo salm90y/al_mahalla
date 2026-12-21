@@ -54,29 +54,30 @@ fun AppBottomNavigationBar(
     val isBlueGlass = tokens.isBlueGlass
     val barShape = if (isBlueGlass) RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp) else RoundedCornerShape(0.dp)
 
+    val navBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(if (isBlueGlass) Color.Transparent else tokens.navBarBg)
-            .navigationBarsPadding(),
+            .background(Color.Transparent),
         contentAlignment = Alignment.BottomCenter
     ) {
-        // Main Navigation Bar Container
+        // Main Navigation Bar Container extending cleanly behind system gesture/3-button bar
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(66.dp)
+                .height(66.dp + navBottomInset)
                 .shadow(
                     elevation = if (isBlueGlass) 14.dp else 2.dp,
                     shape = barShape,
-                    ambientColor = if (isBlueGlass) Color(0xFF0878F9).copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.08f),
-                    spotColor = if (isBlueGlass) Color(0xFF0878F9).copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.08f)
+                    ambientColor = if (isBlueGlass) tokens.primary.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.08f),
+                    spotColor = if (isBlueGlass) tokens.primary.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.08f)
                 )
                 .clip(barShape)
                 .background(
                     if (isBlueGlass) {
                         Brush.verticalGradient(
-                            colors = listOf(Color(0xF5FFFFFF), Color(0xEBEDF5FF))
+                            colors = listOf(Color(0xEEFFFFFF), Color(0xE8EAF4FF), Color(0xF0DFEEFF))
                         )
                     } else {
                         Brush.verticalGradient(listOf(tokens.navBarBg, tokens.navBarBg))
@@ -87,6 +88,7 @@ fun AppBottomNavigationBar(
                     color = if (isBlueGlass) Color.White.copy(alpha = 0.92f) else tokens.navBarBorder,
                     shape = barShape
                 )
+                .padding(bottom = navBottomInset)
         ) {
             Row(
                 modifier = Modifier
@@ -128,11 +130,12 @@ fun AppBottomNavigationBar(
             }
         }
 
-        // Center Floating Glass Orb Button (الغرف)
+        // Center Floating Glass Orb Button (الغرف) positioned relative to the icon row above system inset
         val isRoomsSelected = currentRoute == BottomTab.Rooms.route
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
+                .padding(bottom = navBottomInset)
                 .offset(y = (-12).dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
