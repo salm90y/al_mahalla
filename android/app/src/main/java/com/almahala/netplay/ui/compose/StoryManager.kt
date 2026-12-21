@@ -1,8 +1,23 @@
 package com.almahala.netplay.ui.compose
 
 import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
+
+enum class StoryType {
+    PHOTO,
+    TEXT
+}
+
+enum class StoryPrivacyMode(val label: String, val subtitle: String) {
+    ALL("جهات اتصالي", "جميع أصدقائك وجهات اتصالك"),
+    EXCEPT("باستثناء...", "إخفاء الحالة عن أشخاص محددين"),
+    ONLY("المشاركة فقط مع...", "مشاركة الحالة مع أشخاص مختارين فقط")
+}
 
 data class UserStory(
     val id: String,
@@ -11,71 +26,60 @@ data class UserStory(
     val avatarUrl: String,
     val mediaUrl: String,
     val caption: String,
-    val timestamp: Long
+    val timestamp: Long,
+    val type: StoryType = StoryType.PHOTO,
+    val bgStyleIndex: Int = 0,
+    val fontStyleIndex: Int = 0,
+    val privacyMode: String = StoryPrivacyMode.ALL.name,
+    val viewerNames: List<String> = emptyList()
+)
+
+data class StoryUserGroup(
+    val userKey: String,
+    val userId: String,
+    val userName: String,
+    val avatarUrl: String,
+    val stories: List<UserStory>,
+    val latestTimestamp: Long,
+    val hasUnviewed: Boolean
 )
 
 object StoryManager {
     private const val PREFS_NAME = "user_stories_storage"
     private const val KEY_STORIES = "active_stories_list"
+    private const val KEY_VIEWED_IDS = "viewed_story_ids"
+    private const val KEY_PRIVACY_MODE = "story_privacy_mode"
+    private const val KEY_PRIVACY_EXCEPT = "story_privacy_except_ids"
+    private const val KEY_PRIVACY_ONLY = "story_privacy_only_ids"
+    private const val EXPIRY_LIMIT_MS = 24 * 60 * 60 * 1000L
+
+    var storyRevision by mutableIntStateOf(0)
+        private set
+
+    val textGradients: List<List<Color>> = listOf(
+        listOf(Color(0xFF0A6BFF), Color(0xFF38BDF8)),
+        listOf(Color(0xFF0F2027), Color(0xFF203A43), Color(0xFF2C5364)),
+        listOf(Color(0xFF667EEA), Color(0xFF764BA2)),
+        listOf(Color(0xFF11998E), Color(0xFF38EF7D)),
+        listOf(Color(0xFFFF512F), Color(0xFFDD2476)),
+        listOf(Color(0xFFF7971E), Color(0xFFFFD200)),
+        listOf(Color(0xFF141E30), Color(0xFF243B55)),
+        listOf(Color(0xFF0575E6), Color(0xFF021B79))
+    )
 
     private fun getPrefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun getAllStories(context: Context): List<UserStory> {
-        val raw = getPrefs(context).getString(KEY_STORIES, null) ?: return emptyList()
-        val list = mutableListOf<UserStory>()
-        try {
-            val array = JSONArray(raw)
-            val now = System.currentTimeMillis()
-            val expiryLimit = 24 * 60 * 60 * 1000L // 24 hours
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                val time = obj.optLong("timestamp", 0)
-                // Filter out stories older than 24 hours if needed
-                if (now - time < expiryLimit || time == 0L) {
-                    list.add(
-                        UserStory(
-                            id = obj.optString("id"),
-                            userId = obj.optString("userId"),
-                            userName = obj.optString("userName"),
-                            avatarUrl = obj.optString("avatarUrl"),
-                            mediaUrl = obj.optString("mediaUrl"),
-                            caption = obj.optString("caption"),
-                            timestamp = time
-                        )
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return list
+    private fun bumpRevision() {
+        storyRevision++
     }
 
-    fun saveStory(
-        context: Context,
-        userId: String,
-        userName: String,
-        avatarUrl: String,
-        mediaUrl: String,
-        caption: String
-    ) {
-        val current = getAllStories(context).toMutableList()
-        // Remove previous story for this user to keep latest
-        current.removeAll { it.userId == userId || (it.userName.isNotBlank() && it.userName.equals(userName, ignoreCase = true)) }
-        val newStory = UserStory(
-            id = "story_${System.currentTimeMillis()}",
-            userId = userId,
-            userName = userName,
-            avatarUrl = avatarUrl,
-            mediaUrl = mediaUrl,
-            caption = caption,
-            timestamp = System.currentTimeMillis()
-        )
-        current.add(0, newStory)
-
+    private fun persistStories(context: Context, list: List<UserStory>) {
         val array = JSONArray()
-        current.forEach { s ->
+        list.forEach { s ->
+            val viewersJson = JSONArray().apply {
+                s.viewerNames.forEach { put(it) }
+            }
             val obj = JSONObject().apply {
                 put("id", s.id)
                 put("userId", s.userId)
@@ -84,21 +88,232 @@ object StoryManager {
                 put("mediaUrl", s.mediaUrl)
                 put("caption", s.caption)
                 put("timestamp", s.timestamp)
+                put("type", s.type.name)
+                put("bgStyleIndex", s.bgStyleIndex)
+                put("fontStyleIndex", s.fontStyleIndex)
+                put("privacyMode", s.privacyMode)
+                put("viewerNames", viewersJson)
             }
             array.put(obj)
         }
         getPrefs(context).edit().putString(KEY_STORIES, array.toString()).apply()
+        bumpRevision()
+    }
+
+    fun getAllStories(context: Context): List<UserStory> {
+        val raw = getPrefs(context).getString(KEY_STORIES, null) ?: return emptyList()
+        val list = mutableListOf<UserStory>()
+        var expiredRemoved = false
+        try {
+            val array = JSONArray(raw)
+            val now = System.currentTimeMillis()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val time = obj.optLong("timestamp", 0L)
+                if (time == 0L || now - time < EXPIRY_LIMIT_MS) {
+                    val typeStr = obj.optString("type", StoryType.PHOTO.name)
+                    val parsedType = runCatching { StoryType.valueOf(typeStr) }.getOrDefault(StoryType.PHOTO)
+                    val viewersArr = obj.optJSONArray("viewerNames")
+                    val viewers = mutableListOf<String>()
+                    if (viewersArr != null) {
+                        for (v in 0 until viewersArr.length()) {
+                            val name = viewersArr.optString(v).trim()
+                            if (name.isNotBlank()) viewers.add(name)
+                        }
+                    }
+                    list.add(
+                        UserStory(
+                            id = obj.optString("id"),
+                            userId = obj.optString("userId"),
+                            userName = obj.optString("userName"),
+                            avatarUrl = obj.optString("avatarUrl"),
+                            mediaUrl = obj.optString("mediaUrl"),
+                            caption = obj.optString("caption"),
+                            timestamp = time,
+                            type = parsedType,
+                            bgStyleIndex = obj.optInt("bgStyleIndex", 0),
+                            fontStyleIndex = obj.optInt("fontStyleIndex", 0),
+                            privacyMode = obj.optString("privacyMode", StoryPrivacyMode.ALL.name),
+                            viewerNames = viewers
+                        )
+                    )
+                } else {
+                    expiredRemoved = true
+                }
+            }
+            if (expiredRemoved) {
+                persistStories(context, list)
+            }
+        } catch (_: Exception) {}
+        return list.sortedByDescending { it.timestamp }
+    }
+
+    fun saveStory(
+        context: Context,
+        userId: String,
+        userName: String,
+        avatarUrl: String,
+        mediaUrl: String,
+        caption: String,
+        type: StoryType = StoryType.PHOTO,
+        bgStyleIndex: Int = 0,
+        fontStyleIndex: Int = 0,
+        privacyMode: StoryPrivacyMode = getPrivacyMode(context)
+    ): UserStory {
+        val current = getAllStories(context).toMutableList()
+        val newStory = UserStory(
+            id = "story_${System.currentTimeMillis()}_${(100..999).random()}",
+            userId = userId,
+            userName = userName,
+            avatarUrl = avatarUrl,
+            mediaUrl = mediaUrl,
+            caption = caption,
+            timestamp = System.currentTimeMillis(),
+            type = type,
+            bgStyleIndex = bgStyleIndex,
+            fontStyleIndex = fontStyleIndex,
+            privacyMode = privacyMode.name,
+            viewerNames = emptyList()
+        )
+        current.add(0, newStory)
+        persistStories(context, current)
+        return newStory
+    }
+
+    fun deleteStory(context: Context, storyId: String) {
+        val current = getAllStories(context).toMutableList()
+        val changed = current.removeAll { it.id == storyId }
+        if (changed) {
+            persistStories(context, current)
+        }
+    }
+
+    fun getViewedIds(context: Context): Set<String> {
+        return getPrefs(context).getStringSet(KEY_VIEWED_IDS, emptySet())?.toSet() ?: emptySet()
+    }
+
+    fun isViewed(context: Context, storyId: String): Boolean {
+        return getViewedIds(context).contains(storyId)
+    }
+
+    fun markStoryViewed(context: Context, storyId: String, viewerName: String = "") {
+        val prefs = getPrefs(context)
+        val currentViewed = prefs.getStringSet(KEY_VIEWED_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        val addedViewed = currentViewed.add(storyId)
+        if (addedViewed) {
+            prefs.edit().putStringSet(KEY_VIEWED_IDS, currentViewed).apply()
+        }
+        val cleanViewer = viewerName.trim()
+        if (cleanViewer.isNotBlank()) {
+            val all = getAllStories(context).toMutableList()
+            val idx = all.indexOfFirst { it.id == storyId }
+            if (idx >= 0) {
+                val existing = all[idx]
+                if (existing.viewerNames.none { it.equals(cleanViewer, ignoreCase = true) }) {
+                    all[idx] = existing.copy(viewerNames = existing.viewerNames + cleanViewer)
+                    persistStories(context, all)
+                    return
+                }
+            }
+        }
+        if (addedViewed) {
+            bumpRevision()
+        }
+    }
+
+    fun getStoriesForUser(context: Context, userId: String, userName: String): List<UserStory> {
+        return getAllStories(context).filter {
+            (userId.isNotBlank() && it.userId.equals(userId, ignoreCase = true)) ||
+                (userName.isNotBlank() && it.userName.equals(userName, ignoreCase = true))
+        }.sortedBy { it.timestamp }
     }
 
     fun getStoryForUser(context: Context, userId: String, userName: String): UserStory? {
-        val stories = getAllStories(context)
-        return stories.firstOrNull { 
-            (userId.isNotBlank() && it.userId == userId) || 
-            (userName.isNotBlank() && it.userName.equals(userName, ignoreCase = true)) 
+        return getAllStories(context).firstOrNull {
+            (userId.isNotBlank() && it.userId.equals(userId, ignoreCase = true)) ||
+                (userName.isNotBlank() && it.userName.equals(userName, ignoreCase = true))
         }
     }
 
     fun hasActiveStory(context: Context, userId: String, userName: String): Boolean {
+        val _rev = storyRevision
         return getStoryForUser(context, userId, userName) != null
+    }
+
+    fun hasUnviewedStory(context: Context, userId: String, userName: String): Boolean {
+        val _rev = storyRevision
+        val viewed = getViewedIds(context)
+        val userStories = getStoriesForUser(context, userId, userName)
+        return userStories.any { !viewed.contains(it.id) }
+    }
+
+    fun getStoriesGroupedByUser(context: Context): List<StoryUserGroup> {
+        val viewed = getViewedIds(context)
+        val all = getAllStories(context)
+        val grouped = LinkedHashMap<String, MutableList<UserStory>>()
+        all.forEach { story ->
+            val key = story.userId.trim().lowercase().ifBlank { story.userName.trim().lowercase() }
+            if (key.isNotBlank()) {
+                grouped.getOrPut(key) { mutableListOf() }.add(story)
+            }
+        }
+        return grouped.map { (key, list) ->
+            val sortedAsc = list.sortedBy { it.timestamp }
+            val latest = sortedAsc.last()
+            StoryUserGroup(
+                userKey = key,
+                userId = latest.userId,
+                userName = latest.userName,
+                avatarUrl = latest.avatarUrl,
+                stories = sortedAsc,
+                latestTimestamp = latest.timestamp,
+                hasUnviewed = sortedAsc.any { !viewed.contains(it.id) }
+            )
+        }.sortedByDescending { it.latestTimestamp }
+    }
+
+    fun getPrivacyMode(context: Context): StoryPrivacyMode {
+        val raw = getPrefs(context).getString(KEY_PRIVACY_MODE, StoryPrivacyMode.ALL.name)
+        return runCatching { StoryPrivacyMode.valueOf(raw ?: StoryPrivacyMode.ALL.name) }
+            .getOrDefault(StoryPrivacyMode.ALL)
+    }
+
+    fun setPrivacyMode(context: Context, mode: StoryPrivacyMode) {
+        getPrefs(context).edit().putString(KEY_PRIVACY_MODE, mode.name).apply()
+        bumpRevision()
+    }
+
+    fun getPrivacyExcludedIds(context: Context): Set<String> =
+        getPrefs(context).getStringSet(KEY_PRIVACY_EXCEPT, emptySet())?.toSet() ?: emptySet()
+
+    fun setPrivacyExcludedIds(context: Context, ids: Set<String>) {
+        getPrefs(context).edit().putStringSet(KEY_PRIVACY_EXCEPT, ids).apply()
+        bumpRevision()
+    }
+
+    fun getPrivacyOnlyIds(context: Context): Set<String> =
+        getPrefs(context).getStringSet(KEY_PRIVACY_ONLY, emptySet())?.toSet() ?: emptySet()
+
+    fun setPrivacyOnlyIds(context: Context, ids: Set<String>) {
+        getPrefs(context).edit().putStringSet(KEY_PRIVACY_ONLY, ids).apply()
+        bumpRevision()
+    }
+
+    fun formatRelativeArabicTime(timestamp: Long): String {
+        if (timestamp <= 0L) return "الآن"
+        val diff = (System.currentTimeMillis() - timestamp).coerceAtLeast(0L)
+        val minutes = diff / 60_000L
+        val hours = diff / 3_600_000L
+        return when {
+            minutes < 1L -> "الآن"
+            minutes == 1L -> "منذ دقيقة"
+            minutes == 2L -> "منذ دقيقتين"
+            minutes in 3L..10L -> "منذ $minutes دقائق"
+            minutes < 60L -> "منذ $minutes دقيقة"
+            hours == 1L -> "منذ ساعة"
+            hours == 2L -> "منذ ساعتين"
+            hours in 3L..10L -> "منذ $hours ساعات"
+            else -> "منذ $hours ساعة"
+        }
     }
 }

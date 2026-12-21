@@ -1,7 +1,14 @@
 package com.almahala.netplay.ui.compose
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.ContactsContract
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -22,9 +29,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -43,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.layout.ContentScale
+import androidx.core.content.ContextCompat
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
@@ -54,8 +65,62 @@ import com.almahala.netplay.UserProfile
 import com.almahala.netplay.model.FriendItem
 import com.almahala.netplay.model.FriendRequestItem
 import com.almahala.netplay.network.CloudflareClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+
+private data class DeviceContactItem(
+    val id: String,
+    val name: String,
+    val phone: String,
+    val normalizedPhone: String
+)
+
+private fun loadRealDeviceContacts(context: Context): List<DeviceContactItem> {
+    val result = mutableListOf<DeviceContactItem>()
+    val seenPhones = HashSet<String>()
+    try {
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone._ID,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            projection,
+            null,
+            null,
+            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY} ASC"
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone._ID)
+            val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY)
+            val phoneIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+            while (cursor.moveToNext()) {
+                val rawName = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
+                val rawPhone = if (phoneIdx >= 0) cursor.getString(phoneIdx)?.trim().orEmpty() else ""
+                if (rawPhone.isBlank()) continue
+                val normalized = rawPhone.replace(Regex("[^0-9+]"), "")
+                val dedupKey = normalized.takeLast(9).ifBlank { normalized }
+                if (dedupKey.isBlank() || !seenPhones.add(dedupKey)) continue
+                val id = if (idIdx >= 0) cursor.getString(idIdx).orEmpty() else dedupKey
+                result.add(
+                    DeviceContactItem(
+                        id = id.ifBlank { dedupKey },
+                        name = rawName.ifBlank { rawPhone },
+                        phone = rawPhone,
+                        normalizedPhone = normalized
+                    )
+                )
+            }
+        }
+    } catch (_: SecurityException) {
+        return emptyList()
+    } catch (_: Exception) {
+        return emptyList()
+    }
+    return result.sortedBy { it.name.lowercase() }
+}
 
 @Composable
 fun FriendsScreen(
@@ -64,11 +129,36 @@ fun FriendsScreen(
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
-    var selectedTab by remember { mutableStateOf(0) } // 0: الأصدقاء, 1: طلبات الصداقة
-    val tabs = listOf("الأصدقاء", "طلبات الصداقة")
+    var selectedTab by remember { mutableStateOf(0) } // 0: الأصدقاء, 1: طلبات الصداقة, 2: جهات الاتصال
+    val tabs = listOf("الأصدقاء", "طلبات الصداقة", "جهات الاتصال")
     var friendsSearchQuery by remember { mutableStateOf("") }
     var friendsList by remember { mutableStateOf<List<FriendItem>>(CloudflareClient.getLocalFriends(context)) }
     var requestsList by remember { mutableStateOf<List<FriendRequestItem>>(CloudflareClient.getLocalIncomingRequests(context)) }
+
+    var hasContactsPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var deviceContacts by remember { mutableStateOf<List<DeviceContactItem>>(emptyList()) }
+    var isLoadingContacts by remember { mutableStateOf(false) }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasContactsPermission = granted
+        if (!granted) {
+            Toast.makeText(context, "يرجى السماح بصلاحية جهات الاتصال لعرض الأرقام المحفوظة", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(selectedTab, hasContactsPermission) {
+        if (selectedTab == 2 && hasContactsPermission && deviceContacts.isEmpty()) {
+            isLoadingContacts = true
+            deviceContacts = withContext(Dispatchers.IO) { loadRealDeviceContacts(context) }
+            isLoadingContacts = false
+        }
+    }
 
     // Thin search state directly below friend requests / tabs
     var accountSearchText by remember { mutableStateOf("") }
@@ -173,6 +263,11 @@ fun FriendsScreen(
     val filteredFriends = friendsList.filter {
         friendsSearchQuery.isEmpty() || it.name.contains(friendsSearchQuery, ignoreCase = true)
     }
+    val filteredDeviceContacts = deviceContacts.filter {
+        friendsSearchQuery.isBlank() ||
+            it.name.contains(friendsSearchQuery, ignoreCase = true) ||
+            it.phone.contains(friendsSearchQuery, ignoreCase = true)
+    }
 
     val friendsTokens = appTokens()
     Scaffold(
@@ -227,10 +322,10 @@ fun FriendsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = tabName,
-                                fontSize = 15.sp,
+                                fontSize = 14.sp,
                                 fontFamily = TajawalFontFamily,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) Color(0xFF2563EB) else Color(0xFF64748B)
+                                fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Light,
+                                color = if (isSelected) friendsTokens.primary else friendsTokens.textSecondary
                             )
                             if (index == 1 && requestsList.isNotEmpty()) {
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -317,14 +412,16 @@ fun FriendsScreen(
                             if (accountSearchText.isEmpty()) {
                                 Text(
                                     text = when {
+                                        selectedTab == 2 -> "ابحث في الأرقام المحفوظة بالاسم أو الرقم..."
                                         isSearchBlockedByAdmin -> "البحث عن الأصدقاء معطّل من الإدارة"
                                         isCallerAdmin -> "ابحث عن صديق بالاسم أو @اليوزر أو البريد..."
                                         isExactUsernameOnly -> "أدخل اسم المستخدم كاملاً (@username)..."
                                         else -> "ابحث عن صديق باليوزر..."
                                     },
                                     fontSize = 13.sp,
+                                    fontWeight = FontWeight.Light,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isSearchBlockedByAdmin) Color(0xFFEF4444) else friendSearchTokens.textSecondary
+                                    color = if (isSearchBlockedByAdmin && selectedTab != 2) Color(0xFFEF4444) else friendSearchTokens.textSecondary
                                 )
                             }
                             innerTextField()
@@ -351,9 +448,9 @@ fun FriendsScreen(
                 }
             }
 
-            // 4. Dropdown search results list directly below the search field
+            // 4. Dropdown search results list directly below the search field (hidden on Device Contacts tab)
             AnimatedVisibility(
-                visible = accountSearchText.isNotBlank(),
+                visible = selectedTab != 2 && accountSearchText.isNotBlank(),
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
@@ -576,7 +673,215 @@ fun FriendsScreen(
                 }
             }
 
-            // 5. Main Content: Friends List or Friend Requests with clean empty states (No "إضافة صديق" button)
+            // 5. Main Content: Friends List, Friend Requests, or Real Saved Device Contacts
+            if (selectedTab == 2) {
+                if (!hasContactsPermission) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        BlueGlassSurfaceCard(
+                            cornerRadius = 24.dp,
+                            modifier = Modifier.padding(horizontal = 24.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(72.dp)
+                                        .clip(CircleShape)
+                                        .background(friendsTokens.primarySoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Contacts,
+                                        contentDescription = null,
+                                        tint = friendsTokens.primary,
+                                        modifier = Modifier.size(34.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = "جهات الاتصال المحفوظة",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    fontFamily = TajawalFontFamily,
+                                    color = friendsTokens.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "اسمح للتطبيق بقراءة الأرقام المحفوظة على جهازك للتواصل السريع أو إرسال دعوة.",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Light,
+                                    fontFamily = TajawalFontFamily,
+                                    color = friendsTokens.textSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(18.dp))
+                                BlueGlassPrimaryButton(
+                                    text = "السماح بعرض جهات الاتصال",
+                                    icon = Icons.Default.Contacts,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                } else if (isLoadingContacts) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = friendsTokens.primary)
+                    }
+                } else if (filteredDeviceContacts.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(horizontal = 32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Contacts,
+                                contentDescription = null,
+                                tint = friendsTokens.primary.copy(alpha = 0.6f),
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "لا توجد أرقام محفوظة مطابقة",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Normal,
+                                fontFamily = TajawalFontFamily,
+                                color = friendsTokens.textPrimary
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp)
+                    ) {
+                        items(filteredDeviceContacts, key = { it.id + "_" + it.normalizedPhone }) { contact ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(46.dp)
+                                            .clip(CircleShape)
+                                            .background(friendsTokens.primarySoft),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = contact.name.take(1).uppercase().ifEmpty { "#" },
+                                            fontSize = 17.sp,
+                                            fontWeight = FontWeight.Normal,
+                                            color = friendsTokens.primary,
+                                            fontFamily = TajawalFontFamily
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = contact.name,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Normal,
+                                            color = friendsTokens.textPrimary,
+                                            fontFamily = TajawalFontFamily,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = contact.phone,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Light,
+                                            color = friendsTokens.textSecondary,
+                                            fontFamily = TajawalFontFamily,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Surface(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${contact.normalizedPhone}")))
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            color = friendsTokens.primarySoft,
+                                            border = BorderStroke(1.dp, friendsTokens.border),
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Default.Call, contentDescription = "اتصال", tint = friendsTokens.primary, modifier = Modifier.size(17.dp))
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${contact.normalizedPhone}")))
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            color = friendsTokens.primarySoft,
+                                            border = BorderStroke(1.dp, friendsTokens.border),
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Default.Sms, contentDescription = "رسالة", tint = friendsTokens.primary, modifier = Modifier.size(17.dp))
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                val share = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, "انضم إليّ في تطبيق المحلة للمحادثات والمشاهدة الجماعية!")
+                                                }
+                                                runCatching { context.startActivity(Intent.createChooser(share, "دعوة ${contact.name}")) }
+                                            },
+                                            shape = CircleShape,
+                                            color = friendsTokens.primarySoft,
+                                            border = BorderStroke(1.dp, friendsTokens.border),
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Default.Share, contentDescription = "دعوة", tint = friendsTokens.primary, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 78.dp, end = 20.dp),
+                                    thickness = 0.6.dp,
+                                    color = friendsTokens.border.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
             val showEmpty = (selectedTab == 0 && filteredFriends.isEmpty() && accountSearchText.isBlank()) || (selectedTab == 1 && requestsList.isEmpty())
 
             if (showEmpty) {
@@ -664,60 +969,74 @@ fun FriendsScreen(
                                             },
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        val friendHasStory = remember(friend.id, friend.name, StoryManager.storyRevision) {
+                                            StoryManager.hasActiveStory(context, friend.id, friend.name)
+                                        }
+                                        val friendHasUnviewed = remember(friend.id, friend.name, StoryManager.storyRevision) {
+                                            friendHasStory && StoryManager.hasUnviewedStory(context, friend.id, friend.name)
+                                        }
                                         Box(
-                                            modifier = Modifier.size(48.dp)
+                                            modifier = Modifier.size(50.dp)
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .clip(CircleShape)
-                                                    .background(Color(0xFFEEF4FB)),
-                                                contentAlignment = Alignment.Center
+                                            StoryAvatarRing(
+                                                hasStory = friendHasStory,
+                                                hasUnviewed = friendHasUnviewed,
+                                                ringWidth = 2.dp,
+                                                innerPadding = 1.5.dp,
+                                                modifier = Modifier.fillMaxSize()
                                             ) {
-                                                val friendAvatarModel = CloudflareClient.resolveAvatarModel(context, friend.avatarUrl, friend.id, friend.username)
-                                                val friendInitial = friend.name.take(1).uppercase().ifEmpty { "ص" }
-                                                if (friendAvatarModel.toString().isNotBlank()) {
-                                                    SubcomposeAsyncImage(
-                                                        model = ImageRequest.Builder(context)
-                                                            .data(friendAvatarModel)
-                                                            .crossfade(true)
-                                                            .diskCachePolicy(CachePolicy.ENABLED)
-                                                            .memoryCachePolicy(CachePolicy.ENABLED)
-                                                            .build(),
-                                                        contentDescription = friend.name,
-                                                        modifier = Modifier
-                                                            .fillMaxSize()
-                                                            .clip(CircleShape),
-                                                        contentScale = ContentScale.Crop,
-                                                        loading = {
-                                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                                Text(friendInitial, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clip(CircleShape)
+                                                        .background(Color(0xFFEEF4FB)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    val friendAvatarModel = CloudflareClient.resolveAvatarModel(context, friend.avatarUrl, friend.id, friend.username)
+                                                    val friendInitial = friend.name.take(1).uppercase().ifEmpty { "ص" }
+                                                    if (friendAvatarModel.toString().isNotBlank()) {
+                                                        SubcomposeAsyncImage(
+                                                            model = ImageRequest.Builder(context)
+                                                                .data(friendAvatarModel)
+                                                                .crossfade(true)
+                                                                .diskCachePolicy(CachePolicy.ENABLED)
+                                                                .memoryCachePolicy(CachePolicy.ENABLED)
+                                                                .build(),
+                                                            contentDescription = friend.name,
+                                                            modifier = Modifier
+                                                                .fillMaxSize()
+                                                                .clip(CircleShape),
+                                                            contentScale = ContentScale.Crop,
+                                                            loading = {
+                                                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                                    Text(friendInitial, fontSize = 18.sp, fontWeight = FontWeight.Normal, color = friendsTokens.primary, fontFamily = TajawalFontFamily)
+                                                                }
+                                                            },
+                                                            error = {
+                                                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                                    Text(friendInitial, fontSize = 18.sp, fontWeight = FontWeight.Normal, color = friendsTokens.primary, fontFamily = TajawalFontFamily)
+                                                                }
                                                             }
-                                                        },
-                                                        error = {
-                                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                                Text(friendInitial, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2563EB), fontFamily = TajawalFontFamily)
-                                                            }
-                                                        }
-                                                    )
-                                                } else {
-                                                    Text(
-                                                        text = friendInitial,
-                                                        fontSize = 18.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color(0xFF2563EB),
-                                                        fontFamily = TajawalFontFamily
-                                                    )
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = friendInitial,
+                                                            fontSize = 18.sp,
+                                                            fontWeight = FontWeight.Normal,
+                                                            color = friendsTokens.primary,
+                                                            fontFamily = TajawalFontFamily
+                                                        )
+                                                    }
                                                 }
                                             }
 
                                             // Presence Dot (Green if online, Red if offline)
                                             Box(
                                                 modifier = Modifier
-                                                    .size(12.dp)
+                                                    .size(11.dp)
                                                     .align(Alignment.BottomEnd)
                                                     .background(if (friend.isOnline) Color(0xFF10B981) else Color(0xFFEF4444), CircleShape)
-                                                    .border(2.dp, Color.White, CircleShape)
+                                                    .border(1.8.dp, Color.White, CircleShape)
                                             )
                                         }
 
@@ -727,14 +1046,15 @@ fun FriendsScreen(
                                             Text(
                                                 text = friend.name,
                                                 fontSize = 16.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFF0F172A),
+                                                fontWeight = FontWeight.Normal,
+                                                color = friendsTokens.textPrimary,
                                                 fontFamily = TajawalFontFamily
                                             )
                                             Spacer(modifier = Modifier.height(2.dp))
                                             Text(
                                                 text = if (friend.isOnline) "متصل" else "غير متصل",
-                                                fontSize = 12.sp,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Light,
                                                 color = if (friend.isOnline) Color(0xFF10B981) else Color(0xFFEF4444),
                                                 fontFamily = TajawalFontFamily
                                             )
@@ -880,15 +1200,16 @@ fun FriendsScreen(
                                             Text(
                                                 text = reqDisplayName,
                                                 fontSize = 16.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFF0F172A),
+                                                fontWeight = FontWeight.Normal,
+                                                color = friendsTokens.textPrimary,
                                                 fontFamily = TajawalFontFamily
                                             )
                                             Spacer(modifier = Modifier.height(2.dp))
                                             Text(
                                                 text = "يريد إضافتك كصديق",
-                                                fontSize = 12.sp,
-                                                color = Color(0xFF64748B),
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Light,
+                                                color = friendsTokens.textSecondary,
                                                 fontFamily = TajawalFontFamily
                                             )
                                         }
@@ -947,6 +1268,7 @@ fun FriendsScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

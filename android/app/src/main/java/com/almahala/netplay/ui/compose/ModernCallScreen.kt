@@ -332,13 +332,15 @@ private fun MessengerVideoCallStage(
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFF0A0E17),
-                        Color(0xFF141B2D),
-                        Color(0xFF090C14)
+                if (showRemoteFullVideo) {
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFF07162C), Color(0xFF0D274D), Color(0xFF061326))
                     )
-                )
+                } else {
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFFD8EBFF), Color(0xFFEFF6FF), Color(0xFFD4E8FF))
+                    )
+                }
             )
     ) {
         // 1. Full-Screen Remote Video Layer
@@ -369,24 +371,32 @@ private fun MessengerVideoCallStage(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
-                    modifier = Modifier.size(152.dp),
+                    modifier = Modifier.size(164.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (callState == CallState.OUTGOING || callState == CallState.RINGING || callState == CallState.CONNECTING) {
                         Box(
                             modifier = Modifier
-                                .size((134 * haloScale).dp)
+                                .size((142 * haloScale).dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF0084FF).copy(alpha = 0.16f))
-                                .border(1.5.dp, Color(0xFF0084FF).copy(alpha = 0.35f), CircleShape)
+                                .background(Color(0xFF0878F9).copy(alpha = 0.14f))
+                                .border(1.5.dp, Color(0xFF55B7FF).copy(alpha = 0.45f), CircleShape)
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(116.dp)
+                            .size(120.dp)
+                            .shadow(14.dp, CircleShape, ambientColor = Color(0xFF0878F9).copy(alpha = 0.28f), spotColor = Color(0xFF0878F9).copy(alpha = 0.30f))
                             .clip(CircleShape)
-                            .background(Color(0xFF1E293B))
-                            .border(2.5.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+                            .background(Color.White)
+                            .border(
+                                width = 2.5.dp,
+                                brush = Brush.linearGradient(listOf(Color(0xFF7EC8FF), Color(0xFF0878F9))),
+                                shape = CircleShape
+                            )
+                            .padding(3.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEAF3FF)),
                         contentAlignment = Alignment.Center
                     ) {
                         CallTargetAvatarImage(
@@ -394,7 +404,7 @@ private fun MessengerVideoCallStage(
                             liveAvatarUrl = liveAvatarUrl,
                             effectiveTargetId = effectiveTargetId,
                             callerName = callerName,
-                            iconSizeDp = 56
+                            iconSizeDp = 58
                         )
                     }
                 }
@@ -404,9 +414,9 @@ private fun MessengerVideoCallStage(
                 Text(
                     text = callerName.ifBlank { "مستخدم" },
                     fontSize = 25.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.Normal,
                     fontFamily = TajawalFontFamily,
-                    color = Color.White,
+                    color = Color(0xFF0F2544),
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -417,12 +427,12 @@ private fun MessengerVideoCallStage(
                 Text(
                     text = if (callState == CallState.CONNECTED) "$statusText • $timeFormatted" else statusText,
                     fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.Light,
                     fontFamily = TajawalFontFamily,
                     color = if (callState == CallState.ENDED || callState == CallState.REJECTED || callState == CallState.FAILED) {
-                        Color(0xFFFCA5A5)
+                        Color(0xFFDC2626)
                     } else {
-                        Color.White.copy(alpha = 0.78f)
+                        Color(0xFF33557D)
                     },
                     textAlign = TextAlign.Center
                 )
@@ -463,7 +473,7 @@ private fun MessengerVideoCallStage(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left Group (Switch Camera & Add Person + More, Messenger style)
+            // Left Group (More & Add Person — duplicate flip camera removed; lives once in bottom dock)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -471,17 +481,14 @@ private fun MessengerVideoCallStage(
                 MessengerTopCircleIcon(
                     icon = Icons.Default.MoreHoriz,
                     contentDescription = "خيارات",
+                    isLightStage = !showRemoteFullVideo,
                     onClick = onOpenMore
                 )
                 MessengerTopCircleIcon(
                     icon = Icons.Default.PersonAdd,
                     contentDescription = "إضافة شخص",
+                    isLightStage = !showRemoteFullVideo,
                     onClick = onOpenAddPerson
-                )
-                MessengerTopCircleIcon(
-                    icon = Icons.Default.FlipCameraAndroid,
-                    contentDescription = "تبديل الكاميرا",
-                    onClick = onSwitchCamera
                 )
             }
 
@@ -515,6 +522,7 @@ private fun MessengerVideoCallStage(
             MessengerTopCircleIcon(
                 icon = Icons.Default.KeyboardArrowDown,
                 contentDescription = "تصغير المكالمة",
+                isLightStage = !showRemoteFullVideo,
                 onClick = onMinimize
             )
         }
@@ -617,9 +625,9 @@ private fun MessengerVideoCallStage(
         ) {
             Surface(
                 shape = RoundedCornerShape(38.dp),
-                color = Color(0xD91E2025),
-                shadowElevation = 16.dp,
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+                color = if (showRemoteFullVideo) Color(0xCC0D2342) else Color(0xE8FFFFFF),
+                shadowElevation = 14.dp,
+                border = BorderStroke(1.2.dp, if (showRemoteFullVideo) Color(0xFF7EC8FF).copy(alpha = 0.35f) else Color(0xFF9AC5FC).copy(alpha = 0.72f))
             ) {
                 Row(
                     modifier = Modifier
@@ -627,15 +635,17 @@ private fun MessengerVideoCallStage(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // 1. Camera Toggle (Messenger Video icon)
+                    val dockDefaultBg = if (showRemoteFullVideo) Color.White.copy(alpha = 0.16f) else Color(0xFFE8F2FF)
+                    val dockDefaultTint = if (showRemoteFullVideo) Color.White else Color(0xFF0A5BD3)
+                    // 1. Camera Toggle
                     MessengerDockButton(
                         icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
                         contentDescription = "الكاميرا",
                         isHighlighted = isCameraOn,
-                        highlightBg = Color.White,
-                        highlightTint = Color(0xFF111827),
-                        defaultBg = Color.White.copy(alpha = 0.16f),
-                        defaultTint = Color.White,
+                        highlightBg = Color(0xFF0878F9),
+                        highlightTint = Color.White,
+                        defaultBg = dockDefaultBg,
+                        defaultTint = dockDefaultTint,
                         onClick = { onToggleCamera(!isCameraOn) }
                     )
 
@@ -644,8 +654,8 @@ private fun MessengerVideoCallStage(
                         icon = Icons.Default.Cameraswitch,
                         contentDescription = "تبديل الكاميرا",
                         isHighlighted = false,
-                        defaultBg = Color.White.copy(alpha = 0.16f),
-                        defaultTint = Color.White,
+                        defaultBg = dockDefaultBg,
+                        defaultTint = dockDefaultTint,
                         onClick = onSwitchCamera
                     )
 
@@ -654,10 +664,10 @@ private fun MessengerVideoCallStage(
                         icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
                         contentDescription = "مكبر الصوت",
                         isHighlighted = isSpeakerOn,
-                        highlightBg = Color.White,
-                        highlightTint = Color(0xFF111827),
-                        defaultBg = Color.White.copy(alpha = 0.16f),
-                        defaultTint = Color.White,
+                        highlightBg = Color(0xFF0878F9),
+                        highlightTint = Color.White,
+                        defaultBg = dockDefaultBg,
+                        defaultTint = dockDefaultTint,
                         onClick = { onToggleSpeaker(!isSpeakerOn) }
                     )
 
@@ -666,10 +676,10 @@ private fun MessengerVideoCallStage(
                         icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
                         contentDescription = "كتم الصوت",
                         isHighlighted = isMuted,
-                        highlightBg = Color.White,
-                        highlightTint = Color(0xFFEF4444),
-                        defaultBg = Color.White.copy(alpha = 0.16f),
-                        defaultTint = Color.White,
+                        highlightBg = Color(0xFFEF4444),
+                        highlightTint = Color.White,
+                        defaultBg = dockDefaultBg,
+                        defaultTint = dockDefaultTint,
                         onClick = { onToggleMute(!isMuted) }
                     )
 
@@ -699,21 +709,22 @@ private fun MessengerVideoCallStage(
 private fun MessengerTopCircleIcon(
     icon: ImageVector,
     contentDescription: String,
+    isLightStage: Boolean = false,
     onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .size(42.dp)
             .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.42f))
-            .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+            .background(if (isLightStage) Color.White.copy(alpha = 0.85f) else Color(0x800C1E38))
+            .border(1.dp, if (isLightStage) Color(0xFF9AC5FC).copy(alpha = 0.7f) else Color.White.copy(alpha = 0.22f), CircleShape)
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = Color.White,
+            tint = if (isLightStage) Color(0xFF0A5BD3) else Color.White,
             modifier = Modifier.size(22.dp)
         )
     }
@@ -772,10 +783,11 @@ private fun VoiceCallStage(
     onOpenMore: () -> Unit
 ) {
     val accentColor = when (callState) {
-        CallState.CONNECTED, CallState.RINGING -> Color(0xFF25D366)
+        CallState.CONNECTED -> Color(0xFF0878F9)
+        CallState.RINGING -> Color(0xFF38A3FF)
         CallState.RECONNECTING -> Color(0xFFF59E0B)
         CallState.BUSY, CallState.TIMEOUT, CallState.REJECTED, CallState.FAILED, CallState.ENDED -> Color(0xFFEF4444)
-        else -> Color(0xFF38BDF8)
+        else -> Color(0xFF0878F9)
     }
 
     val isLivePulse = callState == CallState.OUTGOING ||
@@ -827,24 +839,24 @@ private fun VoiceCallStage(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF071014),
-                        Color(0xFF0C1A22),
-                        Color(0xFF071117)
+                        Color(0xFFD8ECFF),
+                        Color(0xFFF0F7FF),
+                        Color(0xFFD5E9FF)
                     )
                 )
             )
     ) {
-        // Subtle Instagram-style ambient radial glow behind profile
+        // Subtle Blue Glass ambient radial glow behind profile
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 120.dp)
-                .size(320.dp)
+                .size(340.dp)
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
-                            accentColor.copy(alpha = 0.16f),
-                            Color(0xFF0E7490).copy(alpha = 0.06f),
+                            accentColor.copy(alpha = 0.22f),
+                            Color(0xFF7EC8FF).copy(alpha = 0.14f),
                             Color.Transparent
                         )
                     )
@@ -860,7 +872,7 @@ private fun VoiceCallStage(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // 1. Top WhatsApp + Instagram Bar
+            // 1. Top Blue Glass Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -884,11 +896,12 @@ private fun VoiceCallStage(
                     )
                 }
 
-                // Encrypted Voice Call Pill
+                // Encrypted Voice Call Glass Pill
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = Color.White.copy(alpha = 0.08f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+                    color = Color.White.copy(alpha = 0.78f),
+                    border = BorderStroke(1.dp, Color(0xFF9AC5FC).copy(alpha = 0.65f)),
+                    shadowElevation = 3.dp
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -898,15 +911,15 @@ private fun VoiceCallStage(
                         Icon(
                             imageVector = Icons.Default.Lock,
                             contentDescription = null,
-                            tint = Color(0xFF25D366),
+                            tint = Color(0xFF0878F9),
                             modifier = Modifier.size(13.dp)
                         )
                         Text(
                             text = "مكالمة صوتية مشفرة",
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.Light,
                             fontFamily = TajawalFontFamily,
-                            color = Color.White.copy(alpha = 0.86f)
+                            color = Color(0xFF0F2544)
                         )
                     }
                 }
@@ -918,20 +931,20 @@ private fun VoiceCallStage(
                 )
             }
 
-            // 2. Center Profile Showcase with Concentric Pulsing Halos
+            // 2. Center Profile Showcase with Concentric Sky-Blue Pulsing Halos
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier.padding(vertical = 8.dp)
             ) {
                 Box(
-                    modifier = Modifier.size(196.dp),
+                    modifier = Modifier.size(204.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (isLivePulse) {
                         Box(
                             modifier = Modifier
-                                .size(144.dp)
+                                .size(148.dp)
                                 .scale(ring1Scale)
                                 .alpha(ring1Alpha)
                                 .clip(CircleShape)
@@ -939,33 +952,31 @@ private fun VoiceCallStage(
                         )
                         Box(
                             modifier = Modifier
-                                .size(144.dp)
+                                .size(148.dp)
                                 .scale(ring2Scale)
                                 .alpha(ring2Alpha)
                                 .clip(CircleShape)
-                                .background(accentColor.copy(alpha = 0.22f))
+                                .background(accentColor.copy(alpha = 0.16f))
                         )
                     }
 
-                    // Crisp outer border ring
+                    // Crisp outer glass ring
                     Box(
                         modifier = Modifier
-                            .size(146.dp)
+                            .size(148.dp)
+                            .shadow(16.dp, CircleShape, ambientColor = Color(0xFF0878F9).copy(alpha = 0.25f), spotColor = Color(0xFF0878F9).copy(alpha = 0.28f))
                             .clip(CircleShape)
-                            .background(Color(0xFF102029))
+                            .background(Color.White)
                             .border(
                                 width = 2.5.dp,
                                 brush = Brush.linearGradient(
-                                    colors = listOf(
-                                        accentColor,
-                                        Color(0xFF38BDF8)
-                                    )
+                                    colors = listOf(Color(0xFF7EC8FF), accentColor)
                                 ),
                                 shape = CircleShape
                             )
                             .padding(4.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF162733)),
+                            .background(Color(0xFFEAF3FF)),
                         contentAlignment = Alignment.Center
                     ) {
                         CallTargetAvatarImage(
@@ -982,10 +993,10 @@ private fun VoiceCallStage(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(end = 26.dp, bottom = 22.dp)
-                            .size(22.dp)
+                            .size(20.dp)
                             .clip(CircleShape)
                             .background(accentColor)
-                            .border(3.dp, Color(0xFF0C1A22), CircleShape)
+                            .border(3.dp, Color.White, CircleShape)
                     )
                 }
 
@@ -993,10 +1004,10 @@ private fun VoiceCallStage(
 
                 Text(
                     text = callerName.ifBlank { "مستخدم" },
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 27.sp,
+                    fontWeight = FontWeight.Normal,
                     fontFamily = TajawalFontFamily,
-                    color = Color.White,
+                    color = Color(0xFF0F2544),
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -1004,11 +1015,12 @@ private fun VoiceCallStage(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Live status / duration badge
+                // Live status / duration glass pill
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = accentColor.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+                    color = Color.White.copy(alpha = 0.80f),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+                    shadowElevation = 2.dp
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
@@ -1029,10 +1041,10 @@ private fun VoiceCallStage(
                             } else {
                                 statusText.ifBlank { "جاري الاتصال..." }
                             },
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Normal,
                             fontFamily = TajawalFontFamily,
-                            color = Color.White
+                            color = Color(0xFF0F2544)
                         )
                     }
                 }
@@ -1042,12 +1054,13 @@ private fun VoiceCallStage(
                 Text(
                     text = if (isMuted) "الميكروفون مكتوم" else if (isSpeakerOn) "مكبر الصوت نشط • HD" else "سماعة المكالمات • HD",
                     fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Light,
                     fontFamily = TajawalFontFamily,
-                    color = Color.White.copy(alpha = 0.58f)
+                    color = Color(0xFF476A94)
                 )
             }
 
-            // 3. Bottom WhatsApp + Instagram Dark Frosted Dock & Hang-Up Orb
+            // 3. Bottom Blue Glass Frosted Dock & End Call Orb
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1058,9 +1071,9 @@ private fun VoiceCallStage(
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(32.dp),
-                    color = Color(0xCC13222B),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                    shadowElevation = 18.dp
+                    color = Color(0xE0FFFFFF),
+                    border = BorderStroke(1.2.dp, Color(0xFF9AC5FC).copy(alpha = 0.70f)),
+                    shadowElevation = 12.dp
                 ) {
                     Row(
                         modifier = Modifier
@@ -1073,8 +1086,8 @@ private fun VoiceCallStage(
                             icon = if (isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
                             label = "مكبر الصوت",
                             isActive = isSpeakerOn,
-                            activeBgColor = Color.White,
-                            activeIconColor = Color(0xFF0B141A),
+                            activeBgColor = Color(0xFF0878F9),
+                            activeIconColor = Color.White,
                             onClick = { onToggleSpeaker(!isSpeakerOn) }
                         )
 
@@ -1082,7 +1095,7 @@ private fun VoiceCallStage(
                             icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
                             label = "فيديو",
                             isActive = isCameraOn,
-                            activeBgColor = Color(0xFF25D366),
+                            activeBgColor = Color(0xFF0878F9),
                             activeIconColor = Color.White,
                             onClick = { onToggleCamera(!isCameraOn) }
                         )
@@ -1113,14 +1126,14 @@ private fun VoiceCallStage(
                     Box(
                         modifier = Modifier
                             .size(72.dp)
-                            .shadow(16.dp, CircleShape, spotColor = Color(0x66EF4444))
+                            .shadow(14.dp, CircleShape, spotColor = Color(0x66EF4444))
                             .clip(CircleShape)
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(Color(0xFFFF453A), Color(0xFFDC2626))
                                 )
                             )
-                            .border(1.5.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                            .border(2.dp, Color.White.copy(alpha = 0.55f), CircleShape)
                             .clickable { onEndCall() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -1134,9 +1147,9 @@ private fun VoiceCallStage(
                     Text(
                         text = "إنهاء",
                         fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Normal,
                         fontFamily = TajawalFontFamily,
-                        color = Color.White.copy(alpha = 0.78f)
+                        color = Color(0xFF476A94)
                     )
                 }
             }
@@ -1154,15 +1167,15 @@ private fun VoiceTopGlassButton(
         modifier = Modifier
             .size(42.dp)
             .clip(CircleShape)
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+            .background(Color.White.copy(alpha = 0.85f))
+            .border(1.dp, Color(0xFF9AC5FC).copy(alpha = 0.65f), CircleShape)
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = Color.White,
+            tint = Color(0xFF0A5BD3),
             modifier = Modifier.size(21.dp)
         )
     }
@@ -1173,8 +1186,8 @@ private fun VoiceDockActionButton(
     icon: ImageVector,
     label: String,
     isActive: Boolean = false,
-    activeBgColor: Color = Color.White,
-    activeIconColor: Color = Color(0xFF0B141A),
+    activeBgColor: Color = Color(0xFF0878F9),
+    activeIconColor: Color = Color.White,
     onClick: () -> Unit
 ) {
     Column(
@@ -1186,10 +1199,10 @@ private fun VoiceDockActionButton(
             modifier = Modifier
                 .size(56.dp)
                 .clip(CircleShape)
-                .background(if (isActive) activeBgColor else Color.White.copy(alpha = 0.12f))
+                .background(if (isActive) activeBgColor else Color(0xFFEAF3FF))
                 .border(
                     width = 1.dp,
-                    color = if (isActive) activeBgColor else Color.White.copy(alpha = 0.14f),
+                    color = if (isActive) activeBgColor else Color(0xFF9AC5FC).copy(alpha = 0.6f),
                     shape = CircleShape
                 )
                 .clickable { onClick() },
@@ -1198,7 +1211,7 @@ private fun VoiceDockActionButton(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (isActive) activeIconColor else Color.White,
+                tint = if (isActive) activeIconColor else Color(0xFF0A5BD3),
                 modifier = Modifier.size(25.dp)
             )
         }
@@ -1207,8 +1220,8 @@ private fun VoiceDockActionButton(
             text = label,
             fontSize = 12.sp,
             fontFamily = TajawalFontFamily,
-            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-            color = if (isActive) Color.White else Color.White.copy(alpha = 0.78f),
+            fontWeight = if (isActive) FontWeight.Normal else FontWeight.Light,
+            color = if (isActive) Color(0xFF0F2544) else Color(0xFF476A94),
             textAlign = TextAlign.Center,
             maxLines = 1
         )

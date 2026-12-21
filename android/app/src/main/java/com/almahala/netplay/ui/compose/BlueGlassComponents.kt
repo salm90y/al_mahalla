@@ -1289,3 +1289,49 @@ fun BlueGlassSecondaryButton(
     }
 }
 
+/**
+ * Thin soft-blue circular story ring around user avatars whenever the user has an active status.
+ * Unviewed active stories show a soft glowing sky-blue ring; viewed stories show a muted blue-slate ring.
+ */
+@Composable
+fun StoryAvatarRing(
+    hasStory: Boolean,
+    hasUnviewed: Boolean = true,
+    ringWidth: Dp = 2.2.dp,
+    innerPadding: Dp = 2.dp,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val ringModifier = if (hasStory) {
+        val ringBrush = if (hasUnviewed) {
+            Brush.sweepGradient(
+                colors = listOf(
+                    Color(0xFF7EC8FF),
+                    Color(0xFF38A3FF),
+                    Color(0xFF60B6FF),
+                    Color(0xFF0878F9),
+                    Color(0xFF7EC8FF)
+                )
+            )
+        } else {
+            Brush.linearGradient(
+                colors = listOf(
+                    Color(0xFFB5CCE3),
+                    Color(0xFF94B4D4)
+                )
+            )
+        }
+        modifier
+            .border(width = ringWidth, brush = ringBrush, shape = CircleShape)
+            .padding(ringWidth + innerPadding)
+    } else {
+        modifier
+    }
+    Box(
+        modifier = ringModifier,
+        contentAlignment = Alignment.Center,
+        content = content
+    )
+}
+
+

@@ -3050,6 +3050,11 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
         context: Context,
         displayName: String,
         avatarUrl: String? = null,
+        username: String? = null,
+        phone: String? = null,
+        bio: String? = null,
+        region: String? = null,
+        location: String? = null,
         callback: (Boolean, com.almahala.netplay.UserProfile?) -> Unit
     ) {
         val token = getAuthToken(context)
@@ -3061,6 +3066,11 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
         val bodyObj = JSONObject().apply {
             if (displayName.isNotBlank()) put("display_name", displayName.trim())
             if (avatarUrl != null) put("avatar_url", avatarUrl.trim())
+            if (!username.isNullOrBlank()) put("username", username.trim())
+            if (!phone.isNullOrBlank()) put("phone", phone.trim())
+            if (bio != null) put("bio", bio.trim())
+            if (region != null) put("region", region.trim())
+            if (location != null) put("location", location.trim())
         }
         val body = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
         val request = Request.Builder()
@@ -3088,6 +3098,58 @@ fun searchUsers(context: Context, query: String, callback: (Boolean, List<com.al
                         } catch (_: Exception) {}
                     }
                     mainHandler.post { callback(false, null) }
+                }
+            }
+        })
+    }
+
+    fun changeMyPassword(
+        context: Context,
+        oldPassword: String,
+        newPassword: String,
+        callback: (Boolean, String) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrEmpty()) {
+            mainHandler.post { callback(false, "يرجى تسجيل الدخول أولاً لتغيير كلمة المرور") }
+            return
+        }
+        val url = "${getBaseUrl(context)}/users/change-password"
+        val bodyObj = JSONObject().apply {
+            put("current_password", oldPassword)
+            put("old_password", oldPassword)
+            put("new_password", newPassword)
+        }
+        val body = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+        val request = Request.Builder()
+            .url(url)
+            .post(body)
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, "تعذر الاتصال بالخادم لتغيير كلمة المرور") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = try { resp.body?.string().orEmpty() } catch (_: Exception) { "" }
+                    val serverMsg = try {
+                        val j = JSONObject(raw)
+                        j.optString("message").ifBlank { j.optString("error") }
+                    } catch (_: Exception) { "" }
+                    if (resp.isSuccessful) {
+                        val msg = serverMsg.ifBlank { "تم تغيير كلمة المرور بنجاح" }
+                        mainHandler.post { callback(true, msg) }
+                    } else {
+                        val msg = when (resp.code) {
+                            400 -> serverMsg.ifBlank { "البيانات المدخلة غير صالحة أو كلمة المرور قصيرة" }
+                            401, 403 -> serverMsg.ifBlank { "كلمة المرور الحالية غير صحيحة" }
+                            404 -> "ميزة تغيير كلمة المرور غير مفعّلة على الخادم حالياً"
+                            else -> serverMsg.ifBlank { "تعذر تغيير كلمة المرور (خطأ ${resp.code})" }
+                        }
+                        mainHandler.post { callback(false, msg) }
+                    }
                 }
             }
         })

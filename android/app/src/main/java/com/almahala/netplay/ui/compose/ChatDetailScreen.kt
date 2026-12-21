@@ -2578,7 +2578,9 @@ fun ChatTopBar(
                 )
             }
 
-            // Avatar (green dot shown ONLY when online, matching Messenger screenshots)
+            val hasUnviewedPeerStory = remember(targetUserId, userName, StoryManager.storyRevision) {
+                StoryManager.hasUnviewedStory(context, targetUserId, userName)
+            }
             Box(
                 modifier = Modifier
                     .size(40.dp)
@@ -2588,20 +2590,20 @@ fun ChatTopBar(
                     ) { onAvatarClick() },
                 contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(if (hasStory) 2.dp else 0.dp)
-                        .background(
-                            if (hasStory) Brush.sweepGradient(listOf(Color(0xFF006AFF), Color(0xFF5C4DFF), Color(0xFF006AFF)))
-                            else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)),
-                            CircleShape
-                        )
-                        .padding(if (hasStory) 2.dp else 0.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFE4E6EB)),
-                    contentAlignment = Alignment.Center
+                StoryAvatarRing(
+                    hasStory = hasStory,
+                    hasUnviewed = hasUnviewedPeerStory,
+                    ringWidth = 2.dp,
+                    innerPadding = 1.5.dp,
+                    modifier = Modifier.fillMaxSize()
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(CircleShape)
+                            .background(Color(0xFFE4E6EB)),
+                        contentAlignment = Alignment.Center
+                    ) {
                     val avatarModel = remember(avatarUrl, targetUserId, userName) {
                         CloudflareClient.resolveAvatarModel(context, avatarUrl, targetUserId, userName)
                     }
@@ -2654,6 +2656,7 @@ fun ChatTopBar(
                             fontFamily = TajawalFontFamily
                         )
                     }
+                }
                 }
                 if (isOnline) {
                     Box(
@@ -2940,120 +2943,41 @@ fun StoryViewerDialog(
     story: UserStory,
     onDismiss: () -> Unit
 ) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            securePolicy = com.almahala.netplay.AppSettingsManager.composeSecurePolicy()
-        )
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .height(520.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(Color(0xFF0F172A))
-        ) {
-            AsyncImage(
-                model = story.mediaUrl.ifEmpty { story.avatarUrl },
-                contentDescription = "Story Media",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
-            )
-
-            // Top gradient overlay
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(90.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.7f), Color.Transparent)
-                        )
-                    )
-            )
-
-            // Bottom gradient overlay
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(130.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
-                        )
-                    )
-            )
-
-            // Header info & close button
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    AsyncImage(
-                        model = story.avatarUrl,
-                        contentDescription = "Avatar",
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .border(1.5.dp, Color.White, CircleShape),
-                        contentScale = ContentScale.Crop
-                    )
-                    Column {
-                        Text(
-                            text = story.userName,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            fontFamily = TajawalFontFamily
-                        )
-                        Text(
-                            text = "الحالة اليومية",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 11.sp,
-                            fontFamily = TajawalFontFamily
-                        )
-                    }
+    val context = LocalContext.current
+    val myUser = remember { com.almahala.netplay.UserManager.getCurrentUser(context) }
+    val myId = myUser?.id.orEmpty()
+    val myName = myUser?.fullName?.ifBlank { myUser.username }.orEmpty()
+    val isOwn = (myId.isNotBlank() && story.userId.equals(myId, ignoreCase = true)) ||
+        (myName.isNotBlank() && story.userName.equals(myName, ignoreCase = true))
+    val groupStories = remember(story.id) {
+        StoryManager.getStoriesForUser(context, story.userId, story.userName).ifEmpty { listOf(story) }
+    }
+    WhatsAppStoryViewerDialog(
+        stories = groupStories,
+        isOwnStory = isOwn,
+        viewerName = myName,
+        onDismiss = onDismiss,
+        onDeleteStory = { id ->
+            StoryManager.deleteStory(context, id)
+            onDismiss()
+        },
+        onSendReply = { target, text ->
+            if (target.userId.isNotBlank()) {
+                CloudflareClient.sendCloudflareMessage(
+                    context = context,
+                    receiverId = target.userId,
+                    text = "رد على حالتك: $text",
+                    type = "text"
+                ) { ok, _ ->
+                    Toast.makeText(
+                        context,
+                        if (ok) "تم إرسال ردك" else "تعذر إرسال الرد حالياً",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
-
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .background(Color.Black.copy(alpha = 0.4f), CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "إغلاق",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-
-            // Caption at bottom
-            if (story.caption.isNotBlank()) {
-                Text(
-                    text = story.caption,
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontFamily = TajawalFontFamily,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(16.dp),
-                    textAlign = TextAlign.Start
-                )
             }
         }
-    }
+    )
 }
 
 // ----------------- Messenger-Matched Bubbles & Receipt Checkmarks -----------------

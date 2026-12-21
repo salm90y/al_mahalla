@@ -1195,7 +1195,7 @@ fun IncomingCallAlertModal(
         }
     }
 
-    val accentColor = if (callData.isVideo) Color(0xFF38BDF8) else Color(0xFF25D366)
+    val accentColor = Color(0xFF0878F9)
 
     Dialog(
         onDismissRequest = onDecline,
@@ -1215,14 +1215,14 @@ fun IncomingCallAlertModal(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFF071015),
-                            Color(0xFF0D1D25),
-                            Color(0xFF081217)
+                            Color(0xFFD6EAFF),
+                            Color(0xFFF0F7FF),
+                            Color(0xFFD4E8FF)
                         )
                     )
                 )
         ) {
-            // Subtle radial spotlight behind caller
+            // Subtle Blue Glass radial spotlight behind caller
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -1231,8 +1231,8 @@ fun IncomingCallAlertModal(
                     .background(
                         Brush.radialGradient(
                             colors = listOf(
-                                accentColor.copy(alpha = 0.20f),
-                                Color(0xFF0F766E).copy(alpha = 0.06f),
+                                accentColor.copy(alpha = 0.22f),
+                                Color(0xFF7EC8FF).copy(alpha = 0.14f),
                                 Color.Transparent
                             )
                         )
@@ -1248,60 +1248,38 @@ fun IncomingCallAlertModal(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // 1. TOP CALL BADGE & DISMISS ICON
-                Row(
+                // 1. TOP CALL BADGE (centered — removed duplicate top-right close icon)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(top = 10.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = Color.White.copy(alpha = 0.08f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                        color = Color.White.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, Color(0xFF9AC5FC).copy(alpha = 0.7f)),
+                        shadowElevation = 4.dp
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
                                 imageVector = if (callData.isVideo) Icons.Default.Videocam else Icons.Default.Call,
                                 contentDescription = null,
                                 tint = accentColor,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                             Text(
                                 text = if (callData.isVideo) "مكالمة فيديو واردة" else "مكالمة صوتية واردة",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Normal,
                                 fontFamily = TajawalFontFamily,
-                                color = Color.White
+                                color = Color(0xFF0F2544)
                             )
                         }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .border(1.dp, Color.White.copy(alpha = 0.15f), CircleShape)
-                            .clickable {
-                                if (!isDeclineTriggered) {
-                                    isDeclineTriggered = true
-                                    onDecline()
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "رفض",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
                     }
                 }
 
@@ -1317,7 +1295,7 @@ fun IncomingCallAlertModal(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(146.dp)
+                                .size(148.dp)
                                 .scale(ring1Scale)
                                 .alpha(ring1Alpha)
                                 .clip(CircleShape)
@@ -1325,28 +1303,29 @@ fun IncomingCallAlertModal(
                         )
                         Box(
                             modifier = Modifier
-                                .size(146.dp)
+                                .size(148.dp)
                                 .scale(ring2Scale)
                                 .alpha(ring2Alpha)
                                 .clip(CircleShape)
-                                .background(accentColor.copy(alpha = 0.24f))
+                                .background(accentColor.copy(alpha = 0.16f))
                         )
 
                         Box(
                             modifier = Modifier
                                 .size(148.dp)
+                                .shadow(16.dp, CircleShape, ambientColor = accentColor.copy(alpha = 0.25f), spotColor = accentColor.copy(alpha = 0.28f))
                                 .clip(CircleShape)
-                                .background(Color(0xFF10222C))
+                                .background(Color.White)
                                 .border(
                                     width = 2.5.dp,
                                     brush = Brush.linearGradient(
-                                        colors = listOf(Color(0xFF25D366), Color(0xFF38BDF8))
+                                        colors = listOf(Color(0xFF7EC8FF), accentColor)
                                     ),
                                     shape = CircleShape
                                 )
                                 .padding(4.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF162A36)),
+                                .background(Color(0xFFEAF3FF)),
                             contentAlignment = Alignment.Center
                         ) {
                             val avatarModel = remember(resolvedCallerAvatar, callData.callerId, callData.callerName) {
@@ -1405,10 +1384,10 @@ fun IncomingCallAlertModal(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 28.dp, bottom = 24.dp)
-                                .size(22.dp)
+                                .size(20.dp)
                                 .clip(CircleShape)
-                                .background(if (isCallerOnline) Color(0xFF25D366) else Color(0xFF38BDF8))
-                                .border(3.dp, Color(0xFF0D1D25), CircleShape)
+                                .background(if (isCallerOnline) Color(0xFF10B981) else Color(0xFF38A3FF))
+                                .border(3.dp, Color.White, CircleShape)
                         )
                     }
 
@@ -1416,10 +1395,10 @@ fun IncomingCallAlertModal(
 
                     Text(
                         text = callData.callerName.ifBlank { "مستخدم" },
-                        fontSize = 30.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Normal,
                         fontFamily = TajawalFontFamily,
-                        color = Color.White,
+                        color = Color(0xFF0F2544),
                         textAlign = TextAlign.Center,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1434,28 +1413,28 @@ fun IncomingCallAlertModal(
                         Icon(
                             imageVector = Icons.Default.Lock,
                             contentDescription = null,
-                            tint = Color(0xFF25D366),
+                            tint = accentColor,
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
                             text = if (isCallerOnline) "متصل الآن  •  مكالمة مشفرة" else "يرن الآن  •  مكالمة مشفرة",
-                            fontSize = 14.5.sp,
+                            fontSize = 14.sp,
                             fontFamily = TajawalFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            color = Color.White.copy(alpha = 0.78f)
+                            fontWeight = FontWeight.Light,
+                            color = Color(0xFF3B5B82)
                         )
                     }
                 }
 
-                // 3. BOTTOM WHATSAPP + INSTAGRAM SWIPE-UP ACTION TRACKS
+                // 3. BOTTOM BLUE GLASS FROSTED ANSWER / DECLINE DOCK
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 12.dp),
                     shape = RoundedCornerShape(34.dp),
-                    color = Color(0xBA12212A),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                    shadowElevation = 20.dp
+                    color = Color(0xE0FFFFFF),
+                    border = BorderStroke(1.2.dp, Color(0xFF9AC5FC).copy(alpha = 0.72f)),
+                    shadowElevation = 14.dp
                 ) {
                     Row(
                         modifier = Modifier
@@ -1475,12 +1454,11 @@ fun IncomingCallAlertModal(
                                     .width(86.dp)
                                     .height(152.dp)
                                     .clip(RoundedCornerShape(44.dp))
-                                    .background(Color(0xFF25D366).copy(alpha = 0.12f))
-                                    .border(1.dp, Color(0xFF25D366).copy(alpha = 0.30f), RoundedCornerShape(44.dp))
+                                    .background(Color(0xFF10B981).copy(alpha = 0.12f))
+                                    .border(1.dp, Color(0xFF10B981).copy(alpha = 0.35f), RoundedCornerShape(44.dp))
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.BottomCenter
                             ) {
-                                // Animated upward guidance chevrons
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.TopCenter)
@@ -1491,32 +1469,31 @@ fun IncomingCallAlertModal(
                                     Icon(
                                         imageVector = Icons.Default.KeyboardArrowUp,
                                         contentDescription = null,
-                                        tint = Color(0xFF4ADE80),
+                                        tint = Color(0xFF059669),
                                         modifier = Modifier.size(20.dp)
                                     )
                                     Icon(
                                         imageVector = Icons.Default.KeyboardArrowUp,
                                         contentDescription = null,
-                                        tint = Color(0xFF4ADE80).copy(alpha = 0.65f),
+                                        tint = Color(0xFF059669).copy(alpha = 0.65f),
                                         modifier = Modifier
                                             .offset(y = (-8).dp)
                                             .size(20.dp)
                                     )
                                 }
 
-                                // Draggable & Tappable Green Answer Orb
                                 Box(
                                     modifier = Modifier
                                         .offset { IntOffset(0, animatedAnswerY.roundToInt()) }
                                         .size(66.dp)
-                                        .shadow(14.dp, CircleShape, spotColor = Color(0x8025D366))
+                                        .shadow(12.dp, CircleShape, spotColor = Color(0x6610B981))
                                         .clip(CircleShape)
                                         .background(
                                             Brush.verticalGradient(
-                                                colors = listOf(Color(0xFF34D399), Color(0xFF16A34A))
+                                                colors = listOf(Color(0xFF34D399), Color(0xFF059669))
                                             )
                                         )
-                                        .border(2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                        .border(2.dp, Color.White.copy(alpha = 0.65f), CircleShape)
                                         .draggable(
                                             orientation = Orientation.Vertical,
                                             state = rememberDraggableState { delta ->
@@ -1556,10 +1533,10 @@ fun IncomingCallAlertModal(
 
                             Text(
                                 text = "اسحب للرد",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Normal,
                                 fontFamily = TajawalFontFamily,
-                                color = Color(0xFF4ADE80),
+                                color = Color(0xFF059669),
                                 textAlign = TextAlign.Center
                             )
                         }
@@ -1573,7 +1550,7 @@ fun IncomingCallAlertModal(
                             Icon(
                                 imageVector = Icons.Default.SwipeUp,
                                 contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.40f),
+                                tint = Color(0xFF476A94).copy(alpha = 0.7f),
                                 modifier = Modifier.size(22.dp)
                             )
                             Spacer(modifier = Modifier.height(4.dp))
@@ -1581,8 +1558,9 @@ fun IncomingCallAlertModal(
                                 text = "اسحب\nللأعلى",
                                 fontSize = 11.sp,
                                 lineHeight = 14.sp,
+                                fontWeight = FontWeight.Light,
                                 fontFamily = TajawalFontFamily,
-                                color = Color.White.copy(alpha = 0.45f),
+                                color = Color(0xFF476A94),
                                 textAlign = TextAlign.Center
                             )
                         }
@@ -1598,7 +1576,7 @@ fun IncomingCallAlertModal(
                                     .width(86.dp)
                                     .height(152.dp)
                                     .clip(RoundedCornerShape(44.dp))
-                                    .background(Color(0xFFEF4444).copy(alpha = 0.12f))
+                                    .background(Color(0xFFEF4444).copy(alpha = 0.10f))
                                     .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.30f), RoundedCornerShape(44.dp))
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.BottomCenter
@@ -1606,26 +1584,25 @@ fun IncomingCallAlertModal(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardArrowUp,
                                     contentDescription = null,
-                                    tint = Color(0xFFFCA5A5).copy(alpha = 0.65f),
+                                    tint = Color(0xFFDC2626).copy(alpha = 0.65f),
                                     modifier = Modifier
                                         .align(Alignment.TopCenter)
                                         .padding(top = 8.dp)
                                         .size(20.dp)
                                 )
 
-                                // Draggable & Tappable Red Decline Orb
                                 Box(
                                     modifier = Modifier
                                         .offset { IntOffset(0, animatedDeclineY.roundToInt()) }
                                         .size(66.dp)
-                                        .shadow(14.dp, CircleShape, spotColor = Color(0x80EF4444))
+                                        .shadow(12.dp, CircleShape, spotColor = Color(0x66EF4444))
                                         .clip(CircleShape)
                                         .background(
                                             Brush.verticalGradient(
                                                 colors = listOf(Color(0xFFFF453A), Color(0xFFDC2626))
                                             )
                                         )
-                                        .border(2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                        .border(2.dp, Color.White.copy(alpha = 0.65f), CircleShape)
                                         .draggable(
                                             orientation = Orientation.Vertical,
                                             state = rememberDraggableState { delta ->
@@ -1665,10 +1642,10 @@ fun IncomingCallAlertModal(
 
                             Text(
                                 text = "اسحب للرفض",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Normal,
                                 fontFamily = TajawalFontFamily,
-                                color = Color(0xFFFCA5A5),
+                                color = Color(0xFFDC2626),
                                 textAlign = TextAlign.Center
                             )
                         }

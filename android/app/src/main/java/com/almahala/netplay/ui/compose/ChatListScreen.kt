@@ -1266,15 +1266,28 @@ fun ChatListScreen(
                                 modifier = Modifier.weight(1f),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val convHasStory = remember(conv.id, conv.name, StoryManager.storyRevision) {
+                                    !conv.id.startsWith("group_") && StoryManager.hasActiveStory(context, conv.id, conv.name)
+                                }
+                                val convHasUnviewed = remember(conv.id, conv.name, StoryManager.storyRevision) {
+                                    convHasStory && StoryManager.hasUnviewedStory(context, conv.id, conv.name)
+                                }
                                 Box(
                                     modifier = Modifier
-                                        .size(48.dp)
+                                        .size(50.dp)
                                         .clickable {
                                             if (!conv.id.startsWith("group_")) {
                                                 selectedAvatarSheetConv = conv
                                             }
                                         }
                                 ) {
+                                    StoryAvatarRing(
+                                        hasStory = convHasStory,
+                                        hasUnviewed = convHasUnviewed,
+                                        ringWidth = 2.dp,
+                                        innerPadding = 1.5.dp,
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1338,6 +1351,7 @@ fun ChatListScreen(
                                                 fontFamily = TajawalFontFamily
                                             )
                                         }
+                                    }
                                     }
 
                                     // Presence Dot: Green if online, Red if offline

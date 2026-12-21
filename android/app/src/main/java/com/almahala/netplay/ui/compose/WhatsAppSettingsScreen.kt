@@ -22,9 +22,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -42,6 +44,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -212,6 +216,8 @@ fun WhatsAppSettingsScreen(
         )
     }
     var userAvatar by remember { mutableStateOf(currentUser?.avatar ?: "") }
+    var userRegion by remember { mutableStateOf(AppSettingsManager.getUserRegion(context)) }
+    var userLocation by remember { mutableStateOf(AppSettingsManager.getUserLocation(context)) }
 
     // Permissions refresh trigger
     var permissionsRefreshTick by remember { mutableStateOf(0) }
@@ -261,8 +267,8 @@ fun WhatsAppSettingsScreen(
     var exportedJsonText by remember { mutableStateOf("") }
     var showAppAboutDialog by remember { mutableStateOf(false) }
 
-    // Expanded accordions (Appearance & Profile expanded cleanly by default)
-    var expandedItems by remember { mutableStateOf(setOf("profile", "appearance")) }
+    // Expanded accordions (all sections start collapsed by default)
+    var expandedItems by remember { mutableStateOf(emptySet<String>()) }
     fun toggleExpand(id: String) {
         expandedItems = if (expandedItems.contains(id)) expandedItems - id else expandedItems + id
     }
@@ -491,6 +497,18 @@ fun WhatsAppSettingsScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val locationMeta = listOf(userRegion, userLocation).filter { it.isNotBlank() }.joinToString(" • ")
+                                    if (locationMeta.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = locationMeta,
+                                            color = tokens.primaryDark.copy(alpha = 0.85f),
+                                            fontSize = 11.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                                 Surface(
                                     onClick = { showShareAccountDialog = true },
@@ -2268,24 +2286,63 @@ fun WhatsAppSettingsScreen(
         )
     }
 
-    // 15. Profile Edit Dialog
+    // 15. Profile Edit Dialog (Full account editing + 3/month name change limit + verified password change)
     if (showProfileEditDialog) {
+        val currentUserId = currentUser?.id?.ifBlank { currentUser?.username.orEmpty() }.orEmpty().ifBlank { "default" }
+        val remainingNameChanges = remember(showProfileEditDialog, currentUserId) {
+            AppSettingsManager.getRemainingNameChangesThisMonth(context, currentUserId)
+        }
+        val canEditName = remainingNameChanges > 0
+
         var tempName by remember { mutableStateOf(userName) }
-        var tempStatus by remember { mutableStateOf(userStatus) }
+        var tempUsername by remember { mutableStateOf(accountUsername) }
         var tempPhone by remember { mutableStateOf(userPhone) }
+        var tempRegion by remember { mutableStateOf(userRegion) }
+        var tempLocation by remember { mutableStateOf(userLocation) }
+        var tempStatus by remember { mutableStateOf(userStatus) }
         var selectedAvatarUri by remember { mutableStateOf<Uri?>(null) }
         var isSavingProfile by remember { mutableStateOf(false) }
+
+        // Change password section state
+        var showPasswordSection by remember { mutableStateOf(false) }
+        var oldPassword by remember { mutableStateOf("") }
+        var newPassword by remember { mutableStateOf("") }
+        var confirmNewPassword by remember { mutableStateOf("") }
+        var showOldPass by remember { mutableStateOf(false) }
+        var showNewPass by remember { mutableStateOf(false) }
+        var isChangingPassword by remember { mutableStateOf(false) }
 
         val profilePhotoPicker = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.GetContent()
         ) { uri: Uri? -> if (uri != null) selectedAvatarUri = uri }
 
         AlertDialog(
-            onDismissRequest = { if (!isSavingProfile) showProfileEditDialog = false },
+            onDismissRequest = { if (!isSavingProfile && !isChangingPassword) showProfileEditDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
                 Button(
                     onClick = {
+                        val trimmedName = tempName.trim()
+                        val trimmedUsername = tempUsername.trim().removePrefix("@")
+                        val trimmedPhone = tempPhone.trim()
+                        val trimmedRegion = tempRegion.trim()
+                        val trimmedLocation = tempLocation.trim()
+                        val trimmedStatus = tempStatus.trim()
+                        val nameChanged = trimmedName != userName.trim()
+
+                        if (trimmedName.isBlank()) {
+                            Toast.makeText(context, "يرجى إدخال الاسم الكامل", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        if (nameChanged && !AppSettingsManager.canChangeNameThisMonth(context, currentUserId)) {
+                            Toast.makeText(
+                                context,
+                                "وصلت إلى الحد الأقصى لتغيير الاسم (${AppSettingsManager.MAX_NAME_CHANGES_PER_MONTH} مرات في الشهر)",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            return@Button
+                        }
+
                         isSavingProfile = true
                         scope.launch(Dispatchers.IO) {
                             var finalAvatarUrl = userAvatar
@@ -2323,31 +2380,58 @@ fun WhatsAppSettingsScreen(
                                 } catch (_: Exception) {}
                             }
                             withContext(Dispatchers.Main) {
-                                userName = tempName
-                                userStatus = tempStatus
-                                userPhone = tempPhone
+                                if (nameChanged) {
+                                    AppSettingsManager.recordNameChange(context, currentUserId)
+                                }
+                                userName = trimmedName
+                                userStatus = trimmedStatus
+                                userPhone = trimmedPhone
+                                userRegion = trimmedRegion
+                                userLocation = trimmedLocation
                                 userAvatar = finalAvatarUrl
-                                AppSettingsManager.setUserName(context, tempName)
-                                AppSettingsManager.setUserStatus(context, tempStatus)
-                                AppSettingsManager.setUserPhone(context, tempPhone)
+                                AppSettingsManager.setUserName(context, trimmedName)
+                                AppSettingsManager.setUserStatus(context, trimmedStatus)
+                                AppSettingsManager.setUserPhone(context, trimmedPhone)
+                                AppSettingsManager.setUserRegion(context, trimmedRegion)
+                                AppSettingsManager.setUserLocation(context, trimmedLocation)
                                 AppSettingsManager.setUserAvatar(context, finalAvatarUrl)
                                 currentUser?.let { curr ->
-                                    val updatedProfile = curr.copy(fullName = tempName, avatar = finalAvatarUrl)
+                                    val updatedProfile = curr.copy(
+                                        fullName = trimmedName,
+                                        username = trimmedUsername.ifBlank { curr.username },
+                                        avatar = finalAvatarUrl
+                                    )
+                                    currentUser = updatedProfile
                                     UserManager.saveCurrentUserProfile(context, updatedProfile)
                                     CloudflareClient.updateMyProfile(
                                         context = context,
-                                        displayName = tempName,
-                                        avatarUrl = finalAvatarUrl
-                                    ) { _, _ -> }
+                                        displayName = trimmedName,
+                                        avatarUrl = finalAvatarUrl,
+                                        username = trimmedUsername.ifBlank { null },
+                                        phone = trimmedPhone.ifBlank { null },
+                                        bio = trimmedStatus,
+                                        region = trimmedRegion,
+                                        location = trimmedLocation
+                                    ) { ok, serverProfile ->
+                                        if (ok && serverProfile != null) {
+                                            currentUser = serverProfile
+                                        }
+                                    }
                                 }
                                 isSavingProfile = false
                                 showProfileEditDialog = false
-                                Toast.makeText(context, "تم حفظ الملف الشخصي بنجاح", Toast.LENGTH_SHORT).show()
+                                val remainingAfter = AppSettingsManager.getRemainingNameChangesThisMonth(context, currentUserId)
+                                val msg = if (nameChanged) {
+                                    "تم حفظ التغييرات • المتبقي لتغيير الاسم هذا الشهر: $remainingAfter من ${AppSettingsManager.MAX_NAME_CHANGES_PER_MONTH}"
+                                } else {
+                                    "تم حفظ الملف الشخصي بنجاح"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
-                    enabled = !isSavingProfile,
+                    enabled = !isSavingProfile && !isChangingPassword,
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     if (isSavingProfile) {
@@ -2360,7 +2444,10 @@ fun WhatsAppSettingsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showProfileEditDialog = false }, enabled = !isSavingProfile) {
+                TextButton(
+                    onClick = { showProfileEditDialog = false },
+                    enabled = !isSavingProfile && !isChangingPassword
+                ) {
                     Text("إلغاء", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
                 }
             },
@@ -2369,7 +2456,10 @@ fun WhatsAppSettingsScreen(
             },
             text = {
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -2390,30 +2480,215 @@ fun WhatsAppSettingsScreen(
                             Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = tokens.primary, modifier = Modifier.size(30.dp))
                         }
                     }
+
+                    // Full name + monthly quota indicator
                     OutlinedTextField(
                         value = tempName,
-                        onValueChange = { tempName = it },
+                        onValueChange = { if (canEditName) tempName = it },
+                        enabled = canEditName,
                         label = { Text("الاسم الكامل", fontFamily = TajawalFontFamily) },
+                        supportingText = {
+                            Text(
+                                text = if (canEditName) {
+                                    "المتبقي لتغيير الاسم هذا الشهر: $remainingNameChanges من ${AppSettingsManager.MAX_NAME_CHANGES_PER_MONTH}"
+                                } else {
+                                    "تم استنفاد الحد الشهري لتغيير الاسم (${AppSettingsManager.MAX_NAME_CHANGES_PER_MONTH} من ${AppSettingsManager.MAX_NAME_CHANGES_PER_MONTH})"
+                                },
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 11.sp,
+                                color = if (canEditName) tokens.primaryDark else Color(0xFFDC2626)
+                            )
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp)
                     )
+
                     OutlinedTextField(
-                        value = tempStatus,
-                        onValueChange = { tempStatus = it },
-                        label = { Text("الحالة / النبذة", fontFamily = TajawalFontFamily) },
+                        value = tempUsername,
+                        onValueChange = { tempUsername = it },
+                        label = { Text("اسم المستخدم (@)", fontFamily = TajawalFontFamily) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp)
                     )
+
                     OutlinedTextField(
                         value = tempPhone,
                         onValueChange = { tempPhone = it },
-                        label = { Text("رقم الهاتف أو المعرّف", fontFamily = TajawalFontFamily) },
+                        label = { Text("رقم الهاتف", fontFamily = TajawalFontFamily) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp)
                     )
+
+                    OutlinedTextField(
+                        value = tempRegion,
+                        onValueChange = { tempRegion = it },
+                        label = { Text("منطقة السكن", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+
+                    OutlinedTextField(
+                        value = tempLocation,
+                        onValueChange = { tempLocation = it },
+                        label = { Text("الموقع", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+
+                    OutlinedTextField(
+                        value = tempStatus,
+                        onValueChange = { tempStatus = it },
+                        label = { Text("النبذة / الحالة", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+
+                    // Collapsible Change Password Section
+                    Surface(
+                        onClick = { showPasswordSection = !showPasswordSection },
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.primarySoft.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, tokens.borderStrong),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = tokens.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "تغيير كلمة المرور",
+                                    fontFamily = TajawalFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp,
+                                    color = tokens.textPrimary
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showPasswordSection) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = tokens.primary
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showPasswordSection) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(tokens.surfaceVariant.copy(alpha = 0.55f))
+                                .border(1.dp, tokens.border, RoundedCornerShape(14.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "لأمان حسابك، يجب إدخال كلمة المرور الحالية قبل تعيين كلمة مرور جديدة.",
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 11.5.sp,
+                                color = tokens.textSecondary
+                            )
+                            OutlinedTextField(
+                                value = oldPassword,
+                                onValueChange = { oldPassword = it },
+                                label = { Text("كلمة المرور الحالية", fontFamily = TajawalFontFamily) },
+                                singleLine = true,
+                                visualTransformation = if (showOldPass) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showOldPass = !showOldPass }) {
+                                        Icon(
+                                            imageVector = if (showOldPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = null,
+                                            tint = tokens.primary
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            OutlinedTextField(
+                                value = newPassword,
+                                onValueChange = { newPassword = it },
+                                label = { Text("كلمة المرور الجديدة (6 أحرف فأكثر)", fontFamily = TajawalFontFamily) },
+                                singleLine = true,
+                                visualTransformation = if (showNewPass) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showNewPass = !showNewPass }) {
+                                        Icon(
+                                            imageVector = if (showNewPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = null,
+                                            tint = tokens.primary
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            OutlinedTextField(
+                                value = confirmNewPassword,
+                                onValueChange = { confirmNewPassword = it },
+                                label = { Text("تأكيد كلمة المرور الجديدة", fontFamily = TajawalFontFamily) },
+                                singleLine = true,
+                                visualTransformation = if (showNewPass) VisualTransformation.None else PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            Button(
+                                onClick = {
+                                    when {
+                                        oldPassword.isBlank() -> Toast.makeText(context, "يجب إدخال كلمة المرور الحالية أولاً", Toast.LENGTH_SHORT).show()
+                                        newPassword.length < 6 -> Toast.makeText(context, "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل", Toast.LENGTH_SHORT).show()
+                                        newPassword != confirmNewPassword -> Toast.makeText(context, "تأكيد كلمة المرور الجديدة غير مطابق", Toast.LENGTH_SHORT).show()
+                                        newPassword == oldPassword -> Toast.makeText(context, "كلمة المرور الجديدة مطابقة للحالية", Toast.LENGTH_SHORT).show()
+                                        else -> {
+                                            isChangingPassword = true
+                                            CloudflareClient.changeMyPassword(context, oldPassword, newPassword) { ok, msg ->
+                                                isChangingPassword = false
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                                if (ok) {
+                                                    oldPassword = ""
+                                                    newPassword = ""
+                                                    confirmNewPassword = ""
+                                                    showPasswordSection = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !isChangingPassword && !isSavingProfile,
+                                colors = ButtonDefaults.buttonColors(containerColor = tokens.primaryDark),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (isChangingPassword) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("جارٍ التحقق...", fontFamily = TajawalFontFamily, color = Color.White)
+                                } else {
+                                    Text("تحديث كلمة المرور", fontFamily = TajawalFontFamily, color = Color.White)
+                                }
+                            }
+                        }
+                    }
                 }
             },
             containerColor = tokens.dialogContainer,

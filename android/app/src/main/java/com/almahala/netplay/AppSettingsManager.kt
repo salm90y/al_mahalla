@@ -159,6 +159,10 @@ const val KEY_USER_NAME = "user_display_name"
     const val KEY_USER_STATUS = "user_status_text"
     const val KEY_USER_PHONE = "user_phone_number"
     const val KEY_USER_AVATAR = "user_avatar_url"
+    const val KEY_USER_REGION = "user_region_area"
+    const val KEY_USER_LOCATION = "user_location_text"
+    private const val KEY_NAME_CHANGES_PREFIX = "name_change_ts_"
+    const val MAX_NAME_CHANGES_PER_MONTH = 3
     // =========================================================================
 // REACTIVE STATE (Recomposes UI instantly without restarting the app)
 // =========================================================================
@@ -215,6 +219,8 @@ val lastBackupTimeState = mutableStateOf("")
 val userStatusState = mutableStateOf("متاح • جاهز لتحديات PS1 NetPlay 🎮")
 val userPhoneState = mutableStateOf("+964 770 123 4567")
 val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop")
+val userRegionState = mutableStateOf("")
+val userLocationState = mutableStateOf("")
     private var isInitialized = false
     private fun getPrefs(context: Context): SharedPreferences {
         if (prefs == null) {
@@ -292,6 +298,8 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         userStatusState.value = p.getString(KEY_USER_STATUS, "متاح • جاهز لتحديات PS1 NetPlay 🎮") ?: "متاح • جاهز لتحديات PS1 NetPlay 🎮"
         userPhoneState.value = p.getString(KEY_USER_PHONE, "+964 770 123 4567") ?: "+964 770 123 4567"
         userAvatarState.value = p.getString(KEY_USER_AVATAR, "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop") ?: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&h=200&fit=crop"
+        userRegionState.value = p.getString(KEY_USER_REGION, "") ?: ""
+        userLocationState.value = p.getString(KEY_USER_LOCATION, "") ?: ""
         isInitialized = true
         isCurrentUserAdminOrManager(context)
     }
@@ -1257,6 +1265,64 @@ fun setUserAvatar(context: Context, url: String) {
         userAvatarState.value = url
         getPrefs(context).edit().putString(KEY_USER_AVATAR, url).apply()
     }
+    fun getUserRegion(context: Context): String {
+        initIfNeeded(context)
+        return userRegionState.value
+    }
+    fun setUserRegion(context: Context, region: String) {
+        userRegionState.value = region
+        getPrefs(context).edit().putString(KEY_USER_REGION, region).apply()
+    }
+    fun getUserLocation(context: Context): String {
+        initIfNeeded(context)
+        return userLocationState.value
+    }
+    fun setUserLocation(context: Context, location: String) {
+        userLocationState.value = location
+        getPrefs(context).edit().putString(KEY_USER_LOCATION, location).apply()
+    }
+    private fun nameChangesKey(userId: String): String {
+        val safeId = userId.trim().ifBlank { "default" }
+        return "$KEY_NAME_CHANGES_PREFIX$safeId"
+    }
+    fun getNameChangeTimestampsThisMonth(context: Context, userId: String): List<Long> {
+        initIfNeeded(context)
+        val raw = getPrefs(context).getString(nameChangesKey(userId), "[]") ?: "[]"
+        val nowCal = java.util.Calendar.getInstance()
+        val curYear = nowCal.get(java.util.Calendar.YEAR)
+        val curMonth = nowCal.get(java.util.Calendar.MONTH)
+        val cal = java.util.Calendar.getInstance()
+        val list = mutableListOf<Long>()
+        try {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val ts = arr.optLong(i, 0L)
+                if (ts > 0L) {
+                    cal.timeInMillis = ts
+                    if (cal.get(java.util.Calendar.YEAR) == curYear &&
+                        cal.get(java.util.Calendar.MONTH) == curMonth
+                    ) {
+                        list.add(ts)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+    fun getRemainingNameChangesThisMonth(context: Context, userId: String): Int {
+        val used = getNameChangeTimestampsThisMonth(context, userId).size
+        return (MAX_NAME_CHANGES_PER_MONTH - used).coerceAtLeast(0)
+    }
+    fun canChangeNameThisMonth(context: Context, userId: String): Boolean {
+        return getRemainingNameChangesThisMonth(context, userId) > 0
+    }
+    fun recordNameChange(context: Context, userId: String) {
+        val currentMonthList = getNameChangeTimestampsThisMonth(context, userId).toMutableList()
+        currentMonthList.add(System.currentTimeMillis())
+        val arr = org.json.JSONArray()
+        currentMonthList.forEach { arr.put(it) }
+        getPrefs(context).edit().putString(nameChangesKey(userId), arr.toString()).apply()
+    }
     // =========================================================================
 // EXPORT ACCOUNT DATA (100% REAL JSON EXPORT)
 // =========================================================================
@@ -1277,6 +1343,8 @@ fun setUserAvatar(context: Context, url: String) {
                 put("role", curr?.role.orEmpty())
                 put("status", userStatusState.value)
                 put("phoneOrHandle", userPhoneState.value)
+                put("region", userRegionState.value)
+                put("location", userLocationState.value)
                 put("avatarUrl", userAvatarState.value)
             })
             put("preferences", org.json.JSONObject().apply {
