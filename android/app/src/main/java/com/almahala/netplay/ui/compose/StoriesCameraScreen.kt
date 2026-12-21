@@ -92,8 +92,7 @@ fun StoriesCameraScreen(
     var showAddChooserSheet by remember { mutableStateOf(false) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var viewingGroup by remember { mutableStateOf<StoryUserGroup?>(null) }
-    var searchQuery by remember { mutableStateOf("") }
-    var showSearchBar by remember { mutableStateOf(false) }
+    var showViewedExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         CloudflareClient.getFriendsList(context) { friends ->
@@ -144,9 +143,7 @@ fun StoriesCameraScreen(
     }
 
     val myGroup = allGroups.firstOrNull { isMine(it) }
-    val otherGroups = allGroups.filterNot { isMine(it) }.filter {
-        searchQuery.isBlank() || it.userName.contains(searchQuery, ignoreCase = true)
-    }
+    val otherGroups = allGroups.filterNot { isMine(it) }
     val recentUpdates = otherGroups.filter { it.hasUnviewed }
     val viewedUpdates = otherGroups.filterNot { it.hasUnviewed }
     val currentPrivacy = remember(rev) { StoryManager.getPrivacyMode(context) }
@@ -226,7 +223,7 @@ fun StoriesCameraScreen(
                 .statusBarsPadding()
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // 1. Sleek Blue Glass Header
+                // 1. Minimalist Reference Header (Title "الحالة" + soft glass Lock privacy icon)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -234,103 +231,30 @@ fun StoriesCameraScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(
-                            text = "الحالات",
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = TajawalFontFamily,
-                            color = tokens.textPrimary
-                        )
-                        Text(
-                            text = "تختفي الحالات تلقائياً بعد 24 ساعة • ${currentPrivacy.label}",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Light,
-                            fontFamily = TajawalFontFamily,
-                            color = tokens.textSecondary
-                        )
-                    }
+                    Text(
+                        text = "الحالة",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Normal,
+                        fontFamily = TajawalFontFamily,
+                        color = tokens.textPrimary
+                    )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            onClick = { showSearchBar = !showSearchBar; if (!showSearchBar) searchQuery = "" },
-                            shape = CircleShape,
-                            color = tokens.surface,
-                            border = BorderStroke(1.dp, tokens.border),
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (showSearchBar) Icons.Default.Close else Icons.Default.Search,
-                                    contentDescription = "بحث",
-                                    tint = tokens.primary,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
-                        }
-                        Surface(
-                            onClick = { showPrivacyDialog = true },
-                            shape = CircleShape,
-                            color = tokens.surface,
-                            border = BorderStroke(1.dp, tokens.border),
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Lock,
-                                    contentDescription = "خصوصية الحالة",
-                                    tint = tokens.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                AnimatedVisibility(visible = showSearchBar) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
-                            .padding(bottom = 10.dp)
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(21.dp))
-                            .background(tokens.surface)
-                            .border(1.dp, tokens.border, RoundedCornerShape(21.dp))
-                            .padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        onClick = { showPrivacyDialog = true },
+                        shape = CircleShape,
+                        color = if (tokens.isBlueGlass) Color.White.copy(alpha = 0.78f) else tokens.surface,
+                        border = BorderStroke(1.dp, tokens.border),
+                        shadowElevation = if (tokens.isBlueGlass) 2.dp else 0.dp,
+                        modifier = Modifier.size(38.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = null,
-                            tint = tokens.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            singleLine = true,
-                            textStyle = TextStyle(
-                                fontSize = 13.5.sp,
-                                fontFamily = TajawalFontFamily,
-                                color = tokens.textPrimary
-                            ),
-                            cursorBrush = SolidColor(tokens.primary),
-                            modifier = Modifier.weight(1f),
-                            decorationBox = { inner ->
-                                if (searchQuery.isEmpty()) {
-                                    Text(
-                                        text = "ابحث في الحالات...",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Light,
-                                        fontFamily = TajawalFontFamily,
-                                        color = tokens.textSecondary
-                                    )
-                                }
-                                inner()
-                            }
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "خصوصية الحالة",
+                                tint = tokens.textPrimary.copy(alpha = 0.82f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 
@@ -338,241 +262,210 @@ fun StoriesCameraScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 110.dp)
                 ) {
-                    // 2. My Status Card (حالتي)
+                    // 2. My Status Row (حالتي) — clean, airy row matching reference
                     item {
-                        BlueGlassSurfaceCard(
-                            cornerRadius = 22.dp,
-                            showCornerWave = true,
-                            accentBorder = myGroup != null,
-                            onClick = {
-                                if (myGroup != null) {
-                                    viewingGroup = myGroup
-                                } else {
-                                    showAddChooserSheet = true
+                        val myLatestStory = myGroup?.stories?.lastOrNull()
+                        val myViewedFlags = myGroup?.stories?.map { false } ?: emptyList()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    if (myGroup != null) {
+                                        viewingGroup = myGroup
+                                    } else {
+                                        showAddChooserSheet = true
+                                    }
+                                }
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(62.dp)) {
+                                StoryAvatarRing(
+                                    hasStory = myGroup != null,
+                                    hasUnviewed = true,
+                                    ringWidth = 2.4.dp,
+                                    innerPadding = 2.4.dp,
+                                    segmentCount = myGroup?.stories?.size ?: 1,
+                                    segmentViewedFlags = myViewedFlags,
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    if (myLatestStory != null) {
+                                        StoryCircleThumbnail(
+                                            story = myLatestStory,
+                                            fallbackAvatarUrl = myAvatarUrl,
+                                            userId = myUserId,
+                                            userName = myUserName,
+                                            sizeDp = 52
+                                        )
+                                    } else {
+                                        StoryUserAvatar(
+                                            avatarUrl = myAvatarUrl,
+                                            userId = myUserId,
+                                            userName = myUserName,
+                                            sizeDp = 54
+                                        )
+                                    }
+                                }
+                                // Small '+' badge to quickly add a new status
+                                if (myGroup == null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(21.dp)
+                                            .align(Alignment.BottomEnd)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark))
+                                            )
+                                            .border(1.8.dp, Color.White, CircleShape)
+                                            .clickable { showAddChooserSheet = true },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = "إضافة حالة",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
                                 }
                             }
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(modifier = Modifier.size(60.dp)) {
-                                        StoryAvatarRing(
-                                            hasStory = myGroup != null,
-                                            hasUnviewed = true,
-                                            ringWidth = 2.4.dp,
-                                            innerPadding = 2.dp,
-                                            modifier = Modifier.fillMaxSize()
-                                        ) {
-                                            StoryUserAvatar(
-                                                avatarUrl = myAvatarUrl,
-                                                userId = myUserId,
-                                                userName = myUserName,
-                                                sizeDp = 52
-                                            )
-                                        }
-                                        // '+' quick-add badge
-                                        Box(
-                                            modifier = Modifier
-                                                .size(22.dp)
-                                                .align(Alignment.BottomEnd)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark))
-                                                )
-                                                .border(1.8.dp, Color.White, CircleShape)
-                                                .clickable { showAddChooserSheet = true },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Add,
-                                                contentDescription = "إضافة حالة",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                        }
-                                    }
 
-                                    Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(14.dp))
 
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "حالتي",
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Normal,
-                                            fontFamily = TajawalFontFamily,
-                                            color = tokens.textPrimary
-                                        )
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = if (myGroup != null) {
-                                                "${myGroup.stories.size} حالة نشطة • ${StoryManager.formatRelativeArabicTime(myGroup.latestTimestamp)}"
-                                            } else {
-                                                "اضغط لإضافة صورة أو حالة نصية"
-                                            },
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.Light,
-                                            fontFamily = TajawalFontFamily,
-                                            color = tokens.textSecondary
-                                        )
-                                    }
-
-                                    if (myGroup != null) {
-                                        val totalViews = myGroup.stories.sumOf { it.viewerNames.size }
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = tokens.primarySoft,
-                                            border = BorderStroke(1.dp, tokens.border)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Visibility,
-                                                    contentDescription = null,
-                                                    tint = tokens.primary,
-                                                    modifier = Modifier.size(14.dp)
-                                                )
-                                                Text(
-                                                    text = "$totalViews",
-                                                    fontSize = 12.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = tokens.primaryDark
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Clean WhatsApp-style quick composer strip
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    BlueGlassPrimaryButton(
-                                        text = "صورة",
-                                        icon = Icons.Default.PhotoLibrary,
-                                        height = 40.dp,
-                                        fontSize = 12.5.sp,
-                                        cornerRadius = 14.dp,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { galleryPicker.launch("image/*") }
-                                    )
-                                    BlueGlassSecondaryButton(
-                                        text = "كاميرا",
-                                        icon = Icons.Default.CameraAlt,
-                                        height = 40.dp,
-                                        fontSize = 12.5.sp,
-                                        cornerRadius = 14.dp,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { cameraLauncher.launch(null) }
-                                    )
-                                    BlueGlassSecondaryButton(
-                                        text = "نص",
-                                        icon = Icons.Default.Edit,
-                                        height = 40.dp,
-                                        fontSize = 12.5.sp,
-                                        cornerRadius = 14.dp,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { showTextComposer = true }
-                                    )
-                                }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "حالتي",
+                                    fontSize = 16.5.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (myGroup != null) {
+                                        formatReferenceStatusTime(myGroup.latestTimestamp)
+                                    } else {
+                                        "اضغط لإضافة حالة"
+                                    },
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Light,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textSecondary
+                                )
                             }
                         }
                     }
 
-                    // 3. Recent Updates (تحديثات جديدة)
+                    // 3. Recent Updates Section Header ("الحالات الحديثة")
                     if (recentUpdates.isNotEmpty()) {
                         item {
-                            BlueGlassSectionHeader(
-                                title = "تحديثات جديدة",
-                                icon = Icons.Default.AutoAwesome
+                            Text(
+                                text = "الحالات الحديثة",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Light,
+                                fontFamily = TajawalFontFamily,
+                                color = tokens.textSecondary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 22.dp, vertical = 10.dp)
                             )
                         }
                         items(recentUpdates, key = { "recent_${it.userKey}" }) { group ->
                             StoryUserRowCard(
+                                context = context,
                                 group = group,
                                 onClick = { viewingGroup = group }
                             )
                         }
                     }
 
-                    // 4. Viewed Updates (تمت مشاهدتها)
+                    // 4. Collapsible Viewed Updates Row ("عرض X عناصر أخرى" matching reference)
                     if (viewedUpdates.isNotEmpty()) {
                         item {
-                            BlueGlassSectionHeader(
-                                title = "تمت مشاهدتها",
-                                icon = Icons.Default.DoneAll,
-                                showSlashes = false
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showViewedExpanded = !showViewedExpanded }
+                                    .padding(horizontal = 22.dp, vertical = 16.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (showViewedExpanded) {
+                                        "إخفاء الحالات التي تمت مشاهدتها"
+                                    } else {
+                                        "عرض ${viewedUpdates.size} ${if (viewedUpdates.size == 1) "عنصر آخر" else if (viewedUpdates.size == 2) "عنصرين آخرين" else "عناصر أخرى"}"
+                                    },
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Light,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textSecondary
+                                )
+                                Icon(
+                                    imageVector = if (showViewedExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = tokens.textSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
-                        items(viewedUpdates, key = { "viewed_${it.userKey}" }) { group ->
-                            StoryUserRowCard(
-                                group = group,
-                                onClick = { viewingGroup = group }
-                            )
-                        }
-                    }
-
-                    // 5. Empty State when no other updates exist
-                    if (recentUpdates.isEmpty() && viewedUpdates.isEmpty()) {
-                        item {
-                            BlueGlassSurfaceCard(cornerRadius = 22.dp) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 24.dp, vertical = 32.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(64.dp)
-                                            .clip(CircleShape)
-                                            .background(tokens.primarySoft),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = tokens.primary,
-                                            modifier = Modifier.size(30.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Text(
-                                        text = "لا توجد تحديثات من الأصدقاء حالياً",
-                                        fontSize = 15.5.sp,
-                                        fontWeight = FontWeight.Normal,
-                                        fontFamily = TajawalFontFamily,
-                                        color = tokens.textPrimary,
-                                        textAlign = TextAlign.Center
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "شارك لحظتك بصورة أو نص ملون لتظهر دائرة زرقاء حول صورتك عند أصدقائك.",
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Light,
-                                        fontFamily = TajawalFontFamily,
-                                        color = tokens.textSecondary,
-                                        textAlign = TextAlign.Center
-                                    )
-                                }
+                        if (showViewedExpanded) {
+                            items(viewedUpdates, key = { "viewed_${it.userKey}" }) { group ->
+                                StoryUserRowCard(
+                                    context = context,
+                                    group = group,
+                                    onClick = { viewingGroup = group }
+                                )
                             }
                         }
                     }
 
-                    item { Spacer(modifier = Modifier.height(84.dp)) }
+                    // 5. Minimalist Empty State when no friend statuses exist
+                    if (recentUpdates.isEmpty() && viewedUpdates.isEmpty()) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 32.dp, vertical = 54.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(tokens.primarySoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = tokens.primary,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = "لا توجد حالات حديثة حالياً",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textPrimary,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "اضغط على حالتي أو زر الكاميرا لإضافة حالة جديدة",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Light,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -853,64 +746,151 @@ fun StoriesCameraScreen(
     }
 }
 
+private fun formatReferenceStatusTime(timestampMs: Long): String {
+    val now = System.currentTimeMillis()
+    val diffMin = ((now - timestampMs) / 60_000L).coerceAtLeast(0L)
+    if (diffMin < 1L) return "الآن"
+    if (diffMin < 60L) return "قبل $diffMin دقيقة"
+    val cal = java.util.Calendar.getInstance().apply { timeInMillis = timestampMs }
+    val hour24 = cal.get(java.util.Calendar.HOUR_OF_DAY)
+    val minute = cal.get(java.util.Calendar.MINUTE)
+    val amPm = if (hour24 < 12) "ص" else "م"
+    val hour12 = when {
+        hour24 == 0 -> 12
+        hour24 > 12 -> hour24 - 12
+        else -> hour24
+    }
+    return String.format(java.util.Locale.ENGLISH, "%d:%02d %s", hour12, minute, amPm)
+}
+
+@Composable
+private fun StoryCircleThumbnail(
+    story: UserStory,
+    fallbackAvatarUrl: String,
+    userId: String,
+    userName: String,
+    sizeDp: Int
+) {
+    val context = LocalContext.current
+    val tokens = appTokens()
+    if (story.type == StoryType.TEXT) {
+        val gradient = StoryManager.textGradients[story.bgStyleIndex.coerceIn(0, StoryManager.textGradients.lastIndex)]
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(CircleShape)
+                .background(Brush.linearGradient(gradient)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = story.caption.ifBlank { "حالة" }.take(18),
+                color = Color.White,
+                fontSize = 8.sp,
+                lineHeight = 10.sp,
+                fontFamily = TajawalFontFamily,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(4.dp)
+            )
+        }
+    } else if (story.mediaUrl.isNotBlank()) {
+        SubcomposeAsyncImage(
+            model = ImageRequest.Builder(context)
+                .data(story.mediaUrl)
+                .crossfade(true)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .memoryCachePolicy(CachePolicy.ENABLED)
+                .build(),
+            contentDescription = userName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(CircleShape)
+                .background(tokens.primarySoft),
+            error = {
+                StoryUserAvatar(
+                    avatarUrl = fallbackAvatarUrl,
+                    userId = userId,
+                    userName = userName,
+                    sizeDp = sizeDp
+                )
+            }
+        )
+    } else {
+        StoryUserAvatar(
+            avatarUrl = fallbackAvatarUrl,
+            userId = userId,
+            userName = userName,
+            sizeDp = sizeDp
+        )
+    }
+}
+
 @Composable
 private fun StoryUserRowCard(
+    context: android.content.Context,
     group: StoryUserGroup,
     onClick: () -> Unit
 ) {
     val tokens = appTokens()
-    BlueGlassSurfaceCard(
-        cornerRadius = 20.dp,
-        elevation = 4.dp,
-        onClick = onClick
+    val latestStory = group.stories.lastOrNull()
+    val viewedFlags = remember(group.stories, StoryManager.storyRevision) {
+        group.stories.map { StoryManager.isViewed(context, it.id) }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(modifier = Modifier.size(54.dp)) {
-                StoryAvatarRing(
-                    hasStory = true,
-                    hasUnviewed = group.hasUnviewed,
-                    ringWidth = 2.2.dp,
-                    innerPadding = 2.dp,
-                    modifier = Modifier.fillMaxSize()
-                ) {
+        Box(modifier = Modifier.size(62.dp)) {
+            StoryAvatarRing(
+                hasStory = true,
+                hasUnviewed = group.hasUnviewed,
+                ringWidth = 2.4.dp,
+                innerPadding = 2.4.dp,
+                segmentCount = group.stories.size,
+                segmentViewedFlags = viewedFlags,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (latestStory != null) {
+                    StoryCircleThumbnail(
+                        story = latestStory,
+                        fallbackAvatarUrl = group.avatarUrl,
+                        userId = group.userId,
+                        userName = group.userName,
+                        sizeDp = 52
+                    )
+                } else {
                     StoryUserAvatar(
                         avatarUrl = group.avatarUrl,
                         userId = group.userId,
                         userName = group.userName,
-                        sizeDp = 46
+                        sizeDp = 52
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = group.userName.ifBlank { "مستخدم" },
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Normal,
-                    fontFamily = TajawalFontFamily,
-                    color = tokens.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${StoryManager.formatRelativeArabicTime(group.latestTimestamp)} • ${group.stories.size} ${if (group.stories.size == 1) "حالة" else "حالات"}",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Light,
-                    fontFamily = TajawalFontFamily,
-                    color = tokens.textSecondary
-                )
-            }
-            Icon(
-                imageVector = if (group.stories.lastOrNull()?.type == StoryType.TEXT) Icons.Default.TextFields else Icons.Default.Image,
-                contentDescription = null,
-                tint = if (group.hasUnviewed) tokens.primary else tokens.textSecondary,
-                modifier = Modifier.size(18.dp)
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = group.userName.ifBlank { "مستخدم" },
+                fontSize = 16.5.sp,
+                fontWeight = FontWeight.Normal,
+                fontFamily = TajawalFontFamily,
+                color = tokens.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = formatReferenceStatusTime(group.latestTimestamp),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Light,
+                fontFamily = TajawalFontFamily,
+                color = tokens.textSecondary
             )
         }
     }

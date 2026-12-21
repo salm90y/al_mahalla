@@ -22,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -1291,39 +1292,93 @@ fun BlueGlassSecondaryButton(
 
 /**
  * Thin soft-blue circular story ring around user avatars whenever the user has an active status.
- * Unviewed active stories show a soft glowing sky-blue ring; viewed stories show a muted blue-slate ring.
+ * Supports WhatsApp-style segmented arcs when a user has multiple statuses.
+ * Unviewed segments show a soft glowing sky-blue arc; viewed segments show a muted blue-slate arc.
  */
 @Composable
 fun StoryAvatarRing(
     hasStory: Boolean,
     hasUnviewed: Boolean = true,
-    ringWidth: Dp = 2.2.dp,
-    innerPadding: Dp = 2.dp,
+    ringWidth: Dp = 2.4.dp,
+    innerPadding: Dp = 2.2.dp,
+    segmentCount: Int = 1,
+    segmentViewedFlags: List<Boolean> = emptyList(),
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val unviewedColor = Color(0xFF1E8BFF)
+    val unviewedHighlight = Color(0xFF66C2FF)
+    val viewedColor = Color(0xFFACC2D9)
+
     val ringModifier = if (hasStory) {
-        val ringBrush = if (hasUnviewed) {
-            Brush.sweepGradient(
-                colors = listOf(
-                    Color(0xFF7EC8FF),
-                    Color(0xFF38A3FF),
-                    Color(0xFF60B6FF),
-                    Color(0xFF0878F9),
-                    Color(0xFF7EC8FF)
+        val count = segmentCount.coerceAtLeast(1)
+        if (count <= 1) {
+            val ringBrush = if (hasUnviewed) {
+                Brush.sweepGradient(
+                    colors = listOf(
+                        Color(0xFF7EC8FF),
+                        Color(0xFF38A3FF),
+                        Color(0xFF60B6FF),
+                        Color(0xFF0878F9),
+                        Color(0xFF7EC8FF)
+                    )
                 )
-            )
+            } else {
+                Brush.linearGradient(
+                    colors = listOf(
+                        Color(0xFFB5CCE3),
+                        Color(0xFF94B4D4)
+                    )
+                )
+            }
+            modifier
+                .border(width = ringWidth, brush = ringBrush, shape = CircleShape)
+                .padding(ringWidth + innerPadding)
         } else {
-            Brush.linearGradient(
-                colors = listOf(
-                    Color(0xFFB5CCE3),
-                    Color(0xFF94B4D4)
-                )
-            )
+            modifier
+                .drawBehind {
+                    val strokePx = ringWidth.toPx()
+                    val inset = strokePx / 2f
+                    val diameter = (size.minDimension - strokePx).coerceAtLeast(0f)
+                    val topLeft = Offset(
+                        x = (size.width - diameter) / 2f,
+                        y = (size.height - diameter) / 2f
+                    )
+                    val arcSize = Size(diameter, diameter)
+                    val gapDegrees = if (count <= 4) 10f else if (count <= 10) 7f else 4.5f
+                    val totalGap = gapDegrees * count
+                    val sweep = ((360f - totalGap) / count).coerceAtLeast(4f)
+                    val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                    var startAngle = -90f + gapDegrees / 2f
+                    for (idx in 0 until count) {
+                        val isViewed = if (idx < segmentViewedFlags.size) {
+                            segmentViewedFlags[idx]
+                        } else {
+                            !hasUnviewed
+                        }
+                        val brush = if (!isViewed) {
+                            Brush.linearGradient(
+                                colors = listOf(unviewedHighlight, unviewedColor)
+                            )
+                        } else {
+                            Brush.linearGradient(
+                                colors = listOf(viewedColor, Color(0xFF96B0CB))
+                            )
+                        }
+                        drawArc(
+                            brush = brush,
+                            startAngle = startAngle,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = stroke
+                        )
+                        startAngle += sweep + gapDegrees
+                    }
+                }
+                .padding(ringWidth + innerPadding)
         }
-        modifier
-            .border(width = ringWidth, brush = ringBrush, shape = CircleShape)
-            .padding(ringWidth + innerPadding)
     } else {
         modifier
     }
