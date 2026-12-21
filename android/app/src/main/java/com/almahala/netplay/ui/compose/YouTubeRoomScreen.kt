@@ -2829,10 +2829,11 @@ window.__almahalaEmbedLoaded=true;
                             ) {
                                 if (canUseRoomSearch) {
                                     // Modern Sleek Search Bar (visible ONLY to Host, App Owner, or Room Moderator)
+                                    val searchTok = appTokens()
                                     Surface(
                                         shape = RoundedCornerShape(18.dp),
-                                        color = if (isDark) DarkSurface else Color.White,
-                                        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                        color = searchTok.pillBg,
+                                        border = BorderStroke(1.dp, searchTok.border),
                                         shadowElevation = 1.5.dp,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -2847,7 +2848,7 @@ window.__almahalaEmbedLoaded=true;
                                                 modifier = Modifier
                                                     .size(30.dp)
                                                     .background(
-                                                        if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF),
+                                                        searchTok.primarySoft,
                                                         CircleShape
                                                     ),
                                                 contentAlignment = Alignment.Center
@@ -2855,7 +2856,7 @@ window.__almahalaEmbedLoaded=true;
                                                 Icon(
                                                     imageVector = Icons.Default.Search,
                                                     contentDescription = null,
-                                                    tint = Color(0xFF2563EB),
+                                                    tint = searchTok.primary,
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                             }
@@ -2867,10 +2868,10 @@ window.__almahalaEmbedLoaded=true;
                                                 textStyle = TextStyle(
                                                     fontSize = 12.5.sp,
                                                     fontFamily = TajawalFontFamily,
-                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                    color = searchTok.textPrimary,
                                                     fontWeight = FontWeight.Medium
                                                 ),
-                                                cursorBrush = SolidColor(Color(0xFF2563EB)),
+                                                cursorBrush = SolidColor(searchTok.primary),
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                                 keyboardActions = KeyboardActions(onSearch = { executeSearch(searchQuery) }),
                                                 modifier = Modifier.weight(1f),
@@ -2880,7 +2881,7 @@ window.__almahalaEmbedLoaded=true;
                                                             text = "ابحث عن أي فيديو في يوتيوب...",
                                                             fontSize = 12.sp,
                                                             fontFamily = TajawalFontFamily,
-                                                            color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8)
+                                                            color = searchTok.textSecondary
                                                         )
                                                     }
                                                     innerTextField()
@@ -2895,7 +2896,7 @@ window.__almahalaEmbedLoaded=true;
                                                     Icon(
                                                         imageVector = Icons.Default.Close,
                                                         contentDescription = "مسح",
-                                                        tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B),
+                                                        tint = searchTok.textSecondary,
                                                         modifier = Modifier.size(15.dp)
                                                     )
                                                 }
@@ -2913,7 +2914,7 @@ window.__almahalaEmbedLoaded=true;
                                                     modifier = Modifier
                                                         .background(
                                                             Brush.horizontalGradient(
-                                                                listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+                                                                listOf(searchTok.primaryLight, searchTok.primaryDark)
                                                             ),
                                                             RoundedCornerShape(50)
                                                         )
@@ -5367,6 +5368,7 @@ window.__almahalaEmbedLoaded=true;
 
                             Spacer(modifier = Modifier.height(10.dp))
 
+                            val modalSearchTok = appTokens()
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
@@ -5375,7 +5377,7 @@ window.__almahalaEmbedLoaded=true;
                                         "ابحث في يوتيوب...",
                                         fontSize = 12.sp,
                                         fontFamily = TajawalFontFamily,
-                                        color = if (isModalDark) DarkTextSecondary else Color(0xFF64748B)
+                                        color = modalSearchTok.textSecondary
                                     )
                                 },
                                 modifier = Modifier
@@ -5386,20 +5388,21 @@ window.__almahalaEmbedLoaded=true;
                                 textStyle = TextStyle(
                                     fontSize = 12.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isModalDark) DarkTextPrimary else Color(0xFF0F172A),
+                                    color = modalSearchTok.textPrimary,
                                     fontWeight = FontWeight.Medium
                                 ),
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = if (isModalDark) DarkTextPrimary else Color(0xFF0F172A),
-                                    unfocusedTextColor = if (isModalDark) DarkTextPrimary else Color(0xFF0F172A),
-                                    focusedContainerColor = if (isModalDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
-                                    unfocusedContainerColor = if (isModalDark) DarkSurfaceVariant else Color(0xFFF8FAFC),
-                                    focusedBorderColor = Color(0xFF2563EB),
-                                    unfocusedBorderColor = if (isModalDark) DarkBorder else Color(0xFFCBD5E1)
+                                    focusedTextColor = modalSearchTok.textPrimary,
+                                    unfocusedTextColor = modalSearchTok.textPrimary,
+                                    focusedContainerColor = modalSearchTok.pillBg,
+                                    unfocusedContainerColor = modalSearchTok.pillBg,
+                                    focusedBorderColor = modalSearchTok.primary,
+                                    unfocusedBorderColor = modalSearchTok.border,
+                                    cursorColor = modalSearchTok.primary
                                 ),
                                 trailingIcon = {
                                     IconButton(onClick = { executeSearch(searchQuery) }) {
-                                        Icon(Icons.Default.Search, contentDescription = "بحث", tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Default.Search, contentDescription = "بحث", tint = modalSearchTok.primary, modifier = Modifier.size(18.dp))
                                     }
                                 },
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -5722,6 +5725,7 @@ window.__almahalaEmbedLoaded=true;
                                 }
 
                                 // Top Search Bar
+                                val inviteSearchTok = appTokens()
                                 OutlinedTextField(
                                     value = inviteSearchQuery,
                                     onValueChange = { inviteSearchQuery = it },
@@ -5730,14 +5734,14 @@ window.__almahalaEmbedLoaded=true;
                                             text = "ابحث عن صديق بالاسم أو المعرّف...",
                                             fontSize = 12.sp,
                                             fontFamily = TajawalFontFamily,
-                                            color = modalTextSecondary
+                                            color = inviteSearchTok.textSecondary
                                         )
                                     },
                                     leadingIcon = {
                                         Icon(
                                             imageVector = Icons.Default.Search,
                                             contentDescription = "بحث",
-                                            tint = Color(0xFF2563EB),
+                                            tint = inviteSearchTok.primary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     },
@@ -5747,7 +5751,7 @@ window.__almahalaEmbedLoaded=true;
                                                 Icon(
                                                     imageVector = Icons.Default.Close,
                                                     contentDescription = "مسح",
-                                                    tint = modalTextSecondary,
+                                                    tint = inviteSearchTok.textSecondary,
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                             }
@@ -5756,12 +5760,13 @@ window.__almahalaEmbedLoaded=true;
                                     singleLine = true,
                                     shape = RoundedCornerShape(14.dp),
                                     colors = OutlinedTextFieldDefaults.colors(
-                                        focusedTextColor = modalTextPrimary,
-                                        unfocusedTextColor = modalTextPrimary,
-                                        focusedBorderColor = Color(0xFF2563EB),
-                                        unfocusedBorderColor = modalBorder,
-                                        focusedContainerColor = searchContainerBg,
-                                        unfocusedContainerColor = searchContainerBg
+                                        focusedTextColor = inviteSearchTok.textPrimary,
+                                        unfocusedTextColor = inviteSearchTok.textPrimary,
+                                        focusedBorderColor = inviteSearchTok.primary,
+                                        unfocusedBorderColor = inviteSearchTok.border,
+                                        focusedContainerColor = inviteSearchTok.pillBg,
+                                        unfocusedContainerColor = inviteSearchTok.pillBg,
+                                        cursorColor = inviteSearchTok.primary
                                     ),
                                     modifier = Modifier.fillMaxWidth()
                                 )

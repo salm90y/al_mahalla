@@ -814,30 +814,42 @@ fun AdminUsersListView(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Search Bar
+        // Search Bar (Matched to active theme)
+        val adminSearchTok = appTokens()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color.White)
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(14.dp))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .clip(RoundedCornerShape(18.dp))
+                .background(adminSearchTok.surface)
+                .border(1.1.dp, adminSearchTok.border, RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF94A3B8), modifier = Modifier.size(20.dp))
+            Icon(
+                Icons.Default.Search,
+                contentDescription = null,
+                tint = if (adminSearchTok.isBlueGlass) adminSearchTok.primary else adminSearchTok.textSecondary,
+                modifier = Modifier.size(20.dp)
+            )
             Spacer(modifier = Modifier.width(10.dp))
             Box(modifier = Modifier.weight(1f)) {
                 if (searchQuery.isEmpty()) {
-                    Text("بحث باسم المستخدم أو الرتبة...", fontFamily = TajawalFontFamily, color = Color(0xFF94A3B8), fontSize = 14.sp)
+                    Text(
+                        "بحث باسم المستخدم أو الرتبة...",
+                        fontFamily = TajawalFontFamily,
+                        color = adminSearchTok.textSecondary,
+                        fontSize = 14.sp
+                    )
                 }
                 androidx.compose.foundation.text.BasicTextField(
                     value = searchQuery,
                     onValueChange = onSearchQueryChange,
                     modifier = Modifier.fillMaxWidth(),
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(adminSearchTok.primary),
                     textStyle = androidx.compose.ui.text.TextStyle(
                         fontFamily = TajawalFontFamily,
                         fontSize = 14.sp,
-                        color = Color(0xFF0F172A)
+                        color = adminSearchTok.textPrimary
                     ),
                     singleLine = true
                 )
@@ -846,7 +858,7 @@ fun AdminUsersListView(
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "مسح",
-                    tint = Color(0xFF94A3B8),
+                    tint = adminSearchTok.textSecondary,
                     modifier = Modifier
                         .size(18.dp)
                         .clickable { onSearchQueryChange("") }

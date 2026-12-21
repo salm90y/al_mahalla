@@ -556,6 +556,9 @@ object CallSignalingManager {
         stopAllSounds(context)
         dismissCallNotification(context)
         globalIncomingCall = null
+        if (com.almahala.netplay.AppSettingsManager.isVibrateAnswer(context)) {
+            com.almahala.netplay.AppSettingsManager.vibrate(context, "قصير")
+        }
 
         val cleanAvatar = CloudflareClient.normalizeAvatarUrl(context, callerAvatar)
             .ifBlank { CloudflareClient.getCachedUserAvatar(context, callerId, callerName) }

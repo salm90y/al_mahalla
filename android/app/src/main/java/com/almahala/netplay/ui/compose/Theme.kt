@@ -99,19 +99,19 @@ val DarkTextPrimary = Color(0xFFF8FAFC)
 val DarkTextSecondary = Color(0xFF94A3B8)
 val DarkBorder = Color(0xFF334155) // Slate-700 border
 
-// Blue Glass Theme Tokens (الثيم الأزرق الزجاجي)
+// Blue Glass Theme Tokens (الثيم الأزرق الزجاجي — خفيف ومريح للعين)
 val BlueGlassPrimary = Color(0xFF0878F9)
-val BlueGlassLight = Color(0xFF55B7FF)
-val BlueGlassDark = Color(0xFF0645B5)
-val BlueGlassBg = Color(0xFFF4F8FF)
-val BlueGlassSurface = Color(0xDEFFFFFF)
-val BlueGlassSurfaceSolid = Color(0xF5FFFFFF)
-val BlueGlassSurfaceSoft = Color(0xFFE8F2FF)
-val BlueGlassBorder = Color(0xFFBFD9FC)
-val BlueGlassBorderStrong = Color(0xFF7CC0FF)
+val BlueGlassLight = Color(0xFF5FB8FF)
+val BlueGlassDark = Color(0xFF0A4DC2)
+val BlueGlassBg = Color(0xFFF6FAFF)
+val BlueGlassSurface = Color(0xE8FFFFFF)
+val BlueGlassSurfaceSolid = Color(0xF8FFFFFF)
+val BlueGlassSurfaceSoft = Color(0xFFEDF5FF)
+val BlueGlassBorder = Color(0xFFCDE2FD)
+val BlueGlassBorderStrong = Color(0xFF91C7FF)
 val BlueGlassTextPrimary = Color(0xFF101B35)
 val BlueGlassTextSecondary = Color(0xFF58749C)
-val BlueGlassGlow = Color(0x470878F9)
+val BlueGlassGlow = Color(0x360878F9)
 
 val PrimaryAccent = Color(0xFF2563EB)
 val SecondaryAccent = Color(0xFF3B82F6)
@@ -155,76 +155,104 @@ data class AppDesignTokens(
     val navBarBorder: Color
 )
 
-fun buildAppTokens(isDark: Boolean, isBlueGlass: Boolean, lightBg: Color): AppDesignTokens {
+private fun resolveAccentOverride(accentHex: String): Color? {
+    val clean = accentHex.trim()
+    if (clean.isEmpty() || clean.equals("#0878F9", true) || clean.equals("#7B5DFF", true)) return null
+    return try {
+        Color(android.graphics.Color.parseColor(clean))
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+fun buildAppTokens(
+    isDark: Boolean,
+    isBlueGlass: Boolean,
+    lightBg: Color,
+    accentHex: String = AppSettingsManager.accentColorState.value
+): AppDesignTokens {
+    val accent = resolveAccentOverride(accentHex)
     return when {
-        isDark -> AppDesignTokens(
-            isDark = true,
-            isBlueGlass = false,
-            primary = DarkPrimaryBlue,
-            primaryLight = Color(0xFF60A5FA),
-            primaryDark = Color(0xFF1D4ED8),
-            primarySoft = Color(0xFF1E3A8A).copy(alpha = 0.32f),
-            background = DarkBg,
-            surface = DarkSurface,
-            surfaceSolid = DarkSurface,
-            surfaceVariant = DarkSurfaceVariant,
-            pillBg = DarkSurfaceVariant,
-            border = DarkBorder,
-            borderStrong = Color(0xFF475569),
-            textPrimary = DarkTextPrimary,
-            textSecondary = DarkTextSecondary,
-            glow = Color(0x333B82F6),
-            dialogContainer = DarkSurface,
-            navBarBg = DarkSurface,
-            navBarBorder = DarkBorder
-        )
-        isBlueGlass -> AppDesignTokens(
-            isDark = false,
-            isBlueGlass = true,
-            primary = BlueGlassPrimary,
-            primaryLight = BlueGlassLight,
-            primaryDark = BlueGlassDark,
-            primarySoft = BlueGlassSurfaceSoft,
-            background = BlueGlassBg,
-            surface = BlueGlassSurface,
-            surfaceSolid = BlueGlassSurfaceSolid,
-            surfaceVariant = Color(0xCCEAF3FF),
-            pillBg = Color(0xE6FFFFFF),
-            border = BlueGlassBorder,
-            borderStrong = BlueGlassBorderStrong,
-            textPrimary = BlueGlassTextPrimary,
-            textSecondary = BlueGlassTextSecondary,
-            glow = BlueGlassGlow,
-            dialogContainer = Color(0xF8F7FAFF),
-            navBarBg = Color(0xEBFFFFFF),
-            navBarBorder = Color(0xFFC5DDFE)
-        )
-        else -> AppDesignTokens(
-            isDark = false,
-            isBlueGlass = false,
-            primary = PrimaryBlue,
-            primaryLight = Color(0xFF60A5FA),
-            primaryDark = Color(0xFF1D4ED8),
-            primarySoft = Color(0xFFEFF6FF),
-            background = lightBg,
-            surface = LightSurface,
-            surfaceSolid = LightSurface,
-            surfaceVariant = SlateLightBg,
-            pillBg = Color(0xFFEEF4FB),
-            border = LightBorder,
-            borderStrong = Color(0xFFCBD5E1),
-            textPrimary = TextPrimary,
-            textSecondary = TextSecondary,
-            glow = Color(0x1F2563EB),
-            dialogContainer = Color.White,
-            navBarBg = Color.White,
-            navBarBorder = LightBorder
-        )
+        isDark -> {
+            val p = accent ?: DarkPrimaryBlue
+            AppDesignTokens(
+                isDark = true,
+                isBlueGlass = false,
+                primary = p,
+                primaryLight = androidx.compose.ui.graphics.lerp(p, Color.White, 0.25f),
+                primaryDark = androidx.compose.ui.graphics.lerp(p, Color.Black, 0.22f),
+                primarySoft = p.copy(alpha = 0.22f),
+                background = DarkBg,
+                surface = DarkSurface,
+                surfaceSolid = DarkSurface,
+                surfaceVariant = DarkSurfaceVariant,
+                pillBg = DarkSurfaceVariant,
+                border = DarkBorder,
+                borderStrong = Color(0xFF475569),
+                textPrimary = DarkTextPrimary,
+                textSecondary = DarkTextSecondary,
+                glow = p.copy(alpha = 0.22f),
+                dialogContainer = DarkSurface,
+                navBarBg = DarkSurface,
+                navBarBorder = DarkBorder
+            )
+        }
+        isBlueGlass -> {
+            val p = accent ?: BlueGlassPrimary
+            val pLight = if (accent != null) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.34f) else BlueGlassLight
+            val pDark = if (accent != null) androidx.compose.ui.graphics.lerp(accent, Color.Black, 0.24f) else BlueGlassDark
+            val pSoft = if (accent != null) accent.copy(alpha = 0.11f) else BlueGlassSurfaceSoft
+            AppDesignTokens(
+                isDark = false,
+                isBlueGlass = true,
+                primary = p,
+                primaryLight = pLight,
+                primaryDark = pDark,
+                primarySoft = pSoft,
+                background = BlueGlassBg,
+                surface = BlueGlassSurface,
+                surfaceSolid = BlueGlassSurfaceSolid,
+                surfaceVariant = Color(0xCCF0F6FF),
+                pillBg = Color(0xF0FFFFFF),
+                border = if (accent != null) accent.copy(alpha = 0.26f) else BlueGlassBorder,
+                borderStrong = if (accent != null) accent.copy(alpha = 0.45f) else BlueGlassBorderStrong,
+                textPrimary = BlueGlassTextPrimary,
+                textSecondary = BlueGlassTextSecondary,
+                glow = p.copy(alpha = 0.22f),
+                dialogContainer = Color(0xF9F8FBFF),
+                navBarBg = Color(0xF0FFFFFF),
+                navBarBorder = Color(0xFFD2E4FD)
+            )
+        }
+        else -> {
+            val p = accent ?: PrimaryBlue
+            AppDesignTokens(
+                isDark = false,
+                isBlueGlass = false,
+                primary = p,
+                primaryLight = androidx.compose.ui.graphics.lerp(p, Color.White, 0.28f),
+                primaryDark = androidx.compose.ui.graphics.lerp(p, Color.Black, 0.20f),
+                primarySoft = p.copy(alpha = 0.10f),
+                background = lightBg,
+                surface = LightSurface,
+                surfaceSolid = LightSurface,
+                surfaceVariant = SlateLightBg,
+                pillBg = Color(0xFFEEF4FB),
+                border = LightBorder,
+                borderStrong = Color(0xFFCBD5E1),
+                textPrimary = TextPrimary,
+                textSecondary = TextSecondary,
+                glow = p.copy(alpha = 0.14f),
+                dialogContainer = Color.White,
+                navBarBg = Color.White,
+                navBarBorder = LightBorder
+            )
+        }
     }
 }
 
 val LocalAppTokens = compositionLocalOf {
-    buildAppTokens(isDark = false, isBlueGlass = false, lightBg = PureWhiteBg)
+    buildAppTokens(isDark = false, isBlueGlass = true, lightBg = BlueGlassBg, accentHex = "#0878F9")
 }
 
 @Composable
@@ -296,7 +324,12 @@ fun NetPlayTheme(
         AppSettingsManager.bgThemeState.value == "slate_light" -> SlateLightBg
         else -> PureWhiteBg
     }
-    val tokens = buildAppTokens(isDark = isDark, isBlueGlass = isBlueGlass, lightBg = resolvedLightBg)
+    val tokens = buildAppTokens(
+        isDark = isDark,
+        isBlueGlass = isBlueGlass,
+        lightBg = resolvedLightBg,
+        accentHex = AppSettingsManager.accentColorState.value
+    )
 
     if (!view.isInEditMode) {
         SideEffect {

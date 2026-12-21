@@ -256,40 +256,50 @@ fun YouTubeLobbyScreen(
                             },
                             modifier = Modifier
                                 .size(34.dp)
-                                .background(Color.White, CircleShape)
-                                .border(1.dp, Color(0xFFE2E8F0), CircleShape)
+                                .background(lobbyTokens.surface, CircleShape)
+                                .border(1.dp, lobbyTokens.border, CircleShape)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "تحديث",
-                                tint = Color(0xFFDC2626),
+                                tint = lobbyTokens.primary,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
                     }
                 }
 
-                // Expandable Search Bar
+                // Expandable Search Bar (Matched to active theme)
                 AnimatedVisibility(visible = isSearchActive) {
                     Column {
                         Spacer(modifier = Modifier.height(4.dp))
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("ابحث برمز الغرفة أو العنوان أو المضيف...", fontSize = 11.sp, fontFamily = TajawalFontFamily) },
+                            placeholder = {
+                                Text(
+                                    "ابحث برمز الغرفة أو العنوان أو المضيف...",
+                                    fontSize = 11.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = lobbyTokens.textSecondary
+                                )
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(46.dp),
                             shape = RoundedCornerShape(23.dp),
                             singleLine = true,
                             leadingIcon = {
-                                Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Search, contentDescription = null, tint = lobbyTokens.primary, modifier = Modifier.size(16.dp))
                             },
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = Color.White,
-                                unfocusedContainerColor = Color.White,
-                                focusedBorderColor = Color(0xFFDC2626),
-                                unfocusedBorderColor = Color(0xFFFECACA)
+                                focusedTextColor = lobbyTokens.textPrimary,
+                                unfocusedTextColor = lobbyTokens.textPrimary,
+                                focusedContainerColor = lobbyTokens.surface,
+                                unfocusedContainerColor = lobbyTokens.pillBg,
+                                focusedBorderColor = lobbyTokens.primary,
+                                unfocusedBorderColor = lobbyTokens.border,
+                                cursorColor = lobbyTokens.primary
                             )
                         )
                         Spacer(modifier = Modifier.height(8.dp))

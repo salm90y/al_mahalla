@@ -4,15 +4,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.media.AudioManager
-import android.media.RingtoneManager
-import android.media.ToneGenerator
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -32,13 +33,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -56,6 +59,8 @@ import com.almahala.netplay.network.CloudflareClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
 
 // 15 Available Tones
 val APP_TONES_LIST = listOf(
@@ -76,17 +81,46 @@ val APP_TONES_LIST = listOf(
     "Zen"
 )
 
-// Supported Languages
-val APP_LANGUAGES_LIST = listOf(
-    "العربية (اللغة الرسمية للتطبيق)",
-    "English (الإنكليزية)",
-    "فارسی (الفارسية)",
-    "Deutsch (الألمانية)",
-    "Français (الفرنسية)",
-    "Kurdî (الكردية)",
-    "Türkçe (التركية)",
-    "Español (الإسبانية)"
+// Supported Languages (label to ISO code)
+val APP_LANGUAGES_OPTIONS = listOf(
+    "العربية (اللغة الرسمية للتطبيق)" to "ar",
+    "English (الإنكليزية)" to "en",
+    "فارسی (الفارسية)" to "fa",
+    "Kurdî (الكردية)" to "ku",
+    "Türkçe (التركية)" to "tr",
+    "Deutsch (الألمانية)" to "de",
+    "Français (الفرنسية)" to "fr",
+    "Español (الإسبانية)" to "es"
 )
+
+// Accent color options
+private val ACCENT_COLOR_OPTIONS = listOf(
+    Triple("#0878F9", "أزرق زجاجي (افتراضي)", Color(0xFF0878F9)),
+    Triple("#2563EB", "أزرق ملكي", Color(0xFF2563EB)),
+    Triple("#0EA5E9", "سماوي مشرق", Color(0xFF0EA5E9)),
+    Triple("#6366F1", "نيلي عصري", Color(0xFF6366F1)),
+    Triple("#0D9488", "تركوازي هادئ", Color(0xFF0D9488)),
+    Triple("#7C3AED", "بنفسجي ناعم", Color(0xFF7C3AED))
+)
+
+private fun normalizeVibrateArabic(raw: String): String = when (raw) {
+    "short", "قصير" -> "قصير"
+    "long", "طويل" -> "طويل"
+    "off", "إيقاف" -> "إيقاف"
+    else -> "افتراضي"
+}
+
+private fun languageDisplayName(codeOrLabel: String): String {
+    APP_LANGUAGES_OPTIONS.firstOrNull { it.second == codeOrLabel || it.first == codeOrLabel }?.let {
+        return it.first
+    }
+    return "العربية (اللغة الرسمية للتطبيق)"
+}
+
+private fun accentDisplayName(hex: String): String {
+    ACCENT_COLOR_OPTIONS.firstOrNull { it.first.equals(hex, true) }?.let { return it.second }
+    return "أزرق زجاجي (افتراضي)"
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,29 +128,37 @@ fun WhatsAppSettingsScreen(
     onNavigateBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var searchQuery by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
 
-    // Settings state
+    LaunchedEffect(Unit) {
+        AppSettingsManager.initIfNeeded(context)
+    }
+
+    // Appearance state
     var theme by remember { mutableStateOf(AppSettingsManager.getTheme(context)) }
     var bgTheme by remember { mutableStateOf(AppSettingsManager.getBgTheme(context)) }
     var accentColor by remember { mutableStateOf(AppSettingsManager.getAccentColor(context)) }
     var statusBarEdge by remember { mutableStateOf(AppSettingsManager.isStatusBarEdge(context)) }
-    var chatListStyle by remember { mutableStateOf(AppSettingsManager.getChatListStyle(context)) }
     var chatFontSize by remember { mutableStateOf(AppSettingsManager.getChatFontSize(context)) }
     var sendOnEnter by remember { mutableStateOf(AppSettingsManager.isSendOnEnter(context)) }
 
-    // Notifications
+    // Notifications state
     var notificationsEnabled by remember { mutableStateOf(AppSettingsManager.isNotificationsEnabled(context)) }
     var silentNotifications by remember { mutableStateOf(AppSettingsManager.isSilentNotifications(context)) }
-    var messageTone by remember { mutableStateOf(AppSettingsManager.getMessageTone(context)) }
-    var messageVibrate by remember { mutableStateOf(AppSettingsManager.getMessageVibrate(context)) }
     var popupNotification by remember { mutableStateOf(AppSettingsManager.isPopupNotification(context)) }
+    var messageTone by remember { mutableStateOf(AppSettingsManager.getMessageTone(context)) }
+    var messageVibrate by remember { mutableStateOf(normalizeVibrateArabic(AppSettingsManager.getMessageVibrate(context))) }
     var inAppSounds by remember { mutableStateOf(AppSettingsManager.isInAppSounds(context)) }
     var messagePreview by remember { mutableStateOf(AppSettingsManager.isMessagePreview(context)) }
     var groupTone by remember { mutableStateOf(AppSettingsManager.getGroupTone(context)) }
     var callRingtone by remember { mutableStateOf(AppSettingsManager.getCallRingtone(context)) }
 
-    // Privacy & Security
+    // Privacy & Security state (bound to real AppSettingsManager reactive states)
+    var lastSeenPrivacy by remember { mutableStateOf(AppSettingsManager.getLastSeen(context)) }
+    var profilePhotoPrivacy by remember { mutableStateOf(AppSettingsManager.getProfilePhoto(context)) }
+    var aboutPrivacy by remember { mutableStateOf(AppSettingsManager.getAboutPrivacy(context)) }
+    var statusPrivacy by remember { mutableStateOf(AppSettingsManager.getStatusPrivacy(context)) }
+    var groupsPrivacy by remember { mutableStateOf(AppSettingsManager.getGroupsPrivacy(context)) }
     var readReceipts by remember { mutableStateOf(AppSettingsManager.isReadReceipts(context)) }
     var hideOnline by remember { mutableStateOf(AppSettingsManager.isHideOnline(context)) }
     val screenshotBlock by remember {
@@ -127,39 +169,69 @@ fun WhatsAppSettingsScreen(
         AppSettingsManager.initIfNeeded(context)
         AppSettingsManager.isRoomScreenshotBlockState
     }
-    val latestAppUpdate by AppUpdateManager.latestUpdateState
-    val hasAppUpdate by AppUpdateManager.hasUpdateAvailableState
     var appLock by remember { mutableStateOf(AppSettingsManager.isAppLock(context)) }
+    var twoStepPin by remember { mutableStateOf(AppSettingsManager.getTwoStepPin(context)) }
 
-    // General
-    var appLanguage by remember { mutableStateOf(AppSettingsManager.getLanguage(context)) }
-    var vibrateAnswer by remember { mutableStateOf(AppSettingsManager.isVibrateAnswer(context)) }
+    // Storage & Data state (real live measurement)
+    var storageUsage by remember { mutableStateOf(AppSettingsManager.getStorageDetails(context)) }
+    var autoDlWifi by remember { mutableStateOf(AppSettingsManager.isAutoDlWifi(context)) }
+    var autoDlData by remember { mutableStateOf(AppSettingsManager.isAutoDlData(context)) }
+    var autoPlayVideo by remember { mutableStateOf(AppSettingsManager.isAutoPlayVideo(context)) }
     var callDataSaver by remember { mutableStateOf(AppSettingsManager.isCallDataSaver(context)) }
 
-    val scope = rememberCoroutineScope()
+    // General state
+    var appLanguage by remember { mutableStateOf(AppSettingsManager.getLanguage(context)) }
+    var vibrateAnswer by remember { mutableStateOf(AppSettingsManager.isVibrateAnswer(context)) }
+    var lastBackupTime by remember { mutableStateOf(AppSettingsManager.getLastBackupTime(context)) }
 
-    // Profile (Personal account shown strictly in Settings)
+    // Updates & App Info
+    val latestAppUpdate by AppUpdateManager.latestUpdateState
+    val hasAppUpdate by AppUpdateManager.hasUpdateAvailableState
+    val appName = remember { AppInfoHelper.getAppName(context) }
+    val appVersionName = remember { AppInfoHelper.getVersionName(context) }
+    val appVersionCode = remember { AppInfoHelper.getVersionCode(context) }
+
+    // Profile state
     var currentUser by remember { mutableStateOf(UserManager.getCurrentUser(context)) }
     val accountUsername = currentUser?.username.orEmpty()
-    var userName by remember { mutableStateOf(currentUser?.fullName?.ifEmpty { currentUser?.username ?: "" } ?: "مستخدم المحلة") }
-    var userStatus by remember { mutableStateOf(currentUser?.role ?: "عضو نشط • متاح للتواصل") }
+    var userName by remember {
+        mutableStateOf(
+            currentUser?.fullName?.ifEmpty { currentUser?.username ?: "" }
+                ?: AppSettingsManager.getUserName(context)
+        )
+    }
+    var userStatus by remember {
+        mutableStateOf(currentUser?.role ?: AppSettingsManager.getUserStatus(context))
+    }
     var userPhone by remember {
         mutableStateOf(
-            currentUser?.email?.takeIf { it.isNotBlank() }
+            AppSettingsManager.getUserPhone(context).takeIf { it.isNotBlank() && !it.startsWith("+964 770 123") }
+                ?: currentUser?.email?.takeIf { it.isNotBlank() }
                 ?: accountUsername.takeIf { it.isNotBlank() }?.let { "@$it" }
                 ?: "حساب محلي"
         )
     }
     var userAvatar by remember { mutableStateOf(currentUser?.avatar ?: "") }
 
+    // Permissions refresh trigger
+    var permissionsRefreshTick by remember { mutableStateOf(0) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        permissionsRefreshTick++
+    }
+
     LaunchedEffect(Unit) {
+        storageUsage = withContext(Dispatchers.IO) { AppSettingsManager.getStorageDetails(context) }
         AppUpdateManager.checkForUpdate(context)
         CloudflareClient.checkAuth(context) { ok, refreshed ->
             if (ok && refreshed != null) {
                 currentUser = refreshed
                 userName = refreshed.fullName.ifEmpty { refreshed.username }
                 userStatus = refreshed.role
-                userPhone = refreshed.email.takeIf { it.isNotBlank() }
+                userPhone = AppSettingsManager.getUserPhone(context).takeIf {
+                    it.isNotBlank() && !it.startsWith("+964 770 123")
+                } ?: refreshed.email.takeIf { it.isNotBlank() }
                     ?: refreshed.username.takeIf { it.isNotBlank() }?.let { "@$it" }
                     ?: "حساب محلي"
                 if (refreshed.avatar.isNotBlank()) {
@@ -169,73 +241,117 @@ fun WhatsAppSettingsScreen(
         }
     }
 
-    // Dialog & Sheet States
+    // Dialog states
     var showProfileEditDialog by remember { mutableStateOf(false) }
     var showShareAccountDialog by remember { mutableStateOf(false) }
     var showTonePickerSheet by remember { mutableStateOf<String?>(null) }
+    var showVibrateDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    var showAccentDialog by remember { mutableStateOf(false) }
+    var showFontSizeDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
-    var showPrivacyDialogTitle by remember { mutableStateOf<String?>(null) }
+    var showPrivacyDialogKey by remember { mutableStateOf<String?>(null) }
     var showStorageDetailsDialog by remember { mutableStateOf(false) }
+    var showMediaAutoDownloadDialog by remember { mutableStateOf(false) }
     var showPermissionsDialog by remember { mutableStateOf(false) }
     var showTwoStepDialog by remember { mutableStateOf(false) }
     var showChangePhoneDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var showExportDataDialog by remember { mutableStateOf(false) }
+    var exportedJsonText by remember { mutableStateOf("") }
     var showAppAboutDialog by remember { mutableStateOf(false) }
-    var twoStepPin by remember { mutableStateOf(AppSettingsManager.getTwoStepPin(context)) }
-    val appName = remember { AppInfoHelper.getAppName(context) }
-    val appVersionName = remember { AppInfoHelper.getVersionName(context) }
-    val appVersionCode = remember { AppInfoHelper.getVersionCode(context) }
 
-    // Expanded accordion item ids (profile expanded by default for clear account visibility)
-    var expandedItems by remember { mutableStateOf(setOf("profile")) }
-
+    // Expanded accordions (Appearance & Profile expanded cleanly by default)
+    var expandedItems by remember { mutableStateOf(setOf("profile", "appearance")) }
     fun toggleExpand(id: String) {
-        expandedItems = if (expandedItems.contains(id)) {
-            expandedItems - id
-        } else {
-            expandedItems + id
-        }
+        expandedItems = if (expandedItems.contains(id)) expandedItems - id else expandedItems + id
     }
 
     val tokens = appTokens()
+
+    fun refreshStorage() {
+        scope.launch {
+            storageUsage = withContext(Dispatchers.IO) { AppSettingsManager.getStorageDetails(context) }
+        }
+    }
+
+    fun applyThemeSelection(key: String, label: String) {
+        if (key == "blue_glass") {
+            theme = "blue_glass"
+            bgTheme = "blue_glass"
+            AppSettingsManager.setTheme(context, "blue_glass")
+            AppSettingsManager.setBgTheme(context, "blue_glass")
+        } else if (key == "dark") {
+            theme = "dark"
+            AppSettingsManager.setTheme(context, "dark")
+        } else {
+            if (theme == "blue_glass" || theme == "dark") {
+                theme = "light"
+                AppSettingsManager.setTheme(context, "light")
+            }
+            bgTheme = key
+            AppSettingsManager.setBgTheme(context, key)
+        }
+        Toast.makeText(context, "تم تطبيق: $label", Toast.LENGTH_SHORT).show()
+    }
+
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         BlueGlassWaveBackground {
             Scaffold(
                 containerColor = Color.Transparent,
                 topBar = {
-                    // Unified Top Bar matching Chats, Friends, Calls, Stories
+                    // Redesigned Blue Glass Hero Header (no search bar!)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        // Right: Title "الإعدادات"
-                        Text(
-                            text = "الإعدادات",
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = TajawalFontFamily,
-                            color = tokens.textPrimary
-                        )
-
-                        // Left: Back button
-                        IconButton(
-                            onClick = onNavigateBack,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .background(tokens.surface, CircleShape)
-                                .border(1.dp, tokens.border, CircleShape)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.ArrowBack,
-                                contentDescription = "رجوع",
-                                tint = tokens.textPrimary,
-                                modifier = Modifier.size(22.dp)
+                            BlueGlassHexIconBadge(
+                                icon = Icons.Default.Settings,
+                                size = 54.dp
                             )
+                            Column {
+                                Text(
+                                    text = "الإعدادات",
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textPrimary
+                                )
+                                Text(
+                                    text = "إدارة حسابك والمظهر والخصوصية",
+                                    fontSize = 12.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textSecondary
+                                )
+                            }
+                        }
+
+                        // Glass Back Button
+                        Surface(
+                            onClick = onNavigateBack,
+                            shape = CircleShape,
+                            color = tokens.surface,
+                            border = BorderStroke(1.1.dp, tokens.border),
+                            shadowElevation = if (tokens.isBlueGlass) 5.dp else 1.dp,
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.ArrowBack,
+                                    contentDescription = "رجوع",
+                                    tint = tokens.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -244,904 +360,941 @@ fun WhatsAppSettingsScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(paddingValues),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // 1. Search Bar (Unified design)
+                    // Section 1: Account & Profile
                     item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(24.dp))
-                                .background(tokens.pillBg)
-                                .border(1.dp, tokens.border, RoundedCornerShape(24.dp))
-                                .padding(horizontal = 16.dp),
-                            contentAlignment = Alignment.CenterStart
+                        BlueGlassSectionHeader(
+                            title = "الحساب والملف الشخصي",
+                            icon = Icons.Default.Person
+                        )
+                    }
+
+                    item {
+                        SettingsAccordionCard(
+                            id = "profile",
+                            title = "الملف الشخصي وبطاقة الحساب",
+                            icon = Icons.Default.Badge,
+                            badgeText = if (currentUser?.isAdmin == true) "إدارة" else null,
+                            isExpanded = expandedItems.contains("profile"),
+                            onToggle = { toggleExpand("profile") }
                         ) {
                             Row(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Start
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = "بحث",
-                                tint = Color(0xFF94A3B8),
-                                modifier = Modifier.size(20.dp)
-                            )
-
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            BasicTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                textStyle = TextStyle(
-                                    fontSize = 14.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = Color(0xFF0F172A),
-                                    textAlign = TextAlign.Start
-                                ),
-                                modifier = Modifier.weight(1f),
-                                decorationBox = { innerTextField ->
-                                    if (searchQuery.isEmpty()) {
-                                        Text(
-                                            text = "ابحث في الإعدادات",
-                                            fontSize = 14.sp,
-                                            fontFamily = TajawalFontFamily,
-                                            color = Color(0xFF94A3B8),
-                                            textAlign = TextAlign.Start,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    }
-                                    innerTextField()
-                                }
-                            )
-                        }
-                    }
-                }
-
-                // 2. Profile Card (الملف الشخصي)
-                item {
-                    val isProfileExpanded = expandedItems.contains("profile") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "profile",
-                        title = "الملف الشخصي والحساب",
-                        icon = Icons.Default.Person,
-                        isExpanded = isProfileExpanded,
-                        onToggle = { toggleExpand("profile") }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showProfileEditDialog = true }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(contentAlignment = Alignment.BottomEnd) {
-                                val resolvedSelfAvatar = CloudflareClient.resolveAvatarModel(context, userAvatar, currentUser?.id, currentUser?.username)
-                                if (resolvedSelfAvatar.toString().isNotBlank()) {
-                                    AsyncImage(
-                                        model = resolvedSelfAvatar,
-                                        contentDescription = userName,
-                                        modifier = Modifier
-                                            .size(64.dp)
-                                            .clip(CircleShape),
-                                        contentScale = ContentScale.Crop
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(tokens.surfaceVariant.copy(alpha = 0.65f))
+                                    .border(1.dp, tokens.border, RoundedCornerShape(16.dp))
+                                    .clickable { showProfileEditDialog = true }
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(contentAlignment = Alignment.BottomEnd) {
+                                    val resolvedSelfAvatar = CloudflareClient.resolveAvatarModel(
+                                        context, userAvatar, currentUser?.id, currentUser?.username
                                     )
-                                } else {
+                                    if (resolvedSelfAvatar.toString().isNotBlank()) {
+                                        AsyncImage(
+                                            model = resolvedSelfAvatar,
+                                            contentDescription = userName,
+                                            modifier = Modifier
+                                                .size(62.dp)
+                                                .clip(CircleShape)
+                                                .border(2.dp, tokens.primary.copy(alpha = 0.6f), CircleShape),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(62.dp)
+                                                .background(tokens.primarySoft, CircleShape)
+                                                .border(2.dp, tokens.primary.copy(alpha = 0.5f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Person,
+                                                contentDescription = userName,
+                                                tint = tokens.primary,
+                                                modifier = Modifier.size(34.dp)
+                                            )
+                                        }
+                                    }
                                     Box(
                                         modifier = Modifier
-                                            .size(64.dp)
-                                            .background(Color(0xFFEEF4FB), CircleShape),
+                                            .size(22.dp)
+                                            .shadow(3.dp, CircleShape)
+                                            .background(
+                                                Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark)),
+                                                CircleShape
+                                            )
+                                            .border(1.2.dp, Color.White, CircleShape),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Person,
-                                            contentDescription = userName,
-                                            tint = Color(0xFF2563EB),
-                                            modifier = Modifier.size(36.dp)
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "تعديل",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(11.dp)
                                         )
                                     }
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .background(Color(0xFF2563EB), CircleShape)
-                                        .padding(4.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = "تعديل",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(12.dp)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = userName,
+                                        color = tokens.textPrimary,
+                                        fontSize = 16.5.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFamily = TajawalFontFamily,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (accountUsername.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Surface(
+                                            onClick = {
+                                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cb?.setPrimaryClip(ClipData.newPlainText("username", accountUsername))
+                                                Toast.makeText(context, "تم نسخ اليوزر @$accountUsername", Toast.LENGTH_SHORT).show()
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = tokens.primarySoft,
+                                            border = BorderStroke(0.9.dp, tokens.borderStrong)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "@$accountUsername",
+                                                    color = tokens.primaryDark,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.ContentCopy,
+                                                    contentDescription = "نسخ",
+                                                    tint = tokens.primary,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = "$userStatus • $userPhone",
+                                        color = tokens.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                Surface(
+                                    onClick = { showShareAccountDialog = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = tokens.primarySoft,
+                                    border = BorderStroke(1.dp, tokens.border),
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.QrCode,
+                                            contentDescription = "مشاركة الحساب",
+                                            tint = tokens.primary,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
                             }
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = userName,
-                                    color = Color(0xFF0F172A),
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                GlassActionPillButton(
+                                    label = "تعديل الحساب",
+                                    icon = Icons.Default.Edit,
+                                    primary = true,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { showProfileEditDialog = true }
                                 )
-                                if (accountUsername.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Surface(
-                                        onClick = {
-                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            clipboard?.setPrimaryClip(ClipData.newPlainText("username", accountUsername))
-                                            Toast.makeText(context, "تم نسخ اليوزر @$accountUsername", Toast.LENGTH_SHORT).show()
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = Color(0xFFEFF6FF),
-                                        border = BorderStroke(1.dp, Color(0xFFBFDBFE))
+                                GlassActionPillButton(
+                                    label = "مشاركة المعرّف",
+                                    icon = Icons.Default.Share,
+                                    primary = false,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { showShareAccountDialog = true }
+                                )
+                            }
+                        }
+                    }
+
+                    // Section 2: Appearance & Themes
+                    item {
+                        BlueGlassSectionHeader(
+                            title = "المظهر والثيمات",
+                            icon = Icons.Default.Palette
+                        )
+                    }
+
+                    item {
+                        SettingsAccordionCard(
+                            id = "appearance",
+                            title = "الثيم والألوان والخط",
+                            icon = Icons.Default.ColorLens,
+                            badgeText = if (tokens.isBlueGlass) "أزرق زجاجي" else null,
+                            isExpanded = expandedItems.contains("appearance"),
+                            onToggle = { toggleExpand("appearance") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSubItem(
+                                    title = "وضع الثيم العام",
+                                    subtitle = when (theme) {
+                                        "blue_glass" -> "الثيم الأزرق الزجاجي (الافتراضي)"
+                                        "dark" -> "داكن"
+                                        "light" -> "فاتح"
+                                        else -> "تلقائي حسب النظام"
+                                    },
+                                    icon = Icons.Default.BrightnessMedium,
+                                    onClick = { showThemeDialog = true }
+                                )
+
+                                Text(
+                                    text = "الثيمات المتاحة ومعاينتها الفورية",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = tokens.textPrimary,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                                )
+
+                                val bgOptions = listOf(
+                                    Triple("blue_glass", "الأزرق الزجاجي (الرئيسي)", "موجات زرقاء ناعمة وخفيفة لكل الواجهات"),
+                                    Triple("pure_white", "الأبيض النقي (Pure White)", "الواجهة البيضاء الكلاسيكية الهادئة"),
+                                    Triple("stories", "النمط الهادئ (Soft Azure)", "أزرق فاتح موحد ومريح للعين"),
+                                    Triple("login", "خلفية تسجيل الدخول", "نفس تدرج شاشة الدخول"),
+                                    Triple("slate_light", "السماوي الفاتح (Slate)", "خلفية سماوية خفيفة"),
+                                    Triple("dark", "الوضع الداكن (Dark Mode)", "كحلي ليلي أنيق ومريح")
+                                )
+
+                                bgOptions.forEach { (key, label, desc) ->
+                                    val isSelected = when (key) {
+                                        "dark" -> theme == "dark"
+                                        "blue_glass" -> theme == "blue_glass" || (theme != "dark" && bgTheme == "blue_glass")
+                                        else -> theme != "dark" && theme != "blue_glass" && bgTheme == key
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(if (isSelected) tokens.primarySoft else tokens.surfaceVariant.copy(alpha = 0.55f))
+                                            .border(
+                                                width = if (isSelected) 1.6.dp else 1.dp,
+                                                color = if (isSelected) tokens.primary else tokens.border,
+                                                shape = RoundedCornerShape(16.dp)
+                                            )
+                                            .clickable { applyThemeSelection(key, label) }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.weight(1f)
                                         ) {
-                                            Text(
-                                                text = "@$accountUsername",
-                                                color = Color(0xFF1D4ED8),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Spacer(modifier = Modifier.width(5.dp))
-                                            Icon(
-                                                imageVector = Icons.Default.ContentCopy,
-                                                contentDescription = "نسخ اليوزر",
-                                                tint = Color(0xFF2563EB),
-                                                modifier = Modifier.size(12.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(3.dp))
-                                Text(
-                                    text = userStatus,
-                                    color = Color(0xFF64748B),
-                                    fontSize = 12.5.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = userPhone,
-                                    color = Color(0xFF2563EB),
-                                    fontSize = 12.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            IconButton(onClick = {
-                                showShareAccountDialog = true
-                            }) {
-                                Icon(
-                                    imageVector = Icons.Default.QrCode,
-                                    contentDescription = "بطاقة الحساب والمشاركة",
-                                    tint = Color(0xFF2563EB),
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 3. المظهر والواجهة (Appearance)
-                item {
-                    val isExpanded = expandedItems.contains("appearance") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "appearance",
-                        title = "المظهر والواجهة",
-                        icon = Icons.Default.Palette,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("appearance") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            SettingsSubItem(
-                                title = "وضع الثيم العام",
-                                subtitle = when (theme) {
-                                    "blue_glass" -> "الثيم الأزرق الزجاجي (Blue Glass)"
-                                    "dark" -> "داكن"
-                                    "light" -> "فاتح (افتراضي)"
-                                    else -> "تلقائي حسب النظام"
-                                },
-                                onClick = { showThemeDialog = true }
-                            )
-
-                            // Real Theme Selector with Live Previews
-                            Text(
-                                text = "الثيمات المتاحة ومعاينتها",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = tokens.textPrimary,
-                                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
-                            )
-
-                            val bgOptions = listOf(
-                                Triple("blue_glass", "الثيم الأزرق الزجاجي (Blue Glass)", "زجاجي متدرج وموجات زرقاء ناعمة لكل الواجهات"),
-                                Triple("pure_white", "الأبيض النقي (Pure White) - الافتراضي", "اللون الأبيض الكلاسيكي النظيف والأنيق"),
-                                Triple("stories", "النمط الهادئ (Soft Azure)", "اللون الأزرق الهادئ الموحد لجميع شاشات التطبيق"),
-                                Triple("login", "خلفية واجهة تسجيل الدخول", "الخلفية المستخدمة في شاشة تسجيل الدخول"),
-                                Triple("slate_light", "السماوي الهادئ (Azure Sky)", "خلفية سماوية فاتحة مريحة للعين")
-                            )
-
-                            bgOptions.forEach { (key, label, desc) ->
-                                val isSelected = if (key == "blue_glass") {
-                                    theme == "blue_glass" || (theme != "dark" && bgTheme == "blue_glass")
-                                } else {
-                                    theme != "dark" && theme != "blue_glass" && bgTheme == key
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(
-                                            if (isSelected) tokens.primarySoft
-                                            else tokens.surfaceVariant
-                                        )
-                                        .border(
-                                            width = if (isSelected) 1.6.dp else 1.dp,
-                                            color = if (isSelected) tokens.primary else tokens.border,
-                                            shape = RoundedCornerShape(14.dp)
-                                        )
-                                        .clickable {
-                                            if (key == "blue_glass") {
-                                                theme = "blue_glass"
-                                                bgTheme = "blue_glass"
-                                                AppSettingsManager.setTheme(context, "blue_glass")
-                                                AppSettingsManager.setBgTheme(context, "blue_glass")
-                                            } else {
-                                                if (theme == "blue_glass" || theme == "dark") {
-                                                    theme = "light"
-                                                    AppSettingsManager.setTheme(context, "light")
-                                                }
-                                                bgTheme = key
-                                                AppSettingsManager.setBgTheme(context, key)
+                                            ThemePreviewSwatch(themeKey = key)
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Column {
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 13.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                    color = if (isSelected) tokens.primaryDark else tokens.textPrimary
+                                                )
+                                                Text(
+                                                    text = desc,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = tokens.textSecondary
+                                                )
                                             }
-                                            Toast.makeText(context, "تم تطبيق: $label", Toast.LENGTH_SHORT).show()
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        ThemePreviewSwatch(themeKey = key)
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Column {
-                                            Text(
-                                                text = label,
-                                                fontSize = 13.sp,
-                                                fontFamily = TajawalFontFamily,
-                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                                color = if (isSelected) tokens.primary else tokens.textPrimary
+                                        RadioButton(
+                                            selected = isSelected,
+                                            onClick = { applyThemeSelection(key, label) },
+                                            colors = RadioButtonDefaults.colors(
+                                                selectedColor = tokens.primary,
+                                                unselectedColor = tokens.textSecondary
                                             )
-                                            Text(
-                                                text = desc,
-                                                fontSize = 11.sp,
-                                                fontFamily = TajawalFontFamily,
-                                                color = tokens.textSecondary
-                                            )
-                                        }
-                                    }
-
-                                    RadioButton(
-                                        selected = isSelected,
-                                        onClick = {
-                                            if (key == "blue_glass") {
-                                                theme = "blue_glass"
-                                                bgTheme = "blue_glass"
-                                                AppSettingsManager.setTheme(context, "blue_glass")
-                                                AppSettingsManager.setBgTheme(context, "blue_glass")
-                                            } else {
-                                                if (theme == "blue_glass" || theme == "dark") {
-                                                    theme = "light"
-                                                    AppSettingsManager.setTheme(context, "light")
-                                                }
-                                                bgTheme = key
-                                                AppSettingsManager.setBgTheme(context, key)
-                                            }
-                                            Toast.makeText(context, "تم تطبيق: $label", Toast.LENGTH_SHORT).show()
-                                        },
-                                        colors = RadioButtonDefaults.colors(
-                                            selectedColor = tokens.primary,
-                                            unselectedColor = tokens.textSecondary
                                         )
-                                    )
+                                    }
                                 }
+
+                                SettingsDividerLine()
+
+                                SettingsSubItem(
+                                    title = "لون التمييز الأساسي",
+                                    subtitle = accentDisplayName(accentColor),
+                                    icon = Icons.Default.FormatColorFill,
+                                    trailing = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .shadow(3.dp, CircleShape)
+                                                .background(tokens.primary, CircleShape)
+                                                .border(1.5.dp, Color.White, CircleShape)
+                                        )
+                                    },
+                                    onClick = { showAccentDialog = true }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "شريط الحالة ممتد للحواف",
+                                    subtitle = "عرض شفاف متناسق مع الثيم",
+                                    icon = Icons.Default.Fullscreen,
+                                    checked = statusBarEdge,
+                                    onCheckedChange = {
+                                        statusBarEdge = it
+                                        AppSettingsManager.setStatusBarEdge(context, it)
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "حجم خط الدردشة",
+                                    subtitle = "${chatFontSize.toInt()} نقطة (معاينة وتعديل مباشر)",
+                                    icon = Icons.Default.FormatSize,
+                                    onClick = { showFontSizeDialog = true }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "إرسال بزر الإدخال (Enter)",
+                                    subtitle = "تحويل زر السطر الجديد في الكيبورد لإرسال",
+                                    icon = Icons.Default.KeyboardReturn,
+                                    checked = sendOnEnter,
+                                    onCheckedChange = {
+                                        sendOnEnter = it
+                                        AppSettingsManager.setSendOnEnter(context, it)
+                                    }
+                                )
                             }
-
-                            Spacer(modifier = Modifier.height(4.dp))
-
-                            SettingsSubItem(
-                                title = "لون التمييز الأساسي",
-                                subtitle = if (tokens.isBlueGlass) "أزرق زجاجي (#0878F9)" else "أزرق ملكي عصري (#2563EB)",
-                                trailing = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .background(tokens.primary, CircleShape)
-                                            .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
-                                    )
-                                },
-                                onClick = {
-                                    Toast.makeText(
-                                        context,
-                                        if (tokens.isBlueGlass) "اللون المعتمد للثيم الأزرق الزجاجي (#0878F9)" else "اللون الافتراضي موحد للأزرق الملكي",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "شريط الحالة ممتد للحواف",
-                                checked = statusBarEdge,
-                                onCheckedChange = {
-                                    statusBarEdge = it
-                                    AppSettingsManager.setStatusBarEdge(context, it)
-                                }
-                            )
-
-                            SettingsSubItem(
-                                title = "حجم خط الدردشة",
-                                subtitle = "${chatFontSize.toInt()} نقطة (افتراضي 15)",
-                                onClick = {
-                                    val next: Float = if (chatFontSize >= 20f) 14f else chatFontSize + 2f
-                                    chatFontSize = next
-                                    AppSettingsManager.setChatFontSize(context, next)
-                                    Toast.makeText(context, "حجم الخط: ${next.toInt()}", Toast.LENGTH_SHORT).show()
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "إرسال بزر الإدخال (Enter)",
-                                checked = sendOnEnter,
-                                onCheckedChange = {
-                                    sendOnEnter = it
-                                    AppSettingsManager.setSendOnEnter(context, it)
-                                }
-                            )
                         }
                     }
-                }
 
-                // 4. الإشعارات والأصوات (Notifications)
-                item {
-                    val isExpanded = expandedItems.contains("notifications") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "notifications",
-                        title = "الإشعارات والأصوات",
-                        icon = Icons.Default.Notifications,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("notifications") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSwitchSubItem(
-                                title = "تفعيل الإشعارات (الرسائل والملفات والمكالمات)",
-                                checked = notificationsEnabled,
-                                onCheckedChange = {
-                                    notificationsEnabled = it
-                                    AppSettingsManager.setNotificationsEnabled(context, it)
-                                    Toast.makeText(
-                                        context,
-                                        if (it) "تم تفعيل الإشعارات" else "تم إيقاف الإشعارات",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            )
+                    // Section 3: Notifications & Sounds
+                    item {
+                        BlueGlassSectionHeader(
+                            title = "الإشعارات والأصوات",
+                            icon = Icons.Default.Notifications
+                        )
+                    }
 
-                            SettingsSwitchSubItem(
-                                title = "جعل الإشعارات صامتة",
-                                checked = silentNotifications,
-                                onCheckedChange = {
-                                    silentNotifications = it
-                                    AppSettingsManager.setSilentNotifications(context, it)
-                                    Toast.makeText(
-                                        context,
-                                        if (it) "الإشعارات الآن صامتة" else "تم تفعيل صوت الإشعارات",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            )
-
-                            SettingsSubItem(
-                                title = "نغمة الرسائل الفردية",
-                                subtitle = messageTone,
-                                onClick = { showTonePickerSheet = "message" }
-                            )
-
-                            SettingsSubItem(
-                                title = "نغمة المجموعات",
-                                subtitle = groupTone,
-                                onClick = { showTonePickerSheet = "group" }
-                            )
-
-                            SettingsSubItem(
-                                title = "نغمة رنين المكالمات",
-                                subtitle = callRingtone,
-                                onClick = { showTonePickerSheet = "call" }
-                            )
-
-                            SettingsSubItem(
-                                title = "نمط الاهتزاز",
-                                subtitle = when (messageVibrate) {
-                                    "short" -> "قصير"
-                                    "long" -> "طويل"
-                                    "off" -> "إيقاف"
-                                    else -> "افتراضي"
-                                },
-                                onClick = {
-                                    val next = when (messageVibrate) {
-                                        "default" -> "short"
-                                        "short" -> "long"
-                                        "long" -> "off"
-                                        else -> "default"
+                    item {
+                        SettingsAccordionCard(
+                            id = "notifications",
+                            title = "التنبيهات والنغمات والاهتزاز",
+                            icon = Icons.Default.NotificationsActive,
+                            badgeText = if (notificationsEnabled && !silentNotifications) "نشط" else "صامت",
+                            isExpanded = expandedItems.contains("notifications"),
+                            onToggle = { toggleExpand("notifications") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSwitchSubItem(
+                                    title = "تفعيل الإشعارات",
+                                    subtitle = "الرسائل والملفات والمكالمات الواردة",
+                                    icon = Icons.Default.Notifications,
+                                    checked = notificationsEnabled,
+                                    onCheckedChange = {
+                                        notificationsEnabled = it
+                                        AppSettingsManager.setNotificationsEnabled(context, it)
+                                        Toast.makeText(context, if (it) "تم تفعيل الإشعارات" else "تم إيقاف الإشعارات", Toast.LENGTH_SHORT).show()
                                     }
-                                    messageVibrate = next
-                                    AppSettingsManager.setMessageVibrate(context, next)
-                                    Toast.makeText(context, "تم تغيير الاهتزاز إلى: $next", Toast.LENGTH_SHORT).show()
-                                }
-                            )
+                                )
 
-                            SettingsSwitchSubItem(
-                                title = "أصوات داخل التطبيق",
-                                checked = inAppSounds,
-                                onCheckedChange = {
-                                    inAppSounds = it
-                                    AppSettingsManager.setInAppSounds(context, it)
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "إظهار معاينة الرسالة",
-                                checked = messagePreview,
-                                onCheckedChange = {
-                                    messagePreview = it
-                                    AppSettingsManager.setMessagePreview(context, it)
-                                }
-                            )
-                        }
-                    }
-                }
-
-                // 5. الخصوصية والأمان (Privacy & Security)
-                item {
-                    val isExpanded = expandedItems.contains("privacy") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "privacy",
-                        title = "الخصوصية والأمان",
-                        icon = Icons.Default.Lock,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("privacy") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSubItem(
-                                title = "آخر ظهور والحالة متصل",
-                                subtitle = "الجميع",
-                                onClick = { showPrivacyDialogTitle = "آخر ظهور" }
-                            )
-
-                            SettingsSubItem(
-                                title = "الصورة الشخصية",
-                                subtitle = "جهات اتصالي",
-                                onClick = { showPrivacyDialogTitle = "الصورة الشخصية" }
-                            )
-
-                            SettingsSubItem(
-                                title = "الأخبار والحالة",
-                                subtitle = "الجميع",
-                                onClick = { showPrivacyDialogTitle = "الأخبار والحالة" }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "مؤشرات قراءة الرسائل (الصحين)",
-                                checked = readReceipts,
-                                onCheckedChange = {
-                                    readReceipts = it
-                                    AppSettingsManager.setReadReceipts(context, it)
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "إخفاء حالة متصل الآن",
-                                checked = hideOnline,
-                                onCheckedChange = {
-                                    hideOnline = it
-                                    AppSettingsManager.setHideOnline(context, it)
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "حظر لقطات الشاشة وتسجيل الفيديو",
-                                checked = screenshotBlock,
-                                onCheckedChange = {
-                                    AppSettingsManager.setScreenshotBlock(context, it)
-                                    Toast.makeText(
-                                        context,
-                                        if (it) "تم تفعيل الحماية: يُمنع الطرف الآخر من التقاط الصور أو تسجيل الفيديو" else "تم إيقاف منع التصوير لدى الطرف الآخر",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "منع تصوير الشاشة وتسجيل الفيديو للغرف",
-                                checked = roomScreenshotBlock,
-                                onCheckedChange = {
-                                    AppSettingsManager.setRoomScreenshotBlock(context, it)
-                                    Toast.makeText(
-                                        context,
-                                        if (it) "تم تفعيل حماية الغرف: يُمنع الأعضاء من تصوير الشاشة أو تسجيلها داخل الغرف" else "تم إيقاف منع التصوير داخل الغرف",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "قفل التطبيق برمز PIN / البصمة",
-                                checked = appLock,
-                                onCheckedChange = {
-                                    appLock = it
-                                    AppSettingsManager.setAppLock(context, it)
-                                    if (it) showTwoStepDialog = true
-                                }
-                            )
-
-                            SettingsSubItem(
-                                title = "التحقق بخطوتين",
-                                subtitle = if (twoStepPin.isNotEmpty()) "مفعل ومحمي" else "غير مفعل",
-                                onClick = { showTwoStepDialog = true }
-                            )
-                        }
-                    }
-                }
-
-                // 6. التخزين والبيانات (Storage & Data)
-                item {
-                    val isExpanded = expandedItems.contains("storage") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "storage",
-                        title = "التخزين والبيانات",
-                        icon = Icons.Default.Storage,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("storage") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSubItem(
-                                title = "استخدام مساحة التخزين",
-                                subtitle = "124.5 MB مستخدمة",
-                                onClick = { showStorageDetailsDialog = true }
-                            )
-
-                            SettingsSubItem(
-                                title = "التنزيل التلقائي للوسائط",
-                                subtitle = "الصور فقط عبر بيانات الجوال",
-                                onClick = {
-                                    Toast.makeText(context, "إعدادات التنزيل التلقائي للوسائط", Toast.LENGTH_SHORT).show()
-                                }
-                            )
-
-                            SettingsSwitchSubItem(
-                                title = "توفير البيانات أثناء المكالمات",
-                                checked = callDataSaver,
-                                onCheckedChange = {
-                                    callDataSaver = it
-                                    AppSettingsManager.setCallDataSaver(context, it)
-                                }
-                            )
-
-                            SettingsSubItem(
-                                title = "مسح الذاكرة المؤقتة (Cache)",
-                                subtitle = "تحرير 48.2 MB",
-                                onClick = {
-                                    Toast.makeText(context, "تم مسح الذاكرة المؤقتة بنجاح", Toast.LENGTH_SHORT).show()
-                                }
-                            )
-                        }
-                    }
-                }
-
-                // 7. الحساب (Account)
-                item {
-                    val isExpanded = expandedItems.contains("account") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "account",
-                        title = "إعدادات الحساب",
-                        icon = Icons.Default.ManageAccounts,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("account") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSubItem(
-                                title = "تغيير رقم الهاتف",
-                                subtitle = "نقل حسابك وسجلاتك لرقم جديد",
-                                onClick = { showChangePhoneDialog = true }
-                            )
-
-                            SettingsSubItem(
-                                title = "طلب معلومات الحساب والبيانات",
-                                subtitle = "تصدير تقرير شامل عن حسابك",
-                                onClick = {
-                                    Toast.makeText(context, "جاري إعداد تقرير الحساب للتنزيل...", Toast.LENGTH_LONG).show()
-                                }
-                            )
-
-                            SettingsSubItem(
-                                title = "تسجيل الخروج",
-                                subtitle = "الخروج من الحساب الحالي والعودة لواجهة التسجيل",
-                                titleColor = Color(0xFFDC2626),
-                                onClick = {
-                                    CloudflareClient.clearAuthToken(context)
-                                    val intent = Intent(context, AuthActivity::class.java).apply {
-                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                                SettingsSwitchSubItem(
+                                    title = "جعل الإشعارات صامتة",
+                                    subtitle = "استلام الإشعارات بدون صوت",
+                                    icon = Icons.Default.NotificationsOff,
+                                    checked = silentNotifications,
+                                    onCheckedChange = {
+                                        silentNotifications = it
+                                        AppSettingsManager.setSilentNotifications(context, it)
                                     }
-                                    context.startActivity(intent)
-                                }
-                            )
+                                )
 
-                            SettingsSubItem(
-                                title = "حذف الحساب نهائياً",
-                                subtitle = "حذف كافة البيانات والرسائل",
-                                titleColor = Color(0xFFEF4444),
-                                onClick = { showDeleteAccountDialog = true }
-                            )
+                                SettingsSwitchSubItem(
+                                    title = "الإشعارات المنبثقة",
+                                    subtitle = "إظهار شريط علوي عند وصول رسالة",
+                                    icon = Icons.Default.ChatBubbleOutline,
+                                    checked = popupNotification,
+                                    onCheckedChange = {
+                                        popupNotification = it
+                                        AppSettingsManager.setPopupNotification(context, it)
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "نغمة الرسائل الفردية",
+                                    subtitle = messageTone,
+                                    icon = Icons.Default.MusicNote,
+                                    onClick = { showTonePickerSheet = "message" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "نغمة المجموعات",
+                                    subtitle = groupTone,
+                                    icon = Icons.Default.Groups,
+                                    onClick = { showTonePickerSheet = "group" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "نغمة رنين المكالمات",
+                                    subtitle = callRingtone,
+                                    icon = Icons.Default.RingVolume,
+                                    onClick = { showTonePickerSheet = "call" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "نمط الاهتزاز",
+                                    subtitle = messageVibrate,
+                                    icon = Icons.Default.Vibration,
+                                    onClick = { showVibrateDialog = true }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "أصوات داخل التطبيق",
+                                    subtitle = "نغمات التفاعل عند استخدام المحادثات",
+                                    icon = Icons.Default.VolumeUp,
+                                    checked = inAppSounds,
+                                    onCheckedChange = {
+                                        inAppSounds = it
+                                        AppSettingsManager.setInAppSounds(context, it)
+                                    }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "إظهار معاينة نص الرسالة",
+                                    subtitle = "عرض محتوى الرسالة داخل الإشعار",
+                                    icon = Icons.Default.Visibility,
+                                    checked = messagePreview,
+                                    onCheckedChange = {
+                                        messagePreview = it
+                                        AppSettingsManager.setMessagePreview(context, it)
+                                    }
+                                )
+                            }
                         }
                     }
-                }
 
-                // 8. أذونات التطبيق (Permissions)
-                item {
-                    val isExpanded = expandedItems.contains("permissions") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "permissions",
-                        title = "أذونات التطبيق",
-                        icon = Icons.Default.Security,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("permissions") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSubItem(
-                                title = "إدارة الأذونات والتراخيص",
-                                subtitle = "الكاميرا، الميكروفون، الإشعارات، التخزين",
-                                onClick = { showPermissionsDialog = true }
-                            )
+                    // Section 4: Privacy & Security
+                    item {
+                        BlueGlassSectionHeader(
+                            title = "الخصوصية والأمان",
+                            icon = Icons.Default.Lock
+                        )
+                    }
+
+                    item {
+                        SettingsAccordionCard(
+                            id = "privacy",
+                            title = "حماية الحساب والتصوير والقفل",
+                            icon = Icons.Default.Shield,
+                            badgeText = if (appLock && twoStepPin.length >= 4) "مقفل" else null,
+                            isExpanded = expandedItems.contains("privacy"),
+                            onToggle = { toggleExpand("privacy") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSubItem(
+                                    title = "آخر ظهور والحالة متصل",
+                                    subtitle = lastSeenPrivacy,
+                                    icon = Icons.Default.AccessTime,
+                                    onClick = { showPrivacyDialogKey = "last_seen" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "الصورة الشخصية",
+                                    subtitle = profilePhotoPrivacy,
+                                    icon = Icons.Default.AccountCircle,
+                                    onClick = { showPrivacyDialogKey = "profile_photo" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "النبذة والمعلومات",
+                                    subtitle = aboutPrivacy,
+                                    icon = Icons.Default.Info,
+                                    onClick = { showPrivacyDialogKey = "about" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "اللحظات والحالة",
+                                    subtitle = statusPrivacy,
+                                    icon = Icons.Default.CameraAlt,
+                                    onClick = { showPrivacyDialogKey = "status" }
+                                )
+
+                                SettingsSubItem(
+                                    title = "إضافتي إلى المجموعات",
+                                    subtitle = groupsPrivacy,
+                                    icon = Icons.Default.GroupAdd,
+                                    onClick = { showPrivacyDialogKey = "groups" }
+                                )
+
+                                SettingsDividerLine()
+
+                                SettingsSwitchSubItem(
+                                    title = "مؤشرات قراءة الرسائل (الصحين)",
+                                    subtitle = "عرض علامة القراءة الزرقاء في المحادثات",
+                                    icon = Icons.Default.DoneAll,
+                                    checked = readReceipts,
+                                    onCheckedChange = {
+                                        readReceipts = it
+                                        AppSettingsManager.setReadReceipts(context, it)
+                                    }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "إخفاء حالة متصل الآن",
+                                    subtitle = "إيقاف إرسال نبضة التواجد المباشر",
+                                    icon = Icons.Default.VisibilityOff,
+                                    checked = hideOnline,
+                                    onCheckedChange = {
+                                        hideOnline = it
+                                        AppSettingsManager.setHideOnline(context, it)
+                                    }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "حظر لقطات الشاشة وتسجيل الفيديو",
+                                    subtitle = "حماية محادثاتك ومكالماتك لدى الطرف الآخر",
+                                    icon = Icons.Default.NoPhotography,
+                                    checked = screenshotBlock,
+                                    onCheckedChange = {
+                                        AppSettingsManager.setScreenshotBlock(context, it)
+                                        Toast.makeText(
+                                            context,
+                                            if (it) "تم تفعيل حماية الشاشة للمحادثات" else "تم إيقاف حماية الشاشة للمحادثات",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "منع التصوير داخل الغرف",
+                                    subtitle = "حماية محتوى الغرف من التسجيل والتصوير",
+                                    icon = Icons.Default.Security,
+                                    checked = roomScreenshotBlock,
+                                    onCheckedChange = {
+                                        AppSettingsManager.setRoomScreenshotBlock(context, it)
+                                        Toast.makeText(
+                                            context,
+                                            if (it) "تم تفعيل حماية الغرف" else "تم إيقاف حماية الغرف",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                )
+
+                                SettingsDividerLine()
+
+                                SettingsSwitchSubItem(
+                                    title = "قفل التطبيق برمز PIN",
+                                    subtitle = if (appLock && twoStepPin.length >= 4) "مفعل عند فتح التطبيق" else "يتطلب رمز من 4-6 أرقام",
+                                    icon = Icons.Default.Pin,
+                                    checked = appLock,
+                                    onCheckedChange = { enabled ->
+                                        if (enabled && twoStepPin.length < 4) {
+                                            showTwoStepDialog = true
+                                        } else {
+                                            appLock = enabled
+                                            AppSettingsManager.setAppLock(context, enabled)
+                                            Toast.makeText(
+                                                context,
+                                                if (enabled) "تم تفعيل قفل التطبيق" else "تم تعطيل قفل التطبيق",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "إعداد رمز التحقق بخطوتين (PIN)",
+                                    subtitle = if (twoStepPin.length >= 4) "مفعل (${twoStepPin.length} أرقام)" else "غير محدد بعد",
+                                    icon = Icons.Default.Key,
+                                    onClick = { showTwoStepDialog = true }
+                                )
+                            }
                         }
                     }
-                }
 
-                // 9. اللغة والإعدادات العامة (Language & General)
-                item {
-                    val isExpanded = expandedItems.contains("general") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "general",
-                        title = "اللغة والإعدادات العامة",
-                        icon = Icons.Default.Language,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("general") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSubItem(
-                                title = "لغة التطبيق",
-                                subtitle = when (appLanguage) {
-                                    "en" -> "English"
-                                    "fa" -> "فارسی"
-                                    else -> "العربية (الافتراضية)"
-                                },
-                                onClick = { showLanguageDialog = true }
-                            )
+                    // Section 5: Storage & Data
+                    item {
+                        BlueGlassSectionHeader(
+                            title = "التخزين والبيانات",
+                            icon = Icons.Default.Storage
+                        )
+                    }
 
-                            SettingsSwitchSubItem(
-                                title = "اهتزاز عند الرد على المكالمة",
-                                checked = vibrateAnswer,
-                                onCheckedChange = {
-                                    vibrateAnswer = it
-                                    AppSettingsManager.setVibrateAnswer(context, it)
-                                }
-                            )
+                    item {
+                        val totalUsedMb = storageUsage.totalCacheMb + storageUsage.totalFilesMb
+                        val mediaSummary = when {
+                            autoDlWifi && autoDlData -> "واي فاي وبيانات الجوال"
+                            autoDlWifi -> "عبر الواي فاي فقط"
+                            autoDlData -> "عبر بيانات الجوال فقط"
+                            else -> "يدوي فقط"
+                        }
+                        SettingsAccordionCard(
+                            id = "storage",
+                            title = "المساحة والتنزيل التلقائي",
+                            icon = Icons.Default.DataUsage,
+                            badgeText = String.format(Locale.US, "%.1f MB", totalUsedMb),
+                            isExpanded = expandedItems.contains("storage"),
+                            onToggle = { toggleExpand("storage") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSubItem(
+                                    title = "تحليل استخدام مساحة التخزين",
+                                    subtitle = String.format(
+                                        Locale.US,
+                                        "%.1f MB ملفات ومؤقتة • %.1f GB متاح",
+                                        totalUsedMb,
+                                        storageUsage.availableGb
+                                    ),
+                                    icon = Icons.Default.PieChart,
+                                    onClick = {
+                                        refreshStorage()
+                                        showStorageDetailsDialog = true
+                                    }
+                                )
 
-                            SettingsSubItem(
-                                title = "النسخ الاحتياطي للدردشات",
-                                subtitle = "آخر نسخة: اليوم 03:00 ص",
-                                onClick = {
-                                    Toast.makeText(context, "تم حفظ نسخة احتياطية محلية بنجاح", Toast.LENGTH_SHORT).show()
-                                }
-                            )
+                                SettingsSubItem(
+                                    title = "التنزيل التلقائي للوسائط",
+                                    subtitle = mediaSummary,
+                                    icon = Icons.Default.CloudDownload,
+                                    onClick = { showMediaAutoDownloadDialog = true }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "توفير البيانات أثناء المكالمات",
+                                    subtitle = "تقليل استهلاك الإنترنت في المكالمات",
+                                    icon = Icons.Default.DataSaverOn,
+                                    checked = callDataSaver,
+                                    onCheckedChange = {
+                                        callDataSaver = it
+                                        AppSettingsManager.setCallDataSaver(context, it)
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "مسح الذاكرة المؤقتة (Cache)",
+                                    subtitle = String.format(Locale.US, "تحرير %.1f MB فوراً", storageUsage.totalCacheMb),
+                                    icon = Icons.Default.CleaningServices,
+                                    onClick = {
+                                        scope.launch {
+                                            val freed = withContext(Dispatchers.IO) { AppSettingsManager.clearCache(context) }
+                                            storageUsage = withContext(Dispatchers.IO) { AppSettingsManager.getStorageDetails(context) }
+                                            Toast.makeText(
+                                                context,
+                                                String.format(Locale.US, "تم تنظيف %.1f MB بنجاح", freed),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
-                }
 
-                // 9.5 تحديث التطبيق (Standalone App Update Entry)
-                item {
-                    Card(
-                        onClick = {
-                            context.startActivity(Intent(context, AppUpdateActivity::class.java))
-                        },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = appTokens().surface),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(
-                                1.dp,
-                                if (hasAppUpdate) Color(0xFF93C5FD) else Color(0xFFE2E8F0),
-                                RoundedCornerShape(16.dp)
-                            )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                    // Section 6: Account Management, Permissions & General
+                    item {
+                        BlueGlassSectionHeader(
+                            title = "إدارة الحساب والنظام",
+                            icon = Icons.Default.Tune
+                        )
+                    }
+
+                    item {
+                        SettingsAccordionCard(
+                            id = "account",
+                            title = "إجراءات الحساب والبيانات",
+                            icon = Icons.Default.ManageAccounts,
+                            isExpanded = expandedItems.contains("account"),
+                            onToggle = { toggleExpand("account") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSubItem(
+                                    title = "تغيير رقم الهاتف أو المعرّف",
+                                    subtitle = userPhone,
+                                    icon = Icons.Default.PhoneAndroid,
+                                    onClick = { showChangePhoneDialog = true }
+                                )
+
+                                SettingsSubItem(
+                                    title = "تصدير معلومات الحساب والبيانات",
+                                    subtitle = "إنشاء تقرير JSON كامل ومشاركته",
+                                    icon = Icons.Default.FileDownload,
+                                    onClick = {
+                                        exportedJsonText = AppSettingsManager.exportAccountDataJson(context)
+                                        showExportDataDialog = true
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "تسجيل الخروج",
+                                    subtitle = "العودة إلى شاشة تسجيل الدخول",
+                                    icon = Icons.Default.Logout,
+                                    titleColor = Color(0xFFDC2626),
+                                    onClick = {
+                                        CloudflareClient.clearAuthToken(context)
+                                        val intent = Intent(context, AuthActivity::class.java).apply {
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                                        }
+                                        context.startActivity(intent)
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "حذف الحساب نهائياً",
+                                    subtitle = "مسح البيانات المحلية وإزالة الجلسة",
+                                    icon = Icons.Default.DeleteForever,
+                                    titleColor = Color(0xFFEF4444),
+                                    onClick = { showDeleteAccountDialog = true }
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        SettingsAccordionCard(
+                            id = "general",
+                            title = "اللغة والأذونات والنسخ الاحتياطي",
+                            icon = Icons.Default.Language,
+                            isExpanded = expandedItems.contains("general"),
+                            onToggle = { toggleExpand("general") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSubItem(
+                                    title = "لغة التطبيق",
+                                    subtitle = languageDisplayName(appLanguage),
+                                    icon = Icons.Default.Translate,
+                                    onClick = { showLanguageDialog = true }
+                                )
+
+                                SettingsSwitchSubItem(
+                                    title = "اهتزاز عند الرد على المكالمة",
+                                    subtitle = "تنبيه لمسي فوري عند بدء الاتصال",
+                                    icon = Icons.Default.Vibration,
+                                    checked = vibrateAnswer,
+                                    onCheckedChange = {
+                                        vibrateAnswer = it
+                                        AppSettingsManager.setVibrateAnswer(context, it)
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "النسخ الاحتياطي المحلي للدردشات والإعدادات",
+                                    subtitle = if (lastBackupTime.isNotBlank()) "آخر نسخة: $lastBackupTime" else "لم يتم إنشاء نسخة بعد • اضغط للنسخ",
+                                    icon = Icons.Default.Backup,
+                                    onClick = {
+                                        scope.launch {
+                                            val result = withContext(Dispatchers.IO) {
+                                                AppSettingsManager.createLocalChatBackup(context)
+                                            }
+                                            if (result.success) {
+                                                lastBackupTime = result.formattedTime
+                                                refreshStorage()
+                                                Toast.makeText(
+                                                    context,
+                                                    String.format(Locale.US, "تم حفظ النسخة الاحتياطية (%.1f KB)", result.sizeKb),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } else {
+                                                Toast.makeText(context, result.error, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                )
+
+                                SettingsSubItem(
+                                    title = "أذونات التطبيق والتراخيص",
+                                    subtitle = run {
+                                        val _tick = permissionsRefreshTick
+                                        val all = AppSettingsManager.getPermissionsList()
+                                        val granted = all.count { AppSettingsManager.isPermissionGranted(context, it) }
+                                        "$granted من ${all.size} أذونات مفعلة"
+                                    },
+                                    icon = Icons.Default.AdminPanelSettings,
+                                    onClick = {
+                                        permissionsRefreshTick++
+                                        showPermissionsDialog = true
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Standalone App Update Glass Card
+                    item {
+                        BlueGlassSurfaceCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 20.dp,
+                            elevation = 6.dp,
+                            showCornerWave = true,
+                            accentBorder = hasAppUpdate,
+                            onClick = {
+                                context.startActivity(Intent(context, AppUpdateActivity::class.java))
+                            }
                         ) {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.weight(1f)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .background(
-                                            if (hasAppUpdate) Color(0xFFDBEAFE) else Color(0xFFEEF4FB),
-                                            RoundedCornerShape(10.dp)
-                                        ),
-                                    contentAlignment = Alignment.Center
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .shadow(4.dp, RoundedCornerShape(13.dp))
+                                            .background(
+                                                Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark)),
+                                                RoundedCornerShape(13.dp)
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SystemUpdate,
+                                            contentDescription = "تحديث التطبيق",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            text = "تحديث التطبيق",
+                                            fontSize = 15.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = tokens.textPrimary
+                                        )
+                                        Text(
+                                            text = if (hasAppUpdate && latestAppUpdate != null) {
+                                                "يتوفر إصدار جديد v${latestAppUpdate!!.versionName} • اضغط للتنزيل"
+                                            } else {
+                                                "الإصدار الحالي v$appVersionName • التحقق من التحديثات"
+                                            },
+                                            fontSize = 11.5.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (hasAppUpdate) tokens.primary else tokens.textSecondary
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (hasAppUpdate) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = tokens.primary
+                                        ) {
+                                            Text(
+                                                text = "جديد",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                     Icon(
-                                        imageVector = Icons.Default.SystemUpdate,
-                                        contentDescription = "تحديث التطبيق",
-                                        tint = Color(0xFF2563EB),
+                                        imageVector = Icons.Default.ChevronLeft,
+                                        contentDescription = "فتح",
+                                        tint = tokens.primary,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                Column {
-                                    Text(
-                                        text = "تحديث التطبيق",
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = TajawalFontFamily,
-                                        color = Color(0xFF0F172A)
-                                    )
-                                    Text(
-                                        text = if (hasAppUpdate && latestAppUpdate != null) {
-                                            "يتوفر إصدار جديد v${latestAppUpdate!!.versionName} • اضغط للتنزيل"
-                                        } else {
-                                            "الإصدار الحالي v$appVersionName • التحقق من التحديثات"
-                                        },
-                                        fontSize = 12.sp,
-                                        fontFamily = TajawalFontFamily,
-                                        color = if (hasAppUpdate) Color(0xFF2563EB) else Color(0xFF64748B)
-                                    )
-                                }
                             }
+                        }
+                    }
 
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                if (hasAppUpdate) {
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = Color(0xFF2563EB)
-                                    ) {
-                                        Text(
-                                            text = "جديد",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = Color.White,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                        )
+                    // App About Card
+                    item {
+                        SettingsAccordionCard(
+                            id = "about",
+                            title = "معلومات التطبيق",
+                            icon = Icons.Default.Info,
+                            isExpanded = expandedItems.contains("about"),
+                            onToggle = { toggleExpand("about") }
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsSubItem(
+                                    title = "اسم التطبيق",
+                                    subtitle = appName,
+                                    icon = Icons.Default.Apps,
+                                    onClick = { showAppAboutDialog = true }
+                                )
+                                SettingsSubItem(
+                                    title = "إصدار التطبيق",
+                                    subtitle = "v$appVersionName (بناء $appVersionCode)",
+                                    icon = Icons.Default.Verified,
+                                    onClick = { showAppAboutDialog = true }
+                                )
+                                SettingsSubItem(
+                                    title = "معرّف الحزمة (Package ID)",
+                                    subtitle = context.packageName,
+                                    icon = Icons.Default.Code,
+                                    onClick = {
+                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cb?.setPrimaryClip(ClipData.newPlainText("package", context.packageName))
+                                        Toast.makeText(context, "تم نسخ معرّف الحزمة", Toast.LENGTH_SHORT).show()
                                     }
-                                }
-                                Icon(
-                                    imageVector = Icons.Default.ChevronLeft,
-                                    contentDescription = "فتح",
-                                    tint = Color(0xFF94A3B8),
-                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                     }
-                }
 
-                // 10. معلومات التطبيق (App Info)
-                item {
-                    val isExpanded = expandedItems.contains("about") || searchQuery.isNotEmpty()
-                    SettingsAccordionCard(
-                        id = "about",
-                        title = "معلومات التطبيق",
-                        icon = Icons.Default.Info,
-                        isExpanded = isExpanded,
-                        onToggle = { toggleExpand("about") }
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsSubItem(
-                                title = "تحديث التطبيق",
-                                subtitle = if (hasAppUpdate && latestAppUpdate != null) {
-                                    "يتوفر إصدار جديد v${latestAppUpdate!!.versionName}"
-                                } else {
-                                    "التحقق من توفر تحديث جديد (v$appVersionName)"
-                                },
-                                titleColor = if (hasAppUpdate) Color(0xFF2563EB) else Color(0xFF0F172A),
-                                onClick = {
-                                    context.startActivity(Intent(context, AppUpdateActivity::class.java))
-                                }
+                    // Footer
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp, bottom = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "تطبيق $appName • الإصدار v$appVersionName",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = TajawalFontFamily,
+                                color = tokens.textSecondary
                             )
-
-                            SettingsSubItem(
-                                title = "اسم التطبيق",
-                                subtitle = appName,
-                                onClick = { showAppAboutDialog = true }
-                            )
-
-                            SettingsSubItem(
-                                title = "إصدار التطبيق",
-                                subtitle = "الإصدار v$appVersionName (رقم البناء $appVersionCode)",
-                                onClick = { showAppAboutDialog = true }
-                            )
-
-                            SettingsSubItem(
-                                title = "معرّف الحزمة (Package ID)",
-                                subtitle = context.packageName,
-                                onClick = { showAppAboutDialog = true }
-                            )
-
-                            SettingsSubItem(
-                                title = "حول التطبيق والتفاصيل",
-                                subtitle = "عرض بطاقة الهوية والإصدار الرسمي",
-                                onClick = { showAppAboutDialog = true }
+                            Text(
+                                text = "رقم البناء: $appVersionCode",
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = tokens.textSecondary.copy(alpha = 0.78f)
                             )
                         }
-                    }
-                }
-
-                // Subtle App Version Footer
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "تطبيق $appName • الإصدار v$appVersionName",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = TajawalFontFamily,
-                            color = tokens.textSecondary
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "رقم البناء: $appVersionCode",
-                            fontSize = 11.sp,
-                            fontFamily = TajawalFontFamily,
-                            color = tokens.textSecondary.copy(alpha = 0.8f)
-                        )
                     }
                 }
             }
         }
-        }
     }
 
     // =========================================================================
-    // Dialogs & Sheets
+    // ALL REAL FUNCTIONAL DIALOGS
     // =========================================================================
 
-    // Theme Dialog
+    // 1. Theme Mode Dialog
     if (showThemeDialog) {
         AlertDialog(
             onDismissRequest = { showThemeDialog = false },
@@ -1157,8 +1310,8 @@ fun WhatsAppSettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(
-                        "blue_glass" to "الثيم الأزرق الزجاجي (Blue Glass)",
-                        "light" to "فاتح (افتراضي وموصى به)",
+                        "blue_glass" to "الأزرق الزجاجي (الرئيسي)",
+                        "light" to "فاتح كلاسيكي",
                         "dark" to "داكن",
                         "system" to "تلقائي حسب النظام"
                     ).forEach { (mode, label) ->
@@ -1166,12 +1319,12 @@ fun WhatsAppSettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(14.dp))
                                 .background(if (selected) tokens.primarySoft else Color.Transparent)
                                 .border(
-                                    width = if (selected) 1.2.dp else 0.75.dp,
-                                    color = if (selected) tokens.primary else tokens.border.copy(alpha = 0.6f),
-                                    shape = RoundedCornerShape(12.dp)
+                                    width = if (selected) 1.3.dp else 0.8.dp,
+                                    color = if (selected) tokens.primary else tokens.border,
+                                    shape = RoundedCornerShape(14.dp)
                                 )
                                 .clickable {
                                     theme = mode
@@ -1197,9 +1350,9 @@ fun WhatsAppSettingsScreen(
                             Text(
                                 label,
                                 fontFamily = TajawalFontFamily,
-                                fontSize = 14.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) tokens.primary else tokens.textPrimary,
+                                color = if (selected) tokens.primaryDark else tokens.textPrimary,
                                 modifier = Modifier.weight(1f)
                             )
                             RadioButton(
@@ -1215,7 +1368,6 @@ fun WhatsAppSettingsScreen(
                                         AppSettingsManager.setBgTheme(context, "pure_white")
                                     }
                                     showThemeDialog = false
-                                    Toast.makeText(context, "تم تطبيق الثيم: $label", Toast.LENGTH_SHORT).show()
                                 },
                                 colors = RadioButtonDefaults.colors(selectedColor = tokens.primary)
                             )
@@ -1228,62 +1380,230 @@ fun WhatsAppSettingsScreen(
         )
     }
 
-    // Language Dialog
-    if (showLanguageDialog) {
+    // 2. Accent Color Picker Dialog
+    if (showAccentDialog) {
         AlertDialog(
-            onDismissRequest = { showLanguageDialog = false },
+            onDismissRequest = { showAccentDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
-                TextButton(onClick = { showLanguageDialog = false }) {
-                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                TextButton(onClick = { showAccentDialog = false }) {
+                    Text("تم", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
                 }
             },
             title = {
-                Text("لغة التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                Text("لون التمييز الأساسي", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
             },
             text = {
-                LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
-                    items(APP_LANGUAGES_LIST) { lang ->
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ACCENT_COLOR_OPTIONS.forEach { (hex, label, color) ->
+                        val selected = accentColor.equals(hex, true)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (selected) tokens.primarySoft else Color.Transparent)
+                                .border(
+                                    width = if (selected) 1.3.dp else 0.8.dp,
+                                    color = if (selected) color else tokens.border,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
                                 .clickable {
-                                    appLanguage = if (lang.startsWith("English")) "en" else "ar"
-                                    AppSettingsManager.setLanguage(context, appLanguage)
-                                    showLanguageDialog = false
-                                    Toast.makeText(context, "تم حفظ اللغة: $lang", Toast.LENGTH_SHORT).show()
+                                    accentColor = hex
+                                    AppSettingsManager.setAccentColor(context, hex)
+                                    Toast.makeText(context, "تم تطبيق: $label", Toast.LENGTH_SHORT).show()
+                                    showAccentDialog = false
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            RadioButton(
-                                selected = (appLanguage == "ar" && lang.startsWith("العربية")) || (appLanguage == "en" && lang.startsWith("English")),
-                                onClick = {
-                                    appLanguage = if (lang.startsWith("English")) "en" else "ar"
-                                    AppSettingsManager.setLanguage(context, appLanguage)
-                                    showLanguageDialog = false
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .background(color, CircleShape)
+                                    .border(1.5.dp, Color.White, CircleShape)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(lang, fontFamily = TajawalFontFamily, fontSize = 14.sp)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                label,
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 13.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = tokens.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (selected) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = color, modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
                 }
             },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
         )
     }
 
-    // Tone Picker Dialog
-    if (showTonePickerSheet != null) {
-        val target = showTonePickerSheet!!
+    // 3. Chat Font Size Slider Dialog with Live Bubble Preview
+    if (showFontSizeDialog) {
+        var tempSize by remember { mutableStateOf(chatFontSize) }
         AlertDialog(
-            onDismissRequest = { showTonePickerSheet = null },
+            onDismissRequest = { showFontSizeDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
             confirmButton = {
-                TextButton(onClick = { showTonePickerSheet = null }) {
-                    Text("تم", fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
+                Button(
+                    onClick = {
+                        chatFontSize = tempSize
+                        AppSettingsManager.setChatFontSize(context, tempSize)
+                        showFontSizeDialog = false
+                        Toast.makeText(context, "تم حفظ حجم الخط: ${tempSize.toInt()} نقطة", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("حفظ", fontFamily = TajawalFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFontSizeDialog = false }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                }
+            },
+            title = {
+                Text("حجم خط الدردشة (${tempSize.toInt()}sp)", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = tokens.primary,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "مرحباً! هذا مثال مباشر لحجم خط الرسائل.",
+                            color = Color.White,
+                            fontSize = tempSize.sp,
+                            lineHeight = (tempSize + 6f).sp,
+                            fontFamily = TajawalFontFamily,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                    Slider(
+                        value = tempSize,
+                        onValueChange = { tempSize = it },
+                        valueRange = 12f..24f,
+                        steps = 11,
+                        colors = SliderDefaults.colors(
+                            thumbColor = tokens.primary,
+                            activeTrackColor = tokens.primary
+                        )
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("صغير (12)", fontSize = 11.sp, color = tokens.textSecondary, fontFamily = TajawalFontFamily)
+                        Text("افتراضي (15)", fontSize = 11.sp, color = tokens.textSecondary, fontFamily = TajawalFontFamily)
+                        Text("كبير (24)", fontSize = 11.sp, color = tokens.textSecondary, fontFamily = TajawalFontFamily)
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 4. Privacy Picker Dialog (Last Seen / Profile Photo / About / Status / Groups)
+    if (showPrivacyDialogKey != null) {
+        val key = showPrivacyDialogKey!!
+        val (titleText, currentVal) = when (key) {
+            "last_seen" -> "آخر ظهور والحالة متصل" to lastSeenPrivacy
+            "profile_photo" -> "من يمكنه رؤية صورتي الشخصية" to profilePhotoPrivacy
+            "about" -> "من يمكنه رؤية النبذة" to aboutPrivacy
+            "status" -> "من يمكنه رؤية اللحظات والحالة" to statusPrivacy
+            else -> "من يمكنه إضافتي للمجموعات" to groupsPrivacy
+        }
+        val options = listOf(
+            "الكل" to "يظهر لجميع المستخدمين",
+            "جهات اتصالي" to "يظهر لأصدقائك فقط",
+            "لا أحد" to "مخفي عن الجميع"
+        )
+        AlertDialog(
+            onDismissRequest = { showPrivacyDialogKey = null },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                TextButton(onClick = { showPrivacyDialogKey = null }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
+                }
+            },
+            title = {
+                Text(titleText, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    options.forEach { (value, desc) ->
+                        val selected = currentVal == value
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (selected) tokens.primarySoft else Color.Transparent)
+                                .border(1.dp, if (selected) tokens.primary else tokens.border, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    when (key) {
+                                        "last_seen" -> { lastSeenPrivacy = value; AppSettingsManager.setLastSeen(context, value) }
+                                        "profile_photo" -> { profilePhotoPrivacy = value; AppSettingsManager.setProfilePhoto(context, value) }
+                                        "about" -> { aboutPrivacy = value; AppSettingsManager.setAboutPrivacy(context, value) }
+                                        "status" -> { statusPrivacy = value; AppSettingsManager.setStatusPrivacy(context, value) }
+                                        else -> { groupsPrivacy = value; AppSettingsManager.setGroupsPrivacy(context, value) }
+                                    }
+                                    showPrivacyDialogKey = null
+                                    Toast.makeText(context, "تم التحديث إلى: $value", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(value, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = tokens.textPrimary)
+                                Text(desc, fontFamily = TajawalFontFamily, fontSize = 11.5.sp, color = tokens.textSecondary)
+                            }
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    when (key) {
+                                        "last_seen" -> { lastSeenPrivacy = value; AppSettingsManager.setLastSeen(context, value) }
+                                        "profile_photo" -> { profilePhotoPrivacy = value; AppSettingsManager.setProfilePhoto(context, value) }
+                                        "about" -> { aboutPrivacy = value; AppSettingsManager.setAboutPrivacy(context, value) }
+                                        "status" -> { statusPrivacy = value; AppSettingsManager.setStatusPrivacy(context, value) }
+                                        else -> { groupsPrivacy = value; AppSettingsManager.setGroupsPrivacy(context, value) }
+                                    }
+                                    showPrivacyDialogKey = null
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = tokens.primary)
+                            )
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 5. Tone Picker Dialog with Live Sound Preview
+    if (showTonePickerSheet != null) {
+        val target = showTonePickerSheet!!
+        DisposableEffect(target) {
+            onDispose { AppSettingsManager.stopTonePreview() }
+        }
+        AlertDialog(
+            onDismissRequest = {
+                AppSettingsManager.stopTonePreview()
+                showTonePickerSheet = null
+            },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                TextButton(onClick = {
+                    AppSettingsManager.stopTonePreview()
+                    showTonePickerSheet = null
+                }) {
+                    Text("تم", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
                 }
             },
             title = {
@@ -1294,7 +1614,8 @@ fun WhatsAppSettingsScreen(
                         else -> "نغمة رنين المكالمات"
                     },
                     fontFamily = TajawalFontFamily,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.textPrimary
                 )
             },
             text = {
@@ -1308,59 +1629,646 @@ fun WhatsAppSettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isSelected) tokens.primarySoft else Color.Transparent)
                                 .clickable {
                                     when (target) {
-                                        "message" -> {
-                                            messageTone = toneName
-                                            AppSettingsManager.setMessageTone(context, toneName)
-                                        }
-                                        "group" -> {
-                                            groupTone = toneName
-                                            AppSettingsManager.setGroupTone(context, toneName)
-                                        }
-                                        else -> {
-                                            callRingtone = toneName
-                                            AppSettingsManager.setCallRingtone(context, toneName)
-                                        }
+                                        "message" -> { messageTone = toneName; AppSettingsManager.setMessageTone(context, toneName) }
+                                        "group" -> { groupTone = toneName; AppSettingsManager.setGroupTone(context, toneName) }
+                                        else -> { callRingtone = toneName; AppSettingsManager.setCallRingtone(context, toneName) }
                                     }
-                                    showTonePickerSheet = null
-                                    Toast.makeText(context, "تم تعيين النغمة: $toneName", Toast.LENGTH_SHORT).show()
+                                    AppSettingsManager.playTonePreview(context, toneName)
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
                                 selected = isSelected,
                                 onClick = {
                                     when (target) {
-                                        "message" -> {
-                                            messageTone = toneName
-                                            AppSettingsManager.setMessageTone(context, toneName)
-                                        }
-                                        "group" -> {
-                                            groupTone = toneName
-                                            AppSettingsManager.setGroupTone(context, toneName)
-                                        }
-                                        else -> {
-                                            callRingtone = toneName
-                                            AppSettingsManager.setCallRingtone(context, toneName)
-                                        }
+                                        "message" -> { messageTone = toneName; AppSettingsManager.setMessageTone(context, toneName) }
+                                        "group" -> { groupTone = toneName; AppSettingsManager.setGroupTone(context, toneName) }
+                                        else -> { callRingtone = toneName; AppSettingsManager.setCallRingtone(context, toneName) }
                                     }
-                                    showTonePickerSheet = null
-                                }
+                                    AppSettingsManager.playTonePreview(context, toneName)
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = tokens.primary)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(toneName, fontFamily = TajawalFontFamily, fontSize = 14.sp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                toneName,
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 14.sp,
+                                color = tokens.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (!toneName.contains("صامت")) {
+                                IconButton(
+                                    onClick = { AppSettingsManager.playTonePreview(context, toneName) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = "معاينة", tint = tokens.primary)
+                                }
+                            }
                         }
                     }
                 }
             },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
         )
     }
 
-    // Profile Edit Dialog (Supports changing name, bio, phone, and profile photo)
+    // 6. Vibration Pattern Dialog (Real Arabic values synced with AppSettingsManager.vibrate)
+    if (showVibrateDialog) {
+        val patterns = listOf(
+            "افتراضي" to "اهتزاز قياسي متوازن (350ms)",
+            "قصير" to "نبضة سريعة وخفيفة (150ms)",
+            "طويل" to "اهتزاز ممتد واضح (600ms)",
+            "إيقاف" to "بدون اهتزاز عند التنبيهات"
+        )
+        AlertDialog(
+            onDismissRequest = { showVibrateDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                TextButton(onClick = { showVibrateDialog = false }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
+                }
+            },
+            title = {
+                Text("نمط الاهتزاز", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    patterns.forEach { (pat, desc) ->
+                        val selected = messageVibrate == pat
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (selected) tokens.primarySoft else Color.Transparent)
+                                .border(1.dp, if (selected) tokens.primary else tokens.border, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    messageVibrate = pat
+                                    AppSettingsManager.setMessageVibrate(context, pat)
+                                    Toast.makeText(context, "تم تعيين الاهتزاز: $pat", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(pat, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = tokens.textPrimary)
+                                Text(desc, fontFamily = TajawalFontFamily, fontSize = 11.5.sp, color = tokens.textSecondary)
+                            }
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    messageVibrate = pat
+                                    AppSettingsManager.setMessageVibrate(context, pat)
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = tokens.primary)
+                            )
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 7. Storage Details Dialog (Real Breakdown + Working Cache Cleaner)
+    if (showStorageDetailsDialog) {
+        val totalAppMb = (storageUsage.totalCacheMb + storageUsage.totalFilesMb).coerceAtLeast(0.1f)
+        val cacheFraction = (storageUsage.totalCacheMb / totalAppMb).coerceIn(0f, 1f)
+        val filesFraction = (storageUsage.totalFilesMb / totalAppMb).coerceIn(0f, 1f)
+        AlertDialog(
+            onDismissRequest = { showStorageDetailsDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val freed = withContext(Dispatchers.IO) { AppSettingsManager.clearCache(context) }
+                            storageUsage = withContext(Dispatchers.IO) { AppSettingsManager.getStorageDetails(context) }
+                            Toast.makeText(
+                                context,
+                                String.format(Locale.US, "تم تحرير %.1f MB من الذاكرة المؤقتة", freed),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("تنظيف المؤقتة", fontFamily = TajawalFontFamily, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStorageDetailsDialog = false }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                }
+            },
+            title = {
+                Text("تحليل مساحة التخزين", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    StorageBarRow(
+                        label = "الذاكرة المؤقتة (Cache)",
+                        valueText = String.format(Locale.US, "%.1f MB", storageUsage.totalCacheMb),
+                        fraction = cacheFraction,
+                        barColor = tokens.primary
+                    )
+                    StorageBarRow(
+                        label = "ملفات التطبيق والنسخ الاحتياطية",
+                        valueText = String.format(Locale.US, "%.1f MB", storageUsage.totalFilesMb),
+                        fraction = filesFraction,
+                        barColor = tokens.primaryLight
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = tokens.primarySoft,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("المساحة المتاحة بالجهاز", fontFamily = TajawalFontFamily, fontSize = 12.5.sp, color = tokens.textPrimary)
+                            Text(
+                                String.format(Locale.US, "%.1f GB", storageUsage.availableGb),
+                                fontFamily = TajawalFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.primaryDark,
+                                fontSize = 13.5.sp
+                            )
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 8. Media Auto-Download Dialog
+    if (showMediaAutoDownloadDialog) {
+        AlertDialog(
+            onDismissRequest = { showMediaAutoDownloadDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                TextButton(onClick = { showMediaAutoDownloadDialog = false }) {
+                    Text("تم", fontFamily = TajawalFontFamily, color = tokens.primary, fontWeight = FontWeight.Bold)
+                }
+            },
+            title = {
+                Text("التنزيل التلقائي للوسائط", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SettingsSwitchSubItem(
+                        title = "التنزيل عبر شبكة Wi-Fi",
+                        icon = Icons.Default.Wifi,
+                        checked = autoDlWifi,
+                        onCheckedChange = { autoDlWifi = it; AppSettingsManager.setAutoDlWifi(context, it) }
+                    )
+                    SettingsSwitchSubItem(
+                        title = "التنزيل عبر بيانات الجوال",
+                        icon = Icons.Default.SignalCellularAlt,
+                        checked = autoDlData,
+                        onCheckedChange = { autoDlData = it; AppSettingsManager.setAutoDlData(context, it) }
+                    )
+                    SettingsSwitchSubItem(
+                        title = "تشغيل الفيديو تلقائياً",
+                        icon = Icons.Default.PlayCircleOutline,
+                        checked = autoPlayVideo,
+                        onCheckedChange = { autoPlayVideo = it; AppSettingsManager.setAutoPlayVideo(context, it) }
+                    )
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 9. Language Dialog (accurate ISO code mapping for all 8 languages)
+    if (showLanguageDialog) {
+        AlertDialog(
+            onDismissRequest = { showLanguageDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                TextButton(onClick = { showLanguageDialog = false }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                }
+            },
+            title = {
+                Text("لغة التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                    items(APP_LANGUAGES_OPTIONS) { (label, code) ->
+                        val selected = appLanguage == code || appLanguage == label
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) tokens.primarySoft else Color.Transparent)
+                                .clickable {
+                                    appLanguage = code
+                                    AppSettingsManager.setLanguage(context, code)
+                                    showLanguageDialog = false
+                                    Toast.makeText(context, "تم حفظ اللغة: $label", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    appLanguage = code
+                                    AppSettingsManager.setLanguage(context, code)
+                                    showLanguageDialog = false
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = tokens.primary)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(label, fontFamily = TajawalFontFamily, fontSize = 13.5.sp, color = tokens.textPrimary)
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 10. Export Account Data Dialog (Real JSON + Share + Copy)
+    if (showExportDataDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportDataDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val exportDir = File(context.filesDir, "exports")
+                                    if (!exportDir.exists()) exportDir.mkdirs()
+                                    File(exportDir, "account_report.json").writeText(exportedJsonText, Charsets.UTF_8)
+                                }
+                            }
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "تقرير بيانات حساب $appName")
+                                putExtra(Intent.EXTRA_TEXT, exportedJsonText)
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "مشاركة تقرير الحساب"))
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("مشاركة التقرير", fontFamily = TajawalFontFamily, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cb?.setPrimaryClip(ClipData.newPlainText("account_json", exportedJsonText))
+                    Toast.makeText(context, "تم نسخ التقرير للحافظة", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("نسخ JSON", fontFamily = TajawalFontFamily, color = tokens.primary)
+                }
+            },
+            title = {
+                Text("تقرير بيانات الحساب", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = tokens.surfaceVariant,
+                    border = BorderStroke(1.dp, tokens.border),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp)
+                ) {
+                    LazyColumn(modifier = Modifier.padding(10.dp)) {
+                        item {
+                            Text(
+                                text = exportedJsonText,
+                                fontSize = 11.sp,
+                                color = tokens.textPrimary
+                            )
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 11. Two-Step PIN & App Lock Dialog (with real validation & disable)
+    if (showTwoStepDialog) {
+        var tempPin by remember { mutableStateOf(twoStepPin) }
+        var pinError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showTwoStepDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (tempPin.length in 4..6 && tempPin.all { it.isDigit() }) {
+                            twoStepPin = tempPin
+                            AppSettingsManager.setTwoStepPin(context, tempPin)
+                            appLock = true
+                            AppSettingsManager.setAppLock(context, true)
+                            showTwoStepDialog = false
+                            Toast.makeText(context, "تم حفظ الرمز وتفعيل قفل التطبيق", Toast.LENGTH_SHORT).show()
+                        } else {
+                            pinError = "أدخل أرقاماً فقط (من 4 إلى 6 أرقام)"
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("حفظ وتفعيل", fontFamily = TajawalFontFamily, color = Color.White)
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (twoStepPin.isNotEmpty()) {
+                        TextButton(onClick = {
+                            twoStepPin = ""
+                            appLock = false
+                            AppSettingsManager.setTwoStepPin(context, "")
+                            AppSettingsManager.setAppLock(context, false)
+                            showTwoStepDialog = false
+                            Toast.makeText(context, "تم إزالة الرمز وإيقاف القفل", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Text("إزالة الرمز", fontFamily = TajawalFontFamily, color = Color(0xFFDC2626))
+                        }
+                    }
+                    TextButton(onClick = { showTwoStepDialog = false }) {
+                        Text("إلغاء", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                    }
+                }
+            },
+            title = {
+                Text("قفل التطبيق والتحقق بخطوتين", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "أدخل رمز PIN من 4 إلى 6 أرقام لقفل التطبيق عند فتحه:",
+                        fontFamily = TajawalFontFamily,
+                        fontSize = 13.sp,
+                        color = tokens.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = tempPin,
+                        onValueChange = {
+                            if (it.length <= 6 && it.all { ch -> ch.isDigit() }) {
+                                tempPin = it
+                                pinError = null
+                            }
+                        },
+                        label = { Text("رمز PIN", fontFamily = TajawalFontFamily) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = tokens.textPrimary,
+                            unfocusedTextColor = tokens.textPrimary,
+                            focusedBorderColor = tokens.primary,
+                            unfocusedBorderColor = tokens.border,
+                            cursorColor = tokens.primary
+                        )
+                    )
+                    if (pinError != null) {
+                        Text(pinError.orEmpty(), fontFamily = TajawalFontFamily, fontSize = 11.5.sp, color = Color(0xFFDC2626))
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 12. Change Phone Dialog (persists to AppSettingsManager!)
+    if (showChangePhoneDialog) {
+        var newPhone by remember { mutableStateOf(userPhone) }
+        AlertDialog(
+            onDismissRequest = { showChangePhoneDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = newPhone.trim()
+                        if (cleaned.length >= 4) {
+                            userPhone = cleaned
+                            AppSettingsManager.setUserPhone(context, cleaned)
+                            showChangePhoneDialog = false
+                            Toast.makeText(context, "تم حفظ رقم الهاتف / المعرّف: $cleaned", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "أدخل رقماً أو معرّفاً صحيحاً", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("حفظ", fontFamily = TajawalFontFamily, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showChangePhoneDialog = false }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                }
+            },
+            title = {
+                Text("تغيير رقم الهاتف أو المعرّف", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "سيتم تحديث رقم الهاتف أو وسيلة التواصل المحفوظة لحسابك:",
+                        fontFamily = TajawalFontFamily,
+                        fontSize = 13.sp,
+                        color = tokens.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = newPhone,
+                        onValueChange = { newPhone = it },
+                        label = { Text("رقم الهاتف الجديد", fontFamily = TajawalFontFamily) },
+                        placeholder = { Text("+964 7XX XXX XXXX", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = tokens.textPrimary,
+                            unfocusedTextColor = tokens.textPrimary,
+                            focusedBorderColor = tokens.primary,
+                            unfocusedBorderColor = tokens.border
+                        )
+                    )
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 13. Delete Account Dialog (real local cleanup + optional admin delete endpoint)
+    if (showDeleteAccountDialog) {
+        var isDeleting by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!isDeleting) showDeleteAccountDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isDeleting = true
+                        val uname = accountUsername
+                        val finishLocalWipe = {
+                            AppSettingsManager.clearCache(context)
+                            AppSettingsManager.resetAccountData(context)
+                            CloudflareClient.clearAuthToken(context)
+                            isDeleting = false
+                            showDeleteAccountDialog = false
+                            Toast.makeText(context, "تم حذف الجلسة والبيانات المحلية بنجاح", Toast.LENGTH_LONG).show()
+                            val intent = Intent(context, AuthActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                            }
+                            context.startActivity(intent)
+                        }
+                        if (uname.isNotBlank() && AppSettingsManager.isCurrentUserAdminOrManager(context)) {
+                            CloudflareClient.deleteUser(context, uname) { finishLocalWipe() }
+                        } else {
+                            finishLocalWipe()
+                        }
+                    },
+                    enabled = !isDeleting,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (isDeleting) "جارٍ المسح..." else "تأكيد الحذف", fontFamily = TajawalFontFamily, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAccountDialog = false }, enabled = !isDeleting) {
+                    Text("تراجع", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                }
+            },
+            title = {
+                Text("حذف الحساب والبيانات", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
+            },
+            text = {
+                Text(
+                    "سيتم مسح إعداداتك المحلية والذاكرة المؤقتة وتسجيل الخروج نهائياً من هذا الجهاز.",
+                    fontFamily = TajawalFontFamily,
+                    fontSize = 13.sp,
+                    color = tokens.textSecondary
+                )
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 14. Real Live Permissions Manager Dialog
+    if (showPermissionsDialog) {
+        val perms = remember(permissionsRefreshTick) { AppSettingsManager.getPermissionsList() }
+        val missingRuntime = perms.mapNotNull { item ->
+            if (item.manifestPermission != null && !AppSettingsManager.isPermissionGranted(context, item)) {
+                item.manifestPermission
+            } else null
+        }
+        AlertDialog(
+            onDismissRequest = { showPermissionsDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (missingRuntime.isNotEmpty()) {
+                        Button(
+                            onClick = { permissionLauncher.launch(missingRuntime.toTypedArray()) },
+                            colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("منح المفقودة", fontFamily = TajawalFontFamily, color = Color.White)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            AppSettingsManager.openAppSettings(context)
+                            showPermissionsDialog = false
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.borderStrong)
+                    ) {
+                        Text("إعدادات النظام", fontFamily = TajawalFontFamily, color = tokens.primary)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPermissionsDialog = false }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
+                }
+            },
+            title = {
+                Text("أذونات التطبيق المباشرة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    perms.forEach { item ->
+                        val granted = AppSettingsManager.isPermissionGranted(context, item)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(tokens.surfaceVariant.copy(alpha = 0.65f))
+                                .border(1.dp, tokens.border, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = item.nameAr,
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 12.sp,
+                                color = tokens.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (granted) Color(0xFFDCFCE7) else Color(0xFFFEE2E2)
+                            ) {
+                                Text(
+                                    text = if (granted) "مسموح" else "مرفوض",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (granted) Color(0xFF15803D) else Color(0xFFDC2626),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 15. Profile Edit Dialog
     if (showProfileEditDialog) {
         var tempName by remember { mutableStateOf(userName) }
         var tempStatus by remember { mutableStateOf(userStatus) }
@@ -1370,11 +2278,7 @@ fun WhatsAppSettingsScreen(
 
         val profilePhotoPicker = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.GetContent()
-        ) { uri: Uri? ->
-            if (uri != null) {
-                selectedAvatarUri = uri
-            }
-        }
+        ) { uri: Uri? -> if (uri != null) selectedAvatarUri = uri }
 
         AlertDialog(
             onDismissRequest = { if (!isSavingProfile) showProfileEditDialog = false },
@@ -1411,16 +2315,13 @@ fun WhatsAppSettingsScreen(
                                         val filename = "avatar_${currentUser?.username ?: "user"}_${System.currentTimeMillis()}.jpg"
                                         val latch = java.util.concurrent.CountDownLatch(1)
                                         CloudflareClient.uploadAvatar(context, bytes, filename) { success, r2Url ->
-                                            if (success && !r2Url.isNullOrEmpty()) {
-                                                finalAvatarUrl = r2Url
-                                            }
+                                            if (success && !r2Url.isNullOrEmpty()) finalAvatarUrl = r2Url
                                             latch.countDown()
                                         }
                                         latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
                                     }
                                 } catch (_: Exception) {}
                             }
-
                             withContext(Dispatchers.Main) {
                                 userName = tempName
                                 userStatus = tempStatus
@@ -1430,12 +2331,8 @@ fun WhatsAppSettingsScreen(
                                 AppSettingsManager.setUserStatus(context, tempStatus)
                                 AppSettingsManager.setUserPhone(context, tempPhone)
                                 AppSettingsManager.setUserAvatar(context, finalAvatarUrl)
-
                                 currentUser?.let { curr ->
-                                    val updatedProfile = curr.copy(
-                                        fullName = tempName,
-                                        avatar = finalAvatarUrl
-                                    )
+                                    val updatedProfile = curr.copy(fullName = tempName, avatar = finalAvatarUrl)
                                     UserManager.saveCurrentUserProfile(context, updatedProfile)
                                     CloudflareClient.updateMyProfile(
                                         context = context,
@@ -1443,16 +2340,15 @@ fun WhatsAppSettingsScreen(
                                         avatarUrl = finalAvatarUrl
                                     ) { _, _ -> }
                                 }
-
                                 isSavingProfile = false
                                 showProfileEditDialog = false
-                                Toast.makeText(context, "تم حفظ وتحديث الملف الشخصي بنجاح", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "تم حفظ الملف الشخصي بنجاح", Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
                     enabled = !isSavingProfile,
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     if (isSavingProfile) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
@@ -1464,280 +2360,12 @@ fun WhatsAppSettingsScreen(
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { showProfileEditDialog = false },
-                    enabled = !isSavingProfile
-                ) {
-                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                TextButton(onClick = { showProfileEditDialog = false }, enabled = !isSavingProfile) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
                 }
             },
             title = {
-                Text("تعديل الملف الشخصي والصورة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    // Profile Photo Avatar Picker
-                    Box(
-                        modifier = Modifier
-                            .size(80.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFEEF4FB))
-                            .border(2.dp, Color(0xFF2563EB), CircleShape)
-                            .clickable { profilePhotoPicker.launch("image/*") },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (selectedAvatarUri != null) {
-                            AsyncImage(
-                                model = selectedAvatarUri,
-                                contentDescription = "الصورة المختارة",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
-                            )
-                        } else if (userAvatar.isNotEmpty()) {
-                            AsyncImage(
-                                model = userAvatar,
-                                contentDescription = userName,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.AddAPhoto,
-                                contentDescription = "تغيير الصورة",
-                                tint = Color(0xFF2563EB),
-                                modifier = Modifier.size(32.dp)
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = "انقر لتغيير الصورة الشخصية",
-                        fontSize = 11.sp,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFF2563EB),
-                        fontWeight = FontWeight.Medium
-                    )
-
-                    OutlinedTextField(
-                        value = tempName,
-                        onValueChange = { tempName = it },
-                        label = { Text("الاسم الكامل", fontFamily = TajawalFontFamily) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        singleLine = true
-                    )
-
-                    OutlinedTextField(
-                        value = tempStatus,
-                        onValueChange = { tempStatus = it },
-                        label = { Text("الحالة / النبذة", fontFamily = TajawalFontFamily) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        singleLine = true
-                    )
-
-                    OutlinedTextField(
-                        value = tempPhone,
-                        onValueChange = { tempPhone = it },
-                        label = { Text("رقم الهاتف أو المعرّف", fontFamily = TajawalFontFamily) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        singleLine = true
-                    )
-                }
-            },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
-    // Two-Step PIN Dialog
-    if (showTwoStepDialog) {
-        var tempPin by remember { mutableStateOf(twoStepPin) }
-        AlertDialog(
-            onDismissRequest = { showTwoStepDialog = false },
-            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            confirmButton = {
-                Button(
-                    onClick = {
-                        twoStepPin = tempPin
-                        AppSettingsManager.setTwoStepPin(context, tempPin)
-                        showTwoStepDialog = false
-                        Toast.makeText(context, "تم حفظ رمز الأمان بنجاح", Toast.LENGTH_SHORT).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
-                ) {
-                    Text("حفظ الرمز", fontFamily = TajawalFontFamily, color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTwoStepDialog = false }) {
-                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
-                }
-            },
-            title = {
-                Text("التحقق بخطوتين وقفل التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("أدخل رمز PIN مكون من 4 إلى 6 أرقام لحماية حسابك وقفل التطبيق:", fontFamily = TajawalFontFamily, fontSize = 13.sp, color = Color(0xFF64748B))
-                    OutlinedTextField(
-                        value = tempPin,
-                        onValueChange = { if (it.length <= 6) tempPin = it },
-                        label = { Text("رمز PIN الأمان", fontFamily = TajawalFontFamily) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                }
-            },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
-    // Change Phone Dialog
-    if (showChangePhoneDialog) {
-        var newPhone by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showChangePhoneDialog = false },
-            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (newPhone.isNotEmpty()) {
-                            userPhone = newPhone
-                            showChangePhoneDialog = false
-                            Toast.makeText(context, "تم إرسال رمز التحقق للرقم الجديد: $newPhone", Toast.LENGTH_LONG).show()
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
-                ) {
-                    Text("متابعة", fontFamily = TajawalFontFamily, color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showChangePhoneDialog = false }) {
-                    Text("إلغاء", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
-                }
-            },
-            title = {
-                Text("تغيير رقم الهاتف", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("سيتم نقل كافة محادثاتك وجهات الاتصال إلى الرقم الجديد:", fontFamily = TajawalFontFamily, fontSize = 13.sp, color = Color(0xFF64748B))
-                    OutlinedTextField(
-                        value = newPhone,
-                        onValueChange = { newPhone = it },
-                        label = { Text("رقم الهاتف الجديد", fontFamily = TajawalFontFamily) },
-                        placeholder = { Text("+964 7XX XXX XXXX", fontFamily = TajawalFontFamily) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                }
-            },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
-    // Delete Account Dialog
-    if (showDeleteAccountDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteAccountDialog = false },
-            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteAccountDialog = false
-                        Toast.makeText(context, "تم تقديم طلب حذف الحساب", Toast.LENGTH_LONG).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
-                ) {
-                    Text("تأكيد الحذف", fontFamily = TajawalFontFamily, color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteAccountDialog = false }) {
-                    Text("تراجع", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
-                }
-            },
-            title = {
-                Text("حذف الحساب نهائياً", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
-            },
-            text = {
-                Text("تحذير: سيؤدي حذف الحساب إلى مسح جميع المحادثات والوسائط والمجموعات نهائياً ولن تتمكن من استعادتها.", fontFamily = TajawalFontFamily, fontSize = 13.sp, color = Color(0xFF64748B))
-            },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
-    // Permissions Dialog
-    if (showPermissionsDialog) {
-        AlertDialog(
-            onDismissRequest = { showPermissionsDialog = false },
-            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.fromParts("package", context.packageName, null)
-                        }
-                        context.startActivity(intent)
-                        showPermissionsDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
-                ) {
-                    Text("فتح إعدادات النظام", fontFamily = TajawalFontFamily, color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPermissionsDialog = false }) {
-                    Text("إغلاق", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
-                }
-            },
-            title = {
-                Text("أذونات التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("• الكاميرا: لالتقاط الصور ومكالمات الفيديو", fontFamily = TajawalFontFamily, fontSize = 13.sp)
-                    Text("• الميكروفون: للملاحظات الصوتية والمكالمات", fontFamily = TajawalFontFamily, fontSize = 13.sp)
-                    Text("• الإشعارات: لتلقي تنبيهات الرسائل والمكالمات", fontFamily = TajawalFontFamily, fontSize = 13.sp)
-                    Text("• جهات الاتصال: للمزامنة مع أصدقائك", fontFamily = TajawalFontFamily, fontSize = 13.sp)
-                }
-            },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
-    // App About & Version Info Dialog
-    if (showAppAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAppAboutDialog = false },
-            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            confirmButton = {
-                Button(
-                    onClick = { showAppAboutDialog = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text("إغلاق", fontFamily = TajawalFontFamily, color = Color.White)
-                }
-            },
-            title = {
-                Text(
-                    "معلومات التطبيق",
-                    fontFamily = TajawalFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFF0F172A)
-                )
+                Text("تعديل الملف الشخصي", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
             },
             text = {
                 Column(
@@ -1745,79 +2373,108 @@ fun WhatsAppSettingsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    AlMahallaHeroLogo(size = 86.dp)
-                    Text(
-                        text = appName,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
-                    )
-                    Surface(
-                        color = Color(0xFFEFF6FF),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+                    Box(
+                        modifier = Modifier
+                            .size(80.dp)
+                            .clip(CircleShape)
+                            .background(tokens.primarySoft)
+                            .border(2.dp, tokens.primary, CircleShape)
+                            .clickable { profilePhotoPicker.launch("image/*") },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "اسم التطبيق: $appName",
-                                fontFamily = TajawalFontFamily,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF1E293B)
-                            )
-                            Text(
-                                text = "رقم الإصدار: v$appVersionName",
-                                fontFamily = TajawalFontFamily,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF2563EB)
-                            )
-                            Text(
-                                text = "رقم البناء: $appVersionCode",
-                                fontFamily = TajawalFontFamily,
-                                fontSize = 13.sp,
-                                color = Color(0xFF475569)
-                            )
-                            Text(
-                                text = "الحزمة: ${context.packageName}",
-                                fontSize = 12.sp,
-                                color = Color(0xFF64748B)
-                            )
+                        if (selectedAvatarUri != null) {
+                            AsyncImage(model = selectedAvatarUri, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        } else if (userAvatar.isNotEmpty()) {
+                            AsyncImage(model = userAvatar, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        } else {
+                            Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = tokens.primary, modifier = Modifier.size(30.dp))
                         }
                     }
-                    Text(
-                        text = "منصة التواصل واللعب الجماعي ومشاهدة القنوات واليوتيوب المتزامن.",
-                        fontFamily = TajawalFontFamily,
-                        fontSize = 12.5.sp,
-                        color = Color(0xFF64748B),
-                        textAlign = TextAlign.Center
+                    OutlinedTextField(
+                        value = tempName,
+                        onValueChange = { tempName = it },
+                        label = { Text("الاسم الكامل", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    OutlinedTextField(
+                        value = tempStatus,
+                        onValueChange = { tempStatus = it },
+                        label = { Text("الحالة / النبذة", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    OutlinedTextField(
+                        value = tempPhone,
+                        onValueChange = { tempPhone = it },
+                        label = { Text("رقم الهاتف أو المعرّف", fontFamily = TajawalFontFamily) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
                     )
                 }
             },
-            containerColor = appTokens().dialogContainer,
-            shape = RoundedCornerShape(20.dp)
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
         )
     }
 
-    // Account Card & Share Username Dialog
+    // 16. About Dialog
+    if (showAppAboutDialog) {
+        AlertDialog(
+            onDismissRequest = { showAppAboutDialog = false },
+            properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
+            confirmButton = {
+                Button(
+                    onClick = { showAppAboutDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = Color.White)
+                }
+            },
+            title = {
+                Text("معلومات التطبيق", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AlMahallaHeroLogo(size = 82.dp)
+                    Text(appName, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, fontFamily = TajawalFontFamily, color = tokens.textPrimary)
+                    Surface(
+                        color = tokens.primarySoft,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, tokens.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text("الإصدار: v$appVersionName", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.primaryDark, fontSize = 13.5.sp)
+                            Text("رقم البناء: $appVersionCode", fontFamily = TajawalFontFamily, color = tokens.textPrimary, fontSize = 13.sp)
+                            Text("الحزمة: ${context.packageName}", color = tokens.textSecondary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            },
+            containerColor = tokens.dialogContainer,
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    // 17. Share Account Card Dialog
     if (showShareAccountDialog) {
         val shareHandle = accountUsername.ifBlank { userName }
         AlertDialog(
             onDismissRequest = { showShareAccountDialog = false },
             properties = DialogProperties(securePolicy = AppSettingsManager.composeSecurePolicy()),
-            containerColor = appTokens().dialogContainer,
+            containerColor = tokens.dialogContainer,
             shape = RoundedCornerShape(24.dp),
             title = {
-                Text(
-                    text = "بطاقة الحساب والإضافة",
-                    fontFamily = TajawalFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFF0F172A)
-                )
+                Text("بطاقة الحساب والإضافة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
             },
             text = {
                 Column(
@@ -1829,98 +2486,61 @@ fun WhatsAppSettingsScreen(
                         modifier = Modifier
                             .size(72.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFFEFF6FF))
-                            .border(2.dp, Color(0xFF2563EB), CircleShape),
+                            .background(tokens.primarySoft)
+                            .border(2.dp, tokens.primary, CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
                         if (userAvatar.isNotEmpty()) {
-                            AsyncImage(
-                                model = userAvatar,
-                                contentDescription = userName,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
-                            )
+                            AsyncImage(model = userAvatar, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         } else {
                             Text(
                                 text = userName.take(1).uppercase().ifEmpty { "م" },
                                 fontSize = 26.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = Color(0xFF2563EB),
+                                color = tokens.primary,
                                 fontFamily = TajawalFontFamily
                             )
                         }
                     }
-
-                    Text(
-                        text = userName,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFF0F172A)
-                    )
-
+                    Text(userName, fontSize = 18.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = tokens.textPrimary)
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = Color(0xFFEFF6FF),
-                        border = BorderStroke(1.dp, Color(0xFFBFDBFE))
+                        color = tokens.primarySoft,
+                        border = BorderStroke(1.dp, tokens.borderStrong)
                     ) {
                         Text(
                             text = "@$shareHandle",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            color = Color(0xFF1D4ED8),
+                            color = tokens.primaryDark,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                         )
                     }
-
-                    val linkedEmail = currentUser?.email.orEmpty()
-                    if (linkedEmail.contains("@")) {
-                        Text(
-                            text = "مرتبط بالبريد: $linkedEmail",
-                            fontSize = 12.sp,
-                            color = Color(0xFF64748B),
-                            fontFamily = TajawalFontFamily
-                        )
-                    }
-
-                    Text(
-                        text = "أعطِ هذا اليوزر لأصدقائك ليتمكنوا من البحث عنك وإضافتك مباشرة في تبويب الأصدقاء.",
-                        fontSize = 12.5.sp,
-                        color = Color(0xFF475569),
-                        fontFamily = TajawalFontFamily,
-                        textAlign = TextAlign.Center
-                    )
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("username", shareHandle))
-                        Toast.makeText(context, "تم نسخ @$shareHandle بنجاح", Toast.LENGTH_SHORT).show()
+                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cb?.setPrimaryClip(ClipData.newPlainText("username", shareHandle))
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(
-                                Intent.EXTRA_TEXT,
-                                "أضفني على تطبيق المحله جات عبر اليوزر: @$shareHandle"
-                            )
+                            putExtra(Intent.EXTRA_TEXT, "أضفني على تطبيق $appName عبر اليوزر: @$shareHandle")
                         }
-                        try {
-                            context.startActivity(Intent.createChooser(shareIntent, "مشاركة حسابك"))
-                        } catch (_: Exception) {}
+                        runCatching { context.startActivity(Intent.createChooser(shareIntent, "مشاركة حسابك")) }
                         showShareAccountDialog = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("نسخ ومشاركة", fontFamily = TajawalFontFamily, color = Color.White)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showShareAccountDialog = false }) {
-                    Text("إغلاق", fontFamily = TajawalFontFamily, color = Color(0xFF64748B))
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = tokens.textSecondary)
                 }
             }
         )
@@ -1928,30 +2548,116 @@ fun WhatsAppSettingsScreen(
 }
 
 // =============================================================================
-// Helper Components: Accordion Card & Sub-Items
+// Blue Glass Settings Components (unified with RoomsScreen visual language)
 // =============================================================================
+
+@Composable
+private fun GlassActionPillButton(
+    label: String,
+    icon: ImageVector,
+    primary: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val tokens = appTokens()
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = modifier
+            .height(40.dp)
+            .shadow(if (primary && tokens.isBlueGlass) 5.dp else 1.dp, shape, ambientColor = tokens.glow, spotColor = tokens.glow)
+            .clip(shape)
+            .background(
+                if (primary) Brush.horizontalGradient(listOf(tokens.primaryLight, tokens.primary, tokens.primaryDark))
+                else Brush.horizontalGradient(listOf(tokens.pillBg, tokens.surface))
+            )
+            .border(1.dp, if (primary) Color.White.copy(alpha = 0.5f) else tokens.border, shape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (primary) Color.White else tokens.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = if (primary) Color.White else tokens.textPrimary
+            )
+        }
+    }
+}
+
+@Composable
+private fun StorageBarRow(
+    label: String,
+    valueText: String,
+    fraction: Float,
+    barColor: Color
+) {
+    val tokens = appTokens()
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, fontFamily = TajawalFontFamily, fontSize = 12.5.sp, color = tokens.textPrimary)
+            Text(valueText, fontFamily = TajawalFontFamily, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = barColor)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(CircleShape)
+                .background(tokens.primarySoft)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction.coerceIn(0.03f, 1f))
+                    .height(8.dp)
+                    .clip(CircleShape)
+                    .background(barColor)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsDividerLine() {
+    val tokens = appTokens()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .height(0.8.dp)
+            .background(tokens.border.copy(alpha = 0.7f))
+    )
+}
 
 @Composable
 fun SettingsAccordionCard(
     id: String,
     title: String,
     icon: ImageVector,
+    badgeText: String? = null,
     isExpanded: Boolean,
     onToggle: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    val rotationState by animateFloatAsState(targetValue = if (isExpanded) 180f else 0f)
-
+    val rotationState by animateFloatAsState(targetValue = if (isExpanded) 180f else 0f, label = "accordion_$id")
     val tokens = appTokens()
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = tokens.surface),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, tokens.border, RoundedCornerShape(18.dp))
+
+    BlueGlassSurfaceCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 22.dp,
+        elevation = if (isExpanded) 8.dp else 5.dp,
+        showCornerWave = isExpanded
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Header: Clicking it toggles accordion
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1959,19 +2665,25 @@ fun SettingsAccordionCard(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) { onToggle() }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
-                            .background(tokens.primarySoft, RoundedCornerShape(12.dp))
-                            .border(if (tokens.isBlueGlass) 1.dp else 0.dp, if (tokens.isBlueGlass) tokens.border else Color.Transparent, RoundedCornerShape(12.dp)),
+                            .size(40.dp)
+                            .shadow(if (tokens.isBlueGlass) 4.dp else 1.dp, RoundedCornerShape(13.dp), ambientColor = tokens.glow, spotColor = tokens.glow)
+                            .background(
+                                if (tokens.isBlueGlass) Brush.linearGradient(listOf(tokens.primaryLight.copy(alpha = 0.25f), tokens.primarySoft))
+                                else Brush.linearGradient(listOf(tokens.primarySoft, tokens.primarySoft)),
+                                RoundedCornerShape(13.dp)
+                            )
+                            .border(1.dp, tokens.borderStrong.copy(alpha = 0.65f), RoundedCornerShape(13.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -1981,27 +2693,48 @@ fun SettingsAccordionCard(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-
                     Text(
                         text = title,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
                         fontFamily = TajawalFontFamily,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowDown,
-                    contentDescription = if (isExpanded) "طي" else "توسيع",
-                    tint = tokens.textSecondary,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .rotate(rotationState)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (!badgeText.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = tokens.primarySoft,
+                            border = BorderStroke(0.8.dp, tokens.borderStrong)
+                        ) {
+                            Text(
+                                text = badgeText,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = tokens.primaryDark,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = if (isExpanded) "طي" else "توسيع",
+                        tint = tokens.primary,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .rotate(rotationState)
+                    )
+                }
             }
 
-            // Expandable Content Body
             AnimatedVisibility(
                 visible = isExpanded,
                 enter = expandVertically() + fadeIn(),
@@ -2010,11 +2743,11 @@ fun SettingsAccordionCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 16.dp, top = 4.dp)
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = 14.dp)
                 ) {
-                    Divider(color = tokens.border.copy(alpha = 0.65f), thickness = 1.dp)
-                    Spacer(modifier = Modifier.height(12.dp))
+                    SettingsDividerLine()
+                    Spacer(modifier = Modifier.height(10.dp))
                     content()
                 }
             }
@@ -2026,6 +2759,7 @@ fun SettingsAccordionCard(
 fun SettingsSubItem(
     title: String,
     subtitle: String? = null,
+    icon: ImageVector? = null,
     titleColor: Color = Color.Unspecified,
     trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit
@@ -2035,30 +2769,57 @@ fun SettingsSubItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onClick() }
-            .padding(vertical = 8.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(tokens.surfaceVariant.copy(alpha = 0.48f))
+            .border(0.8.dp, tokens.border.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = TajawalFontFamily,
-                color = resolvedTitleColor
-            )
-            if (subtitle != null) {
-                Spacer(modifier = Modifier.height(2.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            if (icon != null) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .background(
+                            if (titleColor == Color(0xFFDC2626) || titleColor == Color(0xFFEF4444)) Color(0xFFFEE2E2)
+                            else tokens.primarySoft,
+                            RoundedCornerShape(10.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (titleColor == Color(0xFFDC2626) || titleColor == Color(0xFFEF4444)) titleColor else tokens.primary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = subtitle,
-                    fontSize = 12.sp,
+                    text = title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
                     fontFamily = TajawalFontFamily,
-                    color = tokens.textSecondary
+                    color = resolvedTitleColor
                 )
+                if (!subtitle.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(1.dp))
+                    Text(
+                        text = subtitle,
+                        fontSize = 11.5.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = tokens.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -2078,6 +2839,8 @@ fun SettingsSubItem(
 @Composable
 fun SettingsSwitchSubItem(
     title: String,
+    subtitle: String? = null,
+    icon: ImageVector? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
@@ -2085,27 +2848,66 @@ fun SettingsSwitchSubItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(tokens.surfaceVariant.copy(alpha = 0.48f))
+            .border(0.8.dp, tokens.border.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(
-            text = title,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            fontFamily = TajawalFontFamily,
-            color = tokens.textPrimary,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f)
-        )
+        ) {
+            if (icon != null) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .background(if (checked) tokens.primarySoft else tokens.pillBg, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (checked) tokens.primary else tokens.textSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = tokens.textPrimary
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        fontSize = 11.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = tokens.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
 
+        Spacer(modifier = Modifier.width(6.dp))
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = tokens.primary,
+                checkedBorderColor = tokens.primaryLight,
                 uncheckedThumbColor = Color.White,
-                uncheckedTrackColor = tokens.borderStrong
+                uncheckedTrackColor = tokens.borderStrong.copy(alpha = 0.75f),
+                uncheckedBorderColor = Color.Transparent
             )
         )
     }

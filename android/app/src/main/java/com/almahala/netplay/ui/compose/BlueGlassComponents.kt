@@ -11,10 +11,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -58,24 +60,24 @@ fun BlueGlassWaveBackground(
                 val w = size.width
                 val h = size.height
 
-                // Base vertical sky-tinted alabaster gradient
+                // Soft airy sky-tinted alabaster gradient (lightened for eye comfort)
                 drawRect(
                     brush = Brush.verticalGradient(
                         colorStops = arrayOf(
-                            0.0f to Color(0xFFD6E9FF),
-                            0.24f to Color(0xFFEAF3FF),
-                            0.55f to Color(0xFFF4F8FF),
-                            0.85f to Color(0xFFEEF5FF),
-                            1.0f to Color(0xFFDCEBFF)
+                            0.0f to Color(0xFFE7F2FF),
+                            0.22f to Color(0xFFF3F8FF),
+                            0.55f to Color(0xFFF9FBFF),
+                            0.84f to Color(0xFFF4F8FF),
+                            1.0f to Color(0xFFE9F3FF)
                         )
                     )
                 )
 
                 if (showTopWaves) {
-                    // Ambient upper-left sky glow
+                    // Gentle ambient upper-left sky glow
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(Color(0xFF4BA3FF).copy(alpha = 0.42f), Color.Transparent),
+                            colors = listOf(Color(0xFF66B5FF).copy(alpha = 0.22f), Color.Transparent),
                             center = Offset(w * 0.10f, h * 0.04f),
                             radius = w * 0.85f
                         ),
@@ -83,15 +85,15 @@ fun BlueGlassWaveBackground(
                         center = Offset(w * 0.10f, h * 0.04f)
                     )
 
-                    // Sweeping top translucent blue wave 1
+                    // Sweeping top translucent blue wave 1 (softer opacity)
                     val wave1 = Path().apply {
                         moveTo(0f, 0f)
                         lineTo(w, 0f)
-                        lineTo(w, h * 0.08f)
+                        lineTo(w, h * 0.075f)
                         cubicTo(
                             w * 0.72f, h * 0.02f,
-                            w * 0.44f, h * 0.17f,
-                            0f, h * 0.13f
+                            w * 0.44f, h * 0.155f,
+                            0f, h * 0.115f
                         )
                         close()
                     }
@@ -99,28 +101,28 @@ fun BlueGlassWaveBackground(
                         path = wave1,
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color(0xFF2889FF).copy(alpha = 0.48f),
-                                Color(0xFF6CC0FF).copy(alpha = 0.24f),
-                                Color(0xFFFFFFFF).copy(alpha = 0.12f)
+                                Color(0xFF4CA0FF).copy(alpha = 0.24f),
+                                Color(0xFF83CAFF).copy(alpha = 0.13f),
+                                Color(0xFFFFFFFF).copy(alpha = 0.08f)
                             ),
                             start = Offset(0f, 0f),
-                            end = Offset(w, h * 0.14f)
+                            end = Offset(w, h * 0.13f)
                         )
                     )
 
-                    // Sweeping glossy white ribbon wave across top
+                    // Delicate glossy white ribbon wave across top
                     val wave2 = Path().apply {
-                        moveTo(0f, h * 0.085f)
+                        moveTo(0f, h * 0.078f)
                         cubicTo(
                             w * 0.28f, h * 0.015f,
-                            w * 0.56f, h * 0.14f,
-                            w, h * 0.05f
+                            w * 0.56f, h * 0.13f,
+                            w, h * 0.045f
                         )
-                        lineTo(w, h * 0.075f)
+                        lineTo(w, h * 0.068f)
                         cubicTo(
-                            w * 0.55f, h * 0.165f,
-                            w * 0.28f, h * 0.045f,
-                            0f, h * 0.115f
+                            w * 0.55f, h * 0.152f,
+                            w * 0.28f, h * 0.04f,
+                            0f, h * 0.105f
                         )
                         close()
                     }
@@ -128,17 +130,17 @@ fun BlueGlassWaveBackground(
                         path = wave2,
                         brush = Brush.horizontalGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.55f),
-                                Color(0xFF9CD0FF).copy(alpha = 0.35f),
-                                Color.White.copy(alpha = 0.50f)
+                                Color.White.copy(alpha = 0.48f),
+                                Color(0xFFB3DAFF).copy(alpha = 0.20f),
+                                Color.White.copy(alpha = 0.42f)
                             )
                         )
                     )
 
-                    // Soft upper-right orbital halo behind the stacked-layers badge
+                    // Soft upper-right orbital halo behind the hero badge
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(Color(0xFF55B7FF).copy(alpha = 0.28f), Color.Transparent),
+                            colors = listOf(Color(0xFF7BC7FF).copy(alpha = 0.16f), Color.Transparent),
                             center = Offset(w * 0.86f, h * 0.09f),
                             radius = w * 0.42f
                         ),
@@ -149,11 +151,11 @@ fun BlueGlassWaveBackground(
 
                 if (showBottomWaves) {
                     val bWave = Path().apply {
-                        moveTo(0f, h * 0.90f)
+                        moveTo(0f, h * 0.91f)
                         cubicTo(
-                            w * 0.30f, h * 0.84f,
+                            w * 0.30f, h * 0.855f,
                             w * 0.70f, h * 0.96f,
-                            w, h * 0.87f
+                            w, h * 0.885f
                         )
                         lineTo(w, h)
                         lineTo(0f, h)
@@ -163,10 +165,10 @@ fun BlueGlassWaveBackground(
                         path = bWave,
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color(0xFF55B7FF).copy(alpha = 0.22f),
-                                Color(0xFF0878F9).copy(alpha = 0.14f)
+                                Color(0xFF77C4FF).copy(alpha = 0.13f),
+                                Color(0xFF3A92FF).copy(alpha = 0.08f)
                             ),
-                            start = Offset(0f, h * 0.88f),
+                            start = Offset(0f, h * 0.89f),
                             end = Offset(w, h)
                         )
                     )
@@ -382,6 +384,128 @@ fun BlueGlassHeroLayersBadge(modifier: Modifier = Modifier) {
             diamondLayer(offsetY = h * 0.105f, alpha = 0.72f)
             diamondLayer(offsetY = h * 0.020f, alpha = 0.86f)
             diamondLayer(offsetY = -h * 0.065f, alpha = 1.0f)
+        }
+    }
+}
+
+/**
+ * Glossy 3D hexagonal blue badge with a customizable center icon (used in Settings header).
+ */
+@Composable
+fun BlueGlassHexIconBadge(
+    icon: ImageVector = Icons.Default.Settings,
+    size: Dp = 56.dp,
+    modifier: Modifier = Modifier
+) {
+    val tokens = appTokens()
+    Box(
+        modifier = modifier.size(size),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = this.size.width
+            val h = this.size.height
+            val cx = w / 2f
+            val cy = h / 2f
+
+            fun hexPath(radius: Float): Path {
+                return Path().apply {
+                    for (i in 0 until 6) {
+                        val angle = (60 * i - 90) * PI / 180.0
+                        val x = cx + radius * cos(angle).toFloat()
+                        val y = cy + radius * sin(angle).toFloat()
+                        if (i == 0) moveTo(x, y) else lineTo(x, y)
+                    }
+                    close()
+                }
+            }
+
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(tokens.primary.copy(alpha = 0.28f), Color.Transparent),
+                    center = Offset(cx, cy + 3f),
+                    radius = w * 0.54f
+                ),
+                radius = w * 0.54f,
+                center = Offset(cx, cy + 3f)
+            )
+            drawPath(
+                path = hexPath(w * 0.45f),
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFE3F1FF), tokens.primaryLight.copy(alpha = 0.65f), tokens.primary.copy(alpha = 0.5f))
+                )
+            )
+            drawPath(
+                path = hexPath(w * 0.45f),
+                color = Color.White.copy(alpha = 0.88f),
+                style = Stroke(width = 2.0f)
+            )
+            drawPath(
+                path = hexPath(w * 0.385f),
+                brush = Brush.linearGradient(
+                    colors = listOf(tokens.primaryLight, tokens.primary, tokens.primaryDark),
+                    start = Offset(cx, cy - w * 0.4f),
+                    end = Offset(cx, cy + w * 0.4f)
+                )
+            )
+        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(size * 0.40f)
+        )
+    }
+}
+
+/**
+ * Reusable Blue Glass section header with vertical accent bar, icon, bold title, and diagonal slashes.
+ */
+@Composable
+fun BlueGlassSectionHeader(
+    title: String,
+    icon: ImageVector,
+    showSlashes: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val tokens = appTokens()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(18.dp)
+                .clip(CircleShape)
+                .background(Brush.verticalGradient(listOf(tokens.primaryLight, tokens.primaryDark)))
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tokens.primary,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = title,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            fontFamily = TajawalFontFamily,
+            color = tokens.textPrimary
+        )
+        if (showSlashes) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Canvas(modifier = Modifier.size(width = 28.dp, height = 14.dp)) {
+                val c1 = tokens.primary.copy(alpha = 0.65f)
+                val c2 = tokens.primaryLight.copy(alpha = 0.55f)
+                drawLine(c1, Offset(6f, this.size.height), Offset(15f, 2f), strokeWidth = 2.4f, cap = StrokeCap.Round)
+                drawLine(c2, Offset(15f, this.size.height), Offset(24f, 2f), strokeWidth = 2.2f, cap = StrokeCap.Round)
+                drawLine(c1.copy(alpha = 0.38f), Offset(24f, this.size.height), Offset(33f, 2f), strokeWidth = 2.0f, cap = StrokeCap.Round)
+            }
         }
     }
 }

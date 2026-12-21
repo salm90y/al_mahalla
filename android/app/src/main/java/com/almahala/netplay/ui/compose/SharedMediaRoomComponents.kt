@@ -1300,12 +1300,13 @@ internal fun SharedMediaInviteFriendsDialog(
     onInviteSucceeded: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val isDialogDark = isAppInDarkTheme()
-    val modalBg = if (isDialogDark) DarkSurface else Color.White
-    val modalBorder = if (isDialogDark) DarkBorder else Color(0xFFE2E8F0)
-    val modalTextPrimary = if (isDialogDark) DarkTextPrimary else Color(0xFF0F172A)
-    val modalTextSecondary = if (isDialogDark) DarkTextSecondary else Color(0xFF64748B)
-    val searchContainerBg = if (isDialogDark) DarkBg else Color(0xFFF1F5F9)
+    val tokens = appTokens()
+    val isDialogDark = tokens.isDark
+    val modalBg = tokens.dialogContainer
+    val modalBorder = tokens.border
+    val modalTextPrimary = tokens.textPrimary
+    val modalTextSecondary = tokens.textSecondary
+    val searchContainerBg = tokens.pillBg
     var inviteSearchQuery by remember { mutableStateOf("") }
     var sendingInviteFriendId by remember { mutableStateOf<String?>(null) }
 
@@ -1326,8 +1327,8 @@ internal fun SharedMediaInviteFriendsDialog(
                 Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(modifier = Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(if (isDialogDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.PersonAdd, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
+                            Box(modifier = Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(tokens.primarySoft), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.PersonAdd, contentDescription = null, tint = tokens.primary, modifier = Modifier.size(18.dp))
                             }
                             Column {
                                 Text("إضافة صديق إلى الغرفة", fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = modalTextPrimary)
@@ -1343,10 +1344,18 @@ internal fun SharedMediaInviteFriendsDialog(
                         value = inviteSearchQuery,
                         onValueChange = { inviteSearchQuery = it },
                         placeholder = { Text("ابحث عن صديق...", fontSize = 12.sp, fontFamily = TajawalFontFamily, color = modalTextSecondary) },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp)) },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = tokens.primary, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(focusedTextColor = modalTextPrimary, unfocusedTextColor = modalTextPrimary, focusedBorderColor = Color(0xFF2563EB), unfocusedBorderColor = modalBorder, focusedContainerColor = searchContainerBg, unfocusedContainerColor = searchContainerBg),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = modalTextPrimary,
+                            unfocusedTextColor = modalTextPrimary,
+                            focusedBorderColor = tokens.primary,
+                            unfocusedBorderColor = modalBorder,
+                            focusedContainerColor = searchContainerBg,
+                            unfocusedContainerColor = searchContainerBg,
+                            cursorColor = tokens.primary
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
 

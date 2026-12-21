@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -120,9 +121,21 @@ fun RootAppShell() {
 
     val incomingCall = CallSignalingManager.globalIncomingCall
     val activeCallSession = CallSignalingManager.currentSession
+    var isAppUnlocked by remember {
+        mutableStateOf(
+            !(AppSettingsManager.isAppLock(context) && AppSettingsManager.getTwoStepPin(context).length >= 4)
+        )
+    }
 
     val tokens = appTokens()
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        if (!isAppUnlocked) {
+            AppLockPinOverlay(
+                expectedPin = AppSettingsManager.getTwoStepPin(context),
+                onUnlocked = { isAppUnlocked = true }
+            )
+            return@CompositionLocalProvider
+        }
         BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
@@ -1243,6 +1256,127 @@ private fun RoomVisibilityGuard(
             if (!isRoomCategoryAllowed(context, category)) {
                 Toast.makeText(context, "هذه الغرفة مخفية عن حسابك من قبل الإدارة", Toast.LENGTH_SHORT).show()
                 onDenied()
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppLockPinOverlay(
+    expectedPin: String,
+    onUnlocked: () -> Unit
+) {
+    val context = LocalContext.current
+    val tokens = appTokens()
+    var entered by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun pressDigit(d: String) {
+        if (entered.length >= expectedPin.length) return
+        errorMsg = null
+        entered += d
+        if (entered.length == expectedPin.length) {
+            if (entered == expectedPin) {
+                AppSettingsManager.vibrate(context, "قصير")
+                onUnlocked()
+            } else {
+                AppSettingsManager.vibrate(context, "طويل")
+                errorMsg = "رمز PIN غير صحيح، حاول مرة أخرى"
+                entered = ""
+            }
+        }
+    }
+
+    BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            BlueGlassHexIconBadge(
+                icon = androidx.compose.material.icons.Icons.Default.Lock,
+                size = 72.dp
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(
+                text = "التطبيق مقفل",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = TajawalFontFamily,
+                color = tokens.textPrimary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "أدخل رمز الأمان (${expectedPin.length} أرقام) للمتابعة",
+                fontSize = 13.sp,
+                fontFamily = TajawalFontFamily,
+                color = tokens.textSecondary,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(22.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                repeat(expectedPin.length) { idx ->
+                    val filled = idx < entered.length
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(if (filled) tokens.primary else tokens.primarySoft)
+                    )
+                }
+            }
+            if (errorMsg != null) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = errorMsg.orEmpty(),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = TajawalFontFamily,
+                    color = Color(0xFFDC2626)
+                )
+            }
+            Spacer(modifier = Modifier.height(28.dp))
+            val rows = listOf(
+                listOf("1", "2", "3"),
+                listOf("4", "5", "6"),
+                listOf("7", "8", "9"),
+                listOf("C", "0", "⌫")
+            )
+            rows.forEach { row ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier.padding(vertical = 8.dp)
+                ) {
+                    row.forEach { key ->
+                        Surface(
+                            onClick = {
+                                when (key) {
+                                    "C" -> { entered = ""; errorMsg = null }
+                                    "⌫" -> if (entered.isNotEmpty()) entered = entered.dropLast(1)
+                                    else -> pressDigit(key)
+                                }
+                            },
+                            shape = CircleShape,
+                            color = tokens.surface,
+                            border = BorderStroke(1.dp, tokens.border),
+                            shadowElevation = 3.dp,
+                            modifier = Modifier.size(66.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = key,
+                                    fontSize = if (key == "C" || key == "⌫") 18.sp else 24.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (key == "C") Color(0xFFDC2626) else tokens.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -3326,13 +3326,14 @@ fun TextBubble(
                             onClick = onReplyQuoteClick
                         )
                     }
+                    val chatFontSp = com.almahala.netplay.AppSettingsManager.chatFontSizeState.value.coerceIn(12f, 24f)
                     Text(
                         text = text,
                         color = if (isOutgoing) Color.White else Color(0xFF050505),
                         fontFamily = TajawalFontFamily,
                         fontWeight = FontWeight.Normal,
-                        fontSize = 15.sp,
-                        lineHeight = 21.sp
+                        fontSize = chatFontSp.sp,
+                        lineHeight = (chatFontSp + 6f).sp
                     )
                     if (isEdited) {
                         Text(
@@ -3347,7 +3348,12 @@ fun TextBubble(
             }
 
             if (isOutgoing) {
-                MessageReceiptIndicator(status = status, onRetry = onRetry)
+                val effectiveStatus = if (status == MessageStatus.READ && !com.almahala.netplay.AppSettingsManager.isReadReceiptsState.value) {
+                    MessageStatus.DELIVERED
+                } else {
+                    status
+                }
+                MessageReceiptIndicator(status = effectiveStatus, onRetry = onRetry)
             }
         }
     }
@@ -3801,18 +3807,24 @@ fun FullscreenPhotoViewerDialog(
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val sendOnEnterEnabled = com.almahala.netplay.AppSettingsManager.isSendOnEnterState.value
                     BasicTextField(
                         value = replyText,
                         onValueChange = { replyText = it },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        singleLine = sendOnEnterEnabled,
+                        maxLines = if (sendOnEnterEnabled) 1 else 4,
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = if (sendOnEnterEnabled) ImeAction.Send else ImeAction.Default
+                        ),
                         keyboardActions = KeyboardActions(
                             onSend = {
-                                val msg = replyText.trim()
-                                if (msg.isNotEmpty()) {
-                                    onSendReply(msg)
-                                    replyText = ""
-                                    Toast.makeText(context, "تم إرسال الرد", Toast.LENGTH_SHORT).show()
+                                if (sendOnEnterEnabled) {
+                                    val msg = replyText.trim()
+                                    if (msg.isNotEmpty()) {
+                                        onSendReply(msg)
+                                        replyText = ""
+                                        Toast.makeText(context, "تم إرسال الرد", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
                         ),

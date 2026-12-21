@@ -104,9 +104,11 @@ object AppSettingsManager {
         }
     }
     // Keys
-const val KEY_THEME = "app_theme" // "dark", "light", "system"
-const val KEY_BG_THEME = "app_bg_theme" // "stories", "login", "pure_white", "slate_light", "dark"
-const val KEY_ACCENT_COLOR = "accent_color" // "#7B5DFF", "#00D2D3", "#2ED573"
+const val KEY_THEME = "app_theme" // "blue_glass", "dark", "light", "system"
+const val KEY_BG_THEME = "app_bg_theme" // "blue_glass", "stories", "login", "pure_white", "slate_light", "dark"
+private const val KEY_BLUE_GLASS_DEFAULT_V1 = "blue_glass_default_v1"
+const val KEY_LAST_BACKUP_TIME = "last_backup_time"
+const val KEY_ACCENT_COLOR = "accent_color" // "#0878F9", "#2563EB", etc.
 const val KEY_STATUS_BAR_EDGE = "status_bar_edge" // Boolean
 const val KEY_CHAT_LIST_STYLE = "chat_list_style" // "free" (default), "card"
 const val KEY_CHAT_FONT_SIZE = "chat_font_size" // Float 12f - 24f
@@ -160,9 +162,9 @@ const val KEY_USER_NAME = "user_display_name"
     // =========================================================================
 // REACTIVE STATE (Recomposes UI instantly without restarting the app)
 // =========================================================================
-    val themeModeState = mutableStateOf("light")
-val bgThemeState = mutableStateOf("pure_white")
-val accentColorState = mutableStateOf("#7B5DFF")
+    val themeModeState = mutableStateOf("blue_glass")
+val bgThemeState = mutableStateOf("blue_glass")
+val accentColorState = mutableStateOf("#0878F9")
 val isStatusBarEdgeState = mutableStateOf(true)
 val chatListStyleState = mutableStateOf("free")
 val chatFontSizeState = mutableStateOf(15f)
@@ -183,6 +185,7 @@ val callRingtoneState = mutableStateOf("Aurora")
 val profilePhotoPrivacyState = mutableStateOf("جهات اتصالي")
 val aboutPrivacyState = mutableStateOf("الكل")
 val statusPrivacyState = mutableStateOf("جهات اتصالي")
+val groupsPrivacyState = mutableStateOf("الكل")
 val isReadReceiptsState = mutableStateOf(true)
 val isHideOnlineState = mutableStateOf(false)
 val isScreenshotBlockState = mutableStateOf(false)
@@ -206,6 +209,7 @@ val isCallDataSaverState = mutableStateOf(false)
 val isAutoDlDataState = mutableStateOf(false)
 val isAutoPlayVideoState = mutableStateOf(false)
 val isUseProxyState = mutableStateOf(false)
+val lastBackupTimeState = mutableStateOf("")
     // Profile
     val userNameState = mutableStateOf("أحمد المحلة")
 val userStatusState = mutableStateOf("متاح • جاهز لتحديات PS1 NetPlay 🎮")
@@ -223,9 +227,22 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
      */
     fun loadAll(context: Context) {
         val p = getPrefs(context)
-        themeModeState.value = p.getString(KEY_THEME, "light") ?: "light"
-        bgThemeState.value = p.getString(KEY_BG_THEME, "pure_white") ?: "pure_white"
-        accentColorState.value = p.getString(KEY_ACCENT_COLOR, "#7B5DFF") ?: "#7B5DFF"
+        val blueGlassDefaultApplied = p.getBoolean(KEY_BLUE_GLASS_DEFAULT_V1, false)
+        if (!blueGlassDefaultApplied) {
+            p.edit()
+                .putString(KEY_THEME, "blue_glass")
+                .putString(KEY_BG_THEME, "blue_glass")
+                .putString(KEY_ACCENT_COLOR, "#0878F9")
+                .putBoolean(KEY_BLUE_GLASS_DEFAULT_V1, true)
+                .apply()
+            themeModeState.value = "blue_glass"
+            bgThemeState.value = "blue_glass"
+            accentColorState.value = "#0878F9"
+        } else {
+            themeModeState.value = p.getString(KEY_THEME, "blue_glass") ?: "blue_glass"
+            bgThemeState.value = p.getString(KEY_BG_THEME, "blue_glass") ?: "blue_glass"
+            accentColorState.value = p.getString(KEY_ACCENT_COLOR, "#0878F9") ?: "#0878F9"
+        }
         isStatusBarEdgeState.value = p.getBoolean(KEY_STATUS_BAR_EDGE, true)
         chatListStyleState.value = p.getString(KEY_CHAT_LIST_STYLE, "free") ?: "free"
         chatFontSizeState.value = p.getFloat(KEY_CHAT_FONT_SIZE, 15f)
@@ -244,6 +261,7 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         profilePhotoPrivacyState.value = p.getString(KEY_PROFILE_PHOTO, "جهات اتصالي") ?: "جهات اتصالي"
         aboutPrivacyState.value = p.getString(KEY_ABOUT, "الكل") ?: "الكل"
         statusPrivacyState.value = p.getString(KEY_STATUS, "جهات اتصالي") ?: "جهات اتصالي"
+        groupsPrivacyState.value = p.getString(KEY_GROUPS_ADD, "الكل") ?: "الكل"
         isReadReceiptsState.value = p.getBoolean(KEY_READ_RECEIPTS, true)
         isHideOnlineState.value = p.getBoolean(KEY_HIDE_ONLINE, false)
         val defaultV3Applied = p.getBoolean(KEY_SCREENSHOT_BLOCK_DEFAULT_V3, false)
@@ -269,6 +287,7 @@ val userAvatarState = mutableStateOf("https://images.unsplash.com/photo-15345287
         isAutoDlDataState.value = p.getBoolean(KEY_AUTO_DL_DATA, false)
         isAutoPlayVideoState.value = p.getBoolean(KEY_AUTO_PLAY_VIDEO, false)
         isUseProxyState.value = p.getBoolean(KEY_USE_PROXY, false)
+        lastBackupTimeState.value = p.getString(KEY_LAST_BACKUP_TIME, "") ?: ""
         userNameState.value = p.getString(KEY_USER_NAME, "أحمد المحلة") ?: "أحمد المحلة"
         userStatusState.value = p.getString(KEY_USER_STATUS, "متاح • جاهز لتحديات PS1 NetPlay 🎮") ?: "متاح • جاهز لتحديات PS1 NetPlay 🎮"
         userPhoneState.value = p.getString(KEY_USER_PHONE, "+964 770 123 4567") ?: "+964 770 123 4567"
@@ -321,17 +340,21 @@ fun setStatusBarEdge(context: Context, enabled: Boolean) {
     }
 fun applyStatusBar(activity: Activity, edgeToEdge: Boolean) {
         val window = activity.window ?: return
+        val isDarkNow = themeModeState.value == "dark"
         val insetsController = WindowCompat.getInsetsController(window, window.decorView)
         if (edgeToEdge) {
             WindowCompat.setDecorFitsSystemWindows(window, false)
             window.statusBarColor = android.graphics.Color.TRANSPARENT
             window.navigationBarColor = android.graphics.Color.TRANSPARENT
-            insetsController.isAppearanceLightStatusBars = false
+            insetsController.isAppearanceLightStatusBars = !isDarkNow
+            insetsController.isAppearanceLightNavigationBars = !isDarkNow
         } else {
             WindowCompat.setDecorFitsSystemWindows(window, true)
-            window.statusBarColor = android.graphics.Color.parseColor("#0F1424")
-            window.navigationBarColor = android.graphics.Color.parseColor("#0F1424")
-            insetsController.isAppearanceLightStatusBars = false
+            val barColor = if (isDarkNow) "#0F172A" else "#F6FAFF"
+            window.statusBarColor = android.graphics.Color.parseColor(barColor)
+            window.navigationBarColor = android.graphics.Color.parseColor(barColor)
+            insetsController.isAppearanceLightStatusBars = !isDarkNow
+            insetsController.isAppearanceLightNavigationBars = !isDarkNow
         }
     }
 fun getChatListStyle(context: Context): String {
@@ -472,19 +495,40 @@ fun setMessagePreview(context: Context, enabled: Boolean) {
      */
     fun playTonePreview(context: Context, toneName: String) {
         stopTonePreview()
-        if (toneName.startsWith("None") || toneName.startsWith("صامت")) {
+        if (toneName.startsWith("None", ignoreCase = true) || toneName.contains("صامت")) {
             return
         }
         try {
             val isCall = toneName.contains("call", ignoreCase = true) || toneName == "Aurora" || toneName == "Pulse"
             val toneType = if (isCall) RingtoneManager.TYPE_RINGTONE else RingtoneManager.TYPE_NOTIFICATION
-            val defaultUri: Uri = RingtoneManager.getDefaultUri(toneType)
+            val defaultUri: Uri? = RingtoneManager.getDefaultUri(toneType)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALL)
-            activeRingtone = RingtoneManager.getRingtone(context.applicationContext, defaultUri)
-            activeRingtone?.play()
-            // Also play ToneGenerator // Also play ToneGenerator for instant distinct audible feedback
-    val toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
-            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 350)
+            if (defaultUri != null && toneName.startsWith("Default", ignoreCase = true)) {
+                activeRingtone = RingtoneManager.getRingtone(context.applicationContext, defaultUri)
+                activeRingtone?.play()
+                return
+            }
+            val tgTone = when (toneName) {
+                "Apex" -> ToneGenerator.TONE_PROP_BEEP2
+                "Beacon" -> ToneGenerator.TONE_PROP_ACK
+                "Aurora" -> ToneGenerator.TONE_SUP_RINGTONE
+                "Chime" -> ToneGenerator.TONE_PROP_BEEP
+                "Crystal" -> ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD
+                "Horizon" -> ToneGenerator.TONE_CDMA_PIP
+                "Pulse" -> ToneGenerator.TONE_SUP_PIP
+                "Reflection" -> ToneGenerator.TONE_PROP_NACK
+                "Ripple" -> ToneGenerator.TONE_CDMA_KEYPAD_VOLUME_KEY_LITE
+                "Stellar" -> ToneGenerator.TONE_CDMA_HIGH_L
+                "Stream" -> ToneGenerator.TONE_CDMA_MED_L
+                "Velvet" -> ToneGenerator.TONE_CDMA_LOW_L
+                "Zen" -> ToneGenerator.TONE_SUP_INTERCEPT_ABBREV
+                else -> ToneGenerator.TONE_PROP_BEEP2
+            }
+            val toneGen = ToneGenerator(if (isCall) AudioManager.STREAM_RING else AudioManager.STREAM_NOTIFICATION, 85)
+            toneGen.startTone(tgTone, if (isCall) 500 else 280)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                try { toneGen.release() } catch (_: Throwable) {}
+            }, if (isCall) 650L else 420L)
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -983,10 +1027,68 @@ fun setStatusPrivacy(context: Context, value: String) {
     }
 fun getGroupsPrivacy(context: Context): String {
         initIfNeeded(context)
-        return getPrefs(context).getString(KEY_GROUPS_ADD, "الكل") ?: "الكل"
+        return groupsPrivacyState.value
     }
 fun setGroupsPrivacy(context: Context, value: String) {
+        groupsPrivacyState.value = value
         getPrefs(context).edit().putString(KEY_GROUPS_ADD, value).apply()
+    }
+    fun isAutoDlWifi(context: Context): Boolean {
+        initIfNeeded(context)
+        return isAutoDlWifiState.value
+    }
+    fun setAutoDlWifi(context: Context, enabled: Boolean) {
+        isAutoDlWifiState.value = enabled
+        getPrefs(context).edit().putBoolean(KEY_AUTO_DL_WIFI, enabled).apply()
+    }
+    fun isAutoDlData(context: Context): Boolean {
+        initIfNeeded(context)
+        return isAutoDlDataState.value
+    }
+    fun setAutoDlData(context: Context, enabled: Boolean) {
+        isAutoDlDataState.value = enabled
+        getPrefs(context).edit().putBoolean(KEY_AUTO_DL_DATA, enabled).apply()
+    }
+    fun isAutoPlayVideo(context: Context): Boolean {
+        initIfNeeded(context)
+        return isAutoPlayVideoState.value
+    }
+    fun setAutoPlayVideo(context: Context, enabled: Boolean) {
+        isAutoPlayVideoState.value = enabled
+        getPrefs(context).edit().putBoolean(KEY_AUTO_PLAY_VIDEO, enabled).apply()
+    }
+    fun getLastBackupTime(context: Context): String {
+        initIfNeeded(context)
+        return lastBackupTimeState.value
+    }
+    data class BackupResult(
+        val success: Boolean,
+        val filePath: String = "",
+        val sizeKb: Float = 0f,
+        val formattedTime: String = "",
+        val error: String = ""
+    )
+    fun createLocalChatBackup(context: Context): BackupResult {
+        return try {
+            val backupDir = File(context.filesDir, "backups")
+            if (!backupDir.exists()) backupDir.mkdirs()
+            val now = System.currentTimeMillis()
+            val sdf = java.text.SimpleDateFormat("yyyy/MM/dd HH:mm", java.util.Locale.getDefault())
+            val formatted = sdf.format(java.util.Date(now))
+            val outFile = File(backupDir, "almahalla_backup_latest.json")
+            val payload = exportAccountDataJson(context)
+            outFile.writeText(payload, Charsets.UTF_8)
+            lastBackupTimeState.value = formatted
+            getPrefs(context).edit().putString(KEY_LAST_BACKUP_TIME, formatted).apply()
+            BackupResult(
+                success = true,
+                filePath = outFile.absolutePath,
+                sizeKb = outFile.length() / 1024f,
+                formattedTime = formatted
+            )
+        } catch (e: Exception) {
+            BackupResult(success = false, error = e.message ?: "تعذر حفظ النسخة الاحتياطية")
+        }
     }
     // =========================================================================
 // STORAGE & CACHE (REAL ANALYSIS & DELETION)
@@ -1156,7 +1258,58 @@ fun setUserAvatar(context: Context, url: String) {
 // =========================================================================
     fun exportAccountDataJson(context: Context): String {
         initIfNeeded(context)
-        return """        {            "appName": "Al-Mahalla PS1 NetPlay",            "version": "3.4.0",            "exportedAt": "${System.currentTimeMillis()}",            "userProfile": {                "displayName": "${userNameState.value}",                "status": "${userStatusState.value}",                "phoneNumber": "${userPhoneState.value}",                "avatarUrl": "${userAvatarState.value}"            },            "preferences": {                "theme": "${themeModeState.value}",                "accentColor": "${accentColorState.value}",                "chatListStyle": "${chatListStyleState.value}",                "fontSize": ${chatFontSizeState.value},                "language": "${appLanguageState.value}",                "readReceipts": ${isReadReceiptsState.value},                "hideOnline": ${isHideOnlineState.value},                "screenshotBlocked": ${isScreenshotBlockState.value},                "messageTone": "${messageToneState.value}",                "groupTone": "${groupToneState.value}",                "callRingtone": "${callRingtoneState.value}",                "twoStepPinConfigured": ${twoStepPinState.value.isNotEmpty()}            }        }        """.trimIndent()
+        val appName = runCatching { com.almahala.netplay.network.AppInfoHelper.getAppName(context) }.getOrDefault("Al-Mahalla")
+        val versionName = runCatching { com.almahala.netplay.network.AppInfoHelper.getVersionName(context) }.getOrDefault("1.6")
+        val curr = runCatching { UserManager.getCurrentUser(context) }.getOrNull()
+        val json = org.json.JSONObject().apply {
+            put("appName", appName)
+            put("version", versionName)
+            put("exportedAt", System.currentTimeMillis())
+            put("userProfile", org.json.JSONObject().apply {
+                put("id", curr?.id.orEmpty())
+                put("username", curr?.username.orEmpty())
+                put("displayName", curr?.fullName?.ifBlank { userNameState.value } ?: userNameState.value)
+                put("email", curr?.email.orEmpty())
+                put("role", curr?.role.orEmpty())
+                put("status", userStatusState.value)
+                put("phoneOrHandle", userPhoneState.value)
+                put("avatarUrl", userAvatarState.value)
+            })
+            put("preferences", org.json.JSONObject().apply {
+                put("theme", themeModeState.value)
+                put("bgTheme", bgThemeState.value)
+                put("accentColor", accentColorState.value)
+                put("statusBarEdge", isStatusBarEdgeState.value)
+                put("chatFontSize", chatFontSizeState.value.toDouble())
+                put("sendOnEnter", isSendOnEnterState.value)
+                put("language", appLanguageState.value)
+                put("notificationsEnabled", isNotificationsEnabledState.value)
+                put("silentNotifications", isSilentNotificationsState.value)
+                put("messageTone", messageToneState.value)
+                put("groupTone", groupToneState.value)
+                put("callRingtone", callRingtoneState.value)
+                put("messageVibrate", messageVibrateState.value)
+                put("inAppSounds", isInAppSoundsState.value)
+                put("messagePreview", isMessagePreviewState.value)
+                put("lastSeen", lastSeenState.value)
+                put("profilePhotoPrivacy", profilePhotoPrivacyState.value)
+                put("aboutPrivacy", aboutPrivacyState.value)
+                put("statusPrivacy", statusPrivacyState.value)
+                put("groupsPrivacy", groupsPrivacyState.value)
+                put("readReceipts", isReadReceiptsState.value)
+                put("hideOnline", isHideOnlineState.value)
+                put("screenshotBlockChats", isScreenshotBlockState.value)
+                put("screenshotBlockRooms", isRoomScreenshotBlockState.value)
+                put("appLockEnabled", isAppLockState.value)
+                put("twoStepPinConfigured", twoStepPinState.value.isNotEmpty())
+                put("autoDownloadWifi", isAutoDlWifiState.value)
+                put("autoDownloadData", isAutoDlDataState.value)
+                put("autoPlayVideo", isAutoPlayVideoState.value)
+                put("callDataSaver", isCallDataSaverState.value)
+                put("vibrateOnAnswer", isVibrateAnswerState.value)
+            })
+        }
+        return json.toString(2)
     }
 fun resetAccountData(context: Context) {
         getPrefs(context).edit().clear().apply()

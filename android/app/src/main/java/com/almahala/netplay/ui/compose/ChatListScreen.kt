@@ -1022,7 +1022,8 @@ fun ChatListScreen(
                 }
             }
 
-            // 3. Search Bar (Placed below tabs, unified dimensions & styling matching FriendsScreen)
+            // 3. Search Bar (Matched to active theme & Blue Glass palette)
+            val searchTokens = appTokens()
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1031,16 +1032,21 @@ fun ChatListScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(21.dp))
-                        .background(Color(0xFFEEF4FB))
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(if (searchTokens.isBlueGlass) searchTokens.surface else searchTokens.pillBg)
+                        .border(
+                            width = if (searchTokens.isBlueGlass) 1.2.dp else 1.dp,
+                            color = searchTokens.border,
+                            shape = RoundedCornerShape(22.dp)
+                        )
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Default.Search,
                         contentDescription = "بحث",
-                        tint = Color(0xFF94A3B8),
+                        tint = if (searchTokens.isBlueGlass) searchTokens.primary else searchTokens.textSecondary,
                         modifier = Modifier.size(18.dp)
                     )
 
@@ -1059,9 +1065,9 @@ fun ChatListScreen(
                         textStyle = TextStyle(
                             fontSize = 13.5.sp,
                             fontFamily = TajawalFontFamily,
-                            color = Color(0xFF0F172A)
+                            color = searchTokens.textPrimary
                         ),
-                        cursorBrush = SolidColor(Color(0xFF2563EB)),
+                        cursorBrush = SolidColor(searchTokens.primary),
                         modifier = Modifier.weight(1f),
                         decorationBox = { innerTextField ->
                             if (searchQuery.isEmpty()) {
@@ -1069,7 +1075,7 @@ fun ChatListScreen(
                                     text = "ابحث عن محادثة",
                                     fontSize = 13.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = Color(0xFF94A3B8)
+                                    color = searchTokens.textSecondary
                                 )
                             }
                             innerTextField()
@@ -1084,7 +1090,7 @@ fun ChatListScreen(
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "مسح",
-                                tint = Color(0xFF94A3B8),
+                                tint = searchTokens.textSecondary,
                                 modifier = Modifier.size(15.dp)
                             )
                         }

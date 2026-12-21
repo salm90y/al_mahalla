@@ -220,14 +220,25 @@ fun CallsScreen(
                 }
             },
             title = {
-                Text("بدء مكالمة جديدة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+                Text("بدء مكالمة جديدة", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = appTokens().textPrimary)
             },
             text = {
+                val dlgTok = appTokens()
                 OutlinedTextField(
                     value = inputName,
                     onValueChange = { inputName = it },
-                    placeholder = { Text("أدخل اسم الصديق", fontFamily = TajawalFontFamily) },
+                    placeholder = { Text("أدخل اسم الصديق", fontFamily = TajawalFontFamily, color = dlgTok.textSecondary) },
                     singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = dlgTok.textPrimary,
+                        unfocusedTextColor = dlgTok.textPrimary,
+                        focusedContainerColor = dlgTok.pillBg,
+                        unfocusedContainerColor = dlgTok.pillBg,
+                        focusedBorderColor = dlgTok.primary,
+                        unfocusedBorderColor = dlgTok.border,
+                        cursorColor = dlgTok.primary
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 )
             },

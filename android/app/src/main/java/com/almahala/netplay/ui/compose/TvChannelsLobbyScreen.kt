@@ -266,9 +266,10 @@ fun TvChannelsLobbyScreen(
                                 focusedTextColor = textPrimary,
                                 unfocusedTextColor = textPrimary,
                                 focusedContainerColor = surfaceBg,
-                                unfocusedContainerColor = surfaceBg,
+                                unfocusedContainerColor = lobbyTokens.pillBg,
                                 focusedBorderColor = primaryBlue,
-                                unfocusedBorderColor = borderColor
+                                unfocusedBorderColor = borderColor,
+                                cursorColor = primaryBlue
                             )
                         )
                         Spacer(modifier = Modifier.height(8.dp))

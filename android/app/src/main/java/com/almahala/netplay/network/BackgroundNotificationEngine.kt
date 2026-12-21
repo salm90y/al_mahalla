@@ -319,7 +319,22 @@ object MessageNotificationHelper {
                 .setContentIntent(pendingIntent)
 
             if (playSound) {
-                builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+                val vibPattern = AppSettingsManager.getMessageVibrate(context)
+                when (vibPattern) {
+                    "إيقاف", "off" -> {
+                        builder.setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_LIGHTS)
+                        builder.setVibrate(longArrayOf(0L))
+                    }
+                    "قصير", "short" -> {
+                        builder.setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_LIGHTS)
+                        builder.setVibrate(longArrayOf(0L, 140L))
+                    }
+                    "طويل", "long" -> {
+                        builder.setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_LIGHTS)
+                        builder.setVibrate(longArrayOf(0L, 450L, 120L, 350L))
+                    }
+                    else -> builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+                }
             } else {
                 builder.setSilent(true)
             }

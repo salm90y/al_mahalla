@@ -261,7 +261,8 @@ fun FriendsScreen(
                 }
             }
 
-            // 3. Sleek, thin, elegant search field placed directly below tabs & requests
+            // 3. Sleek themed search field matching active theme & Blue Glass
+            val friendSearchTokens = appTokens()
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -270,17 +271,21 @@ fun FriendsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(21.dp))
-                        .background(Color(0xFFEEF4FB))
-                        .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(21.dp))
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(if (friendSearchTokens.isBlueGlass) friendSearchTokens.surface else friendSearchTokens.pillBg)
+                        .border(
+                            width = if (friendSearchTokens.isBlueGlass) 1.2.dp else 1.dp,
+                            color = friendSearchTokens.border,
+                            shape = RoundedCornerShape(22.dp)
+                        )
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Default.Search,
                         contentDescription = "بحث",
-                        tint = Color(0xFF94A3B8),
+                        tint = if (friendSearchTokens.isBlueGlass) friendSearchTokens.primary else friendSearchTokens.textSecondary,
                         modifier = Modifier.size(18.dp)
                     )
 
@@ -304,9 +309,9 @@ fun FriendsScreen(
                         textStyle = TextStyle(
                             fontSize = 13.5.sp,
                             fontFamily = TajawalFontFamily,
-                            color = Color(0xFF0F172A)
+                            color = friendSearchTokens.textPrimary
                         ),
-                        cursorBrush = SolidColor(Color(0xFF2563EB)),
+                        cursorBrush = SolidColor(friendSearchTokens.primary),
                         modifier = Modifier.weight(1f),
                         decorationBox = { innerTextField ->
                             if (accountSearchText.isEmpty()) {
@@ -319,7 +324,7 @@ fun FriendsScreen(
                                     },
                                     fontSize = 13.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isSearchBlockedByAdmin) Color(0xFFEF4444) else Color(0xFF94A3B8)
+                                    color = if (isSearchBlockedByAdmin) Color(0xFFEF4444) else friendSearchTokens.textSecondary
                                 )
                             }
                             innerTextField()
@@ -338,7 +343,7 @@ fun FriendsScreen(
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "مسح",
-                                tint = Color(0xFF94A3B8),
+                                tint = friendSearchTokens.textSecondary,
                                 modifier = Modifier.size(15.dp)
                             )
                         }

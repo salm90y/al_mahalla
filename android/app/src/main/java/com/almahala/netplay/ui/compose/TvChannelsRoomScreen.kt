@@ -973,10 +973,11 @@ fun TvChannelsRoomScreen(
                                 }
                             }
                             Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val searchTok = appTokens()
                                 Surface(
                                     shape = RoundedCornerShape(18.dp),
-                                    color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    color = searchTok.pillBg,
+                                    border = BorderStroke(1.dp, searchTok.border),
                                     shadowElevation = 1.5.dp,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -985,26 +986,26 @@ fun TvChannelsRoomScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Box(modifier = Modifier.size(30.dp).background(if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF), CircleShape), contentAlignment = Alignment.Center) {
-                                            Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(16.dp))
+                                        Box(modifier = Modifier.size(30.dp).background(searchTok.primarySoft, CircleShape), contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.Search, contentDescription = null, tint = searchTok.primary, modifier = Modifier.size(16.dp))
                                         }
                                         BasicTextField(
                                             value = searchQuery,
                                             onValueChange = { searchQuery = it },
                                             singleLine = true,
-                                            textStyle = TextStyle(fontSize = 12.5.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A), fontWeight = FontWeight.Medium),
-                                            cursorBrush = SolidColor(Color(0xFF2563EB)),
+                                            textStyle = TextStyle(fontSize = 12.5.sp, fontFamily = TajawalFontFamily, color = searchTok.textPrimary, fontWeight = FontWeight.Medium),
+                                            cursorBrush = SolidColor(searchTok.primary),
                                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                             keyboardActions = KeyboardActions(onSearch = { loadChannels(searchQuery, selectedCategory) }),
                                             modifier = Modifier.weight(1f),
                                             decorationBox = { inner ->
-                                                if (searchQuery.isEmpty()) Text("ابحث عن قناة فضائية أو رياضية...", fontSize = 12.sp, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextSecondary else Color(0xFF94A3B8))
+                                                if (searchQuery.isEmpty()) Text("ابحث عن قناة فضائية أو رياضية...", fontSize = 12.sp, fontFamily = TajawalFontFamily, color = searchTok.textSecondary)
                                                 inner()
                                             }
                                         )
                                         if (searchQuery.isNotEmpty()) {
                                             IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(24.dp)) {
-                                                Icon(Icons.Default.Close, contentDescription = "مسح", tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B), modifier = Modifier.size(15.dp))
+                                                Icon(Icons.Default.Close, contentDescription = "مسح", tint = searchTok.textSecondary, modifier = Modifier.size(15.dp))
                                             }
                                         }
                                         Surface(
@@ -1019,7 +1020,7 @@ fun TvChannelsRoomScreen(
                                         ) {
                                             Box(
                                                 modifier = Modifier
-                                                    .background(Brush.horizontalGradient(listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))), RoundedCornerShape(50))
+                                                    .background(Brush.horizontalGradient(listOf(searchTok.primaryLight, searchTok.primaryDark)), RoundedCornerShape(50))
                                                     .padding(horizontal = 14.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
