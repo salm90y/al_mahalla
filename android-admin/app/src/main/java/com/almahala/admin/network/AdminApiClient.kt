@@ -2419,6 +2419,7 @@ object AdminApiClient {
             fileName = o.optString("file_name").ifBlank { o.optString("fileName") },
             fileSize = o.optLong("file_size", o.optLong("fileSize", 0L)),
             category = o.optString("category", "كلاسيك").ifBlank { "كلاسيك" },
+            platform = o.optString("platform", "ps1").trim().lowercase().ifBlank { "ps1" },
             publishedBy = o.optString("published_by").ifBlank { o.optString("publishedBy") },
             createdAt = o.optLong("created_at", o.optLong("createdAt", 0L))
         )
@@ -2513,7 +2514,8 @@ object AdminApiClient {
         romUri: Uri?,
         romUrlInput: String,
         onProgress: (percent: Int, sentBytes: Long, totalBytes: Long, stageLabel: String) -> Unit,
-        callback: (success: Boolean, game: AdminPs1GameItem?, error: String?) -> Unit
+        callback: (success: Boolean, game: AdminPs1GameItem?, error: String?) -> Unit,
+        platform: String = "ps1"
     ) {
         val token = getAuthToken(context)
         if (token.isNullOrBlank()) {
@@ -2572,6 +2574,7 @@ object AdminApiClient {
                         put("title", cleanTitle)
                         put("description", description.trim())
                         put("category", category.trim().ifBlank { "كلاسيك" })
+                        put("platform", platform.trim().lowercase().ifBlank { "ps1" })
                         put("cover_key", uploadedCoverKey)
                         put("cover_url", resolvedCoverUrl)
                         put("rom_url", cleanRomUrl)
@@ -2638,6 +2641,7 @@ object AdminApiClient {
                         .addHeader("X-Game-Title", URLEncoder.encode(cleanTitle, "UTF-8"))
                         .addHeader("X-Game-Description", URLEncoder.encode(description.trim(), "UTF-8"))
                         .addHeader("X-Game-Category", URLEncoder.encode(category.trim().ifBlank { "كلاسيك" }, "UTF-8"))
+                        .addHeader("X-Game-Platform", URLEncoder.encode(platform.trim().lowercase().ifBlank { "ps1" }, "UTF-8"))
                         .addHeader("X-Cover-Key", URLEncoder.encode(uploadedCoverKey, "UTF-8"))
                         .addHeader("X-Cover-Url", URLEncoder.encode(resolvedCoverUrl, "UTF-8"))
                         .addHeader("X-File-Name", URLEncoder.encode(romFileName, "UTF-8"))
@@ -2744,6 +2748,7 @@ object AdminApiClient {
                         put("title", cleanTitle)
                         put("description", description.trim())
                         put("category", category.trim().ifBlank { "كلاسيك" })
+                        put("platform", platform.trim().lowercase().ifBlank { "ps1" })
                         put("cover_key", uploadedCoverKey)
                         put("cover_url", resolvedCoverUrl)
                         put("file_name", resolvedFileName)
@@ -3029,6 +3034,618 @@ object AdminApiClient {
                 }
             } catch (t: Throwable) {
                 mainHandler.post { callback(false, null, "خطأ أثناء رفع المحرك: ${t.message ?: t.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    // =========================================================================
+    // MULTI-CONSOLE EMULATORS REGISTRY (PS1, Sega, SNES, NES, GBA, Custom)
+    // =========================================================================
+    private fun parseEmulatorItem(context: Context, o: JSONObject): com.almahala.admin.model.AdminEmulatorItem {
+        val rawCore = o.optString("core_url")
+        val rawBios = o.optString("bios_url")
+        return com.almahala.admin.model.AdminEmulatorItem(
+            id = o.optString("id").trim().lowercase(),
+            name = o.optString("name"),
+            shortName = o.optString("short_name").ifBlank { o.optString("id").uppercase() },
+            coreFileName = o.optString("core_file_name"),
+            coreKey = o.optString("core_key"),
+            coreUrl = normalizeMediaUrl(context, rawCore),
+            coreFileSize = o.optLong("core_file_size", 0L),
+            biosKey = o.optString("bios_key"),
+            biosUrl = normalizeMediaUrl(context, rawBios),
+            biosFileName = o.optString("bios_file_name"),
+            biosFileSize = o.optLong("bios_file_size", 0L),
+            extensions = o.optString("extensions"),
+            accentColor = o.optString("accent_color", "#2563EB").ifBlank { "#2563EB" },
+            requiresBios = o.optBoolean("requires_bios", false),
+            enabled = o.optBoolean("enabled", true),
+            isBuiltin = o.optBoolean("is_builtin", false),
+            updatedAt = o.optLong("updated_at", 0L)
+        )
+    }
+
+    fun fetchEmulators(
+        context: Context,
+        callback: (success: Boolean, emulators: List<com.almahala.admin.model.AdminEmulatorItem>, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, emptyList(), "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/emulators")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, emptyList(), "تعذر جلب المحاكيات: ${e.message}") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل جلب المحاكيات (${response.code})" }
+                    mainHandler.post { callback(false, emptyList(), err) }
+                    return
+                }
+                val list = runCatching {
+                    val arr = JSONObject(raw).optJSONArray("emulators") ?: org.json.JSONArray()
+                    (0 until arr.length()).mapNotNull { i ->
+                        arr.optJSONObject(i)?.let { parseEmulatorItem(context, it) }
+                    }
+                }.getOrDefault(emptyList())
+                mainHandler.post { callback(true, list, null) }
+            }
+        })
+    }
+
+    fun saveEmulator(
+        context: Context,
+        id: String,
+        name: String,
+        shortName: String,
+        coreFileName: String,
+        coreUrl: String,
+        extensions: String,
+        requiresBios: Boolean,
+        enabled: Boolean,
+        callback: (success: Boolean, emulator: com.almahala.admin.model.AdminEmulatorItem?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val payload = JSONObject().apply {
+            put("id", id.trim().lowercase())
+            put("name", name.trim())
+            put("short_name", shortName.trim().ifBlank { id.trim().uppercase() })
+            put("core_file_name", coreFileName.trim())
+            put("core_url", coreUrl.trim())
+            put("extensions", extensions.trim())
+            put("requires_bios", requiresBios)
+            put("enabled", enabled)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/emulators")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "تعذر حفظ المحاكي: ${e.message}") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل حفظ المحاكي (${response.code})" }
+                    mainHandler.post { callback(false, null, err) }
+                    return
+                }
+                val parsed = runCatching {
+                    JSONObject(raw).optJSONObject("emulator")?.let { parseEmulatorItem(context, it) }
+                }.getOrNull()
+                mainHandler.post { callback(true, parsed, null) }
+            }
+        })
+    }
+
+    fun uploadEmulatorAsset(
+        context: Context,
+        emulatorId: String,
+        isCore: Boolean,
+        fileUri: Uri,
+        onProgress: (percent: Int) -> Unit,
+        callback: (success: Boolean, emulator: com.almahala.admin.model.AdminEmulatorItem?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val segment = if (isCore) "core" else "bios"
+        thread(name = "emu_asset_upload_$emulatorId") {
+            try {
+                val (fileName, fileSize) = inspectPickedFileNameAndSize(context, fileUri)
+                val reqBody = object : RequestBody() {
+                    override fun contentType(): MediaType? = "application/octet-stream".toMediaTypeOrNull()
+                    override fun contentLength(): Long = if (fileSize > 0L) fileSize else -1L
+                    override fun writeTo(sink: BufferedSink) {
+                        val stream = context.contentResolver.openInputStream(fileUri)
+                            ?: throw IOException("تعذر قراءة الملف المختار")
+                        stream.use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var sent = 0L
+                            var lastPct = -1
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r == -1) break
+                                sink.write(buf, 0, r)
+                                sent += r
+                                val pct = if (fileSize > 0L) ((sent * 98L) / fileSize).toInt().coerceIn(2, 98) else 50
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    mainHandler.post { onProgress(pct) }
+                                }
+                            }
+                        }
+                    }
+                }
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/emulators/${URLEncoder.encode(emulatorId, "UTF-8")}/$segment/upload")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-File-Name", URLEncoder.encode(fileName.ifBlank { "${emulatorId}_$segment.bin" }, "UTF-8"))
+                    .post(reqBody)
+                    .build()
+                apkUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع الملف (${resp.code})" }
+                        mainHandler.post { callback(false, null, err) }
+                        return@thread
+                    }
+                    val parsed = runCatching {
+                        JSONObject(raw).optJSONObject("emulator")?.let { parseEmulatorItem(context, it) }
+                    }.getOrNull()
+                    mainHandler.post {
+                        onProgress(100)
+                        callback(true, parsed, null)
+                    }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { callback(false, null, "خطأ أثناء رفع الملف: ${t.message ?: t.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    fun deleteEmulator(
+        context: Context,
+        emulatorId: String,
+        callback: (success: Boolean, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/emulators/${URLEncoder.encode(emulatorId, "UTF-8")}")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .delete()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, "تعذر حذف المحاكي: ${e.message}") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (response.isSuccessful) {
+                    mainHandler.post { callback(true, null) }
+                } else {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل حذف المحاكي (${response.code})" }
+                    mainHandler.post { callback(false, err) }
+                }
+            }
+        })
+    }
+
+    /**
+     * Reads `assets/cores/cores_manifest.json` bundled inside the Admin APK, ensures each
+     * emulator profile is registered on the server, and uploads every bundled `.so.zip`
+     * core binary directly to Cloudflare R2 with the matching `X-Core-Abi` header.
+     */
+    fun syncBundledCoresToServer(
+        context: Context,
+        onProgress: (percent: Int, label: String) -> Unit,
+        callback: (success: Boolean, uploadedCount: Int, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, 0, "انتهت جلسة المدير") }
+            return
+        }
+        val appCtx = context.applicationContext
+        val baseUrl = getBaseUrl(appCtx).trimEnd('/')
+        thread(name = "sync_bundled_cores") {
+            try {
+                val manifestRaw = appCtx.assets.open("cores/cores_manifest.json").bufferedReader().use { it.readText() }
+                val emulatorsArr = JSONObject(manifestRaw).optJSONArray("emulators") ?: JSONArray()
+
+                data class UploadTask(
+                    val emuId: String,
+                    val shortName: String,
+                    val abi: String,
+                    val assetPath: String,
+                    val fileName: String
+                )
+
+                val tasks = mutableListOf<UploadTask>()
+                for (i in 0 until emulatorsArr.length()) {
+                    val emu = emulatorsArr.optJSONObject(i) ?: continue
+                    val id = emu.optString("id").trim().lowercase()
+                    val shortName = emu.optString("short_name", id.uppercase())
+                    val bundled = emu.optJSONObject("bundled_assets") ?: continue
+                    val abiKeys = bundled.keys()
+                    while (abiKeys.hasNext()) {
+                        val abi = abiKeys.next()
+                        val info = bundled.optJSONObject(abi) ?: continue
+                        val assetPath = info.optString("asset_path").trim()
+                        if (assetPath.isNotBlank()) {
+                            val fileName = assetPath.substringAfterLast('/')
+                            tasks.add(UploadTask(id, shortName, abi, assetPath, fileName))
+                        }
+                    }
+                }
+
+                if (tasks.isEmpty()) {
+                    mainHandler.post { callback(false, 0, "لم يتم العثور على ملفات أنوية مدمجة") }
+                    return@thread
+                }
+
+                // Register/sync all 10 emulator metadata entries first so uploads attach cleanly
+                val totalSteps = emulatorsArr.length() + tasks.size
+                var completedSteps = 0
+
+                for (i in 0 until emulatorsArr.length()) {
+                    val emu = emulatorsArr.optJSONObject(i) ?: continue
+                    val id = emu.optString("id").trim().lowercase()
+                    val name = emu.optString("name", id.uppercase())
+                    val shortName = emu.optString("short_name", id.uppercase())
+                    val coreFile = emu.optString("core_file_name")
+                    val coreUrlTemplate = emu.optString("core_url_template")
+                    val extensions = emu.optString("extensions")
+                    val accentColor = emu.optString("accent_color", "#2563EB")
+                    val requiresBios = emu.optBoolean("requires_bios", false)
+
+                    val pct = ((completedSteps * 100) / totalSteps).coerceIn(1, 95)
+                    mainHandler.post { onProgress(pct, "تهيئة تعريف المحاكي: $shortName...") }
+
+                    val payload = JSONObject().apply {
+                        put("id", id)
+                        put("name", name)
+                        put("short_name", shortName)
+                        put("core_file_name", coreFile)
+                        put("core_url", coreUrlTemplate)
+                        put("extensions", extensions)
+                        put("accent_color", accentColor)
+                        put("requires_bios", requiresBios)
+                        put("enabled", true)
+                    }
+                    val regReq = Request.Builder()
+                        .url("$baseUrl/api/admin/emulators")
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("X-Admin-App", "true")
+                        .post(payload.toString().toRequestBody(jsonMediaType))
+                        .build()
+                    runCatching { httpClient.newCall(regReq).execute().use { } }
+                    completedSteps++
+                }
+
+                var uploadedCount = 0
+                var lastErr: String? = null
+                for (task in tasks) {
+                    val pct = ((completedSteps * 100) / totalSteps).coerceIn(5, 98)
+                    mainHandler.post { onProgress(pct, "رفع ${task.shortName} (${task.abi})...") }
+                    try {
+                        val bytes = appCtx.assets.open(task.assetPath).use { it.readBytes() }
+                        val body = bytes.toRequestBody("application/zip".toMediaTypeOrNull())
+                        val req = Request.Builder()
+                            .url("$baseUrl/api/admin/emulators/${URLEncoder.encode(task.emuId, "UTF-8")}/core/upload")
+                            .addHeader("Authorization", "Bearer $token")
+                            .addHeader("X-Admin-App", "true")
+                            .addHeader("X-Core-Abi", task.abi)
+                            .addHeader("X-File-Name", URLEncoder.encode(task.fileName, "UTF-8"))
+                            .post(body)
+                            .build()
+                        apkUploadClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                uploadedCount++
+                            } else {
+                                val raw = resp.body?.string() ?: "{}"
+                                lastErr = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                                    .orEmpty()
+                                    .ifBlank { "فشل رفع ${task.shortName} (${task.abi}): ${resp.code}" }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        lastErr = "تعذر رفع ${task.shortName} (${task.abi}): ${e.message ?: "خطأ شبكة"}"
+                    }
+                    completedSteps++
+                }
+
+                mainHandler.post {
+                    onProgress(100, "اكتمل الرفع ($uploadedCount/${tasks.size})")
+                    if (uploadedCount > 0) {
+                        callback(true, uploadedCount, if (uploadedCount < tasks.size) lastErr else null)
+                    } else {
+                        callback(false, 0, lastErr ?: "فشل رفع الملفات المدمجة للسيرفر")
+                    }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    callback(false, 0, "خطأ أثناء قراءة المحاكيات المدمجة: ${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Triggers `POST /api/admin/emulators/sync-all` so Cloudflare Worker mirrors all 10 official
+     * Libretro Android cores (including PSP & Arcade) directly from buildbot.libretro.com into R2.
+     */
+    fun syncAllEmulatorsServerSide(
+        context: Context,
+        callback: (success: Boolean, syncedCount: Int, emulators: List<com.almahala.admin.model.AdminEmulatorItem>, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, 0, emptyList(), "انتهت جلسة المدير") }
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/emulators/sync-all")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        apkUploadClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, 0, emptyList(), "تعذر المزامنة من السيرفر: ${e.message}") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل مزامنة المحاكيات (${response.code})" }
+                    mainHandler.post { callback(false, 0, emptyList(), err) }
+                    return
+                }
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                val syncedArr = json.optJSONArray("synced") ?: JSONArray()
+                var syncedOk = 0
+                for (i in 0 until syncedArr.length()) {
+                    if (syncedArr.optJSONObject(i)?.optBoolean("ok", false) == true) syncedOk++
+                }
+                val emuArr = json.optJSONArray("emulators") ?: JSONArray()
+                val emuList = (0 until emuArr.length()).mapNotNull { i ->
+                    emuArr.optJSONObject(i)?.let { parseEmulatorItem(context, it) }
+                }
+                mainHandler.post { callback(true, syncedOk, emuList, null) }
+            }
+        })
+    }
+
+    data class BundledBiosInfo(
+        val id: String,
+        val status: String,
+        val license: String,
+        val description: String,
+        val optionalRetailNote: String,
+        val uploadFileName: String,
+        val fileCount: Int
+    )
+
+    fun loadBundledBiosStatus(context: Context): Map<String, BundledBiosInfo> {
+        return runCatching {
+            val raw = context.applicationContext.assets.open("bios/bios_manifest.json")
+                .bufferedReader().use { it.readText() }
+            val arr = JSONObject(raw).optJSONArray("emulators") ?: JSONArray()
+            val map = LinkedHashMap<String, BundledBiosInfo>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim().lowercase()
+                if (id.isBlank()) continue
+                val filesArr = o.optJSONArray("files") ?: JSONArray()
+                map[id] = BundledBiosInfo(
+                    id = id,
+                    status = o.optString("status", "not_required"),
+                    license = o.optString("license"),
+                    description = o.optString("description"),
+                    optionalRetailNote = o.optString("optional_retail_note"),
+                    uploadFileName = o.optString("upload_file_name"),
+                    fileCount = filesArr.length()
+                )
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * Uploads the legally bundled MIT-licensed PCSX-Redux `openbios.bin` (512 KB)
+     * to the global PS1 configuration endpoint (`POST /api/admin/ps1-config/bios/upload`).
+     */
+    fun uploadBundledPs1OpenBios(
+        context: Context,
+        callback: (success: Boolean, config: com.almahala.admin.model.AdminPs1EmulatorConfig?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, null, "انتهت جلسة المدير") }
+            return
+        }
+        val appCtx = context.applicationContext
+        val baseUrl = getBaseUrl(appCtx).trimEnd('/')
+        thread(name = "ps1_bundled_openbios_upload") {
+            try {
+                val bytes = appCtx.assets.open("bios/ps1/openbios.bin").use { it.readBytes() }
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-config/bios/upload")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-File-Name", URLEncoder.encode("openbios.bin", "UTF-8"))
+                    .post(bytes.toRequestBody("application/octet-stream".toMediaTypeOrNull()))
+                    .build()
+                apkUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع OpenBIOS (${resp.code})" }
+                        mainHandler.post { callback(false, null, err) }
+                        return@thread
+                    }
+                    val cfg = runCatching {
+                        JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(appCtx, it) }
+                    }.getOrNull()
+                    mainHandler.post { callback(true, cfg, null) }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { callback(false, null, "تعذر رفع OpenBIOS المدمج: ${t.message ?: t.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    /**
+     * Reads `assets/bios/bios_manifest.json` and uploads every bundled open-source BIOS file
+     * (`ps1/openbios.bin`, `gba/gba_bios.bin`, and `gbc/gb_bios.bin`+`gbc_bios.bin` packed as a zip)
+     * directly to Cloudflare R2 via `POST /api/admin/emulators/:id/bios/upload`.
+     */
+    fun syncBundledBiosToServer(
+        context: Context,
+        onProgress: (percent: Int, label: String) -> Unit,
+        callback: (success: Boolean, uploadedCount: Int, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            mainHandler.post { callback(false, 0, "انتهت جلسة المدير") }
+            return
+        }
+        val appCtx = context.applicationContext
+        val baseUrl = getBaseUrl(appCtx).trimEnd('/')
+        thread(name = "sync_bundled_bios") {
+            try {
+                val manifestRaw = appCtx.assets.open("bios/bios_manifest.json").bufferedReader().use { it.readText() }
+                val emulatorsArr = JSONObject(manifestRaw).optJSONArray("emulators") ?: JSONArray()
+
+                data class BiosUploadTask(
+                    val emuId: String,
+                    val shortName: String,
+                    val uploadFileName: String,
+                    val assetPaths: List<Pair<String, String>>
+                )
+
+                val tasks = mutableListOf<BiosUploadTask>()
+                for (i in 0 until emulatorsArr.length()) {
+                    val emu = emulatorsArr.optJSONObject(i) ?: continue
+                    val filesArr = emu.optJSONArray("files") ?: continue
+                    if (filesArr.length() == 0) continue
+                    val id = emu.optString("id").trim().lowercase()
+                    val shortName = emu.optString("short_name", id.uppercase())
+                    val uploadName = emu.optString("upload_file_name").ifBlank { "${id}_bios.bin" }
+                    val paths = mutableListOf<Pair<String, String>>()
+                    for (j in 0 until filesArr.length()) {
+                        val fObj = filesArr.optJSONObject(j) ?: continue
+                        val ap = fObj.optString("asset_path").trim()
+                        val fn = fObj.optString("file_name").trim().ifBlank { ap.substringAfterLast('/') }
+                        if (ap.isNotBlank()) paths.add(ap to fn)
+                    }
+                    if (paths.isNotEmpty()) {
+                        tasks.add(BiosUploadTask(id, shortName, uploadName, paths))
+                    }
+                }
+
+                if (tasks.isEmpty()) {
+                    mainHandler.post { callback(false, 0, "لم يتم العثور على ملفات BIOS مدمجة") }
+                    return@thread
+                }
+
+                var uploadedCount = 0
+                var lastErr: String? = null
+                for ((idx, task) in tasks.withIndex()) {
+                    val pct = (((idx) * 100) / tasks.size).coerceIn(5, 95)
+                    mainHandler.post { onProgress(pct, "رفع BIOS لـ ${task.shortName} (${task.uploadFileName})...") }
+                    try {
+                        val payloadBytes: ByteArray
+                        val contentType: String
+                        if (task.assetPaths.size == 1 && !task.uploadFileName.endsWith(".zip", true)) {
+                            payloadBytes = appCtx.assets.open(task.assetPaths[0].first).use { it.readBytes() }
+                            contentType = "application/octet-stream"
+                        } else {
+                            val baos = java.io.ByteArrayOutputStream()
+                            java.util.zip.ZipOutputStream(baos).use { zos ->
+                                for ((ap, fn) in task.assetPaths) {
+                                    val entryBytes = appCtx.assets.open(ap).use { it.readBytes() }
+                                    zos.putNextEntry(java.util.zip.ZipEntry(fn))
+                                    zos.write(entryBytes)
+                                    zos.closeEntry()
+                                }
+                            }
+                            payloadBytes = baos.toByteArray()
+                            contentType = "application/zip"
+                        }
+
+                        val req = Request.Builder()
+                            .url("$baseUrl/api/admin/emulators/${URLEncoder.encode(task.emuId, "UTF-8")}/bios/upload")
+                            .addHeader("Authorization", "Bearer $token")
+                            .addHeader("X-Admin-App", "true")
+                            .addHeader("X-File-Name", URLEncoder.encode(task.uploadFileName, "UTF-8"))
+                            .post(payloadBytes.toRequestBody(contentType.toMediaTypeOrNull()))
+                            .build()
+                        apkUploadClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                uploadedCount++
+                            } else {
+                                val raw = resp.body?.string() ?: "{}"
+                                lastErr = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                                    .orEmpty()
+                                    .ifBlank { "فشل رفع BIOS لـ ${task.shortName} (${resp.code})" }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        lastErr = "تعذر رفع BIOS لـ ${task.shortName}: ${e.message ?: "خطأ شبكة"}"
+                    }
+                }
+
+                mainHandler.post {
+                    onProgress(100, "اكتمل رفع ملفات BIOS ($uploadedCount/${tasks.size})")
+                    if (uploadedCount > 0) {
+                        callback(true, uploadedCount, if (uploadedCount < tasks.size) lastErr else null)
+                    } else {
+                        callback(false, 0, lastErr ?: "فشل رفع ملفات BIOS المدمجة")
+                    }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    callback(false, 0, "خطأ أثناء قراءة ملفات BIOS المدمجة: ${t.message ?: t.javaClass.simpleName}")
+                }
             }
         }
     }

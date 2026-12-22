@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "note": "All bundled BIOS files are legally redistributable open-source clean-room replacements. No proprietary retail console firmware is included.",
+  "emulators": [
+    {
+      "id": "ps1",
+      "short_name": "PS1",
+      "status": "open_source_bundled",
+      "license": "MIT / Expat (PCSX-Redux OpenBIOS)",
+      "description": "ملف OpenBIOS مفتوح المصدر (512 KB) مدمج وجاهز. النواة تدعم أيضاً HLE تلقائياً، ويمكن رفع scph5501.bin يدوياً لأعلى توافق.",
+      "optional_retail_note": "اختياري: scph5501.bin / scph1001.bin",
+      "upload_file_name": "openbios.bin",
+      "files": [
+        {
+          "file_name": "openbios.bin",
+          "asset_path": "bios/ps1/openbios.bin",
+          "size": 524288,
+          "sha256": "df498608fe5f16419d564a75ec9997c6b057acb9ac2dcdbf4b0efdb3c257cff3",
+          "md5": "1d0c69caad317f3e643792bb6a67d041"
+        }
+      ]
+    },
+    {
+      "id": "gba",
+      "short_name": "GBA",
+      "status": "open_source_bundled",
+      "license": "GPL-2.0 (Normatt / VBA-M / ReGBA)",
+      "description": "ملف gba_bios.bin مفتوح المصدر (16 KB) مدمج وجاهز. نواة mGBA تدعم أيضاً HLE تلقائياً.",
+      "optional_retail_note": "",
+      "upload_file_name": "gba_bios.bin",
+      "files": [
+        {
+          "file_name": "gba_bios.bin",
+          "asset_path": "bios/gba/gba_bios.bin",
+          "size": 16384,
+          "sha256": "661a9afb93624f2c5e77d07dab137bd8d23cff79e8639c62fe621b49bb064749",
+          "md5": "1876f71b0d8c65eef3454547896ffb11"
+        }
+      ]
+    },
+    {
+      "id": "gbc",
+      "short_name": "GBC",
+      "status": "open_source_bundled",
+      "license": "MIT (SameBoy Boot ROMs)",
+      "description": "ملفات gb_bios.bin و gbc_bios.bin مفتوحة المصدر من SameBoy مدمجة وجاهزة.",
+      "optional_retail_note": "",
+      "upload_file_name": "gbc_bios_pack.zip",
+      "files": [
+        {
+          "file_name": "gb_bios.bin",
+          "asset_path": "bios/gbc/gb_bios.bin",
+          "size": 256,
+          "sha256": "6f64da4cecd7e54e2f928eb3e3ba7810a7a567d0d247cc71737d1771e073a916",
+          "md5": "6344d08bbbcbedbbaef9ddbdf7632c74"
+        },
+        {
+          "file_name": "gbc_bios.bin",
+          "asset_path": "bios/gbc/gbc_bios.bin",
+          "size": 2304,
+          "sha256": "f767b8e7e510a255f81328c89dba6e0c996b370e1bc86aebb8584a7da47a5bba",
+          "md5": "62cfda90d22405cdff59700c388a57f6"
+        }
+      ]
+    },
+    {
+      "id": "genesis",
+      "short_name": "Sega",
+      "status": "not_required",
+      "license": "Built-in",
+      "description": "لا يتطلب ملف BIOS لألعاب Sega Genesis / Mega Drive / Master System / Game Gear.",
+      "optional_retail_note": "اختياري فقط لألعاب Sega CD (.iso/.chd): bios_CD_U.bin",
+      "upload_file_name": "",
+      "files": []
+    },
+    {
+      "id": "snes",
+      "short_name": "SNES",
+      "status": "not_required",
+      "license": "Built-in",
+      "description": "لا يتطلب أي ملف BIOS — يعمل مباشرة عبر نواة Snes9x.",
+      "optional_retail_note": "",
+      "upload_file_name": "",
+      "files": []
+    },
+    {
+      "id": "nes",
+      "short_name": "NES",
+      "status": "not_required",
+      "license": "Built-in",
+      "description": "لا يتطلب أي ملف BIOS لألعاب NES القياسية.",
+      "optional_retail_note": "اختياري فقط لأقراص FDS (.fds): disksys.rom",
+      "upload_file_name": "",
+      "files": []
+    },
+    {
+      "id": "n64",
+      "short_name": "N64",
+      "status": "not_required",
+      "license": "Built-in",
+      "description": "لا يتطلب أي ملف BIOS — يعمل مباشرة عبر نواة Mupen64Plus-Next.",
+      "optional_retail_note": "",
+      "upload_file_name": "",
+      "files": []
+    },
+    {
+      "id": "atari2600",
+      "short_name": "Atari",
+      "status": "not_required",
+      "license": "Built-in",
+      "description": "لا يتطلب أي ملف BIOS — يعمل مباشرة عبر نواة Stella.",
+      "optional_retail_note": "",
+      "upload_file_name": "",
+      "files": []
+    },
+    {
+      "id": "psp",
+      "short_name": "PSP",
+      "status": "not_required",
+      "license": "Built-in HLE",
+      "description": "لا يتطلب أي ملف BIOS — PPSSPP يستخدم نظام HLE مدمج بالكامل.",
+      "optional_retail_note": "",
+      "upload_file_name": "",
+      "files": []
+    },
+    {
+      "id": "arcade",
+      "short_name": "Arcade",
+      "status": "optional_manual",
+      "license": "Board-specific",
+      "description": "معظم ألعاب الآركيد الكلاسيكية تعمل بدون BIOS إضافي.",
+      "optional_retail_note": "اختياري فقط لألعاب Neo Geo / PGM: neogeo.zip",
+      "upload_file_name": "",
+      "files": []
+    }
+  ]
+}

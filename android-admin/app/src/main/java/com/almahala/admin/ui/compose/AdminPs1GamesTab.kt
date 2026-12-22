@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.almahala.admin.model.AdminEmulatorItem
 import com.almahala.admin.model.AdminPs1EmulatorConfig
 import com.almahala.admin.model.AdminPs1GameItem
 import com.almahala.admin.model.formatByteSize
@@ -54,6 +55,25 @@ fun AdminPs1GamesTab(
     var titleInput by remember { mutableStateOf("") }
     var descInput by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("كلاسيك") }
+    var selectedPlatform by remember { mutableStateOf("ps1") }
+
+    var emulators by remember { mutableStateOf<List<AdminEmulatorItem>>(emptyList()) }
+    var isEmulatorsLoading by remember { mutableStateOf(false) }
+    var uploadingEmuId by remember { mutableStateOf<String?>(null) }
+    var uploadingEmuIsCore by remember { mutableStateOf(true) }
+    var uploadingEmuPct by remember { mutableStateOf(0) }
+    var newEmuId by remember { mutableStateOf("") }
+    var newEmuName by remember { mutableStateOf("") }
+    var newEmuShort by remember { mutableStateOf("") }
+    var newEmuCoreFile by remember { mutableStateOf("") }
+    var newEmuCoreUrl by remember { mutableStateOf("") }
+    var newEmuExtensions by remember { mutableStateOf("") }
+    var newEmuNeedsBios by remember { mutableStateOf(false) }
+    var isSavingEmu by remember { mutableStateOf(false) }
+    var isBulkSyncing by remember { mutableStateOf(false) }
+    var bulkSyncPct by remember { mutableStateOf(0) }
+    var bulkSyncLabel by remember { mutableStateOf("") }
+    val bundledBiosMap = remember { AdminApiClient.loadBundledBiosStatus(context) }
 
     var selectedCoverUri by remember { mutableStateOf<Uri?>(null) }
     var selectedCoverName by remember { mutableStateOf("") }
@@ -72,7 +92,7 @@ fun AdminPs1GamesTab(
 
     var deletingGame by remember { mutableStateOf<AdminPs1GameItem?>(null) }
 
-    // 0 = Games Catalog, 1 = Emulator & BIOS Settings
+    // 0 = Games Catalog, 1 = Emulator & BIOS Settings, 2 = Multi-Emulators Manager
     var activeSubTab by remember { mutableStateOf(0) }
     var emuConfig by remember { mutableStateOf(AdminPs1EmulatorConfig()) }
     var isConfigLoading by remember { mutableStateOf(false) }
@@ -112,6 +132,15 @@ fun AdminPs1GamesTab(
         }
     }
 
+    fun reloadEmulators() {
+        isEmulatorsLoading = true
+        AdminApiClient.fetchEmulators(context) { ok, list, err ->
+            isEmulatorsLoading = false
+            if (ok) emulators = list
+            else if (!err.isNullOrBlank()) Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun reloadGames() {
         isLoading = true
         AdminApiClient.fetchPs1Games(context) { ok, list, err ->
@@ -124,9 +153,37 @@ fun AdminPs1GamesTab(
         }
     }
 
+    val emuAssetPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val targetId = uploadingEmuId
+        if (uri != null && !targetId.isNullOrBlank()) {
+            uploadingEmuPct = 0
+            AdminApiClient.uploadEmulatorAsset(
+                context = context,
+                emulatorId = targetId,
+                isCore = uploadingEmuIsCore,
+                fileUri = uri,
+                onProgress = { uploadingEmuPct = it },
+                callback = { ok, _, err ->
+                    uploadingEmuId = null
+                    if (ok) {
+                        Toast.makeText(context, if (uploadingEmuIsCore) "تم رفع المحرك بنجاح" else "تم رفع ملف BIOS بنجاح", Toast.LENGTH_LONG).show()
+                        reloadEmulators()
+                    } else {
+                        Toast.makeText(context, err ?: "فشل رفع الملف", Toast.LENGTH_LONG).show()
+                    }
+                }
+            )
+        } else {
+            uploadingEmuId = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         reloadGames()
         reloadConfig()
+        reloadEmulators()
     }
 
     val biosPicker = rememberLauncherForActivityResult(
@@ -224,17 +281,23 @@ fun AdminPs1GamesTab(
                         )
                     }
                 }
-                IconButton(onClick = { if (activeSubTab == 0) reloadGames() else reloadConfig() }) {
+                IconButton(onClick = {
+                    when (activeSubTab) {
+                        0 -> reloadGames()
+                        1 -> reloadConfig()
+                        else -> reloadEmulators()
+                    }
+                }) {
                     Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = primaryAccent)
                 }
             }
         }
 
-        // Sub-tab switcher: Games Management vs Emulator & BIOS Settings
+        // Sub-tab switcher: Games Catalog | PS1 Config & BIOS | Multi-Emulators
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -251,15 +314,45 @@ fun AdminPs1GamesTab(
                             imageVector = Icons.Default.SportsEsports,
                             contentDescription = null,
                             tint = if (activeSubTab == 0) Color.White else textMuted,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "إدارة الألعاب",
-                            fontSize = 12.5.sp,
+                            text = "الألعاب",
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
-                            color = if (activeSubTab == 0) Color.White else textPrimary
+                            color = if (activeSubTab == 0) Color.White else textPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (activeSubTab == 2) primaryAccent else panel,
+                    border = BorderStroke(1.dp, if (activeSubTab == 2) primaryAccent else border),
+                    modifier = Modifier.weight(1f).clickable { activeSubTab = 2 }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DevicesOther,
+                            contentDescription = null,
+                            tint = if (activeSubTab == 2) Color.White else textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "المحاكيات",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = if (activeSubTab == 2) Color.White else textPrimary,
+                            maxLines = 1
                         )
                     }
                 }
@@ -279,22 +372,185 @@ fun AdminPs1GamesTab(
                             imageVector = Icons.Default.Memory,
                             contentDescription = null,
                             tint = if (activeSubTab == 1) Color.White else textMuted,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "المحاكي و BIOS",
-                            fontSize = 12.5.sp,
+                            text = "BIOS وضبط",
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
-                            color = if (activeSubTab == 1) Color.White else textPrimary
+                            color = if (activeSubTab == 1) Color.White else textPrimary,
+                            maxLines = 1
                         )
                     }
                 }
             }
         }
 
-        if (activeSubTab == 1) {
+        if (activeSubTab == 2) {
+            item {
+                MultiEmulatorsManagerCard(
+                    emulators = emulators,
+                    isLoading = isEmulatorsLoading,
+                    isSaving = isSavingEmu,
+                    isBulkSyncing = isBulkSyncing,
+                    bulkSyncPct = bulkSyncPct,
+                    bulkSyncLabel = bulkSyncLabel,
+                    uploadingEmuId = uploadingEmuId,
+                    uploadingPct = uploadingEmuPct,
+                    newEmuId = newEmuId,
+                    newEmuName = newEmuName,
+                    newEmuShort = newEmuShort,
+                    newEmuCoreFile = newEmuCoreFile,
+                    newEmuCoreUrl = newEmuCoreUrl,
+                    newEmuExtensions = newEmuExtensions,
+                    newEmuNeedsBios = newEmuNeedsBios,
+                    isDark = isDark,
+                    bundledBiosMap = bundledBiosMap,
+                    onUploadBundledBios = {
+                        if (isBulkSyncing) return@MultiEmulatorsManagerCard
+                        isBulkSyncing = true
+                        bulkSyncPct = 0
+                        bulkSyncLabel = "جاري تجهيز ملفات BIOS المدمجة..."
+                        AdminApiClient.syncBundledBiosToServer(
+                            context = context,
+                            onProgress = { pct, label ->
+                                bulkSyncPct = pct
+                                bulkSyncLabel = label
+                            },
+                            callback = { ok, uploadedCount, err ->
+                                isBulkSyncing = false
+                                if (ok) {
+                                    val msg = if (err.isNullOrBlank()) {
+                                        "تم رفع ملفات BIOS المفتوحة المصدر ($uploadedCount حزم) إلى R2 بنجاح"
+                                    } else {
+                                        "تم رفع $uploadedCount حزم (ملاحظة: $err)"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    reloadEmulators()
+                                } else {
+                                    Toast.makeText(context, err ?: "تعذر رفع ملفات BIOS المدمجة", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        )
+                    },
+                    onUploadBundledCores = {
+                        if (isBulkSyncing) return@MultiEmulatorsManagerCard
+                        isBulkSyncing = true
+                        bulkSyncPct = 0
+                        bulkSyncLabel = "جاري تجهيز الملفات المدمجة..."
+                        AdminApiClient.syncBundledCoresToServer(
+                            context = context,
+                            onProgress = { pct, label ->
+                                bulkSyncPct = pct
+                                bulkSyncLabel = label
+                            },
+                            callback = { ok, uploadedCount, err ->
+                                isBulkSyncing = false
+                                if (ok) {
+                                    val msg = if (err.isNullOrBlank()) {
+                                        "تم رفع جميع المحاكيات المدمجة ($uploadedCount ملف) إلى R2 بنجاح"
+                                    } else {
+                                        "تم رفع $uploadedCount ملف (ملاحظة: $err)"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    reloadEmulators()
+                                } else {
+                                    Toast.makeText(context, err ?: "تعذر رفع الملفات المدمجة", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        )
+                    },
+                    onSyncAllServerSide = {
+                        if (isBulkSyncing) return@MultiEmulatorsManagerCard
+                        isBulkSyncing = true
+                        bulkSyncPct = 35
+                        bulkSyncLabel = "جاري مزامنة جميع المحاكيات الـ 10 من Libretro إلى R2..."
+                        AdminApiClient.syncAllEmulatorsServerSide(context) { ok, syncedCount, list, err ->
+                            isBulkSyncing = false
+                            bulkSyncPct = 100
+                            if (ok) {
+                                if (list.isNotEmpty()) emulators = list else reloadEmulators()
+                                Toast.makeText(context, "تمت مزامنة $syncedCount محاكي بنجاح على السيرفر (R2)", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, err ?: "تعذرت المزامنة التلقائية من السيرفر", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    onNewIdChange = { newEmuId = it },
+                    onNewNameChange = { newEmuName = it },
+                    onNewShortChange = { newEmuShort = it },
+                    onNewCoreFileChange = { newEmuCoreFile = it },
+                    onNewCoreUrlChange = { newEmuCoreUrl = it },
+                    onNewExtChange = { newEmuExtensions = it },
+                    onNewNeedsBiosChange = { newEmuNeedsBios = it },
+                    onAddEmulator = {
+                        if (newEmuId.isBlank() || newEmuName.isBlank()) {
+                            Toast.makeText(context, "يرجى إدخال معرف المحاكي واسمه", Toast.LENGTH_SHORT).show()
+                            return@MultiEmulatorsManagerCard
+                        }
+                        isSavingEmu = true
+                        AdminApiClient.saveEmulator(
+                            context = context,
+                            id = newEmuId,
+                            name = newEmuName,
+                            shortName = newEmuShort,
+                            coreFileName = newEmuCoreFile,
+                            coreUrl = newEmuCoreUrl,
+                            extensions = newEmuExtensions,
+                            requiresBios = newEmuNeedsBios,
+                            enabled = true
+                        ) { ok, _, err ->
+                            isSavingEmu = false
+                            if (ok) {
+                                Toast.makeText(context, "تم حفظ المحاكي ومزامنته للتطبيق الرئيسي", Toast.LENGTH_LONG).show()
+                                newEmuId = ""; newEmuName = ""; newEmuShort = ""; newEmuCoreFile = ""; newEmuCoreUrl = ""; newEmuExtensions = ""; newEmuNeedsBios = false
+                                reloadEmulators()
+                            } else {
+                                Toast.makeText(context, err ?: "تعذر حفظ المحاكي", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    onToggleEnabled = { emu, enabled ->
+                        AdminApiClient.saveEmulator(
+                            context = context,
+                            id = emu.id,
+                            name = emu.name,
+                            shortName = emu.shortName,
+                            coreFileName = emu.coreFileName,
+                            coreUrl = emu.coreUrl,
+                            extensions = emu.extensions,
+                            requiresBios = emu.requiresBios,
+                            enabled = enabled
+                        ) { ok, _, err ->
+                            if (ok) reloadEmulators()
+                            else Toast.makeText(context, err ?: "فشل تحديث الحالة", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onUploadCore = { emu ->
+                        uploadingEmuId = emu.id
+                        uploadingEmuIsCore = true
+                        emuAssetPicker.launch(arrayOf("*/*"))
+                    },
+                    onUploadBios = { emu ->
+                        uploadingEmuId = emu.id
+                        uploadingEmuIsCore = false
+                        emuAssetPicker.launch(arrayOf("*/*"))
+                    },
+                    onDelete = { emu ->
+                        AdminApiClient.deleteEmulator(context, emu.id) { ok, err ->
+                            if (ok) {
+                                Toast.makeText(context, "تم التحديث بنجاح", Toast.LENGTH_SHORT).show()
+                                reloadEmulators()
+                            } else {
+                                Toast.makeText(context, err ?: "تعذر الحذف", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                )
+            }
+        } else if (activeSubTab == 1) {
             item {
                 Ps1EmulatorConfigCard(
                     config = emuConfig,
@@ -324,6 +580,18 @@ fun AdminPs1GamesTab(
                     onFrameSkipChange = { frameSkip = it },
                     onHapticsDefaultChange = { hapticsDefault = it },
                     onPickBiosClick = { biosPicker.launch(arrayOf("*/*")) },
+                    onApplyBundledOpenBiosClick = {
+                        isUploadingBios = true
+                        AdminApiClient.uploadBundledPs1OpenBios(context) { ok, cfg, err ->
+                            isUploadingBios = false
+                            if (ok && cfg != null) {
+                                applyConfigToState(cfg)
+                                Toast.makeText(context, "تم تطبيق OpenBIOS المدمج (512 KB) ومزامنته تلقائياً", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, err ?: "فشل تطبيق OpenBIOS المدمج", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
                     onDeleteBiosClick = {
                         isUploadingBios = true
                         AdminApiClient.deletePs1Bios(context) { ok, cfg, err ->
@@ -393,6 +661,41 @@ fun AdminPs1GamesTab(
                         maxLines = 2,
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    val platformChoices = if (emulators.isNotEmpty()) emulators.map { it.id to it.shortName }
+                    else listOf(
+                        "ps1" to "PS1",
+                        "genesis" to "Sega",
+                        "snes" to "SNES",
+                        "nes" to "NES",
+                        "gba" to "GBA",
+                        "gbc" to "GBC",
+                        "n64" to "N64",
+                        "atari2600" to "Atari",
+                        "psp" to "PSP",
+                        "arcade" to "Arcade"
+                    )
+                    Text("منصة / محاكي اللعبة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(platformChoices) { (pid, label) ->
+                            val selected = selectedPlatform.equals(pid, true)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) primaryAccent else elevated,
+                                border = BorderStroke(1.dp, if (selected) primaryAccent else border),
+                                modifier = Modifier.clickable { selectedPlatform = pid }
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (selected) Color.White else textPrimary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
 
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(categories) { cat ->
@@ -562,7 +865,8 @@ fun AdminPs1GamesTab(
                                     } else {
                                         Toast.makeText(context, err ?: "فشل نشر اللعبة", Toast.LENGTH_LONG).show()
                                     }
-                                }
+                                },
+                                platform = selectedPlatform
                             )
                         },
                         enabled = !isPublishing,
@@ -745,6 +1049,7 @@ private fun Ps1EmulatorConfigCard(
     onFrameSkipChange: (Int) -> Unit,
     onHapticsDefaultChange: (Boolean) -> Unit,
     onPickBiosClick: () -> Unit,
+    onApplyBundledOpenBiosClick: () -> Unit,
     onDeleteBiosClick: () -> Unit,
     onPickCoreClick: () -> Unit,
     onSaveConfigClick: () -> Unit
@@ -833,6 +1138,24 @@ private fun Ps1EmulatorConfigCard(
                         fontFamily = TajawalFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.5.sp
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onApplyBundledOpenBiosClick,
+                    enabled = !isUploadingBios,
+                    shape = RoundedCornerShape(11.dp),
+                    border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                ) {
+                    Icon(Icons.Default.Verified, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "تطبيق OpenBIOS المدمج (512 KB - MIT) تلقائياً",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        color = Color(0xFF10B981)
                     )
                 }
 
@@ -1017,6 +1340,385 @@ private fun Ps1EmulatorConfigCard(
                         fontFamily = TajawalFontFamily,
                         fontWeight = FontWeight.Bold
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MultiEmulatorsManagerCard(
+    emulators: List<AdminEmulatorItem>,
+    isLoading: Boolean,
+    isSaving: Boolean,
+    isBulkSyncing: Boolean,
+    bulkSyncPct: Int,
+    bulkSyncLabel: String,
+    uploadingEmuId: String?,
+    uploadingPct: Int,
+    newEmuId: String,
+    newEmuName: String,
+    newEmuShort: String,
+    newEmuCoreFile: String,
+    newEmuCoreUrl: String,
+    newEmuExtensions: String,
+    newEmuNeedsBios: Boolean,
+    isDark: Boolean,
+    bundledBiosMap: Map<String, AdminApiClient.BundledBiosInfo>,
+    onUploadBundledBios: () -> Unit,
+    onUploadBundledCores: () -> Unit,
+    onSyncAllServerSide: () -> Unit,
+    onNewIdChange: (String) -> Unit,
+    onNewNameChange: (String) -> Unit,
+    onNewShortChange: (String) -> Unit,
+    onNewCoreFileChange: (String) -> Unit,
+    onNewCoreUrlChange: (String) -> Unit,
+    onNewExtChange: (String) -> Unit,
+    onNewNeedsBiosChange: (Boolean) -> Unit,
+    onAddEmulator: () -> Unit,
+    onToggleEnabled: (AdminEmulatorItem, Boolean) -> Unit,
+    onUploadCore: (AdminEmulatorItem) -> Unit,
+    onUploadBios: (AdminEmulatorItem) -> Unit,
+    onDelete: (AdminEmulatorItem) -> Unit
+) {
+    val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
+    val elevated = if (isDark) ConsoleElevatedDark else ConsoleElevatedLight
+    val border = if (isDark) ConsoleBorderDark else ConsoleBorderLight
+    val textPrimary = if (isDark) ConsoleTextPrimaryDark else ConsoleTextPrimaryLight
+    val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
+    val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Bundled official cores & one-tap sync card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF10B981).copy(alpha = if (isDark) 0.14f else 0.10f),
+            border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Verified, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "ملفات المحاكيات مدمجة وجاهزة تلقائياً ✓",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color(0xFF10B981)
+                    )
+                }
+                Text(
+                    text = "يحتوي تطبيق الأدمن على 13 ملف نواة حقيقي + 4 ملفات BIOS مفتوحة المصدر مدمجة ومفحوصة (PS1 OpenBIOS, GBA BIOS, GB/GBC Boot ROMs) — وباقي المنصات لا تتطلب BIOS.",
+                    fontSize = 11.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = textPrimary
+                )
+
+                if (isBulkSyncing) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "$bulkSyncLabel ($bulkSyncPct%)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = primaryAccent
+                        )
+                        LinearProgressIndicator(
+                            progress = (bulkSyncPct / 100f).coerceIn(0f, 1f),
+                            color = Color(0xFF10B981),
+                            modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onUploadBundledCores,
+                    enabled = !isBulkSyncing && uploadingEmuId == null,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669), contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "رفع المحاكيات المدمجة (13 ملف) إلى R2",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily
+                    )
+                }
+
+                Button(
+                    onClick = onUploadBundledBios,
+                    enabled = !isBulkSyncing && uploadingEmuId == null,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                ) {
+                    Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "رفع ملفات BIOS المدمجة (PS1 / GBA / GBC) إلى R2",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSyncAllServerSide,
+                    enabled = !isBulkSyncing && uploadingEmuId == null,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                ) {
+                    Icon(Icons.Default.Sync, contentDescription = null, tint = primaryAccent, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "مزامنة جميع المحاكيات الـ 10 من السيرفر تلقائياً",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = primaryAccent
+                    )
+                }
+            }
+        }
+
+        // Info banner
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = primaryAccent.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "نظام تعدد المحاكيات (Libretro)",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = primaryAccent
+                )
+                Text(
+                    text = "يمكنك تفعيل/تعطيل أي محاكي أو إضافة محاكي Libretro جديد برفع ملف (.so أو .so.zip) أو رابط مباشر، وسيتزامن تلقائياً داخل التطبيق الرئيسي.",
+                    fontSize = 11.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = textPrimary
+                )
+            }
+        }
+
+        // Add custom emulator form
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = panel,
+            border = BorderStroke(1.dp, border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "إضافة محاكي جديد",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = textPrimary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = newEmuId,
+                        onValueChange = onNewIdChange,
+                        label = { Text("المعرف (مثل psp)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = newEmuShort,
+                        onValueChange = onNewShortChange,
+                        label = { Text("اختصار (PSP)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.8f)
+                    )
+                }
+                OutlinedTextField(
+                    value = newEmuName,
+                    onValueChange = onNewNameChange,
+                    label = { Text("الاسم الكامل للمحاكي", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newEmuCoreFile,
+                    onValueChange = onNewCoreFileChange,
+                    label = { Text("اسم نواة Libretro (مثال: ppsspp_libretro_android.so)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newEmuCoreUrl,
+                    onValueChange = onNewCoreUrlChange,
+                    label = { Text("رابط تحميل النواة مباشر (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newEmuExtensions,
+                    onValueChange = onNewExtChange,
+                    label = { Text("الامتدادات (مثال: iso,cso,pbp)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("يتطلب ملف BIOS", fontSize = 12.sp, fontFamily = TajawalFontFamily, color = textPrimary)
+                    Switch(checked = newEmuNeedsBios, onCheckedChange = onNewNeedsBiosChange)
+                }
+                Button(
+                    onClick = onAddEmulator,
+                    enabled = !isSaving,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = primaryAccent, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                ) {
+                    Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (isSaving) "جاري الإضافة..." else "إضافة / تحديث المحاكي", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Registered emulators list
+        if (isLoading) {
+            Box(modifier = Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = primaryAccent)
+            }
+        } else {
+            emulators.forEach { emu ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = panel,
+                    border = BorderStroke(1.dp, if (emu.enabled) border else Color(0xFF94A3B8).copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${emu.name} (${emu.shortName})",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary
+                                )
+                                Text(
+                                    text = "النواة: ${emu.coreFileName}",
+                                    fontSize = 10.5.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (emu.extensions.isNotBlank()) {
+                                    Text(
+                                        text = "الصيغ: ${emu.extensions}",
+                                        fontSize = 10.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textMuted
+                                    )
+                                }
+                            }
+                            Switch(checked = emu.enabled, onCheckedChange = { onToggleEnabled(emu, it) })
+                        }
+
+                        if (uploadingEmuId == emu.id) {
+                            LinearProgressIndicator(
+                                progress = (uploadingPct / 100f).coerceIn(0f, 1f),
+                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                                color = primaryAccent
+                            )
+                            Text("جاري الرفع: $uploadingPct%", fontSize = 10.5.sp, fontFamily = TajawalFontFamily, color = primaryAccent)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { onUploadCore(emu) },
+                                enabled = uploadingEmuId == null,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (emu.coreUrl.isNotBlank()) "تحديث النواة" else "رفع .so/.zip", fontSize = 11.sp, fontFamily = TajawalFontFamily)
+                            }
+                            OutlinedButton(
+                                onClick = { onUploadBios(emu) },
+                                enabled = uploadingEmuId == null,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (emu.biosUrl.isNotBlank()) "تحديث BIOS" else "رفع BIOS", fontSize = 11.sp, fontFamily = TajawalFontFamily)
+                            }
+                            if (!emu.id.equals("ps1", true)) {
+                                IconButton(
+                                    onClick = { onDelete(emu) },
+                                    modifier = Modifier.size(36.dp).background(Color(0xFFDC2626).copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                                ) {
+                                    Icon(
+                                        imageVector = if (emu.isBuiltin) Icons.Default.VisibilityOff else Icons.Default.Delete,
+                                        contentDescription = if (emu.isBuiltin) "تعطيل" else "حذف",
+                                        tint = Color(0xFFDC2626),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        val biosInfo = bundledBiosMap[emu.id.lowercase()]
+                        if (biosInfo != null) {
+                            val badgeColor = when (biosInfo.status) {
+                                "open_source_bundled" -> Color(0xFF2563EB)
+                                "not_required" -> Color(0xFF10B981)
+                                else -> Color(0xFFF59E0B)
+                            }
+                            Text(
+                                text = biosInfo.description,
+                                fontSize = 10.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = badgeColor
+                            )
+                            if (biosInfo.optionalRetailNote.isNotBlank()) {
+                                Text(
+                                    text = biosInfo.optionalRetailNote,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textMuted
+                                )
+                            }
+                        }
+
+                        if (emu.coreUrl.isNotBlank() || emu.biosUrl.isNotBlank()) {
+                            Text(
+                                text = buildString {
+                                    if (emu.coreUrl.isNotBlank()) append("✓ نواة جاهزة ")
+                                    if (emu.biosUrl.isNotBlank()) append("• ✓ BIOS مرفوع (${emu.biosFileName})")
+                                },
+                                fontSize = 10.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFF10B981)
+                            )
+                        }
+                    }
                 }
             }
         }

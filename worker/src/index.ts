@@ -7089,10 +7089,14 @@ export default {
               file_name TEXT DEFAULT '',
               file_size INTEGER DEFAULT 0,
               category TEXT DEFAULT 'كلاسيك',
+              platform TEXT DEFAULT 'ps1',
               published_by TEXT DEFAULT '',
               created_at INTEGER NOT NULL
             )`
           ).run();
+          await env.DB.prepare(
+            `ALTER TABLE ps1_games ADD COLUMN platform TEXT DEFAULT 'ps1'`
+          ).run().catch(() => {});
           await env.DB.prepare(
             `CREATE INDEX IF NOT EXISTS idx_ps1_games_created ON ps1_games(created_at DESC)`
           ).run();
@@ -7133,6 +7137,7 @@ export default {
           file_name: String(g?.file_name || ""),
           file_size: fileSize,
           category: String(g?.category || "كلاسيك"),
+          platform: String(g?.platform || "ps1").trim().toLowerCase() || "ps1",
           published_by: String(g?.published_by || ""),
           created_at: createdAt,
           coverKey,
@@ -7151,7 +7156,7 @@ export default {
         if (env.DB) {
           const queryAll = async () => {
             const rows = await env.DB!.prepare(
-              `SELECT id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, published_by, created_at
+              `SELECT id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, platform, published_by, created_at
                FROM ps1_games ORDER BY created_at DESC LIMIT 200`
             ).all<any>();
             for (const row of (rows?.results || []) as any[]) {
@@ -7192,14 +7197,16 @@ export default {
         file_name: string;
         file_size: number;
         category: string;
+        platform?: string;
         published_by: string;
         created_at: number;
       }) => {
+        const cleanPlatform = String(record.platform || "ps1").trim().toLowerCase() || "ps1";
         if (env.DB) {
           const insertToDb = async () => {
             await env.DB!.prepare(
-              `INSERT OR REPLACE INTO ps1_games (id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, published_by, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              `INSERT OR REPLACE INTO ps1_games (id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, platform, published_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             ).bind(
               record.id,
               record.title,
@@ -7211,6 +7218,7 @@ export default {
               record.file_name,
               record.file_size,
               record.category,
+              cleanPlatform,
               record.published_by,
               record.created_at
             ).run();
@@ -7372,6 +7380,7 @@ export default {
         const title = String(body.title || "").trim().slice(0, 120);
         const description = String(body.description || "").trim().slice(0, 1000);
         const category = String(body.category || "كلاسيك").trim().slice(0, 40) || "كلاسيك";
+        const platform = String(body.platform || body.emulator_id || "ps1").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "ps1";
         const coverKey = String(body.cover_key || body.coverKey || "").trim();
         const coverUrlRaw = String(body.cover_url || body.coverUrl || "").trim();
         const romKey = String(body.rom_key || body.romKey || "").trim();
@@ -7410,6 +7419,7 @@ export default {
           file_name: safeFileName,
           file_size: fileSize,
           category,
+          platform,
           published_by: adminCheck.resolvedEmail || auth?.username || "admin",
           created_at: now
         };
@@ -7427,6 +7437,7 @@ export default {
         const title = decodeURIComponent(request.headers.get("X-Game-Title") || url.searchParams.get("title") || "").trim().slice(0, 120);
         const description = decodeURIComponent(request.headers.get("X-Game-Description") || url.searchParams.get("description") || "").trim().slice(0, 1000);
         const category = decodeURIComponent(request.headers.get("X-Game-Category") || url.searchParams.get("category") || "كلاسيك").trim().slice(0, 40) || "كلاسيك";
+        const platform = decodeURIComponent(request.headers.get("X-Game-Platform") || url.searchParams.get("platform") || "ps1").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "ps1";
         const coverKey = decodeURIComponent(request.headers.get("X-Cover-Key") || "").trim();
         const coverUrlRaw = decodeURIComponent(request.headers.get("X-Cover-Url") || "").trim();
         const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "ps1_game.bin").trim();
@@ -7473,6 +7484,7 @@ export default {
           file_name: safeName,
           file_size: fileSize,
           category,
+          platform,
           published_by: adminCheck.resolvedEmail || auth?.username || "admin",
           created_at: now
         };
@@ -7535,6 +7547,7 @@ export default {
         const title = String(body.title || "").trim().slice(0, 120);
         const description = String(body.description || "").trim().slice(0, 1000);
         const category = String(body.category || "كلاسيك").trim().slice(0, 40) || "كلاسيك";
+        const platform = String(body.platform || body.emulator_id || "ps1").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "ps1";
         const coverKey = String(body.cover_key || "").trim();
         const coverUrlRaw = String(body.cover_url || "").trim();
         const fileName = String(body.file_name || romKey.split("/").pop() || "ps1_game.bin").trim();
@@ -7567,6 +7580,7 @@ export default {
           file_name: fileName,
           file_size: Number(completed?.size || fileSize),
           category,
+          platform,
           published_by: adminCheck.resolvedEmail || auth?.username || "admin",
           created_at: now
         };
@@ -7935,6 +7949,762 @@ export default {
           updated_at: Date.now()
         });
         return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+
+      // =========================================================================
+      // MULTI-CONSOLE EMULATORS REGISTRY (PS1, Sega, SNES, NES, GBA, Custom)
+      // =========================================================================
+      const BUILTIN_EMULATORS = [
+        {
+          id: "ps1",
+          name: "بلايستيشن 1 (PS1)",
+          short_name: "PS1",
+          core_file_name: "pcsx_rearmed_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/pcsx_rearmed_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "bin,iso,chd,pbp,cue,img,ccd,m3u",
+          accent_color: "#2563EB",
+          requires_bios: 1,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 1,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "genesis",
+          name: "سيجا ميجا درايف (Sega Genesis)",
+          short_name: "Sega",
+          core_file_name: "genesis_plus_gx_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/genesis_plus_gx_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "md,gen,smd,bin,zip,sms,gg",
+          accent_color: "#0EA5E9",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 2,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "snes",
+          name: "سوبر نينتندو (SNES)",
+          short_name: "SNES",
+          core_file_name: "snes9x_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/snes9x_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "smc,sfc,fig,zip",
+          accent_color: "#7C3AED",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 3,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "nes",
+          name: "نينتندو كلاسيك (NES)",
+          short_name: "NES",
+          core_file_name: "fceumm_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/fceumm_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "nes,fds,zip",
+          accent_color: "#DC2626",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 4,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "gba",
+          name: "جيم بوي أدفانس (GBA)",
+          short_name: "GBA",
+          core_file_name: "mgba_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/mgba_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "gba,gbc,gb,zip",
+          accent_color: "#059669",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 5,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "gbc",
+          name: "جيم بوي كولر (GB / GBC)",
+          short_name: "GBC",
+          core_file_name: "gambatte_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/gambatte_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "gb,gbc,zip",
+          accent_color: "#10B981",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 6,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "n64",
+          name: "نينتندو 64 (N64)",
+          short_name: "N64",
+          core_file_name: "mupen64plus_next_gles3_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/mupen64plus_next_gles3_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "n64,z64,v64,zip",
+          accent_color: "#F59E0B",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 7,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "atari2600",
+          name: "أتاري 2600 (Atari 2600)",
+          short_name: "Atari",
+          core_file_name: "stella_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/stella_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "a26,bin,zip",
+          accent_color: "#EA580C",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 8,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "psp",
+          name: "بلايستيشن بورتابل (PSP)",
+          short_name: "PSP",
+          core_file_name: "ppsspp_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/ppsspp_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "iso,cso,pbp",
+          accent_color: "#4F46E5",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 9,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "arcade",
+          name: "ألعاب الآركيد (FBNeo)",
+          short_name: "Arcade",
+          core_file_name: "fbneo_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/fbneo_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "zip,7z",
+          accent_color: "#DB2777",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 10,
+          updated_by: "system",
+          updated_at: 0
+        }
+      ];
+
+      const ensurePs1EmulatorsTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS ps1_emulators (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              short_name TEXT DEFAULT '',
+              core_file_name TEXT NOT NULL,
+              core_key TEXT DEFAULT '',
+              core_url TEXT DEFAULT '',
+              core_file_size INTEGER DEFAULT 0,
+              bios_key TEXT DEFAULT '',
+              bios_url TEXT DEFAULT '',
+              bios_file_name TEXT DEFAULT '',
+              bios_file_size INTEGER DEFAULT 0,
+              extensions TEXT DEFAULT '',
+              accent_color TEXT DEFAULT '#2563EB',
+              requires_bios INTEGER DEFAULT 0,
+              enabled INTEGER DEFAULT 1,
+              is_builtin INTEGER DEFAULT 0,
+              sort_order INTEGER DEFAULT 100,
+              updated_by TEXT DEFAULT '',
+              updated_at INTEGER DEFAULT 0
+            )`
+          ).run();
+        } catch (_) {}
+      };
+
+      const readPs1Emulators = async (): Promise<any[]> => {
+        const byId = new Map<string, any>();
+        for (const def of BUILTIN_EMULATORS) byId.set(def.id, { ...def });
+
+        if (env.DB) {
+          const queryAll = async () => {
+            const rows = await env.DB!.prepare(`SELECT * FROM ps1_emulators ORDER BY sort_order ASC, id ASC`).all<any>();
+            for (const row of (rows?.results || []) as any[]) {
+              if (row?.id) byId.set(String(row.id).toLowerCase(), { ...(byId.get(String(row.id).toLowerCase()) || {}), ...row });
+            }
+          };
+          try {
+            await queryAll();
+          } catch (_) {
+            await ensurePs1EmulatorsTable();
+            await queryAll().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_emulators_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(arr)) {
+              for (const row of arr) {
+                const rid = String(row?.id || "").toLowerCase();
+                if (!rid) continue;
+                const existing = byId.get(rid);
+                if (!existing || Number(row?.updated_at || 0) >= Number(existing?.updated_at || 0)) {
+                  byId.set(rid, { ...(existing || {}), ...row });
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        return Array.from(byId.values()).sort((a, b) => Number(a?.sort_order ?? 100) - Number(b?.sort_order ?? 100));
+      };
+
+      const savePs1Emulator = async (emu: any) => {
+        const cleanId = String(emu?.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+        const record = {
+          id: cleanId,
+          name: String(emu?.name || cleanId.toUpperCase()).trim().slice(0, 80),
+          short_name: String(emu?.short_name || cleanId.toUpperCase()).trim().slice(0, 16),
+          core_file_name: String(emu?.core_file_name || "").trim().slice(0, 120),
+          core_key: String(emu?.core_key || "").trim(),
+          core_url: String(emu?.core_url || "").trim(),
+          core_file_size: Math.max(0, Math.floor(Number(emu?.core_file_size || 0))),
+          bios_key: String(emu?.bios_key || "").trim(),
+          bios_url: String(emu?.bios_url || "").trim(),
+          bios_file_name: String(emu?.bios_file_name || "").trim(),
+          bios_file_size: Math.max(0, Math.floor(Number(emu?.bios_file_size || 0))),
+          extensions: String(emu?.extensions || "zip").trim().toLowerCase().replace(/\s+/g, "").slice(0, 160),
+          accent_color: String(emu?.accent_color || "#2563EB").trim().slice(0, 16),
+          requires_bios: emu?.requires_bios ? 1 : 0,
+          enabled: emu?.enabled === false || emu?.enabled === 0 ? 0 : 1,
+          is_builtin: BUILTIN_EMULATORS.some((b) => b.id === cleanId) ? 1 : (emu?.is_builtin ? 1 : 0),
+          sort_order: Math.floor(Number(emu?.sort_order ?? 100)),
+          updated_by: String(emu?.updated_by || "").trim(),
+          updated_at: Number(emu?.updated_at || Date.now())
+        };
+        if (env.DB) {
+          const writeOne = async () => {
+            await env.DB!.prepare(
+              `INSERT OR REPLACE INTO ps1_emulators (
+                id, name, short_name, core_file_name, core_key, core_url, core_file_size,
+                bios_key, bios_url, bios_file_name, bios_file_size,
+                extensions, accent_color, requires_bios, enabled, is_builtin, sort_order,
+                updated_by, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              record.id, record.name, record.short_name, record.core_file_name,
+              record.core_key, record.core_url, record.core_file_size,
+              record.bios_key, record.bios_url, record.bios_file_name, record.bios_file_size,
+              record.extensions, record.accent_color, record.requires_bios, record.enabled,
+              record.is_builtin, record.sort_order, record.updated_by, record.updated_at
+            ).run();
+          };
+          try {
+            await writeOne();
+          } catch (_) {
+            await ensurePs1EmulatorsTable();
+            await writeOne().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_emulators_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            const next = [record, ...(Array.isArray(arr) ? arr.filter((x: any) => String(x?.id || "").toLowerCase() !== cleanId) : [])];
+            await safeKvPut(env, "ps1_emulators_v1", JSON.stringify(next));
+          } catch (_) {}
+        }
+        return record;
+      };
+
+      const formatEmulatorPayload = (e: any, origin: string) => {
+        const coreKey = String(e?.core_key || "").trim();
+        const biosKey = String(e?.bios_key || "").trim();
+        const coreUrlRaw = String(e?.core_url || "").trim();
+        const biosUrlRaw = String(e?.bios_url || "").trim();
+        const coreUrlResolved = coreKey
+          ? buildPs1GameDownloadUrl(origin, coreKey).replace(/%7Babi%7D/gi, "{abi}")
+          : (coreUrlRaw || (e?.core_file_name ? `https://buildbot.libretro.com/nightly/android/latest/{abi}/${String(e.core_file_name).trim()}.zip` : ""));
+        return {
+          id: String(e?.id || ""),
+          name: String(e?.name || ""),
+          short_name: String(e?.short_name || e?.id || "").toUpperCase(),
+          core_file_name: String(e?.core_file_name || ""),
+          core_key: coreKey,
+          core_url: coreUrlResolved,
+          core_file_size: Math.max(0, Number(e?.core_file_size || 0)),
+          bios_key: biosKey,
+          bios_url: biosKey ? buildPs1GameDownloadUrl(origin, biosKey) : biosUrlRaw,
+          bios_file_name: String(e?.bios_file_name || ""),
+          bios_file_size: Math.max(0, Number(e?.bios_file_size || 0)),
+          extensions: String(e?.extensions || ""),
+          accent_color: String(e?.accent_color || "#2563EB"),
+          requires_bios: Number(e?.requires_bios || 0) !== 0,
+          enabled: Number(e?.enabled ?? 1) !== 0,
+          is_builtin: Number(e?.is_builtin || 0) !== 0,
+          sort_order: Number(e?.sort_order ?? 100),
+          updated_by: String(e?.updated_by || ""),
+          updated_at: Number(e?.updated_at || 0)
+        };
+      };
+
+      // Public / Admin: GET /api/emulators & GET /api/admin/emulators
+      if ((url.pathname === "/api/emulators" || url.pathname === "/api/admin/emulators") && method === "GET") {
+        const isAdminPath = url.pathname === "/api/admin/emulators";
+        if (isAdminPath) {
+          const auth = await getAuthUser();
+          const adminCheck = await checkAdminAuthorized(auth);
+          if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        }
+        const list = await readPs1Emulators();
+        const filtered = isAdminPath ? list : list.filter((e) => Number(e?.enabled ?? 1) !== 0);
+        return json({
+          success: true,
+          emulators: filtered.map((e) => formatEmulatorPayload(e, url.origin))
+        });
+      }
+
+      // Admin: POST /api/admin/emulators - Create or update an emulator entry
+      if (url.pathname === "/api/admin/emulators" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const cleanId = String(body.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+        const name = String(body.name || "").trim().slice(0, 80);
+        const coreFileName = String(body.core_file_name || body.coreFileName || "").trim().slice(0, 120);
+        const coreUrlRaw = String(body.core_url || body.coreUrl || "").trim();
+        const biosUrlRaw = String(body.bios_url || body.biosUrl || "").trim();
+
+        if (!cleanId) return json({ error: "يرجى إدخال معرف المحاكي باللغة الإنجليزية (مثل: sega أو psp)" }, 400);
+        if (!name) return json({ error: "يرجى إدخال اسم المحاكي" }, 400);
+        if (coreUrlRaw && !isSafeHttpUrl(coreUrlRaw.replace(/\{abi\}/gi, "arm64-v8a"))) return json({ error: "رابط المحرك غير صالح" }, 400);
+        if (biosUrlRaw && !isSafeHttpUrl(biosUrlRaw)) return json({ error: "رابط BIOS غير صالح" }, 400);
+
+        const all = await readPs1Emulators();
+        const existing = all.find((x) => String(x.id).toLowerCase() === cleanId);
+        const finalCoreFile = coreFileName || existing?.core_file_name || `${cleanId}_libretro_android.so`;
+        const nextCoreUrl = body.core_url !== undefined || body.coreUrl !== undefined ? coreUrlRaw : (existing?.core_url || "");
+        const nextBiosUrl = body.bios_url !== undefined || body.biosUrl !== undefined ? biosUrlRaw : (existing?.bios_url || "");
+        const clearCoreKey = existing && (body.core_url !== undefined || body.coreUrl !== undefined) && nextCoreUrl !== formatEmulatorPayload(existing, url.origin).core_url;
+        const clearBiosKey = existing && (body.bios_url !== undefined || body.biosUrl !== undefined) && nextBiosUrl !== formatEmulatorPayload(existing, url.origin).bios_url;
+
+        const saved = await savePs1Emulator({
+          ...(existing || {}),
+          id: cleanId,
+          name,
+          short_name: String(body.short_name || body.shortName || existing?.short_name || cleanId.toUpperCase()).trim().slice(0, 16),
+          core_file_name: finalCoreFile,
+          core_key: clearCoreKey ? "" : (existing?.core_key || ""),
+          core_url: nextCoreUrl,
+          core_file_size: clearCoreKey ? 0 : (existing?.core_file_size || 0),
+          bios_key: clearBiosKey ? "" : (existing?.bios_key || ""),
+          bios_url: nextBiosUrl,
+          bios_file_size: clearBiosKey ? 0 : (existing?.bios_file_size || 0),
+          extensions: String(body.extensions ?? existing?.extensions ?? "zip").trim(),
+          accent_color: String(body.accent_color || body.accentColor || existing?.accent_color || "#2563EB").trim(),
+          requires_bios: body.requires_bios !== undefined ? Boolean(body.requires_bios) : Boolean(existing?.requires_bios),
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : (existing ? Number(existing.enabled ?? 1) !== 0 : true),
+          sort_order: body.sort_order !== undefined ? Number(body.sort_order) : (existing?.sort_order ?? 100),
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, emulator: formatEmulatorPayload(saved, url.origin) });
+      }
+
+      // Admin: POST /api/admin/emulators/:id/core/upload or /bios/upload
+      if (url.pathname.startsWith("/api/admin/emulators/") && method === "POST" && (url.pathname.endsWith("/core/upload") || url.pathname.endsWith("/bios/upload"))) {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const isCore = url.pathname.endsWith("/core/upload");
+        const prefix = "/api/admin/emulators/";
+        const suffix = isCore ? "/core/upload" : "/bios/upload";
+        const emuId = decodeURIComponent(url.pathname.slice(prefix.length, url.pathname.length - suffix.length)).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+        if (!emuId || emuId.includes("/")) return json({ error: "معرف المحاكي غير صالح" }, 400);
+
+        const all = await readPs1Emulators();
+        const existing = all.find((x) => String(x.id).toLowerCase() === emuId);
+        if (!existing) return json({ error: "المحاكي غير موجود" }, 404);
+
+        const fallbackName = isCore ? (existing.core_file_name || `${emuId}_libretro_android.so.zip`) : `${emuId}_bios.bin`;
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || fallbackName).trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || fallbackName;
+        const maxBytes = isCore ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
+        const minBytes = isCore ? 50 * 1024 : 256;
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        if (contentLength > maxBytes) return json({ error: isCore ? "حجم المحرك يجب ألا يتجاوز 64 ميجابايت" : "حجم BIOS يجب ألا يتجاوز 16 ميجابايت" }, 400);
+
+        const rawAbi = String(request.headers.get("X-Core-Abi") || url.searchParams.get("abi") || "").trim().toLowerCase();
+        const allowedAbis = new Set(["arm64-v8a", "armeabi-v7a", "x86_64", "x86"]);
+        const cleanAbi = isCore && allowedAbis.has(rawAbi) ? rawAbi : "";
+
+        const folder = isCore ? "ps1_games/cores" : "ps1_games/bios";
+        const r2Key = cleanAbi
+          ? `${folder}/${emuId}/${cleanAbi}/${safeName}`
+          : `${folder}/${emuId}_${Date.now()}_${safeName}`;
+        let fileSize = 0;
+        if (request.body && contentLength > 0) {
+          const putRes = await env.MEDIA_BUCKET.put(r2Key, request.body, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: { uploader: auth?.id || "admin", emulatorId: emuId, fileName: safeName, abi: cleanAbi || "any" }
+          });
+          fileSize = Number(putRes?.size || contentLength);
+        } else {
+          const buf = await request.arrayBuffer();
+          if (!buf || buf.byteLength < minBytes) return json({ error: "الملف فارغ أو غير صالح" }, 400);
+          if (buf.byteLength > maxBytes) return json({ error: isCore ? "حجم المحرك يجب ألا يتجاوز 64 ميجابايت" : "حجم BIOS يجب ألا يتجاوز 16 ميجابايت" }, 400);
+          await env.MEDIA_BUCKET.put(r2Key, buf, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: { uploader: auth?.id || "admin", emulatorId: emuId, fileName: safeName, abi: cleanAbi || "any" }
+          });
+          fileSize = buf.byteLength;
+        }
+
+        const oldKey = isCore ? String(existing.core_key || "") : String(existing.bios_key || "");
+        if (!cleanAbi && oldKey.startsWith("ps1_games/") && !oldKey.includes("{abi}") && oldKey !== r2Key) {
+          await env.MEDIA_BUCKET.delete(oldKey).catch(() => {});
+        }
+        const savedCoreKey = cleanAbi ? `${folder}/${emuId}/{abi}/${safeName}` : r2Key;
+        const saved = await savePs1Emulator({
+          ...existing,
+          ...(isCore
+            ? { core_key: savedCoreKey, core_url: buildPs1GameDownloadUrl(url.origin, savedCoreKey).replace(/%7Babi%7D/gi, "{abi}"), core_file_size: fileSize }
+            : { bios_key: r2Key, bios_url: buildPs1GameDownloadUrl(url.origin, r2Key), bios_file_name: safeName, bios_file_size: fileSize }),
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, emulator: formatEmulatorPayload(saved, url.origin) });
+      }
+
+      // Admin: POST /api/admin/emulators/sync-all - Mirror all official Libretro cores into R2 server-side
+      if (url.pathname === "/api/admin/emulators/sync-all" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const requestedIds = Array.isArray(body?.ids) ? new Set(body.ids.map((x: any) => String(x).toLowerCase())) : null;
+        const targets = (await readPs1Emulators()).filter((e) => !requestedIds || requestedIds.has(String(e.id).toLowerCase()));
+        const results: any[] = [];
+
+        for (const emu of targets) {
+          const coreFile = String(emu.core_file_name || "").trim();
+          if (!coreFile) continue;
+          const zipName = coreFile.endsWith(".zip") ? coreFile : `${coreFile}.zip`;
+          let uploadedAny = false;
+          let lastSize = 0;
+          for (const abi of ["arm64-v8a", "armeabi-v7a"]) {
+            const srcUrl = `https://buildbot.libretro.com/nightly/android/latest/${abi}/${zipName}`;
+            try {
+              const resp = await fetch(srcUrl);
+              if (!resp.ok) continue;
+              const ab = await resp.arrayBuffer();
+              if (!ab || ab.byteLength < 50 * 1024) continue;
+              const destKey = `ps1_games/cores/${emu.id}/${abi}/${zipName}`;
+              await env.MEDIA_BUCKET.put(destKey, ab, {
+                httpMetadata: { contentType: "application/zip" },
+                customMetadata: { emulatorId: emu.id, abi, source: "libretro_buildbot" }
+              });
+              uploadedAny = true;
+              lastSize = ab.byteLength;
+            } catch (_) {}
+          }
+          if (uploadedAny) {
+            const templateKey = `ps1_games/cores/${emu.id}/{abi}/${zipName}`;
+            await savePs1Emulator({
+              ...emu,
+              core_key: templateKey,
+              core_url: buildPs1GameDownloadUrl(url.origin, templateKey).replace(/%7Babi%7D/gi, "{abi}"),
+              core_file_size: lastSize,
+              enabled: 1,
+              updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+              updated_at: Date.now()
+            });
+            results.push({ id: emu.id, ok: true, size: lastSize });
+          } else {
+            results.push({ id: emu.id, ok: false });
+          }
+        }
+        const refreshed = await readPs1Emulators();
+        return json({
+          success: true,
+          synced: results,
+          emulators: refreshed.map((e) => formatEmulatorPayload(e, url.origin))
+        });
+      }
+
+      // Admin: DELETE /api/admin/emulators/:id
+      if (url.pathname.startsWith("/api/admin/emulators/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        const emuId = decodeURIComponent(url.pathname.slice("/api/admin/emulators/".length)).trim().toLowerCase();
+        if (!emuId || emuId.includes("/")) return json({ error: "معرف المحاكي غير صالح" }, 400);
+        if (emuId === "ps1") return json({ error: "لا يمكن حذف محاكي PS1 الأساسي، يمكنك تعطيله فقط" }, 400);
+
+        const all = await readPs1Emulators();
+        const existing = all.find((x) => String(x.id).toLowerCase() === emuId);
+        if (existing?.is_builtin) {
+          const disabled = await savePs1Emulator({ ...existing, enabled: 0, updated_by: adminCheck.resolvedEmail || "admin", updated_at: Date.now() });
+          return json({ success: true, disabled: true, emulator: formatEmulatorPayload(disabled, url.origin) });
+        }
+        if (env.DB) {
+          await ensurePs1EmulatorsTable();
+          await env.DB.prepare(`DELETE FROM ps1_emulators WHERE id = ?`).bind(emuId).run().catch(() => {});
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_emulators_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(arr)) {
+              await safeKvPut(env, "ps1_emulators_v1", JSON.stringify(arr.filter((x: any) => String(x?.id || "").toLowerCase() !== emuId)));
+            }
+          } catch (_) {}
+        }
+        if (env.MEDIA_BUCKET && existing) {
+          if (existing.core_key && String(existing.core_key).startsWith("ps1_games/")) await env.MEDIA_BUCKET.delete(String(existing.core_key)).catch(() => {});
+          if (existing.bios_key && String(existing.bios_key).startsWith("ps1_games/")) await env.MEDIA_BUCKET.delete(String(existing.bios_key)).catch(() => {});
+        }
+        return json({ success: true, deleted_id: emuId });
+      }
+
+      // =========================================================================
+      // GAMES ROOMS LOBBY (Create / List / Delete game rooms like TV/YouTube)
+      // =========================================================================
+      const ensurePs1RoomsTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS ps1_rooms (
+              room_id TEXT PRIMARY KEY,
+              room_code TEXT NOT NULL,
+              title TEXT NOT NULL,
+              platform TEXT DEFAULT 'ps1',
+              current_game_title TEXT DEFAULT '',
+              cover_url TEXT DEFAULT '',
+              host_id TEXT DEFAULT '',
+              host_name TEXT DEFAULT '',
+              privacy_mode TEXT DEFAULT 'PUBLIC',
+              members_count INTEGER DEFAULT 1,
+              created_at INTEGER NOT NULL
+            )`
+          ).run();
+        } catch (_) {}
+      };
+
+      const readPs1Rooms = async (): Promise<any[]> => {
+        const byId = new Map<string, any>();
+        if (env.DB) {
+          const queryAll = async () => {
+            const rows = await env.DB!.prepare(`SELECT * FROM ps1_rooms ORDER BY created_at DESC LIMIT 100`).all<any>();
+            for (const r of (rows?.results || []) as any[]) {
+              if (r?.room_id) byId.set(String(r.room_id), r);
+            }
+          };
+          try {
+            await queryAll();
+          } catch (_) {
+            await ensurePs1RoomsTable();
+            await queryAll().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_rooms_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(arr)) {
+              for (const r of arr) {
+                if (r?.room_id && !byId.has(String(r.room_id))) byId.set(String(r.room_id), r);
+              }
+            }
+          } catch (_) {}
+        }
+        return Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+      };
+
+      const savePs1Room = async (room: any) => {
+        if (env.DB) {
+          const writeOne = async () => {
+            await env.DB!.prepare(
+              `INSERT OR REPLACE INTO ps1_rooms (
+                room_id, room_code, title, platform, current_game_title, cover_url,
+                host_id, host_name, privacy_mode, members_count, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              room.room_id, room.room_code, room.title, room.platform, room.current_game_title,
+              room.cover_url, room.host_id, room.host_name, room.privacy_mode, room.members_count, room.created_at
+            ).run();
+          };
+          try {
+            await writeOne();
+          } catch (_) {
+            await ensurePs1RoomsTable();
+            await writeOne().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_rooms_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            const next = [room, ...(Array.isArray(arr) ? arr.filter((x: any) => x?.room_id !== room.room_id) : [])]
+              .sort((a: any, b: any) => Number(b?.created_at || 0) - Number(a?.created_at || 0))
+              .slice(0, 100);
+            await safeKvPut(env, "ps1_rooms_v1", JSON.stringify(next));
+          } catch (_) {}
+        }
+      };
+
+      // GET /api/ps1/rooms - List active game rooms
+      if (url.pathname === "/api/ps1/rooms" && method === "GET") {
+        const rows = await readPs1Rooms();
+        return json({ success: true, rooms: rows });
+      }
+
+      // POST /api/ps1/rooms - Create a new game room
+      if (url.pathname === "/api/ps1/rooms" && method === "POST") {
+        const auth = await getAuthUser();
+        const body = await request.json<any>().catch(() => ({}));
+        const title = String(body.title || "").trim().slice(0, 80);
+        if (!title) return json({ error: "يرجى إدخال اسم غرفة الألعاب" }, 400);
+
+        const platform = String(body.platform || body.emulator_id || "ps1").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "ps1";
+        const privacyRaw = String(body.privacy_mode || body.privacyMode || "PUBLIC").trim().toUpperCase();
+        const privacyMode = (privacyRaw === "PRIVATE" || privacyRaw === "FRIENDS") ? privacyRaw : "PUBLIC";
+        const currentGameTitle = String(body.current_game_title || body.currentGameTitle || "").trim().slice(0, 80);
+        const coverUrl = String(body.cover_url || body.coverUrl || "").trim();
+        if (coverUrl && !isSafeHttpUrl(coverUrl)) return json({ error: "رابط الغلاف غير صالح" }, 400);
+
+        const now = Date.now();
+        const randNum = Math.floor(1000 + Math.random() * 9000);
+        const roomId = `gm_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const roomCode = `#GM-${randNum}`;
+        const hostId = String(auth?.id || body.host_id || "").trim();
+        const hostName = String(auth?.username || body.host_name || "لاعب المحلة").trim().slice(0, 60);
+
+        const room = {
+          room_id: roomId,
+          room_code: roomCode,
+          title,
+          platform,
+          current_game_title: currentGameTitle,
+          cover_url: coverUrl,
+          host_id: hostId,
+          host_name: hostName,
+          privacy_mode: privacyMode,
+          members_count: 1,
+          created_at: now
+        };
+        await savePs1Room(room);
+        return json({ success: true, room });
+      }
+
+      // DELETE /api/ps1/rooms/:roomId - Delete/end game room (Host or Admin)
+      if (url.pathname.startsWith("/api/ps1/rooms/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        const targetRoomId = decodeURIComponent(url.pathname.slice("/api/ps1/rooms/".length)).trim();
+        if (!targetRoomId || targetRoomId.includes("/")) return json({ error: "معرف الغرفة غير صالح" }, 400);
+
+        const existing = (await readPs1Rooms()).find((r) => String(r?.room_id) === targetRoomId);
+        const isHostOwner = auth && existing && existing.host_id && String(existing.host_id).toLowerCase() === String(auth.id).toLowerCase();
+        if (!adminCheck.allowed && !isHostOwner) {
+          return json({ error: "غير مصرح لك بحذف هذه الغرفة" }, 403);
+        }
+
+        if (env.DB) {
+          await ensurePs1RoomsTable();
+          await env.DB.prepare(`DELETE FROM ps1_rooms WHERE room_id = ?`).bind(targetRoomId).run().catch(() => {});
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_rooms_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(arr)) {
+              await safeKvPut(env, "ps1_rooms_v1", JSON.stringify(arr.filter((x: any) => String(x?.room_id) !== targetRoomId)));
+            }
+          } catch (_) {}
+        }
+        return json({ success: true, deleted_id: targetRoomId });
       }
 
       // Admin: GET /api/admin/media - List R2 objects & storage usage (normalized URLs + categorized)

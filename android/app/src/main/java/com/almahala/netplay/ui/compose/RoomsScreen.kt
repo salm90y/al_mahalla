@@ -303,7 +303,7 @@ fun RoomsScreen(
             RoomType.MOVIES_SERIES -> if (allowMovies) navController.navigate("movies_lobby")
             RoomType.TV_CHANNELS -> if (allowTv) navController.navigate("tv_lobby")
             RoomType.M3U_ADMIN -> if (hasM3uAccess) navController.navigate("m3u_lobby")
-            RoomType.PS1_GAMES -> navController.navigate("ps1_room") { launchSingleTop = true }
+            RoomType.PS1_GAMES -> navController.navigate("ps1_lobby") { launchSingleTop = true }
         }
     }
 

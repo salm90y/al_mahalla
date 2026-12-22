@@ -10,20 +10,39 @@ class CoreManager(private val context: Context) {
     private val tag = "CoreManager"
     private var isCoreLoaded = false
     private var isGameLoaded = false
+    private var loadedCoreId = ""
     private var lastUserError = ""
     /**
-     * Extracts the matching official Libretro PS1 core from APK assets and loads it
-     * only when a game is actually started. This avoids relying on nativeLibraryDir,
-     * where the dynamically loaded Libretro core is not guaranteed to be packaged.
+     * Extracts or downloads the matching official Libretro Android core
+     * (PS1, Sega Genesis/Mega Drive, SNES, NES, GBA, or custom) and loads it
+     * only when a game is actually started.
      */
-    fun loadCore(customCoreUrl: String = ""): Boolean {
+    fun loadCore(
+        customCoreUrl: String = "",
+        emulatorId: String = "ps1",
+        coreFileName: String = "pcsx_rearmed_libretro_android.so"
+    ): Boolean {
         lastUserError = ""
+        val cleanEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }
+        val cleanCoreName = File(coreFileName.trim().ifBlank { "${cleanEmuId}_libretro_android.so" }).name
+            .let { if (it.endsWith(".so", true)) it else "$it.so" }
+
+        if (isCoreLoaded && loadedCoreId == cleanEmuId) {
+            return true
+        }
+        if (isCoreLoaded || isGameLoaded) {
+            runCatching { NativeCoreBridge.safeUnloadGame() }
+            isGameLoaded = false
+            isCoreLoaded = false
+            loadedCoreId = ""
+        }
+
         if (!NativeCoreBridge.ensureLoaded()) {
-            lastUserError = "تعذر تحميل جسر محرك PS1"
+            lastUserError = "تعذر تحميل جسر المحاكي"
             return false
         }
-val systemDir = File(context.filesDir, "system")
-val saveDir = File(context.filesDir, "saves")
+        val systemDir = File(context.filesDir, "system")
+        val saveDir = File(context.filesDir, "saves")
         if (!systemDir.exists() && !systemDir.mkdirs()) {
             lastUserError = "تعذر إنشاء مجلد BIOS"
             return false
@@ -33,19 +52,18 @@ val saveDir = File(context.filesDir, "saves")
             return false
         }
         if (!NativeCoreBridge.safeSetDirectories(systemDir.absolutePath, saveDir.absolutePath)) {
-            lastUserError = NativeCoreBridge.lastError().ifBlank { "تعذر إعداد مجلدات محرك PS1" }
+            lastUserError = NativeCoreBridge.lastError().ifBlank { "تعذر إعداد مجلدات المحاكي" }
             return false
         }
-val abi = selectSupportedAbi()
-val coreDir = File(context.filesDir, "cores")
+        val abi = selectSupportedAbi()
+        val coreDir = File(context.filesDir, "cores")
         if (!coreDir.exists() && !coreDir.mkdirs()) {
-            lastUserError = "تعذر إنشاء مجلد محرك PS1"
+            lastUserError = "تعذر إنشاء مجلد المحركات"
             return false
         }
-val packagedCore = File(coreDir, "pcsx_rearmed_libretro_android.so")
-        // If core is already downloaded or extracted and valid, use it directly
-if (!packagedCore.isFile || packagedCore.length() < 100_000L) {
-            val assetName = "cores/$abi/pcsx_rearmed_libretro_android.so"
+        val packagedCore = File(coreDir, cleanCoreName)
+        if (!packagedCore.isFile || packagedCore.length() < 50_000L) {
+            val assetName = "cores/$abi/$cleanCoreName"
             var assetExtracted = false
             try {
                 context.assets.open(assetName).use { input ->
@@ -56,35 +74,53 @@ if (!packagedCore.isFile || packagedCore.length() < 100_000L) {
                 assetExtracted = true
             } catch (_: Exception) {
                 // Not in assets - download on demand
-}
+            }
             if (!assetExtracted) {
-                val success = downloadCoreSync(packagedCore, abi, customCoreUrl)
+                val success = downloadCoreSync(packagedCore, abi, customCoreUrl, cleanEmuId, cleanCoreName)
                 if (!success) {
-                    lastUserError = "جاري تحميل محرك PS1 لأول مرة، يرجى التحقق من اتصال الإنترنت"
+                    lastUserError = "جاري تحميل محرك ${cleanEmuId.uppercase()} لأول مرة، يرجى التحقق من اتصال الإنترنت"
                     return false
                 }
             }
         }
         if (!packagedCore.isFile || packagedCore.length() == 0L) {
-            lastUserError = "محرك PS1 داخل التطبيق تالف أو فارغ"
+            lastUserError = "محرك ${cleanEmuId.uppercase()} تالف أو فارغ"
             Log.e(tag, lastUserError)
             return false
         }
         isCoreLoaded = NativeCoreBridge.safeLoadCore(packagedCore.absolutePath)
-        if (!isCoreLoaded) {
-            lastUserError = NativeCoreBridge.lastError().ifBlank { "تعذر تهيئة محرك PS1" }
+        if (!isCoreLoaded && customCoreUrl.isNotBlank()) {
+            // Custom core failed (possibly wrong ABI) — re-fetch exact matching ABI from Libretro buildbot
+            runCatching { packagedCore.delete() }
+            if (downloadCoreSync(packagedCore, abi, "", cleanEmuId, cleanCoreName)) {
+                isCoreLoaded = NativeCoreBridge.safeLoadCore(packagedCore.absolutePath)
+            }
+        }
+        if (isCoreLoaded) {
+            loadedCoreId = cleanEmuId
+        } else {
+            lastUserError = NativeCoreBridge.lastError().ifBlank { "تعذر تهيئة محرك ${cleanEmuId.uppercase()}" }
             Log.e(tag, lastUserError)
         }
         return isCoreLoaded
     }
-    private fun downloadCoreSync(targetFile: File, abi: String, customCoreUrl: String = ""): Boolean {
-        // Try Admin-configured core URL first, then Cloudflare R2 edge storage, then official mirror
-        val r2UrlStr = "https://api.ahmed1986y.com/r2/ps1-core/pcsx_rearmed_libretro_android.so.zip"
-        val fallbackUrlStr = "https://buildbot.libretro.com/nightly/android/latest/$abi/pcsx_rearmed_libretro_android.so.zip"
+    private fun downloadCoreSync(
+        targetFile: File,
+        abi: String,
+        customCoreUrl: String = "",
+        emulatorId: String = "ps1",
+        coreFileName: String = "pcsx_rearmed_libretro_android.so"
+    ): Boolean {
+        val cleanCoreName = if (coreFileName.endsWith(".so", true)) coreFileName else "$coreFileName.so"
+        val r2Ps1UrlStr = "https://api.ahmed1986y.com/r2/ps1-core/pcsx_rearmed_libretro_android.so.zip"
+        val buildbotUrlStr = "https://buildbot.libretro.com/nightly/android/latest/$abi/$cleanCoreName.zip"
+        val resolvedCustomUrl = customCoreUrl.trim()
+            .replace("{abi}", abi, ignoreCase = true)
+            .replace("%7Babi%7D", abi, ignoreCase = true)
         val candidates = buildList {
-            if (customCoreUrl.isNotBlank()) add(customCoreUrl.trim())
-            add(r2UrlStr)
-            add(fallbackUrlStr)
+            if (resolvedCustomUrl.isNotBlank()) add(resolvedCustomUrl)
+            if (emulatorId.equals("ps1", ignoreCase = true)) add(r2Ps1UrlStr)
+            add(buildbotUrlStr)
         }.distinct()
 
         for (urlStr in candidates) {
@@ -155,40 +191,44 @@ private fun selectSupportedAbi(): String {
             }
         }
     }
-    fun loadGame(romPath: String, customCoreUrl: String = ""): Boolean {
+    fun loadGame(
+        romPath: String,
+        customCoreUrl: String = "",
+        emulatorId: String = "ps1",
+        coreFileName: String = "pcsx_rearmed_libretro_android.so"
+    ): Boolean {
         lastUserError = ""
-        if (!isCoreLoaded && !loadCore(customCoreUrl)) return false
-        val file = File(romPath)
-        if (!file.isFile || file.length() < 2352L) {
-            lastUserError = "ملف صورة القرص غير صالح أو ناقص"
+        val cleanEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }
+        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(customCoreUrl, cleanEmuId, coreFileName)) {
             return false
         }
-val actualPath = when (file.extension.lowercase()) {
-            "img" -> {
-                val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
-                if (!cue.isFile || cue.length() == 0L) {
-                    if (!createCueForRawPs1Image(file, cue)) {
-                        lastUserError = "تعذر إنشاء ملف CUE لصورة القرص"
-                        return false
+        val file = File(romPath)
+        val minBytes = if (cleanEmuId == "ps1") 2352L else 1024L
+        if (!file.isFile || file.length() < minBytes) {
+            lastUserError = "ملف اللعبة غير صالح أو ناقص"
+            return false
+        }
+        val ext = file.extension.lowercase()
+        val actualPath = if (cleanEmuId == "ps1") {
+            when (ext) {
+                "img", "bin" -> {
+                    val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
+                    if (!cue.isFile || cue.length() == 0L) {
+                        if (!createCueForRawPs1Image(file, cue)) {
+                            lastUserError = "تعذر إنشاء ملف CUE لصورة القرص"
+                            return false
+                        }
                     }
+                    cue.absolutePath
                 }
-                cue.absolutePath
-            }
-            "bin" -> {
-                val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
-                if (!cue.isFile || cue.length() == 0L) {
-                    if (!createCueForRawPs1Image(file, cue)) {
-                        lastUserError = "تعذر إنشاء ملف CUE لصورة القرص"
-                        return false
-                    }
+                "cue", "ccd", "iso", "chd", "pbp", "m3u" -> file.absolutePath
+                else -> {
+                    lastUserError = "صيغة PS1 غير مدعومة: .$ext"
+                    return false
                 }
-                cue.absolutePath
             }
-            "cue", "ccd", "iso", "chd", "pbp", "m3u" -> file.absolutePath
-            else -> {
-                lastUserError = "صيغة PS1 غير مدعومة: .${file.extension}"
-                return false
-            }
+        } else {
+            file.absolutePath
         }
         isGameLoaded = NativeCoreBridge.safeLoadGame(actualPath)
         if (!isGameLoaded) {
@@ -254,5 +294,6 @@ private fun createCueForRawPs1Image(imageFile: File, cueFile: File): Boolean {
         if (isGameLoaded || isCoreLoaded) NativeCoreBridge.safeUnloadGame()
         isGameLoaded = false
         isCoreLoaded = false
+        loadedCoreId = ""
     }
 }

@@ -293,8 +293,29 @@ data class AdminPs1GameItem(
     val fileName: String = "",
     val fileSize: Long = 0L,
     val category: String = "كلاسيك",
+    val platform: String = "ps1",
     val publishedBy: String = "",
     val createdAt: Long = 0L
+)
+
+data class AdminEmulatorItem(
+    val id: String,
+    val name: String,
+    val shortName: String = "",
+    val coreFileName: String = "",
+    val coreKey: String = "",
+    val coreUrl: String = "",
+    val coreFileSize: Long = 0L,
+    val biosKey: String = "",
+    val biosUrl: String = "",
+    val biosFileName: String = "",
+    val biosFileSize: Long = 0L,
+    val extensions: String = "",
+    val accentColor: String = "#2563EB",
+    val requiresBios: Boolean = false,
+    val enabled: Boolean = true,
+    val isBuiltin: Boolean = false,
+    val updatedAt: Long = 0L
 )
 
 data class AdminPs1EmulatorConfig(

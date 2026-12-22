@@ -6,8 +6,10 @@ import android.os.Looper
 import com.almahala.netplay.network.CloudflareClient
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,10 +27,41 @@ data class Ps1GameItem(
     val fileName: String = "",
     val fileSize: Long = 0L,
     val category: String = "كلاسيك",
+    val platform: String = "ps1",
     val createdAt: Long = 0L,
     val localPath: String = "",
     val localCoverPath: String = "",
     val isDownloaded: Boolean = false
+)
+
+data class EmulatorPlatform(
+    val id: String,
+    val name: String,
+    val shortName: String,
+    val coreFileName: String,
+    val coreUrl: String = "",
+    val biosUrl: String = "",
+    val biosFileName: String = "",
+    val biosFileSize: Long = 0L,
+    val extensions: String = "",
+    val accentColorHex: String = "#2563EB",
+    val requiresBios: Boolean = false,
+    val enabled: Boolean = true,
+    val updatedAt: Long = 0L
+)
+
+data class Ps1RoomItem(
+    val roomId: String,
+    val roomCode: String,
+    val title: String,
+    val platform: String = "ps1",
+    val currentGameTitle: String = "",
+    val coverUrl: String = "",
+    val hostId: String = "",
+    val hostName: String = "لاعب المحلة",
+    val privacyMode: RoomPrivacyMode = RoomPrivacyMode.PUBLIC,
+    val membersCount: Int = 1,
+    val createdAt: Long = 0L
 )
 
 data class Ps1EmulatorConfig(
@@ -50,10 +83,17 @@ object Ps1GamesManager {
     private const val KEY_DOWNLOADED = "downloaded_games_v1"
     private const val KEY_CATALOG_CACHE = "catalog_games_cache_v1"
     private const val KEY_EMU_CONFIG = "emulator_config_v1"
+    private const val KEY_EMULATORS_CACHE = "emulators_registry_v1"
+    private const val KEY_ROOMS_CACHE = "ps1_rooms_local_v1"
     private const val KEY_SYNCED_BIOS_SIG = "synced_bios_sig_v1"
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val supportedExtensions = setOf("bin", "iso", "chd", "pbp", "cue", "img", "ccd", "m3u")
+    private val supportedExtensions = setOf(
+        "bin", "iso", "chd", "pbp", "cue", "img", "ccd", "m3u",
+        "md", "gen", "smd", "sms", "gg", "smc", "sfc", "fig",
+        "nes", "fds", "gba", "gbc", "gb", "n64", "z64", "v64",
+        "a26", "cso", "7z", "zip"
+    )
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -107,6 +147,7 @@ object Ps1GamesManager {
         put("file_name", item.fileName)
         put("file_size", item.fileSize)
         put("category", item.category)
+        put("platform", item.platform)
         put("created_at", item.createdAt)
         put("local_path", item.localPath)
         put("local_cover_path", item.localCoverPath)
@@ -123,13 +164,14 @@ object Ps1GamesManager {
         val exists = localFile != null && localFile.isFile && localFile.length() > 0L
         return Ps1GameItem(
             id = o.optString("id"),
-            title = o.optString("title").ifBlank { o.optString("file_name", "لعبة PS1") },
+            title = o.optString("title").ifBlank { o.optString("file_name", "لعبة") },
             description = o.optString("description"),
             coverUrl = coverUrl,
             romUrl = romUrl,
             fileName = o.optString("file_name").ifBlank { o.optString("fileName") },
             fileSize = o.optLong("file_size", o.optLong("fileSize", localFile?.length() ?: 0L)),
             category = o.optString("category", "كلاسيك").ifBlank { "كلاسيك" },
+            platform = o.optString("platform", "ps1").trim().lowercase().ifBlank { "ps1" },
             createdAt = o.optLong("created_at", o.optLong("createdAt", 0L)),
             localPath = if (exists) localPath else "",
             localCoverPath = o.optString("local_cover_path"),
@@ -515,5 +557,333 @@ object Ps1GamesManager {
                 }
             }
         })
+    }
+
+    // =========================================================================
+    // MULTI-CONSOLE EMULATORS REGISTRY (PS1, Sega, SNES, NES, GBA, Custom)
+    // =========================================================================
+    fun getBuiltinEmulators(): List<EmulatorPlatform> = listOf(
+        EmulatorPlatform("ps1", "بلايستيشن 1 (PS1)", "PS1", "pcsx_rearmed_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/pcsx_rearmed_libretro_android.so.zip", extensions = "bin,iso,chd,pbp,cue,img,ccd,m3u", accentColorHex = "#2563EB", requiresBios = true),
+        EmulatorPlatform("genesis", "سيجا ميجا درايف", "Sega", "genesis_plus_gx_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/genesis_plus_gx_libretro_android.so.zip", extensions = "md,gen,smd,bin,zip,sms,gg", accentColorHex = "#0EA5E9"),
+        EmulatorPlatform("snes", "سوبر نينتندو", "SNES", "snes9x_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/snes9x_libretro_android.so.zip", extensions = "smc,sfc,fig,zip", accentColorHex = "#7C3AED"),
+        EmulatorPlatform("nes", "نينتندو كلاسيك", "NES", "fceumm_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/fceumm_libretro_android.so.zip", extensions = "nes,fds,zip", accentColorHex = "#DC2626"),
+        EmulatorPlatform("gba", "جيم بوي أدفانس", "GBA", "mgba_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/mgba_libretro_android.so.zip", extensions = "gba,gbc,gb,zip", accentColorHex = "#059669"),
+        EmulatorPlatform("gbc", "جيم بوي كولر", "GBC", "gambatte_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/gambatte_libretro_android.so.zip", extensions = "gb,gbc,zip", accentColorHex = "#10B981"),
+        EmulatorPlatform("n64", "نينتندو 64", "N64", "mupen64plus_next_gles3_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/mupen64plus_next_gles3_libretro_android.so.zip", extensions = "n64,z64,v64,zip", accentColorHex = "#F59E0B"),
+        EmulatorPlatform("atari2600", "أتاري 2600", "Atari", "stella_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/stella_libretro_android.so.zip", extensions = "a26,bin,zip", accentColorHex = "#EA580C"),
+        EmulatorPlatform("psp", "بلايستيشن بورتابل", "PSP", "ppsspp_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/ppsspp_libretro_android.so.zip", extensions = "iso,cso,pbp", accentColorHex = "#4F46E5"),
+        EmulatorPlatform("arcade", "ألعاب الآركيد", "Arcade", "fbneo_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/fbneo_libretro_android.so.zip", extensions = "zip,7z", accentColorHex = "#DB2777")
+    )
+
+    private fun parseEmulatorJson(o: JSONObject, baseUrl: String): EmulatorPlatform {
+        val rawCore = o.optString("core_url").trim()
+        val rawBios = o.optString("bios_url").trim()
+        return EmulatorPlatform(
+            id = o.optString("id").trim().lowercase(),
+            name = o.optString("name").ifBlank { o.optString("id").uppercase() },
+            shortName = o.optString("short_name").ifBlank { o.optString("id").uppercase() },
+            coreFileName = o.optString("core_file_name").ifBlank { "${o.optString("id")}_libretro_android.so" },
+            coreUrl = if (rawCore.startsWith("/")) "$baseUrl$rawCore" else rawCore,
+            biosUrl = if (rawBios.startsWith("/")) "$baseUrl$rawBios" else rawBios,
+            biosFileName = o.optString("bios_file_name"),
+            biosFileSize = o.optLong("bios_file_size", 0L),
+            extensions = o.optString("extensions"),
+            accentColorHex = o.optString("accent_color", "#2563EB").ifBlank { "#2563EB" },
+            requiresBios = o.optBoolean("requires_bios", false),
+            enabled = o.optBoolean("enabled", true),
+            updatedAt = o.optLong("updated_at", 0L)
+        )
+    }
+
+    fun getCachedEmulators(context: Context): List<EmulatorPlatform> {
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val raw = prefs(context).getString(KEY_EMULATORS_CACHE, null)
+        if (raw.isNullOrBlank()) return getBuiltinEmulators()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<EmulatorPlatform>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val emu = parseEmulatorJson(obj, baseUrl)
+                if (emu.id.isNotBlank() && emu.enabled) list.add(emu)
+            }
+            if (list.isEmpty()) getBuiltinEmulators() else list
+        }.getOrDefault(getBuiltinEmulators())
+    }
+
+    fun fetchEmulators(
+        context: Context,
+        onComplete: (List<EmulatorPlatform>) -> Unit
+    ) {
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val reqBuilder = Request.Builder().url("$baseUrl/api/emulators").get()
+        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                val cached = getCachedEmulators(context)
+                mainHandler.post { onComplete(cached) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val cached = getCachedEmulators(context)
+                    mainHandler.post { onComplete(cached) }
+                    return
+                }
+                try {
+                    val arr = JSONObject(bodyStr).optJSONArray("emulators") ?: JSONArray()
+                    val list = mutableListOf<EmulatorPlatform>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val emu = parseEmulatorJson(obj, baseUrl)
+                        if (emu.id.isNotBlank() && emu.enabled) {
+                            list.add(emu)
+                            // Silently sync emulator-specific BIOS if provided by Admin
+                            if (emu.biosUrl.isNotBlank()) {
+                                val fallbackExt = if (emu.biosFileName.endsWith(".zip", true)) ".zip" else ".bin"
+                                val safeName = sanitizeFileName(emu.biosFileName.ifBlank { "${emu.id}_bios$fallbackExt" }, fallbackExt)
+                                val sysDir = File(context.filesDir, "system").apply { if (!exists()) mkdirs() }
+                                val target = File(sysDir, safeName)
+                                val sigKey = "synced_bios_${emu.id}"
+                                val sig = "${emu.biosUrl}|${emu.biosFileSize}|${emu.updatedAt}"
+                                if (!target.isFile || target.length() < 256L || prefs(context).getString(sigKey, "") != sig) {
+                                    runCatching {
+                                        httpClient.newCall(Request.Builder().url(emu.biosUrl).get().build()).execute().use { bResp ->
+                                            if (bResp.isSuccessful) {
+                                                val bytes = bResp.body?.bytes()
+                                                if (bytes != null && bytes.size >= 256) {
+                                                    target.writeBytes(bytes)
+                                                    if (safeName.endsWith(".zip", true)) {
+                                                        val sysCanonical = sysDir.canonicalPath + File.separator
+                                                        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                                                            var entry = zis.nextEntry
+                                                            while (entry != null) {
+                                                                if (!entry.isDirectory) {
+                                                                    val entryName = File(entry.name).name
+                                                                    if (entryName.isNotBlank()) {
+                                                                        val outFile = File(sysDir, entryName)
+                                                                        if (outFile.canonicalPath.startsWith(sysCanonical)) {
+                                                                            outFile.outputStream().use { zis.copyTo(it) }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                zis.closeEntry()
+                                                                entry = zis.nextEntry
+                                                            }
+                                                        }
+                                                    }
+                                                    prefs(context).edit().putString(sigKey, sig).apply()
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prefs(context).edit().putString(KEY_EMULATORS_CACHE, arr.toString()).apply()
+                    val result = if (list.isEmpty()) getBuiltinEmulators() else list
+                    mainHandler.post { onComplete(result) }
+                } catch (_: Throwable) {
+                    val cached = getCachedEmulators(context)
+                    mainHandler.post { onComplete(cached) }
+                }
+            }
+        })
+    }
+
+    // =========================================================================
+    // GAMES ROOMS LOBBY (Create / List / Delete / Join by Code)
+    // =========================================================================
+    private fun roomToJson(r: Ps1RoomItem): JSONObject = JSONObject().apply {
+        put("room_id", r.roomId)
+        put("room_code", r.roomCode)
+        put("title", r.title)
+        put("platform", r.platform)
+        put("current_game_title", r.currentGameTitle)
+        put("cover_url", r.coverUrl)
+        put("host_id", r.hostId)
+        put("host_name", r.hostName)
+        put("privacy_mode", r.privacyMode.name)
+        put("members_count", r.membersCount)
+        put("created_at", r.createdAt)
+    }
+
+    private fun roomFromJson(o: JSONObject): Ps1RoomItem {
+        val priv = when (o.optString("privacy_mode", "PUBLIC").uppercase()) {
+            "PRIVATE" -> RoomPrivacyMode.PRIVATE
+            "FRIENDS" -> RoomPrivacyMode.FRIENDS
+            else -> RoomPrivacyMode.PUBLIC
+        }
+        return Ps1RoomItem(
+            roomId = o.optString("room_id").ifBlank { o.optString("roomId") },
+            roomCode = o.optString("room_code").ifBlank { o.optString("roomCode", "#GM-0000") },
+            title = o.optString("title").ifBlank { "غرفة ألعاب" },
+            platform = o.optString("platform", "ps1").trim().lowercase().ifBlank { "ps1" },
+            currentGameTitle = o.optString("current_game_title").ifBlank { o.optString("currentGameTitle") },
+            coverUrl = o.optString("cover_url").ifBlank { o.optString("coverUrl") },
+            hostId = o.optString("host_id").ifBlank { o.optString("hostId") },
+            hostName = o.optString("host_name").ifBlank { o.optString("hostName", "لاعب المحلة") },
+            privacyMode = priv,
+            membersCount = o.optInt("members_count", 1).coerceAtLeast(1),
+            createdAt = o.optLong("created_at", 0L)
+        )
+    }
+
+    fun loadRoomsLocally(context: Context): List<Ps1RoomItem> {
+        val raw = prefs(context).getString(KEY_ROOMS_CACHE, "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { roomFromJson(it) }?.takeIf { it.roomId.isNotBlank() }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveRoomsLocally(context: Context, list: List<Ps1RoomItem>) {
+        val arr = JSONArray()
+        list.take(100).forEach { arr.put(roomToJson(it)) }
+        prefs(context).edit().putString(KEY_ROOMS_CACHE, arr.toString()).apply()
+    }
+
+    fun fetchRooms(context: Context, onComplete: (List<Ps1RoomItem>) -> Unit) {
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/rooms").get()
+        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                val local = loadRoomsLocally(context)
+                mainHandler.post { onComplete(local) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val local = loadRoomsLocally(context)
+                    mainHandler.post { onComplete(local) }
+                    return
+                }
+                try {
+                    val arr = JSONObject(bodyStr).optJSONArray("rooms") ?: JSONArray()
+                    val remote = (0 until arr.length()).mapNotNull { i ->
+                        arr.optJSONObject(i)?.let { roomFromJson(it) }?.takeIf { it.roomId.isNotBlank() }
+                    }
+                    saveRoomsLocally(context, remote)
+                    mainHandler.post { onComplete(remote) }
+                } catch (_: Throwable) {
+                    val local = loadRoomsLocally(context)
+                    mainHandler.post { onComplete(local) }
+                }
+            }
+        })
+    }
+
+    fun createRoom(
+        context: Context,
+        title: String,
+        platform: String,
+        privacyMode: RoomPrivacyMode,
+        currentGameTitle: String = "",
+        coverUrl: String = "",
+        callback: (success: Boolean, room: Ps1RoomItem?, error: String?) -> Unit
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            callback(false, null, "يرجى إدخال اسم الغرفة")
+            return
+        }
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val payload = JSONObject().apply {
+            put("title", cleanTitle)
+            put("platform", platform.trim().lowercase().ifBlank { "ps1" })
+            put("privacy_mode", privacyMode.name)
+            put("current_game_title", currentGameTitle.trim())
+            put("cover_url", coverUrl.trim())
+            put("host_id", CloudflareClient.getCurrentUserId(context))
+            put("host_name", CloudflareClient.getCurrentUsername(context).ifBlank { "لاعب المحلة" })
+        }
+        val reqBuilder = Request.Builder()
+            .url("$baseUrl/api/ps1/rooms")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "تعذر إنشاء الغرفة: تحقق من اتصال الإنترنت") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(bodyStr).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "تعذر إنشاء الغرفة (${response.code})" }
+                    mainHandler.post { callback(false, null, err) }
+                    return
+                }
+                val room = runCatching {
+                    JSONObject(bodyStr).optJSONObject("room")?.let { roomFromJson(it) }
+                }.getOrNull()
+                if (room != null) {
+                    val updated = listOf(room) + loadRoomsLocally(context).filterNot { it.roomId == room.roomId }
+                    saveRoomsLocally(context, updated)
+                    mainHandler.post { callback(true, room, null) }
+                } else {
+                    mainHandler.post { callback(false, null, "استجابة إنشاء الغرفة غير صالحة") }
+                }
+            }
+        })
+    }
+
+    fun deleteRoom(
+        context: Context,
+        roomId: String,
+        callback: (success: Boolean, message: String) -> Unit
+    ) {
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/rooms/${android.net.Uri.encode(roomId)}").delete()
+        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, "تعذر حذف الغرفة: تحقق من الإنترنت") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = response.use { it.body?.string() ?: "{}" }
+                if (response.isSuccessful) {
+                    saveRoomsLocally(context, loadRoomsLocally(context).filterNot { it.roomId == roomId })
+                    mainHandler.post { callback(true, "تم حذف وإنهاء الغرفة بنجاح") }
+                } else {
+                    val err = runCatching { JSONObject(bodyStr).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "غير مصرح لك بحذف هذه الغرفة" }
+                    mainHandler.post { callback(false, err) }
+                }
+            }
+        })
+    }
+
+    fun verifyRoomByCode(
+        context: Context,
+        inputCode: String,
+        onFound: (Ps1RoomItem) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val normalized = inputCode.trim().uppercase().let { if (it.startsWith("#")) it else "#$it" }
+        fetchRooms(context) { rooms ->
+            val combined = (rooms + loadRoomsLocally(context)).distinctBy { it.roomId }
+            val match = combined.firstOrNull {
+                val c = it.roomCode.trim().uppercase().let { s -> if (s.startsWith("#")) s else "#$s" }
+                c == normalized || c.removePrefix("#") == normalized.removePrefix("#")
+            }
+            if (match != null) onFound(match)
+            else onError("لم يتم العثور على غرفة ألعاب بالكود ($normalized)")
+        }
     }
 }

@@ -1,0 +1,231 @@
+{
+  "version": 1,
+  "emulators": [
+    {
+      "id": "ps1",
+      "name": "بلايستيشن 1 (PS1)",
+      "short_name": "PS1",
+      "core_file_name": "pcsx_rearmed_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/pcsx_rearmed_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/pcsx_rearmed_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/pcsx_rearmed_libretro_android.so.zip",
+      "extensions": "bin,iso,chd,pbp,cue,img,ccd,m3u",
+      "accent_color": "#2563EB",
+      "requires_bios": true,
+      "sort_order": 1,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/pcsx_rearmed_libretro_android.so.zip",
+          "size": 515649,
+          "sha256": "9a95a57a2f1ad0df50ad6cc7c9f1bb1b6cd107ea6deef9f1ef0c898119550dbf",
+          "so_entry": "pcsx_rearmed_libretro_android.so"
+        },
+        "armeabi-v7a": {
+          "asset_path": "cores/armeabi-v7a/pcsx_rearmed_libretro_android.so.zip",
+          "size": 521288,
+          "sha256": "226247645bba5922709b66ebd2cdeb7620bb81e3aa4f5c1bac286f658701cb5c",
+          "so_entry": "pcsx_rearmed_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "genesis",
+      "name": "سيجا ميجا درايف (Sega Genesis)",
+      "short_name": "Sega",
+      "core_file_name": "genesis_plus_gx_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/genesis_plus_gx_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/genesis_plus_gx_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/genesis_plus_gx_libretro_android.so.zip",
+      "extensions": "md,gen,smd,bin,zip,sms,gg",
+      "accent_color": "#0EA5E9",
+      "requires_bios": false,
+      "sort_order": 2,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/genesis_plus_gx_libretro_android.so.zip",
+          "size": 1134059,
+          "sha256": "0311c0897e3268c64e02ebf4dbf69e355d63a3e5b92d56319e15324b0d2db8a8",
+          "so_entry": "genesis_plus_gx_libretro_android.so"
+        },
+        "armeabi-v7a": {
+          "asset_path": "cores/armeabi-v7a/genesis_plus_gx_libretro_android.so.zip",
+          "size": 1078117,
+          "sha256": "cb569c01942528758cc000c80c564b36c3e06a896c292281b20798a93bcb59fd",
+          "so_entry": "genesis_plus_gx_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "snes",
+      "name": "سوبر نينتندو (SNES)",
+      "short_name": "SNES",
+      "core_file_name": "snes9x_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/snes9x_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/snes9x_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/snes9x_libretro_android.so.zip",
+      "extensions": "smc,sfc,fig,zip",
+      "accent_color": "#7C3AED",
+      "requires_bios": false,
+      "sort_order": 3,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/snes9x_libretro_android.so.zip",
+          "size": 915926,
+          "sha256": "ba97b093d1f8aae4699ecda5eae9a5448fbca78095fdf91ed36d512381bdad19",
+          "so_entry": "snes9x_libretro_android.so"
+        },
+        "armeabi-v7a": {
+          "asset_path": "cores/armeabi-v7a/snes9x_libretro_android.so.zip",
+          "size": 843492,
+          "sha256": "fc20ea23f52e540a95d8e3d908534a80649acc586ab5b53fcfe4e6ded386b789",
+          "so_entry": "snes9x_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "nes",
+      "name": "نينتندو كلاسيك (NES)",
+      "short_name": "NES",
+      "core_file_name": "fceumm_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/fceumm_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/fceumm_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/fceumm_libretro_android.so.zip",
+      "extensions": "nes,fds,zip",
+      "accent_color": "#DC2626",
+      "requires_bios": false,
+      "sort_order": 4,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/fceumm_libretro_android.so.zip",
+          "size": 454973,
+          "sha256": "64c2d83fffd65e4939176bb8ec68dec904644230782edb172e63c585fa5f5757",
+          "so_entry": "fceumm_libretro_android.so"
+        },
+        "armeabi-v7a": {
+          "asset_path": "cores/armeabi-v7a/fceumm_libretro_android.so.zip",
+          "size": 355009,
+          "sha256": "71373b1ad3eded618ed2b7282121dc62c5ab89cf9a28575e44a8323919081c66",
+          "so_entry": "fceumm_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "gba",
+      "name": "جيم بوي أدفانس (GBA)",
+      "short_name": "GBA",
+      "core_file_name": "mgba_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/mgba_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/mgba_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/mgba_libretro_android.so.zip",
+      "extensions": "gba,gbc,gb,zip",
+      "accent_color": "#059669",
+      "requires_bios": false,
+      "sort_order": 5,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/mgba_libretro_android.so.zip",
+          "size": 419523,
+          "sha256": "4bbb48ce6f955b2fdf165d078d7227aad2a9e5b7a3aa037c3e71012cdffd58de",
+          "so_entry": "mgba_libretro_android.so"
+        },
+        "armeabi-v7a": {
+          "asset_path": "cores/armeabi-v7a/mgba_libretro_android.so.zip",
+          "size": 383126,
+          "sha256": "bc9704962a389f4627ed7b2323b6927e004917cdf4b663b3de3a1dfe3ece14e5",
+          "so_entry": "mgba_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "gbc",
+      "name": "جيم بوي كولر (GB / GBC)",
+      "short_name": "GBC",
+      "core_file_name": "gambatte_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/gambatte_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/gambatte_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/gambatte_libretro_android.so.zip",
+      "extensions": "gb,gbc,zip",
+      "accent_color": "#10B981",
+      "requires_bios": false,
+      "sort_order": 6,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/gambatte_libretro_android.so.zip",
+          "size": 444863,
+          "sha256": "770aa09533dc3eadb5e2693665b209908a7061b99e22c49991a896bc65b6277b",
+          "so_entry": "gambatte_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "n64",
+      "name": "نينتندو 64 (N64)",
+      "short_name": "N64",
+      "core_file_name": "mupen64plus_next_gles3_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/mupen64plus_next_gles3_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/mupen64plus_next_gles3_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/mupen64plus_next_gles3_libretro_android.so.zip",
+      "extensions": "n64,z64,v64,zip",
+      "accent_color": "#F59E0B",
+      "requires_bios": false,
+      "sort_order": 7,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/mupen64plus_next_gles3_libretro_android.so.zip",
+          "size": 2201469,
+          "sha256": "cee05358827d5bd1ce8b5eee8ba4a2eae0694d3d8d9f2b0d65ff0667a254fcbe",
+          "so_entry": "mupen64plus_next_gles3_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "atari2600",
+      "name": "أتاري 2600 (Atari 2600)",
+      "short_name": "Atari",
+      "core_file_name": "stella_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/stella_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/stella_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/stella_libretro_android.so.zip",
+      "extensions": "a26,bin,zip",
+      "accent_color": "#EA580C",
+      "requires_bios": false,
+      "sort_order": 8,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/stella_libretro_android.so.zip",
+          "size": 1557246,
+          "sha256": "b48707c830b381b432df32fb732b1732f202f56463a77fa639dcb5f4a6063c9b",
+          "so_entry": "stella_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "psp",
+      "name": "بلايستيشن بورتابل (PSP)",
+      "short_name": "PSP",
+      "core_file_name": "ppsspp_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/ppsspp_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/ppsspp_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/ppsspp_libretro_android.so.zip",
+      "extensions": "iso,cso,pbp",
+      "accent_color": "#4F46E5",
+      "requires_bios": false,
+      "sort_order": 9,
+      "bundled_assets": {}
+    },
+    {
+      "id": "arcade",
+      "name": "ألعاب الآركيد (FBNeo)",
+      "short_name": "Arcade",
+      "core_file_name": "fbneo_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/fbneo_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/fbneo_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/fbneo_libretro_android.so.zip",
+      "extensions": "zip,7z",
+      "accent_color": "#DB2777",
+      "requires_bios": false,
+      "sort_order": 10,
+      "bundled_assets": {}
+    }
+  ]
+}

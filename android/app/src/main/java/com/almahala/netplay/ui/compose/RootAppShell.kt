@@ -683,9 +683,27 @@ fun RootAppShell() {
                         onBack = { navController.popBackStack() }
                     )
                 }
+                composable("ps1_lobby") {
+                    Ps1GamesLobbyScreen(
+                        onBack = { navController.popBackStack() },
+                        onEnterRoom = { roomId, roomTitle, roomCode, platform, isStealth ->
+                            RoomNavState.setRoom(
+                                roomId = roomId,
+                                streamUrl = platform,
+                                roomTitle = roomTitle,
+                                roomCode = roomCode,
+                                isStealth = isStealth
+                            )
+                            navController.navigate("ps1_room") { launchSingleTop = true }
+                        }
+                    )
+                }
                 composable("ps1_room") {
                     Ps1GamesRoomScreen(
-                        roomTitle = "غرفة ألعاب PS1",
+                        roomId = RoomNavState.activeRoomId.ifBlank { "ps1_main_arcade" },
+                        roomTitle = RoomNavState.activeRoomTitle.ifBlank { "غرفة ألعاب PS1" },
+                        roomCode = RoomNavState.activeRoomCode.ifBlank { "#PS1-ARCADE" },
+                        isStealthMode = RoomNavState.isStealthMode,
                         onBack = { navController.popBackStack() }
                     )
                 }

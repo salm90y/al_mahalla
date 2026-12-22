@@ -18,6 +18,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -42,6 +44,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -66,6 +69,7 @@ import com.almahala.netplay.core.CoreManager
 import com.almahala.netplay.core.NativeCoreBridge
 import com.almahala.netplay.core.PS1AudioPlayer
 import com.almahala.netplay.input.GamepadManager
+import com.almahala.netplay.input.PS1InputFrame
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
@@ -159,8 +163,9 @@ fun Ps1GamesRoomScreen(
     val downloadBytesMap = remember { mutableStateMapOf<String, Pair<Long, Long>>() }
     val activeDownloadCalls = remember { mutableStateMapOf<String, Call>() }
 
-    // Embedded PS1 Core & Virtual Controller State
+    // Embedded Multi-Console Core & Virtual Controller State
     var emulatorConfig by remember { mutableStateOf(Ps1GamesManager.getCachedEmulatorConfig(context)) }
+    val emulatorsList = remember { mutableStateListOf<EmulatorPlatform>().apply { addAll(Ps1GamesManager.getCachedEmulators(context)) } }
     val coreManager = remember { CoreManager(context.applicationContext) }
     val audioPlayer = remember { PS1AudioPlayer() }
     val gamepadManager = remember { GamepadManager() }
@@ -172,13 +177,19 @@ fun Ps1GamesRoomScreen(
     var isGameMuted by remember { mutableStateOf(false) }
     var gameVolume by remember { mutableFloatStateOf(emulatorConfig.defaultVolume.coerceIn(0f, 1f)) }
 
-    // Virtual Gamepad Customization State
+    // Virtual Gamepad Customization & Combined Touch Input State
     var showTouchControls by remember { mutableStateOf(true) }
     var dpadScale by remember { mutableFloatStateOf(1.0f) }
     var actionScale by remember { mutableFloatStateOf(1.0f) }
     var controlsAlpha by remember { mutableFloatStateOf(0.75f) }
     var hapticEnabled by remember { mutableStateOf(emulatorConfig.hapticsDefault) }
     var touchOverlayRef by remember { mutableStateOf<VirtualTouchOverlayView?>(null) }
+    var overlayTouchMask by remember { mutableIntStateOf(0) }
+    var panelTouchMask by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(overlayTouchMask, panelTouchMask) {
+        gamepadManager.updateTouchMask(overlayTouchMask or panelTouchMask)
+    }
 
     // Push live gamepad settings into the native overlay view
     LaunchedEffect(touchOverlayRef, showTouchControls, dpadScale, actionScale, controlsAlpha, hapticEnabled, isGameRunning) {
@@ -223,6 +234,8 @@ fun Ps1GamesRoomScreen(
         isGameRunning = false
         isFullscreenPlay = false
         runningGameId = null
+        overlayTouchMask = 0
+        panelTouchMask = 0
         gamepadManager.updateTouchMask(0)
         runCatching { audioPlayer.stop() }
         runCatching { coreManager.unload() }
@@ -236,6 +249,9 @@ fun Ps1GamesRoomScreen(
         selectedGame = game
         emulatorErrorText = ""
         isEmulatorLoading = true
+        val targetPlatformId = game.platform.trim().lowercase().ifBlank { "ps1" }
+        val matchedEmu = emulatorsList.firstOrNull { it.id.equals(targetPlatformId, true) }
+            ?: Ps1GamesManager.getBuiltinEmulators().firstOrNull { it.id.equals(targetPlatformId, true) }
         coroutineScope.launch {
             if (isGameRunning) {
                 isGameRunning = false
@@ -244,7 +260,16 @@ fun Ps1GamesRoomScreen(
             }
             val (loaded, errMsg) = withContext(Dispatchers.IO) {
                 val cfg = Ps1GamesManager.getCachedEmulatorConfig(context)
-                val ok = coreManager.loadGame(game.localPath, cfg.coreUrl)
+                val coreUrl = matchedEmu?.coreUrl?.takeIf { it.isNotBlank() }
+                    ?: if (targetPlatformId == "ps1") cfg.coreUrl else ""
+                val coreFile = matchedEmu?.coreFileName?.takeIf { it.isNotBlank() }
+                    ?: if (targetPlatformId == "ps1") "pcsx_rearmed_libretro_android.so" else "${targetPlatformId}_libretro_android.so"
+                val ok = coreManager.loadGame(
+                    romPath = game.localPath,
+                    customCoreUrl = coreUrl,
+                    emulatorId = targetPlatformId,
+                    coreFileName = coreFile
+                )
                 ok to coreManager.getLastError()
             }
             isEmulatorLoading = false
@@ -777,6 +802,12 @@ fun Ps1GamesRoomScreen(
             gameVolume = cfg.defaultVolume.coerceIn(0f, 1f)
             hapticEnabled = cfg.hapticsDefault
         }
+        Ps1GamesManager.fetchEmulators(context) { list ->
+            if (list.isNotEmpty()) {
+                emulatorsList.clear()
+                emulatorsList.addAll(list)
+            }
+        }
 
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -925,7 +956,7 @@ fun Ps1GamesRoomScreen(
                     controlsAlpha = controlsAlpha,
                     hapticEnabled = hapticEnabled,
                     onOverlayCreated = { touchOverlayRef = it },
-                    onTouchMaskChanged = { gamepadManager.updateTouchMask(it) },
+                    onTouchMaskChanged = { overlayTouchMask = it },
                     onPlayClick = {
                         val game = selectedGame
                         if (game != null && game.isDownloaded) {
@@ -1217,15 +1248,21 @@ fun Ps1GamesRoomScreen(
                         }
 
                         Ps1RoomSubTab.GAMEPAD -> {
+                            val activePlatformName = selectedGame?.let { g ->
+                                emulatorsList.firstOrNull { it.id.equals(g.platform, true) }?.shortName
+                                    ?: g.platform.uppercase()
+                            } ?: "PS1"
                             Ps1GamepadSettingsPanel(
                                 isDark = isDark,
                                 isGameRunning = isGameRunning,
                                 selectedGameTitle = selectedGame?.title,
+                                activePlatformLabel = activePlatformName,
                                 showTouchControls = showTouchControls,
                                 dpadScale = dpadScale,
                                 actionScale = actionScale,
                                 controlsAlpha = controlsAlpha,
                                 hapticEnabled = hapticEnabled,
+                                onVirtualPadMaskChange = { panelTouchMask = it },
                                 onToggleTouchControls = { showTouchControls = it },
                                 onDpadScaleChange = { dpadScale = it },
                                 onActionScaleChange = { actionScale = it },
@@ -2236,11 +2273,13 @@ private fun Ps1GamepadSettingsPanel(
     isDark: Boolean,
     isGameRunning: Boolean,
     selectedGameTitle: String?,
+    activePlatformLabel: String = "PS1",
     showTouchControls: Boolean,
     dpadScale: Float,
     actionScale: Float,
     controlsAlpha: Float,
     hapticEnabled: Boolean,
+    onVirtualPadMaskChange: (Int) -> Unit,
     onToggleTouchControls: (Boolean) -> Unit,
     onDpadScaleChange: (Float) -> Unit,
     onActionScaleChange: (Float) -> Unit,
@@ -2249,123 +2288,598 @@ private fun Ps1GamepadSettingsPanel(
     onResetDefaults: () -> Unit,
     onFullscreenToggle: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
+    var showPadSettings by remember { mutableStateOf(false) }
+    val pressedBits = remember { mutableStateMapOf<Int, Boolean>() }
+
+    fun setBit(bit: Int, pressed: Boolean) {
+        if (pressedBits[bit] == pressed) return
+        pressedBits[bit] = pressed
+        var mask = 0
+        pressedBits.forEach { (b, isDown) -> if (isDown) mask = mask or b }
+        onVirtualPadMaskChange(mask)
+        if (pressed && hapticEnabled) {
+            runCatching { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pressedBits.clear()
+            onVirtualPadMaskChange(0)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // COMPACT HEADER BAR WITH SMALL SETTINGS GEAR ICON
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = if (isDark) DarkSurface else Color.White,
             border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF2563EB).copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Gamepad, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
-                        Column {
-                            Text(
-                                text = "عصا التحكم الافتراضية",
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                            )
-                            Text(
-                                text = selectedGameTitle?.let { "اللعبة: $it" } ?: "جاهزة للعمل مع أي يد Bluetooth أو لمس",
-                                fontSize = 10.sp,
-                                fontFamily = TajawalFontFamily,
-                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Gamepad,
+                            contentDescription = null,
+                            tint = Color(0xFF2563EB),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
-
-                    Button(
-                        onClick = onFullscreenToggle,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Icon(Icons.Default.Fullscreen, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
+                    Column {
                         Text(
-                            text = if (isGameRunning) "ملء الشاشة" else "ابدأ اللعب",
-                            fontSize = 11.sp,
+                            text = "يد التحكم الافتراضية • $activePlatformLabel",
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
-                            fontFamily = TajawalFontFamily
+                            fontFamily = TajawalFontFamily,
+                            color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (isGameRunning) (selectedGameTitle ?: "متصلة بالمحاكي الآن") else "جاهزة — اضغط للتجربة أو شغّل لعبة",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = if (isGameRunning) Color(0xFF10B981) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
-
-                SettingsSwitchRow(
-                    title = "إظهار أزرار اللمس على الشاشة",
-                    subtitle = "عرض عصا التحكم D-Pad وأزرار اللعب فوق اللعبة",
-                    checked = showTouchControls,
-                    isDark = isDark,
-                    onCheckedChange = onToggleTouchControls
-                )
-
-                SettingsSwitchRow(
-                    title = "اهتزاز لمسي عند الضغط",
-                    subtitle = "تفعيل استجابة الاهتزاز الخفيف أثناء اللعب",
-                    checked = hapticEnabled,
-                    isDark = isDark,
-                    onCheckedChange = onHapticChange
-                )
-
-                GamepadSliderItem(
-                    label = "حجم أسهم الاتجاه (D-Pad)",
-                    value = dpadScale,
-                    valueRange = 0.7f..1.4f,
-                    valueLabel = "${(dpadScale * 100).toInt()}%",
-                    isDark = isDark,
-                    onValueChange = onDpadScaleChange
-                )
-
-                GamepadSliderItem(
-                    label = "حجم أزرار الأوامر (X / O / Δ / □)",
-                    value = actionScale,
-                    valueRange = 0.7f..1.4f,
-                    valueLabel = "${(actionScale * 100).toInt()}%",
-                    isDark = isDark,
-                    onValueChange = onActionScaleChange
-                )
-
-                GamepadSliderItem(
-                    label = "شفافية أزرار التحكم",
-                    value = controlsAlpha,
-                    valueRange = 0.25f..1.0f,
-                    valueLabel = "${(controlsAlpha * 100).toInt()}%",
-                    isDark = isDark,
-                    onValueChange = onControlsAlphaChange
-                )
-
-                OutlinedButton(
-                    onClick = onResetDefaults,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(40.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("إعادة ضبط الحجم الافتراضي", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                    IconButton(
+                        onClick = onFullscreenToggle,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF2563EB).copy(alpha = 0.12f))
+                            .border(1.dp, Color(0xFF2563EB).copy(alpha = 0.35f), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = if (isGameRunning) Icons.Default.Fullscreen else Icons.Default.PlayArrow,
+                            contentDescription = if (isGameRunning) "ملء الشاشة" else "تشغيل",
+                            tint = Color(0xFF2563EB),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    // Small Settings Gear Button for Gamepad Customization
+                    IconButton(
+                        onClick = { showPadSettings = !showPadSettings },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (showPadSettings) Color(0xFF2563EB)
+                                else if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+                            )
+                            .border(
+                                1.dp,
+                                if (showPadSettings) Color(0xFF60A5FA)
+                                else if (isDark) DarkBorder else Color(0xFFCBD5E1),
+                                CircleShape
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "إعدادات يد التحكم",
+                            tint = if (showPadSettings) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
+
+        // AUTHENTIC FULL DUALSHOCK PS1 VIRTUAL CONTROLLER (FORCED LTR SO D-PAD IS LEFT, SYMBOLS RIGHT)
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = Color(0xFF111827),
+                border = BorderStroke(1.2.dp, Color(0xFF334155)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0xFF1E293B), Color(0xFF0F172A))
+                            )
+                        )
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // 1. TOP SHOULDER TRIGGERS ROW (L2, L1 on Left — R1, R2 on Right)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Ps1ShoulderKey("L2", pressedBits[PS1InputFrame.BTN_L2] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_L2, it) }
+                            Ps1ShoulderKey("L1", pressedBits[PS1InputFrame.BTN_L1] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_L1, it) }
+                        }
+
+                        // Analog / Power LED indicator
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "DUALSHOCK",
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF94A3B8),
+                                letterSpacing = 1.sp
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isGameRunning) Color(0xFFEF4444) else Color(0xFF475569))
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Ps1ShoulderKey("R1", pressedBits[PS1InputFrame.BTN_R1] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_R1, it) }
+                            Ps1ShoulderKey("R2", pressedBits[PS1InputFrame.BTN_R2] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_R2, it) }
+                        }
+                    }
+
+                    // 2. MAIN FACE: D-PAD (LEFT) | SELECT & START (CENTER) | △ ○ × □ (RIGHT)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // LEFT: AUTHENTIC UNIFIED D-PAD CROSS
+                        Box(
+                            modifier = Modifier.size(126.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(120.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF0B1120).copy(alpha = 0.7f))
+                                    .border(1.dp, Color(0xFF334155).copy(alpha = 0.7f), CircleShape)
+                            )
+                            // Cross backing arms
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 36.dp, height = 104.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF1F2937))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 104.dp, height = 36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF1F2937))
+                            )
+                            // Directional pressable buttons
+                            Ps1DpadKey(
+                                symbol = "▲",
+                                isPressed = pressedBits[PS1InputFrame.BTN_UP] == true,
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_UP, it) }
+                            )
+                            Ps1DpadKey(
+                                symbol = "▼",
+                                isPressed = pressedBits[PS1InputFrame.BTN_DOWN] == true,
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_DOWN, it) }
+                            )
+                            Ps1DpadKey(
+                                symbol = "◀",
+                                isPressed = pressedBits[PS1InputFrame.BTN_LEFT] == true,
+                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_LEFT, it) }
+                            )
+                            Ps1DpadKey(
+                                symbol = "▶",
+                                isPressed = pressedBits[PS1InputFrame.BTN_RIGHT] == true,
+                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_RIGHT, it) }
+                            )
+                            // Center pivot dimple
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF111827))
+                                    .border(0.8.dp, Color(0xFF374151), CircleShape)
+                            )
+                        }
+
+                        // CENTER: SELECT & START PILLS
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        ) {
+                            Ps1MenuKey(
+                                label = "SELECT",
+                                isPressed = pressedBits[PS1InputFrame.BTN_SELECT] == true,
+                                onPressedChange = { setBit(PS1InputFrame.BTN_SELECT, it) }
+                            )
+                            Ps1MenuKey(
+                                label = "START",
+                                isPressed = pressedBits[PS1InputFrame.BTN_START] == true,
+                                isStart = true,
+                                onPressedChange = { setBit(PS1InputFrame.BTN_START, it) }
+                            )
+                        }
+
+                        // RIGHT: CLASSIC PS1 ACTION DIAMOND (△ Green, ○ Red, × Blue, □ Pink)
+                        Box(
+                            modifier = Modifier.size(126.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(120.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF0B1120).copy(alpha = 0.7f))
+                                    .border(1.dp, Color(0xFF334155).copy(alpha = 0.7f), CircleShape)
+                            )
+                            Ps1FaceButton(
+                                symbol = "△",
+                                accentColor = Color(0xFF22C55E),
+                                isPressed = pressedBits[PS1InputFrame.BTN_TRIANGLE] == true,
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 5.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                            )
+                            Ps1FaceButton(
+                                symbol = "×",
+                                accentColor = Color(0xFF3B82F6),
+                                isPressed = pressedBits[PS1InputFrame.BTN_CROSS] == true,
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 5.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_CROSS, it) }
+                            )
+                            Ps1FaceButton(
+                                symbol = "□",
+                                accentColor = Color(0xFFEC4899),
+                                isPressed = pressedBits[PS1InputFrame.BTN_SQUARE] == true,
+                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 5.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_SQUARE, it) }
+                            )
+                            Ps1FaceButton(
+                                symbol = "○",
+                                accentColor = Color(0xFFEF4444),
+                                isPressed = pressedBits[PS1InputFrame.BTN_CIRCLE] == true,
+                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 5.dp),
+                                onPressedChange = { setBit(PS1InputFrame.BTN_CIRCLE, it) }
+                            )
+                        }
+                    }
+
+                    // Bottom grip hint
+                    Text(
+                        text = "يدعم اللمس المتعدد • اضغط أيقونة الترس بالأعلى لتخصيص الحجم والشفافية",
+                        fontSize = 9.5.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = Color(0xFF64748B),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        // COLLAPSIBLE CONTROLLER SETTINGS (OPENED VIA SMALL GEAR ICON)
+        AnimatedVisibility(visible = showPadSettings) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (isDark) DarkSurface else Color.White,
+                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.Tune, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "إعدادات وتخصيص يد التحكم",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                            )
+                        }
+                        IconButton(onClick = { showPadSettings = false }, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color(0xFF64748B), modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
+
+                    SettingsSwitchRow(
+                        title = "إظهار أزرار اللمس فوق الشاشة",
+                        subtitle = "عرض أزرار التحكم فوق اللعبة في وضع ملء الشاشة",
+                        checked = showTouchControls,
+                        isDark = isDark,
+                        onCheckedChange = onToggleTouchControls
+                    )
+
+                    SettingsSwitchRow(
+                        title = "اهتزاز لمسي عند الضغط",
+                        subtitle = "تفعيل استجابة الاهتزاز الخفيف أثناء اللعب",
+                        checked = hapticEnabled,
+                        isDark = isDark,
+                        onCheckedChange = onHapticChange
+                    )
+
+                    GamepadSliderItem(
+                        label = "حجم أسهم الاتجاه (D-Pad)",
+                        value = dpadScale,
+                        valueRange = 0.7f..1.4f,
+                        valueLabel = "${(dpadScale * 100).toInt()}%",
+                        isDark = isDark,
+                        onValueChange = onDpadScaleChange
+                    )
+
+                    GamepadSliderItem(
+                        label = "حجم أزرار الأوامر (△ / ○ / × / □)",
+                        value = actionScale,
+                        valueRange = 0.7f..1.4f,
+                        valueLabel = "${(actionScale * 100).toInt()}%",
+                        isDark = isDark,
+                        onValueChange = onActionScaleChange
+                    )
+
+                    GamepadSliderItem(
+                        label = "شفافية أزرار الشاشة",
+                        value = controlsAlpha,
+                        valueRange = 0.25f..1.0f,
+                        valueLabel = "${(controlsAlpha * 100).toInt()}%",
+                        isDark = isDark,
+                        onValueChange = onControlsAlphaChange
+                    )
+
+                    OutlinedButton(
+                        onClick = onResetDefaults,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(38.dp)
+                    ) {
+                        Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("إعادة ضبط الحجم الافتراضي", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Ps1ShoulderKey(
+    label: String,
+    isPressed: Boolean,
+    width: androidx.compose.ui.unit.Dp = 56.dp,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .width(width)
+            .height(30.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isPressed) Color(0xFF2563EB) else Color(0xFF1F2937))
+            .border(
+                width = 1.dp,
+                color = if (isPressed) Color(0xFF93C5FD) else Color(0xFF475569),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .pointerInput(label) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressedChange(true)
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            onPressedChange(false)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isPressed) Color.White else Color(0xFFE2E8F0)
+        )
+    }
+}
+
+@Composable
+private fun Ps1DpadKey(
+    symbol: String,
+    isPressed: Boolean,
+    modifier: Modifier = Modifier,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isPressed) Color(0xFF2563EB) else Color(0xFF374151))
+            .border(
+                width = 0.8.dp,
+                color = if (isPressed) Color(0xFF93C5FD) else Color(0xFF4B5563),
+                shape = RoundedCornerShape(8.dp)
+            )
+            .pointerInput(symbol) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressedChange(true)
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            onPressedChange(false)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = symbol,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (isPressed) Color.White else Color(0xFFE5E7EB)
+        )
+    }
+}
+
+@Composable
+private fun Ps1MenuKey(
+    label: String,
+    isPressed: Boolean,
+    isStart: Boolean = false,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .width(54.dp)
+                .height(22.dp)
+                .clip(RoundedCornerShape(if (isStart) 6.dp else 11.dp))
+                .background(if (isPressed) Color(0xFF2563EB) else Color(0xFF334155))
+                .border(
+                    width = 1.dp,
+                    color = if (isPressed) Color(0xFF93C5FD) else Color(0xFF64748B),
+                    shape = RoundedCornerShape(if (isStart) 6.dp else 11.dp)
+                )
+                .pointerInput(label) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitFirstDown(requireUnconsumed = false)
+                            onPressedChange(true)
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                onPressedChange(false)
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = if (isPressed) Color.White else Color(0xFFE2E8F0)
+            )
+        }
+    }
+}
+
+@Composable
+private fun Ps1FaceButton(
+    symbol: String,
+    accentColor: Color,
+    isPressed: Boolean,
+    modifier: Modifier = Modifier,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Box(
+        modifier = modifier
+            .size(39.dp)
+            .clip(CircleShape)
+            .background(if (isPressed) accentColor else Color(0xFF1F2937))
+            .border(
+                width = if (isPressed) 2.dp else 1.5.dp,
+                color = if (isPressed) Color.White else accentColor.copy(alpha = 0.85f),
+                shape = CircleShape
+            )
+            .pointerInput(symbol) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressedChange(true)
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            onPressedChange(false)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = symbol,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isPressed) Color.White else accentColor
+        )
     }
 }
 
