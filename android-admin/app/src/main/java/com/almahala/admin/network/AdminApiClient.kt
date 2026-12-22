@@ -3525,6 +3525,14 @@ object AdminApiClient {
                     val cfg = runCatching {
                         JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(appCtx, it) }
                     }.getOrNull()
+                    val emuReq = Request.Builder()
+                        .url("$baseUrl/api/admin/emulators/ps1/bios/upload")
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("X-Admin-App", "true")
+                        .addHeader("X-File-Name", URLEncoder.encode("openbios.bin", "UTF-8"))
+                        .post(bytes.toRequestBody("application/octet-stream".toMediaTypeOrNull()))
+                        .build()
+                    runCatching { apkUploadClient.newCall(emuReq).execute().use { } }
                     mainHandler.post { callback(true, cfg, null) }
                 }
             } catch (t: Throwable) {
@@ -3622,6 +3630,16 @@ object AdminApiClient {
                         apkUploadClient.newCall(req).execute().use { resp ->
                             if (resp.isSuccessful) {
                                 uploadedCount++
+                                if (task.emuId == "ps1") {
+                                    val cfgReq = Request.Builder()
+                                        .url("$baseUrl/api/admin/ps1-config/bios/upload")
+                                        .addHeader("Authorization", "Bearer $token")
+                                        .addHeader("X-Admin-App", "true")
+                                        .addHeader("X-File-Name", URLEncoder.encode(task.uploadFileName, "UTF-8"))
+                                        .post(payloadBytes.toRequestBody(contentType.toMediaTypeOrNull()))
+                                        .build()
+                                    runCatching { apkUploadClient.newCall(cfgReq).execute().use { } }
+                                }
                             } else {
                                 val raw = resp.body?.string() ?: "{}"
                                 lastErr = runCatching { JSONObject(raw).optString("error") }.getOrNull()

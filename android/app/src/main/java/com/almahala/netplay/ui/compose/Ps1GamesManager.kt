@@ -532,14 +532,14 @@ object Ps1GamesManager {
                         val sig = "${cfg.biosUrl}|${cfg.biosFileSize}|${cfg.updatedAt}"
                         val prevSig = prefs(context).getString(KEY_SYNCED_BIOS_SIG, "")
 
-                        if (!targetBios.isFile || targetBios.length() < 64 * 1024L || prevSig != sig) {
+                        if (!targetBios.isFile || targetBios.length() < 256L || prevSig != sig) {
                             val biosReq = Request.Builder().url(cfg.biosUrl).get().build()
                             runCatching {
                                 httpClient.newCall(biosReq).execute().use { bResp ->
                                     if (bResp.isSuccessful) {
                                         val bytes = bResp.body?.bytes()
-                                        if (bytes != null && bytes.size >= 64 * 1024) {
-                                            targetBios.writeBytes(bytes)
+                                        if (bytes != null && bytes.size >= 256) {
+                                            saveBiosWithAliases(systemDir, safeBiosName, "ps1", bytes)
                                             prefs(context).edit().putString(KEY_SYNCED_BIOS_SIG, sig).apply()
                                         }
                                     }
@@ -557,6 +557,44 @@ object Ps1GamesManager {
                 }
             }
         })
+    }
+
+    private fun saveBiosWithAliases(
+        sysDir: File,
+        safeName: String,
+        emulatorId: String,
+        bytes: ByteArray
+    ) {
+        val target = File(sysDir, safeName)
+        target.writeBytes(bytes)
+        if (safeName.endsWith(".zip", true)) {
+            val sysCanonical = sysDir.canonicalPath + File.separator
+            java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val entryName = File(entry.name).name
+                        if (entryName.isNotBlank()) {
+                            val outFile = File(sysDir, entryName)
+                            if (outFile.canonicalPath.startsWith(sysCanonical)) {
+                                outFile.outputStream().use { zis.copyTo(it) }
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        // pcsx_rearmed scans for scph* filenames; if openbios.bin is used and no scph* exists, alias scph5501.bin
+        if (emulatorId.equals("ps1", true) && safeName.equals("openbios.bin", true)) {
+            val hasRetailScph = sysDir.listFiles()?.any {
+                it.isFile && it.name.lowercase().startsWith("scph") && it.length() >= 256 * 1024L
+            } == true
+            if (!hasRetailScph) {
+                File(sysDir, "scph5501.bin").writeBytes(bytes)
+            }
+        }
     }
 
     // =========================================================================
@@ -655,26 +693,7 @@ object Ps1GamesManager {
                                             if (bResp.isSuccessful) {
                                                 val bytes = bResp.body?.bytes()
                                                 if (bytes != null && bytes.size >= 256) {
-                                                    target.writeBytes(bytes)
-                                                    if (safeName.endsWith(".zip", true)) {
-                                                        val sysCanonical = sysDir.canonicalPath + File.separator
-                                                        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
-                                                            var entry = zis.nextEntry
-                                                            while (entry != null) {
-                                                                if (!entry.isDirectory) {
-                                                                    val entryName = File(entry.name).name
-                                                                    if (entryName.isNotBlank()) {
-                                                                        val outFile = File(sysDir, entryName)
-                                                                        if (outFile.canonicalPath.startsWith(sysCanonical)) {
-                                                                            outFile.outputStream().use { zis.copyTo(it) }
-                                                                        }
-                                                                    }
-                                                                }
-                                                                zis.closeEntry()
-                                                                entry = zis.nextEntry
-                                                            }
-                                                        }
-                                                    }
+                                                    saveBiosWithAliases(sysDir, safeName, emu.id, bytes)
                                                     prefs(context).edit().putString(sigKey, sig).apply()
                                                 }
                                             }
