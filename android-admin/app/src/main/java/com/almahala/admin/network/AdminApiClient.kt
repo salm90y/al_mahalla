@@ -2778,4 +2778,258 @@ object AdminApiClient {
             }
         }
     }
+
+    private fun parsePs1Config(context: Context, o: JSONObject): com.almahala.admin.model.AdminPs1EmulatorConfig {
+        return com.almahala.admin.model.AdminPs1EmulatorConfig(
+            biosKey = o.optString("bios_key"),
+            biosUrl = normalizeMediaUrl(context, o.optString("bios_url")),
+            biosFileName = o.optString("bios_file_name"),
+            biosFileSize = o.optLong("bios_file_size", 0L),
+            coreKey = o.optString("core_key"),
+            coreUrl = normalizeMediaUrl(context, o.optString("core_url")),
+            coreFileName = o.optString("core_file_name"),
+            coreFileSize = o.optLong("core_file_size", 0L),
+            autoSyncBios = o.optBoolean("auto_sync_bios", true),
+            audioEnabled = o.optBoolean("audio_enabled", true),
+            defaultVolume = o.optDouble("default_volume", 1.0).toFloat().coerceIn(0f, 1f),
+            frameSkip = o.optInt("frame_skip", 0).coerceIn(0, 4),
+            hapticsDefault = o.optBoolean("haptics_default", true),
+            updatedBy = o.optString("updated_by"),
+            updatedAt = o.optLong("updated_at", 0L)
+        )
+    }
+
+    fun fetchPs1Config(
+        context: Context,
+        callback: (success: Boolean, config: com.almahala.admin.model.AdminPs1EmulatorConfig?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/ps1-config")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "تعذر جلب إعدادات المحاكي: ${e.message ?: "خطأ"}") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "تعذر جلب الإعدادات (${response.code})" }
+                    mainHandler.post { callback(false, null, err) }
+                    return
+                }
+                val parsed = runCatching {
+                    JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(context, it) }
+                }.getOrNull()
+                mainHandler.post { callback(true, parsed ?: com.almahala.admin.model.AdminPs1EmulatorConfig(), null) }
+            }
+        })
+    }
+
+    fun savePs1Config(
+        context: Context,
+        biosUrl: String,
+        coreUrl: String,
+        autoSyncBios: Boolean,
+        audioEnabled: Boolean,
+        defaultVolume: Float,
+        frameSkip: Int,
+        hapticsDefault: Boolean,
+        callback: (success: Boolean, config: com.almahala.admin.model.AdminPs1EmulatorConfig?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val body = JSONObject().apply {
+            put("bios_url", biosUrl.trim())
+            put("core_url", coreUrl.trim())
+            put("auto_sync_bios", autoSyncBios)
+            put("audio_enabled", audioEnabled)
+            put("default_volume", defaultVolume.coerceIn(0f, 1f).toDouble())
+            put("frame_skip", frameSkip.coerceIn(0, 4))
+            put("haptics_default", hapticsDefault)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/ps1-config")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .post(body.toString().toRequestBody(jsonMediaType))
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "فشل حفظ الإعدادات: ${e.message ?: "خطأ"}") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل حفظ الإعدادات (${response.code})" }
+                    mainHandler.post { callback(false, null, err) }
+                    return
+                }
+                val parsed = runCatching {
+                    JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(context, it) }
+                }.getOrNull()
+                mainHandler.post { callback(true, parsed, null) }
+            }
+        })
+    }
+
+    fun uploadPs1Bios(
+        context: Context,
+        biosUri: Uri,
+        callback: (success: Boolean, config: com.almahala.admin.model.AdminPs1EmulatorConfig?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        thread(name = "ps1_bios_upload") {
+            try {
+                val (fileName, _) = inspectPickedFileNameAndSize(context, biosUri)
+                val bytes = context.contentResolver.openInputStream(biosUri)?.use { it.readBytes() }
+                    ?: throw IOException("تعذر قراءة ملف BIOS")
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-config/bios/upload")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-File-Name", URLEncoder.encode(fileName.ifBlank { "SCPH1001.BIN" }, "UTF-8"))
+                    .post(bytes.toRequestBody("application/octet-stream".toMediaTypeOrNull()))
+                    .build()
+                apkUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع ملف BIOS (${resp.code})" }
+                        mainHandler.post { callback(false, null, err) }
+                        return@thread
+                    }
+                    val parsed = runCatching {
+                        JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(context, it) }
+                    }.getOrNull()
+                    mainHandler.post { callback(true, parsed, null) }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { callback(false, null, "خطأ أثناء رفع BIOS: ${t.message ?: t.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    fun deletePs1Bios(
+        context: Context,
+        callback: (success: Boolean, config: com.almahala.admin.model.AdminPs1EmulatorConfig?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/ps1-config/bios")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .delete()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "فشل حذف ملف BIOS: ${e.message ?: "خطأ"}") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل حذف ملف BIOS (${response.code})" }
+                    mainHandler.post { callback(false, null, err) }
+                    return
+                }
+                val parsed = runCatching {
+                    JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(context, it) }
+                }.getOrNull()
+                mainHandler.post { callback(true, parsed, null) }
+            }
+        })
+    }
+
+    fun uploadPs1Core(
+        context: Context,
+        coreUri: Uri,
+        onProgress: (percent: Int) -> Unit,
+        callback: (success: Boolean, config: com.almahala.admin.model.AdminPs1EmulatorConfig?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        thread(name = "ps1_core_upload") {
+            try {
+                val (fileName, fileSize) = inspectPickedFileNameAndSize(context, coreUri)
+                val reqBody = object : RequestBody() {
+                    override fun contentType(): MediaType? = "application/octet-stream".toMediaTypeOrNull()
+                    override fun contentLength(): Long = if (fileSize > 0L) fileSize else -1L
+                    override fun writeTo(sink: BufferedSink) {
+                        val stream = context.contentResolver.openInputStream(coreUri)
+                            ?: throw IOException("تعذر قراءة ملف المحرك")
+                        stream.use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var sent = 0L
+                            var lastPct = -1
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r == -1) break
+                                sink.write(buf, 0, r)
+                                sent += r
+                                val pct = if (fileSize > 0L) ((sent * 98L) / fileSize).toInt().coerceIn(2, 98) else 50
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    mainHandler.post { onProgress(pct) }
+                                }
+                            }
+                        }
+                    }
+                }
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-config/core/upload")
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-File-Name", URLEncoder.encode(fileName.ifBlank { "pcsx_rearmed_libretro_android.so.zip" }, "UTF-8"))
+                    .post(reqBody)
+                    .build()
+                apkUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع ملف المحرك (${resp.code})" }
+                        mainHandler.post { callback(false, null, err) }
+                        return@thread
+                    }
+                    val parsed = runCatching {
+                        JSONObject(raw).optJSONObject("config")?.let { parsePs1Config(context, it) }
+                    }.getOrNull()
+                    mainHandler.post {
+                        onProgress(100)
+                        callback(true, parsed, null)
+                    }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { callback(false, null, "خطأ أثناء رفع المحرك: ${t.message ?: t.javaClass.simpleName}") }
+            }
+        }
+    }
 }

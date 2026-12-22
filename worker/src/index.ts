@@ -7610,6 +7610,333 @@ export default {
         return json({ success: true, deleted_id: targetId });
       }
 
+      // =========================================================================
+      // PS1 EMULATOR CONFIG & BIOS PIPELINE (Admin-only management -> Silent sync)
+      // =========================================================================
+      const ensurePs1ConfigTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS ps1_emulator_config (
+              config_key TEXT PRIMARY KEY,
+              bios_key TEXT DEFAULT '',
+              bios_url TEXT DEFAULT '',
+              bios_file_name TEXT DEFAULT '',
+              bios_file_size INTEGER DEFAULT 0,
+              core_key TEXT DEFAULT '',
+              core_url TEXT DEFAULT '',
+              core_file_name TEXT DEFAULT '',
+              core_file_size INTEGER DEFAULT 0,
+              auto_sync_bios INTEGER DEFAULT 1,
+              audio_enabled INTEGER DEFAULT 1,
+              default_volume REAL DEFAULT 1.0,
+              frame_skip INTEGER DEFAULT 0,
+              haptics_default INTEGER DEFAULT 1,
+              updated_by TEXT DEFAULT '',
+              updated_at INTEGER DEFAULT 0
+            )`
+          ).run();
+        } catch (_) {}
+      };
+
+      const defaultPs1ConfigRecord = () => ({
+        config_key: "default",
+        bios_key: "",
+        bios_url: "",
+        bios_file_name: "",
+        bios_file_size: 0,
+        core_key: "",
+        core_url: "",
+        core_file_name: "",
+        core_file_size: 0,
+        auto_sync_bios: 1,
+        audio_enabled: 1,
+        default_volume: 1.0,
+        frame_skip: 0,
+        haptics_default: 1,
+        updated_by: "",
+        updated_at: 0
+      });
+
+      const readPs1Config = async (): Promise<any> => {
+        let row: any = null;
+        if (env.DB) {
+          const queryCfg = async () => {
+            return await env.DB!.prepare(
+              `SELECT * FROM ps1_emulator_config WHERE config_key = 'default' LIMIT 1`
+            ).first<any>();
+          };
+          try {
+            row = await queryCfg();
+          } catch (_) {
+            await ensurePs1ConfigTable();
+            row = await queryCfg().catch(() => null);
+          }
+        }
+        if (!row && env.SESSIONS) {
+          try {
+            const kvRaw = await env.SESSIONS.get("ps1_emulator_config_v1");
+            if (kvRaw) row = JSON.parse(kvRaw);
+          } catch (_) {}
+        }
+        return { ...defaultPs1ConfigRecord(), ...(row || {}) };
+      };
+
+      const savePs1Config = async (cfg: any) => {
+        const record = {
+          config_key: "default",
+          bios_key: String(cfg?.bios_key || "").trim(),
+          bios_url: String(cfg?.bios_url || "").trim(),
+          bios_file_name: String(cfg?.bios_file_name || "").trim(),
+          bios_file_size: Math.max(0, Math.floor(Number(cfg?.bios_file_size || 0))),
+          core_key: String(cfg?.core_key || "").trim(),
+          core_url: String(cfg?.core_url || "").trim(),
+          core_file_name: String(cfg?.core_file_name || "").trim(),
+          core_file_size: Math.max(0, Math.floor(Number(cfg?.core_file_size || 0))),
+          auto_sync_bios: cfg?.auto_sync_bios ? 1 : 0,
+          audio_enabled: cfg?.audio_enabled === false || cfg?.audio_enabled === 0 ? 0 : 1,
+          default_volume: Math.min(1, Math.max(0, Number(cfg?.default_volume ?? 1.0))),
+          frame_skip: Math.min(4, Math.max(0, Math.floor(Number(cfg?.frame_skip || 0)))),
+          haptics_default: cfg?.haptics_default === false || cfg?.haptics_default === 0 ? 0 : 1,
+          updated_by: String(cfg?.updated_by || "").trim(),
+          updated_at: Number(cfg?.updated_at || Date.now())
+        };
+        if (env.DB) {
+          const writeCfg = async () => {
+            await env.DB!.prepare(
+              `INSERT OR REPLACE INTO ps1_emulator_config (
+                config_key, bios_key, bios_url, bios_file_name, bios_file_size,
+                core_key, core_url, core_file_name, core_file_size,
+                auto_sync_bios, audio_enabled, default_volume, frame_skip,
+                haptics_default, updated_by, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              record.config_key,
+              record.bios_key,
+              record.bios_url,
+              record.bios_file_name,
+              record.bios_file_size,
+              record.core_key,
+              record.core_url,
+              record.core_file_name,
+              record.core_file_size,
+              record.auto_sync_bios,
+              record.audio_enabled,
+              record.default_volume,
+              record.frame_skip,
+              record.haptics_default,
+              record.updated_by,
+              record.updated_at
+            ).run();
+          };
+          try {
+            await writeCfg();
+          } catch (_) {
+            await ensurePs1ConfigTable();
+            await writeCfg().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            await safeKvPut(env, "ps1_emulator_config_v1", JSON.stringify(record));
+          } catch (_) {}
+        }
+        return record;
+      };
+
+      const formatPs1ConfigPayload = (cfg: any, origin: string) => {
+        const biosKey = String(cfg?.bios_key || "").trim();
+        const biosUrlRaw = String(cfg?.bios_url || "").trim();
+        const biosUrl = biosKey ? buildPs1GameDownloadUrl(origin, biosKey) : biosUrlRaw;
+        const coreKey = String(cfg?.core_key || "").trim();
+        const coreUrlRaw = String(cfg?.core_url || "").trim();
+        const coreUrl = coreKey ? buildPs1GameDownloadUrl(origin, coreKey) : coreUrlRaw;
+        const autoSyncBios = Number(cfg?.auto_sync_bios ?? 1) !== 0;
+        const audioEnabled = Number(cfg?.audio_enabled ?? 1) !== 0;
+        const hapticsDefault = Number(cfg?.haptics_default ?? 1) !== 0;
+        const defaultVolume = Math.min(1, Math.max(0, Number(cfg?.default_volume ?? 1.0)));
+        const frameSkip = Math.min(4, Math.max(0, Math.floor(Number(cfg?.frame_skip || 0))));
+        return {
+          bios_key: biosKey,
+          bios_url: biosUrl,
+          bios_file_name: String(cfg?.bios_file_name || "").trim(),
+          bios_file_size: Math.max(0, Number(cfg?.bios_file_size || 0)),
+          core_key: coreKey,
+          core_url: coreUrl,
+          core_file_name: String(cfg?.core_file_name || "").trim(),
+          core_file_size: Math.max(0, Number(cfg?.core_file_size || 0)),
+          auto_sync_bios: autoSyncBios,
+          audio_enabled: audioEnabled,
+          default_volume: defaultVolume,
+          frame_skip: frameSkip,
+          haptics_default: hapticsDefault,
+          updated_by: String(cfg?.updated_by || "").trim(),
+          updated_at: Number(cfg?.updated_at || 0)
+        };
+      };
+
+      // Public / Main App: GET /api/ps1/config (and Admin GET /api/admin/ps1-config)
+      if ((url.pathname === "/api/ps1/config" || url.pathname === "/api/admin/ps1-config") && method === "GET") {
+        if (url.pathname === "/api/admin/ps1-config") {
+          const auth = await getAuthUser();
+          const adminCheck = await checkAdminAuthorized(auth);
+          if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        }
+        const cfg = await readPs1Config();
+        return json({ success: true, config: formatPs1ConfigPayload(cfg, url.origin) });
+      }
+
+      // Admin: POST /api/admin/ps1-config - Update emulator settings / URLs
+      if (url.pathname === "/api/admin/ps1-config" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const existing = await readPs1Config();
+
+        const nextBiosUrl = body.bios_url !== undefined ? String(body.bios_url || "").trim() : existing.bios_url;
+        const nextCoreUrl = body.core_url !== undefined ? String(body.core_url || "").trim() : existing.core_url;
+        if (nextBiosUrl && !isSafeHttpUrl(nextBiosUrl)) return json({ error: "رابط ملف BIOS غير صالح" }, 400);
+        if (nextCoreUrl && !isSafeHttpUrl(nextCoreUrl)) return json({ error: "رابط محرك PS1 غير صالح" }, 400);
+
+        const clearBiosKey = body.bios_url !== undefined && nextBiosUrl !== formatPs1ConfigPayload(existing, url.origin).bios_url;
+        const clearCoreKey = body.core_url !== undefined && nextCoreUrl !== formatPs1ConfigPayload(existing, url.origin).core_url;
+
+        const saved = await savePs1Config({
+          ...existing,
+          bios_key: clearBiosKey ? "" : existing.bios_key,
+          bios_url: nextBiosUrl,
+          bios_file_name: clearBiosKey
+            ? (nextBiosUrl ? (nextBiosUrl.split("/").pop()?.split("?")[0] || "SCPH1001.BIN") : "")
+            : (body.bios_file_name !== undefined ? String(body.bios_file_name || "").trim() : existing.bios_file_name),
+          bios_file_size: clearBiosKey ? 0 : existing.bios_file_size,
+          core_key: clearCoreKey ? "" : existing.core_key,
+          core_url: nextCoreUrl,
+          core_file_name: clearCoreKey
+            ? (nextCoreUrl ? (nextCoreUrl.split("/").pop()?.split("?")[0] || "pcsx_rearmed_libretro_android.so.zip") : "")
+            : (body.core_file_name !== undefined ? String(body.core_file_name || "").trim() : existing.core_file_name),
+          core_file_size: clearCoreKey ? 0 : existing.core_file_size,
+          auto_sync_bios: body.auto_sync_bios !== undefined ? Boolean(body.auto_sync_bios) : Boolean(existing.auto_sync_bios),
+          audio_enabled: body.audio_enabled !== undefined ? Boolean(body.audio_enabled) : Boolean(existing.audio_enabled),
+          default_volume: body.default_volume !== undefined ? Number(body.default_volume) : Number(existing.default_volume ?? 1.0),
+          frame_skip: body.frame_skip !== undefined ? Number(body.frame_skip) : Number(existing.frame_skip || 0),
+          haptics_default: body.haptics_default !== undefined ? Boolean(body.haptics_default) : Boolean(existing.haptics_default),
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+
+      // Admin: POST /api/admin/ps1-config/bios/upload - Upload BIOS file to R2 (max 16MB)
+      if (url.pathname === "/api/admin/ps1-config/bios/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "SCPH1001.BIN").trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-80) || "SCPH1001.BIN";
+        const buf = await request.arrayBuffer();
+        if (!buf || buf.byteLength < 64 * 1024) {
+          return json({ error: "حجم ملف BIOS صغير جداً أو غير صالح (الحد الأدنى 64KB)" }, 400);
+        }
+        if (buf.byteLength > 16 * 1024 * 1024) {
+          return json({ error: "حجم ملف BIOS يجب ألا يتجاوز 16 ميجابايت" }, 400);
+        }
+        const existing = await readPs1Config();
+        const biosKey = `ps1_games/bios/${Date.now()}_${safeName}`;
+        await env.MEDIA_BUCKET.put(biosKey, buf, {
+          httpMetadata: { contentType: "application/octet-stream" },
+          customMetadata: { uploader: auth?.id || "admin", fileName: safeName }
+        });
+        if (existing.bios_key && String(existing.bios_key).startsWith("ps1_games/bios/") && existing.bios_key !== biosKey) {
+          await env.MEDIA_BUCKET.delete(String(existing.bios_key)).catch(() => {});
+        }
+        const saved = await savePs1Config({
+          ...existing,
+          bios_key: biosKey,
+          bios_url: buildPs1GameDownloadUrl(url.origin, biosKey),
+          bios_file_name: safeName,
+          bios_file_size: buf.byteLength,
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+
+      // Admin: DELETE /api/admin/ps1-config/bios - Remove stored BIOS file
+      if (url.pathname === "/api/admin/ps1-config/bios" && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        const existing = await readPs1Config();
+        if (env.MEDIA_BUCKET && existing.bios_key && String(existing.bios_key).startsWith("ps1_games/bios/")) {
+          await env.MEDIA_BUCKET.delete(String(existing.bios_key)).catch(() => {});
+        }
+        const saved = await savePs1Config({
+          ...existing,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+
+      // Admin: POST /api/admin/ps1-config/core/upload - Upload optional Libretro PS1 core (.so / .zip)
+      if (url.pathname === "/api/admin/ps1-config/core/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "pcsx_rearmed_libretro_android.so.zip").trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "pcsx_rearmed_libretro_android.so.zip";
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        if (contentLength > 64 * 1024 * 1024) {
+          return json({ error: "حجم ملف المحرك يجب ألا يتجاوز 64 ميجابايت" }, 400);
+        }
+        const existing = await readPs1Config();
+        const coreKey = `ps1_games/core/${Date.now()}_${safeName}`;
+        let fileSize = 0;
+        if (request.body && contentLength > 0) {
+          const putRes = await env.MEDIA_BUCKET.put(coreKey, request.body, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: { uploader: auth?.id || "admin", fileName: safeName }
+          });
+          fileSize = Number(putRes?.size || contentLength);
+        } else {
+          const buf = await request.arrayBuffer();
+          if (!buf || buf.byteLength < 100 * 1024) {
+            return json({ error: "ملف المحرك غير صالح أو فارغ" }, 400);
+          }
+          if (buf.byteLength > 64 * 1024 * 1024) {
+            return json({ error: "حجم ملف المحرك يجب ألا يتجاوز 64 ميجابايت" }, 400);
+          }
+          await env.MEDIA_BUCKET.put(coreKey, buf, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: { uploader: auth?.id || "admin", fileName: safeName }
+          });
+          fileSize = buf.byteLength;
+        }
+        if (existing.core_key && String(existing.core_key).startsWith("ps1_games/core/") && existing.core_key !== coreKey) {
+          await env.MEDIA_BUCKET.delete(String(existing.core_key)).catch(() => {});
+        }
+        const saved = await savePs1Config({
+          ...existing,
+          core_key: coreKey,
+          core_url: buildPs1GameDownloadUrl(url.origin, coreKey),
+          core_file_name: safeName,
+          core_file_size: fileSize,
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+
       // Admin: GET /api/admin/media - List R2 objects & storage usage (normalized URLs + categorized)
       if (url.pathname === "/api/admin/media" && method === "GET") {
         const auth = await getAuthUser();

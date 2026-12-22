@@ -297,6 +297,24 @@ data class AdminPs1GameItem(
     val createdAt: Long = 0L
 )
 
+data class AdminPs1EmulatorConfig(
+    val biosKey: String = "",
+    val biosUrl: String = "",
+    val biosFileName: String = "",
+    val biosFileSize: Long = 0L,
+    val coreKey: String = "",
+    val coreUrl: String = "",
+    val coreFileName: String = "",
+    val coreFileSize: Long = 0L,
+    val autoSyncBios: Boolean = true,
+    val audioEnabled: Boolean = true,
+    val defaultVolume: Float = 1.0f,
+    val frameSkip: Int = 0,
+    val hapticsDefault: Boolean = true,
+    val updatedBy: String = "",
+    val updatedAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

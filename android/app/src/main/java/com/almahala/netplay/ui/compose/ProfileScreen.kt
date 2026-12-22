@@ -242,7 +242,7 @@ fun ProfileScreen(
                             icon = Icons.Default.Settings,
                             badgeColor = Color(0xFF70A1FF),
                             title = "App Settings",
-                            subtitle = "Notifications, theme, emulator BIOS",
+                            subtitle = "Notifications, theme, app settings",
                             onClick = {
                                 val intent = Intent(context, SettingsActivity::class.java)
                                 context.startActivity(intent)

@@ -92,9 +92,16 @@ private val rectSelect = RectF()
 private val rectStart = RectF()
     // Reusable Path
     private val pathBuffer = Path()
-override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         recalculateBounds(w, h)
+    }
+
+    fun refreshLayout() {
+        if (width > 0 && height > 0) {
+            recalculateBounds(width, height)
+        }
+        invalidate()
     }
 private fun dpToPx(dp: Float): Float {
         return dp * context.resources.displayMetrics.density

@@ -6838,6 +6838,312 @@ var index_default = {
         }
         return json({ success: true, deleted_id: targetId });
       }
+      const ensurePs1ConfigTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS ps1_emulator_config (
+              config_key TEXT PRIMARY KEY,
+              bios_key TEXT DEFAULT '',
+              bios_url TEXT DEFAULT '',
+              bios_file_name TEXT DEFAULT '',
+              bios_file_size INTEGER DEFAULT 0,
+              core_key TEXT DEFAULT '',
+              core_url TEXT DEFAULT '',
+              core_file_name TEXT DEFAULT '',
+              core_file_size INTEGER DEFAULT 0,
+              auto_sync_bios INTEGER DEFAULT 1,
+              audio_enabled INTEGER DEFAULT 1,
+              default_volume REAL DEFAULT 1.0,
+              frame_skip INTEGER DEFAULT 0,
+              haptics_default INTEGER DEFAULT 1,
+              updated_by TEXT DEFAULT '',
+              updated_at INTEGER DEFAULT 0
+            )`
+          ).run();
+        } catch (_) {
+        }
+      };
+      const defaultPs1ConfigRecord = () => ({
+        config_key: "default",
+        bios_key: "",
+        bios_url: "",
+        bios_file_name: "",
+        bios_file_size: 0,
+        core_key: "",
+        core_url: "",
+        core_file_name: "",
+        core_file_size: 0,
+        auto_sync_bios: 1,
+        audio_enabled: 1,
+        default_volume: 1,
+        frame_skip: 0,
+        haptics_default: 1,
+        updated_by: "",
+        updated_at: 0
+      });
+      const readPs1Config = async () => {
+        let row = null;
+        if (env.DB) {
+          const queryCfg = async () => {
+            return await env.DB.prepare(
+              `SELECT * FROM ps1_emulator_config WHERE config_key = 'default' LIMIT 1`
+            ).first();
+          };
+          try {
+            row = await queryCfg();
+          } catch (_) {
+            await ensurePs1ConfigTable();
+            row = await queryCfg().catch(() => null);
+          }
+        }
+        if (!row && env.SESSIONS) {
+          try {
+            const kvRaw = await env.SESSIONS.get("ps1_emulator_config_v1");
+            if (kvRaw) row = JSON.parse(kvRaw);
+          } catch (_) {
+          }
+        }
+        return { ...defaultPs1ConfigRecord(), ...row || {} };
+      };
+      const savePs1Config = async (cfg) => {
+        const record = {
+          config_key: "default",
+          bios_key: String(cfg?.bios_key || "").trim(),
+          bios_url: String(cfg?.bios_url || "").trim(),
+          bios_file_name: String(cfg?.bios_file_name || "").trim(),
+          bios_file_size: Math.max(0, Math.floor(Number(cfg?.bios_file_size || 0))),
+          core_key: String(cfg?.core_key || "").trim(),
+          core_url: String(cfg?.core_url || "").trim(),
+          core_file_name: String(cfg?.core_file_name || "").trim(),
+          core_file_size: Math.max(0, Math.floor(Number(cfg?.core_file_size || 0))),
+          auto_sync_bios: cfg?.auto_sync_bios ? 1 : 0,
+          audio_enabled: cfg?.audio_enabled === false || cfg?.audio_enabled === 0 ? 0 : 1,
+          default_volume: Math.min(1, Math.max(0, Number(cfg?.default_volume ?? 1))),
+          frame_skip: Math.min(4, Math.max(0, Math.floor(Number(cfg?.frame_skip || 0)))),
+          haptics_default: cfg?.haptics_default === false || cfg?.haptics_default === 0 ? 0 : 1,
+          updated_by: String(cfg?.updated_by || "").trim(),
+          updated_at: Number(cfg?.updated_at || Date.now())
+        };
+        if (env.DB) {
+          const writeCfg = async () => {
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO ps1_emulator_config (
+                config_key, bios_key, bios_url, bios_file_name, bios_file_size,
+                core_key, core_url, core_file_name, core_file_size,
+                auto_sync_bios, audio_enabled, default_volume, frame_skip,
+                haptics_default, updated_by, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              record.config_key,
+              record.bios_key,
+              record.bios_url,
+              record.bios_file_name,
+              record.bios_file_size,
+              record.core_key,
+              record.core_url,
+              record.core_file_name,
+              record.core_file_size,
+              record.auto_sync_bios,
+              record.audio_enabled,
+              record.default_volume,
+              record.frame_skip,
+              record.haptics_default,
+              record.updated_by,
+              record.updated_at
+            ).run();
+          };
+          try {
+            await writeCfg();
+          } catch (_) {
+            await ensurePs1ConfigTable();
+            await writeCfg().catch(() => {
+            });
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            await safeKvPut(env, "ps1_emulator_config_v1", JSON.stringify(record));
+          } catch (_) {
+          }
+        }
+        return record;
+      };
+      const formatPs1ConfigPayload = (cfg, origin) => {
+        const biosKey = String(cfg?.bios_key || "").trim();
+        const biosUrlRaw = String(cfg?.bios_url || "").trim();
+        const biosUrl = biosKey ? buildPs1GameDownloadUrl(origin, biosKey) : biosUrlRaw;
+        const coreKey = String(cfg?.core_key || "").trim();
+        const coreUrlRaw = String(cfg?.core_url || "").trim();
+        const coreUrl = coreKey ? buildPs1GameDownloadUrl(origin, coreKey) : coreUrlRaw;
+        const autoSyncBios = Number(cfg?.auto_sync_bios ?? 1) !== 0;
+        const audioEnabled = Number(cfg?.audio_enabled ?? 1) !== 0;
+        const hapticsDefault = Number(cfg?.haptics_default ?? 1) !== 0;
+        const defaultVolume = Math.min(1, Math.max(0, Number(cfg?.default_volume ?? 1)));
+        const frameSkip = Math.min(4, Math.max(0, Math.floor(Number(cfg?.frame_skip || 0))));
+        return {
+          bios_key: biosKey,
+          bios_url: biosUrl,
+          bios_file_name: String(cfg?.bios_file_name || "").trim(),
+          bios_file_size: Math.max(0, Number(cfg?.bios_file_size || 0)),
+          core_key: coreKey,
+          core_url: coreUrl,
+          core_file_name: String(cfg?.core_file_name || "").trim(),
+          core_file_size: Math.max(0, Number(cfg?.core_file_size || 0)),
+          auto_sync_bios: autoSyncBios,
+          audio_enabled: audioEnabled,
+          default_volume: defaultVolume,
+          frame_skip: frameSkip,
+          haptics_default: hapticsDefault,
+          updated_by: String(cfg?.updated_by || "").trim(),
+          updated_at: Number(cfg?.updated_at || 0)
+        };
+      };
+      if ((url.pathname === "/api/ps1/config" || url.pathname === "/api/admin/ps1-config") && method === "GET") {
+        if (url.pathname === "/api/admin/ps1-config") {
+          const auth = await getAuthUser();
+          const adminCheck = await checkAdminAuthorized(auth);
+          if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        }
+        const cfg = await readPs1Config();
+        return json({ success: true, config: formatPs1ConfigPayload(cfg, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-config" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        const body = await request.json().catch(() => ({}));
+        const existing = await readPs1Config();
+        const nextBiosUrl = body.bios_url !== void 0 ? String(body.bios_url || "").trim() : existing.bios_url;
+        const nextCoreUrl = body.core_url !== void 0 ? String(body.core_url || "").trim() : existing.core_url;
+        if (nextBiosUrl && !isSafeHttpUrl(nextBiosUrl)) return json({ error: "\u0631\u0627\u0628\u0637 \u0645\u0644\u0641 BIOS \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        if (nextCoreUrl && !isSafeHttpUrl(nextCoreUrl)) return json({ error: "\u0631\u0627\u0628\u0637 \u0645\u062D\u0631\u0643 PS1 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        const clearBiosKey = body.bios_url !== void 0 && nextBiosUrl !== formatPs1ConfigPayload(existing, url.origin).bios_url;
+        const clearCoreKey = body.core_url !== void 0 && nextCoreUrl !== formatPs1ConfigPayload(existing, url.origin).core_url;
+        const saved = await savePs1Config({
+          ...existing,
+          bios_key: clearBiosKey ? "" : existing.bios_key,
+          bios_url: nextBiosUrl,
+          bios_file_name: clearBiosKey ? nextBiosUrl ? nextBiosUrl.split("/").pop()?.split("?")[0] || "SCPH1001.BIN" : "" : body.bios_file_name !== void 0 ? String(body.bios_file_name || "").trim() : existing.bios_file_name,
+          bios_file_size: clearBiosKey ? 0 : existing.bios_file_size,
+          core_key: clearCoreKey ? "" : existing.core_key,
+          core_url: nextCoreUrl,
+          core_file_name: clearCoreKey ? nextCoreUrl ? nextCoreUrl.split("/").pop()?.split("?")[0] || "pcsx_rearmed_libretro_android.so.zip" : "" : body.core_file_name !== void 0 ? String(body.core_file_name || "").trim() : existing.core_file_name,
+          core_file_size: clearCoreKey ? 0 : existing.core_file_size,
+          auto_sync_bios: body.auto_sync_bios !== void 0 ? Boolean(body.auto_sync_bios) : Boolean(existing.auto_sync_bios),
+          audio_enabled: body.audio_enabled !== void 0 ? Boolean(body.audio_enabled) : Boolean(existing.audio_enabled),
+          default_volume: body.default_volume !== void 0 ? Number(body.default_volume) : Number(existing.default_volume ?? 1),
+          frame_skip: body.frame_skip !== void 0 ? Number(body.frame_skip) : Number(existing.frame_skip || 0),
+          haptics_default: body.haptics_default !== void 0 ? Boolean(body.haptics_default) : Boolean(existing.haptics_default),
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-config/bios/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "SCPH1001.BIN").trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-80) || "SCPH1001.BIN";
+        const buf = await request.arrayBuffer();
+        if (!buf || buf.byteLength < 64 * 1024) {
+          return json({ error: "\u062D\u062C\u0645 \u0645\u0644\u0641 BIOS \u0635\u063A\u064A\u0631 \u062C\u062F\u0627\u064B \u0623\u0648 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D (\u0627\u0644\u062D\u062F \u0627\u0644\u0623\u062F\u0646\u0649 64KB)" }, 400);
+        }
+        if (buf.byteLength > 16 * 1024 * 1024) {
+          return json({ error: "\u062D\u062C\u0645 \u0645\u0644\u0641 BIOS \u064A\u062C\u0628 \u0623\u0644\u0627 \u064A\u062A\u062C\u0627\u0648\u0632 16 \u0645\u064A\u062C\u0627\u0628\u0627\u064A\u062A" }, 400);
+        }
+        const existing = await readPs1Config();
+        const biosKey = `ps1_games/bios/${Date.now()}_${safeName}`;
+        await env.MEDIA_BUCKET.put(biosKey, buf, {
+          httpMetadata: { contentType: "application/octet-stream" },
+          customMetadata: { uploader: auth?.id || "admin", fileName: safeName }
+        });
+        if (existing.bios_key && String(existing.bios_key).startsWith("ps1_games/bios/") && existing.bios_key !== biosKey) {
+          await env.MEDIA_BUCKET.delete(String(existing.bios_key)).catch(() => {
+          });
+        }
+        const saved = await savePs1Config({
+          ...existing,
+          bios_key: biosKey,
+          bios_url: buildPs1GameDownloadUrl(url.origin, biosKey),
+          bios_file_name: safeName,
+          bios_file_size: buf.byteLength,
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-config/bios" && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        const existing = await readPs1Config();
+        if (env.MEDIA_BUCKET && existing.bios_key && String(existing.bios_key).startsWith("ps1_games/bios/")) {
+          await env.MEDIA_BUCKET.delete(String(existing.bios_key)).catch(() => {
+          });
+        }
+        const saved = await savePs1Config({
+          ...existing,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-config/core/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "pcsx_rearmed_libretro_android.so.zip").trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "pcsx_rearmed_libretro_android.so.zip";
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        if (contentLength > 64 * 1024 * 1024) {
+          return json({ error: "\u062D\u062C\u0645 \u0645\u0644\u0641 \u0627\u0644\u0645\u062D\u0631\u0643 \u064A\u062C\u0628 \u0623\u0644\u0627 \u064A\u062A\u062C\u0627\u0648\u0632 64 \u0645\u064A\u062C\u0627\u0628\u0627\u064A\u062A" }, 400);
+        }
+        const existing = await readPs1Config();
+        const coreKey = `ps1_games/core/${Date.now()}_${safeName}`;
+        let fileSize = 0;
+        if (request.body && contentLength > 0) {
+          const putRes = await env.MEDIA_BUCKET.put(coreKey, request.body, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: { uploader: auth?.id || "admin", fileName: safeName }
+          });
+          fileSize = Number(putRes?.size || contentLength);
+        } else {
+          const buf = await request.arrayBuffer();
+          if (!buf || buf.byteLength < 100 * 1024) {
+            return json({ error: "\u0645\u0644\u0641 \u0627\u0644\u0645\u062D\u0631\u0643 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0623\u0648 \u0641\u0627\u0631\u063A" }, 400);
+          }
+          if (buf.byteLength > 64 * 1024 * 1024) {
+            return json({ error: "\u062D\u062C\u0645 \u0645\u0644\u0641 \u0627\u0644\u0645\u062D\u0631\u0643 \u064A\u062C\u0628 \u0623\u0644\u0627 \u064A\u062A\u062C\u0627\u0648\u0632 64 \u0645\u064A\u062C\u0627\u0628\u0627\u064A\u062A" }, 400);
+          }
+          await env.MEDIA_BUCKET.put(coreKey, buf, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: { uploader: auth?.id || "admin", fileName: safeName }
+          });
+          fileSize = buf.byteLength;
+        }
+        if (existing.core_key && String(existing.core_key).startsWith("ps1_games/core/") && existing.core_key !== coreKey) {
+          await env.MEDIA_BUCKET.delete(String(existing.core_key)).catch(() => {
+          });
+        }
+        const saved = await savePs1Config({
+          ...existing,
+          core_key: coreKey,
+          core_url: buildPs1GameDownloadUrl(url.origin, coreKey),
+          core_file_name: safeName,
+          core_file_size: fileSize,
+          updated_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          updated_at: Date.now()
+        });
+        return json({ success: true, config: formatPs1ConfigPayload(saved, url.origin) });
+      }
       if (url.pathname === "/api/admin/media" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);

@@ -1,10 +1,8 @@
 package com.almahala.netplay.ui.compose
 
 import android.content.Context
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.provider.OpenableColumns
 import com.almahala.netplay.network.CloudflareClient
 import okhttp3.Call
 import okhttp3.Callback
@@ -33,10 +31,26 @@ data class Ps1GameItem(
     val isDownloaded: Boolean = false
 )
 
+data class Ps1EmulatorConfig(
+    val biosUrl: String = "",
+    val biosFileName: String = "",
+    val biosFileSize: Long = 0L,
+    val coreUrl: String = "",
+    val coreFileName: String = "",
+    val autoSyncBios: Boolean = true,
+    val audioEnabled: Boolean = true,
+    val defaultVolume: Float = 1.0f,
+    val frameSkip: Int = 0,
+    val hapticsDefault: Boolean = true,
+    val updatedAt: Long = 0L
+)
+
 object Ps1GamesManager {
     private const val PREFS_NAME = "ps1_games_library_prefs"
     private const val KEY_DOWNLOADED = "downloaded_games_v1"
     private const val KEY_CATALOG_CACHE = "catalog_games_cache_v1"
+    private const val KEY_EMU_CONFIG = "emulator_config_v1"
+    private const val KEY_SYNCED_BIOS_SIG = "synced_bios_sig_v1"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val supportedExtensions = setOf("bin", "iso", "chd", "pbp", "cue", "img", "ccd", "m3u")
@@ -407,65 +421,99 @@ object Ps1GamesManager {
         }
     }
 
-    fun importLocalRom(context: Context, uri: Uri): Pair<Boolean, Ps1GameItem?> {
-        return try {
-            val displayName = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) cursor.getString(idx) else null
-                } else null
-            } ?: "game_${System.currentTimeMillis()}.bin"
-            val safeName = sanitizeFileName(displayName)
-            val romsDir = getRomsDir(context)
-            val targetFile = File(romsDir, safeName)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    input.copyTo(output, 32 * 1024)
-                }
-            } ?: return Pair(false, null)
-            if (targetFile.length() < 2352L) {
-                targetFile.delete()
-                return Pair(false, null)
-            }
-            val item = Ps1GameItem(
-                id = "local_${System.currentTimeMillis()}",
-                title = targetFile.nameWithoutExtension.replace('_', ' ').trim().ifBlank { safeName },
-                description = "تم استيرادها من جهازك",
-                fileName = safeName,
-                fileSize = targetFile.length(),
-                category = "محلي",
-                createdAt = System.currentTimeMillis(),
-                localPath = targetFile.absolutePath,
-                isDownloaded = true
+    fun getCachedEmulatorConfig(context: Context): Ps1EmulatorConfig {
+        val raw = prefs(context).getString(KEY_EMU_CONFIG, null) ?: return Ps1EmulatorConfig()
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        return runCatching {
+            val o = JSONObject(raw)
+            val rawBios = o.optString("bios_url").trim()
+            val rawCore = o.optString("core_url").trim()
+            Ps1EmulatorConfig(
+                biosUrl = if (rawBios.startsWith("/")) "$baseUrl$rawBios" else rawBios,
+                biosFileName = o.optString("bios_file_name").trim(),
+                biosFileSize = o.optLong("bios_file_size", 0L),
+                coreUrl = if (rawCore.startsWith("/")) "$baseUrl$rawCore" else rawCore,
+                coreFileName = o.optString("core_file_name").trim(),
+                autoSyncBios = o.optBoolean("auto_sync_bios", true),
+                audioEnabled = o.optBoolean("audio_enabled", true),
+                defaultVolume = o.optDouble("default_volume", 1.0).toFloat().coerceIn(0f, 1f),
+                frameSkip = o.optInt("frame_skip", 0).coerceIn(0, 4),
+                hapticsDefault = o.optBoolean("haptics_default", true),
+                updatedAt = o.optLong("updated_at", 0L)
             )
-            val existing = getDownloadedGames(context)
-                .filterNot { it.localPath == item.localPath }
-            saveDownloadedList(context, listOf(item) + existing)
-            Pair(true, item)
-        } catch (_: Throwable) {
-            Pair(false, null)
-        }
+        }.getOrDefault(Ps1EmulatorConfig())
     }
 
-    fun importLocalBios(context: Context, uri: Uri): Pair<Boolean, String> {
-        return try {
-            val fileName = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) cursor.getString(idx) else null
-                } else null
-            } ?: "SCPH1001.BIN"
-            val systemDir = File(context.filesDir, "system")
-            if (!systemDir.exists()) systemDir.mkdirs()
-            val target = File(systemDir, sanitizeFileName(fileName, ".BIN"))
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(target).use { output ->
-                    input.copyTo(output, 16 * 1024)
-                }
-            } ?: return Pair(false, "تعذر قراءة ملف BIOS")
-            Pair(true, target.name)
-        } catch (t: Throwable) {
-            Pair(false, "تعذر حفظ ملف BIOS")
+    fun hasLocalBios(context: Context): Boolean {
+        val systemDir = File(context.filesDir, "system")
+        return systemDir.listFiles()?.any { it.isFile && it.length() >= 64 * 1024L } == true
+    }
+
+    fun fetchAndSyncEmulatorConfig(
+        context: Context,
+        onComplete: ((config: Ps1EmulatorConfig, biosReady: Boolean) -> Unit)? = null
+    ) {
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/config").get()
+        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.addHeader("Authorization", "Bearer $token")
         }
+
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                val cached = getCachedEmulatorConfig(context)
+                val ready = hasLocalBios(context)
+                mainHandler.post { onComplete?.invoke(cached, ready) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = response.use { it.body?.string() ?: "{}" }
+                if (!response.isSuccessful) {
+                    val cached = getCachedEmulatorConfig(context)
+                    val ready = hasLocalBios(context)
+                    mainHandler.post { onComplete?.invoke(cached, ready) }
+                    return
+                }
+                try {
+                    val cfgObj = JSONObject(bodyStr).optJSONObject("config") ?: JSONObject()
+                    prefs(context).edit().putString(KEY_EMU_CONFIG, cfgObj.toString()).apply()
+                    val cfg = getCachedEmulatorConfig(context)
+
+                    // Silently download BIOS configured by Admin if needed
+                    if (cfg.autoSyncBios && cfg.biosUrl.isNotBlank()) {
+                        val safeBiosName = sanitizeFileName(
+                            cfg.biosFileName.ifBlank { "SCPH1001.BIN" },
+                            ".BIN"
+                        )
+                        val systemDir = File(context.filesDir, "system").apply { if (!exists()) mkdirs() }
+                        val targetBios = File(systemDir, safeBiosName)
+                        val sig = "${cfg.biosUrl}|${cfg.biosFileSize}|${cfg.updatedAt}"
+                        val prevSig = prefs(context).getString(KEY_SYNCED_BIOS_SIG, "")
+
+                        if (!targetBios.isFile || targetBios.length() < 64 * 1024L || prevSig != sig) {
+                            val biosReq = Request.Builder().url(cfg.biosUrl).get().build()
+                            runCatching {
+                                httpClient.newCall(biosReq).execute().use { bResp ->
+                                    if (bResp.isSuccessful) {
+                                        val bytes = bResp.body?.bytes()
+                                        if (bytes != null && bytes.size >= 64 * 1024) {
+                                            targetBios.writeBytes(bytes)
+                                            prefs(context).edit().putString(KEY_SYNCED_BIOS_SIG, sig).apply()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val ready = hasLocalBios(context)
+                    mainHandler.post { onComplete?.invoke(cfg, ready) }
+                } catch (_: Throwable) {
+                    val cached = getCachedEmulatorConfig(context)
+                    val ready = hasLocalBios(context)
+                    mainHandler.post { onComplete?.invoke(cached, ready) }
+                }
+            }
+        })
     }
 }

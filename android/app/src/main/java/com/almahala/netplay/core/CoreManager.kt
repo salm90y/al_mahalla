@@ -16,7 +16,7 @@ class CoreManager(private val context: Context) {
      * only when a game is actually started. This avoids relying on nativeLibraryDir,
      * where the dynamically loaded Libretro core is not guaranteed to be packaged.
      */
-    fun loadCore(): Boolean {
+    fun loadCore(customCoreUrl: String = ""): Boolean {
         lastUserError = ""
         if (!NativeCoreBridge.ensureLoaded()) {
             lastUserError = "تعذر تحميل جسر محرك PS1"
@@ -58,7 +58,7 @@ if (!packagedCore.isFile || packagedCore.length() < 100_000L) {
                 // Not in assets - download on demand
 }
             if (!assetExtracted) {
-                val success = downloadCoreSync(packagedCore, abi)
+                val success = downloadCoreSync(packagedCore, abi, customCoreUrl)
                 if (!success) {
                     lastUserError = "جاري تحميل محرك PS1 لأول مرة، يرجى التحقق من اتصال الإنترنت"
                     return false
@@ -77,28 +77,54 @@ if (!packagedCore.isFile || packagedCore.length() < 100_000L) {
         }
         return isCoreLoaded
     }
-private fun downloadCoreSync(targetFile: File, abi: String): Boolean {
-        // Try Cloudflare R2 edge storage first, with fallback to official mirror
+    private fun downloadCoreSync(targetFile: File, abi: String, customCoreUrl: String = ""): Boolean {
+        // Try Admin-configured core URL first, then Cloudflare R2 edge storage, then official mirror
         val r2UrlStr = "https://api.ahmed1986y.com/r2/ps1-core/pcsx_rearmed_libretro_android.so.zip"
         val fallbackUrlStr = "https://buildbot.libretro.com/nightly/android/latest/$abi/pcsx_rearmed_libretro_android.so.zip"
-        
-        for (urlStr in listOf(r2UrlStr, fallbackUrlStr)) {
+        val candidates = buildList {
+            if (customCoreUrl.isNotBlank()) add(customCoreUrl.trim())
+            add(r2UrlStr)
+            add(fallbackUrlStr)
+        }.distinct()
+
+        for (urlStr in candidates) {
             try {
                 val url = java.net.URL(urlStr)
                 val conn = url.openConnection()
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
-                java.util.zip.ZipInputStream(conn.getInputStream()).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (entry.name.endsWith(".so")) {
-                            FileOutputStream(targetFile).use { out -> zis.copyTo(out) }
-                            targetFile.setReadable(true, false)
-                            targetFile.setExecutable(true, false)
-                            Log.i(tag, "Successfully fetched PS1 core from $urlStr (saving ~45MB APK space)")
-                            return true
+                val isRawSo = urlStr.substringBefore('?').lowercase().endsWith(".so")
+                if (isRawSo) {
+                    val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
+                    conn.getInputStream().use { input ->
+                        FileOutputStream(tempFile).use { out -> input.copyTo(out) }
+                    }
+                    if (tempFile.length() >= 100_000L) {
+                        if (targetFile.exists()) targetFile.delete()
+                        if (!tempFile.renameTo(targetFile)) {
+                            tempFile.copyTo(targetFile, overwrite = true)
+                            tempFile.delete()
                         }
-                        entry = zis.nextEntry
+                        targetFile.setReadable(true, false)
+                        targetFile.setExecutable(true, false)
+                        Log.i(tag, "Successfully fetched raw PS1 core from $urlStr")
+                        return true
+                    } else {
+                        tempFile.delete()
+                    }
+                } else {
+                    java.util.zip.ZipInputStream(conn.getInputStream()).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            if (entry.name.endsWith(".so")) {
+                                FileOutputStream(targetFile).use { out -> zis.copyTo(out) }
+                                targetFile.setReadable(true, false)
+                                targetFile.setExecutable(true, false)
+                                Log.i(tag, "Successfully fetched PS1 core from $urlStr (saving ~45MB APK space)")
+                                return true
+                            }
+                            entry = zis.nextEntry
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -129,9 +155,9 @@ private fun selectSupportedAbi(): String {
             }
         }
     }
-fun loadGame(romPath: String): Boolean {
+    fun loadGame(romPath: String, customCoreUrl: String = ""): Boolean {
         lastUserError = ""
-        if (!isCoreLoaded && !loadCore()) return false
+        if (!isCoreLoaded && !loadCore(customCoreUrl)) return false
         val file = File(romPath)
         if (!file.isFile || file.length() < 2352L) {
             lastUserError = "ملف صورة القرص غير صالح أو ناقص"

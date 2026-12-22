@@ -1,7 +1,12 @@
 package com.almahala.netplay.ui.compose
 
-import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
+import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,9 +41,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -45,59 +55,292 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
-import com.almahala.netplay.MainActivity
+import com.almahala.netplay.UserManager
+import com.almahala.netplay.core.CoreManager
+import com.almahala.netplay.core.NativeCoreBridge
+import com.almahala.netplay.core.PS1AudioPlayer
+import com.almahala.netplay.input.GamepadManager
+import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.RealVoipEngine
+import com.almahala.netplay.network.ZegoCallManager
+import com.almahala.netplay.ui.GameSurfaceView
+import com.almahala.netplay.ui.VirtualTouchOverlayView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import java.io.File
+import java.util.UUID
 
 private enum class Ps1RoomSubTab {
     PLATFORM,
-    CONTROL
+    CHAT,
+    CAMERAS,
+    INTERCOM,
+    USERS,
+    GAMEPAD,
+    SETTINGS
 }
 
 @Composable
 fun Ps1GamesRoomScreen(
+    roomId: String = "ps1_main_arcade",
     roomTitle: String = "غرفة ألعاب PS1",
+    roomCode: String = "#PS1-ARCADE",
+    isStealthMode: Boolean = false,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
     val isDark = isAppInDarkTheme()
-    val tokens = appTokens()
-    val scope = rememberCoroutineScope()
+    val roomTokens = appTokens()
 
     AppSettingsManager.EnforceRoomScreenshotProtection()
 
-    val roomScreenBg = if (isDark) DarkBackground else Color(0xFFF3F7FE)
+    val localView = LocalView.current
+    DisposableEffect(Unit) {
+        var prevSound = true
+        try {
+            prevSound = localView.isSoundEffectsEnabled
+            localView.isSoundEffectsEnabled = false
+        } catch (_: Throwable) {}
+        onDispose {
+            try {
+                localView.isSoundEffectsEnabled = prevSound
+            } catch (_: Throwable) {}
+        }
+    }
 
-    var activeSubTab by remember { mutableStateOf(Ps1RoomSubTab.PLATFORM) }
-    var isPlayerExpanded by remember { mutableStateOf(false) }
+    // Identity & Roles (identical to TvChannelsRoomScreen)
+    val currentUserId = remember { CloudflareClient.getCurrentUserId(context) }
+    val currentUserName = remember {
+        if (isStealthMode) "مجهول" else CloudflareClient.getCurrentUsername(context).ifBlank { "لاعب المحلة" }
+    }
+    val currentUserEmail = remember { UserManager.getCurrentUser(context)?.email.orEmpty() }
+    val userAliases = remember(currentUserId, currentUserName, currentUserEmail) {
+        listOf(currentUserId, currentUserName, currentUserEmail).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+    }
+    val currentUserAvatar = remember(currentUserId, currentUserName) {
+        UserManager.getCurrentUser(context)?.avatar?.takeIf { it.isNotBlank() }
+            ?: CloudflareClient.getCachedUserAvatar(context, currentUserId, currentUserName)
+    }
+    val isAppOwner = remember { TvChannelsRoomManager.isAppOwner(context) }
+    val isHost = remember(isAppOwner, isStealthMode) { !isStealthMode && isAppOwner }
+    val zegoAudioRoomId = remember(roomId) { roomId.trim().ifBlank { "ps1_main_arcade" } }
+    val remoteProtectedRoomUsers = remember(roomId) { mutableStateMapOf<String, Boolean>() }
+
+    // UI Tabs & Dialogs
+    var activeSubTab by remember(roomId) { mutableStateOf(Ps1RoomSubTab.PLATFORM) }
+    var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenPlay by remember(roomId) { mutableStateOf(false) }
+    var isRoomDisposed by remember(roomId) { mutableStateOf(false) }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
     var isDownloadCatalogOpen by remember { mutableStateOf(false) }
+    var unreadChatCount by remember(roomId) { mutableIntStateOf(0) }
 
+    // Embedded PS1 Games Library State
     val downloadedGames = remember { mutableStateListOf<Ps1GameItem>() }
     val catalogGames = remember { mutableStateListOf<Ps1GameItem>() }
     var isCatalogLoading by remember { mutableStateOf(false) }
     var catalogError by remember { mutableStateOf("") }
-
     var selectedGame by remember { mutableStateOf<Ps1GameItem?>(null) }
     var gameToDelete by remember { mutableStateOf<Ps1GameItem?>(null) }
 
-    // Download progress state per gameId
     val downloadProgressMap = remember { mutableStateMapOf<String, Int>() }
     val downloadBytesMap = remember { mutableStateMapOf<String, Pair<Long, Long>>() }
     val activeDownloadCalls = remember { mutableStateMapOf<String, Call>() }
 
-    // Online multiplayer controls state
-    var roomNameInput by remember { mutableStateOf("") }
-    var roomCodeInput by remember { mutableStateOf("") }
-    var roomPassInput by remember { mutableStateOf("") }
-    var multiplayerExpanded by remember { mutableStateOf(false) }
+    // Embedded PS1 Core & Virtual Controller State
+    var emulatorConfig by remember { mutableStateOf(Ps1GamesManager.getCachedEmulatorConfig(context)) }
+    val coreManager = remember { CoreManager(context.applicationContext) }
+    val audioPlayer = remember { PS1AudioPlayer() }
+    val gamepadManager = remember { GamepadManager() }
+
+    var isEmulatorLoading by remember { mutableStateOf(false) }
+    var isGameRunning by remember { mutableStateOf(false) }
+    var runningGameId by remember { mutableStateOf<String?>(null) }
+    var emulatorErrorText by remember { mutableStateOf("") }
+    var isGameMuted by remember { mutableStateOf(false) }
+    var gameVolume by remember { mutableFloatStateOf(emulatorConfig.defaultVolume.coerceIn(0f, 1f)) }
+
+    // Virtual Gamepad Customization State
+    var showTouchControls by remember { mutableStateOf(true) }
+    var dpadScale by remember { mutableFloatStateOf(1.0f) }
+    var actionScale by remember { mutableFloatStateOf(1.0f) }
+    var controlsAlpha by remember { mutableFloatStateOf(0.75f) }
+    var hapticEnabled by remember { mutableStateOf(emulatorConfig.hapticsDefault) }
+    var touchOverlayRef by remember { mutableStateOf<VirtualTouchOverlayView?>(null) }
+
+    // Push live gamepad settings into the native overlay view
+    LaunchedEffect(touchOverlayRef, showTouchControls, dpadScale, actionScale, controlsAlpha, hapticEnabled, isGameRunning) {
+        touchOverlayRef?.let { overlay ->
+            overlay.isControlsVisible = isGameRunning && showTouchControls
+            overlay.dpadScale = dpadScale
+            overlay.actionScale = actionScale
+            overlay.controlsAlpha = controlsAlpha
+            overlay.hapticEnabled = hapticEnabled
+            overlay.refreshLayout()
+        }
+    }
+
+    LaunchedEffect(gameVolume, isGameMuted, isGameRunning) {
+        if (isGameRunning) {
+            audioPlayer.setVolume(if (isGameMuted) 0f else gameVolume)
+            audioPlayer.setMuted(isGameMuted)
+        }
+    }
+
+    // 60 FPS emulation loop while a game is actively running
+    LaunchedEffect(isGameRunning) {
+        if (!isGameRunning) return@LaunchedEffect
+        withContext(Dispatchers.Default) {
+            val frameNanos = 16_666_667L
+            var nextFrame = System.nanoTime()
+            while (isActive && isGameRunning) {
+                val mask = gamepadManager.getCurrentInputMask()
+                NativeCoreBridge.safeRunFrame(mask, 0)
+                nextFrame += frameNanos
+                val sleepMs = (nextFrame - System.nanoTime()) / 1_000_000L
+                if (sleepMs > 0L) {
+                    delay(sleepMs)
+                } else if (sleepMs < -100L) {
+                    nextFrame = System.nanoTime()
+                }
+            }
+        }
+    }
+
+    fun stopEmbeddedGame() {
+        isGameRunning = false
+        isFullscreenPlay = false
+        runningGameId = null
+        gamepadManager.updateTouchMask(0)
+        runCatching { audioPlayer.stop() }
+        runCatching { coreManager.unload() }
+    }
+
+    fun startEmbeddedGame(game: Ps1GameItem) {
+        if (!game.isDownloaded || game.localPath.isBlank() || !File(game.localPath).exists()) {
+            Toast.makeText(context, "يرجى تحميل اللعبة أولاً من متجر الألعاب", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedGame = game
+        emulatorErrorText = ""
+        isEmulatorLoading = true
+        coroutineScope.launch {
+            if (isGameRunning) {
+                isGameRunning = false
+                runCatching { audioPlayer.stop() }
+                runCatching { coreManager.unload() }
+            }
+            val (loaded, errMsg) = withContext(Dispatchers.IO) {
+                val cfg = Ps1GamesManager.getCachedEmulatorConfig(context)
+                val ok = coreManager.loadGame(game.localPath, cfg.coreUrl)
+                ok to coreManager.getLastError()
+            }
+            isEmulatorLoading = false
+            if (loaded) {
+                runningGameId = game.id
+                isGameRunning = true
+                if (emulatorConfig.audioEnabled) {
+                    audioPlayer.setVolume(if (isGameMuted) 0f else gameVolume)
+                    audioPlayer.setMuted(isGameMuted)
+                    audioPlayer.start()
+                }
+                Toast.makeText(context, "تم تشغيل «${game.title}»", Toast.LENGTH_SHORT).show()
+            } else {
+                emulatorErrorText = errMsg.ifBlank { "تعذر تشغيل اللعبة. تأكد من جاهزية المحرك واتصال الإنترنت." }
+                Toast.makeText(context, emulatorErrorText, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // Voice / Camera / Chat states (exact parity with TvChannelsRoomScreen)
+    var isIntercomTalking by remember { mutableStateOf(false) }
+    var isIntercomLoudspeaker by remember { mutableStateOf(true) }
+    var isNoiseSuppressionEnabled by remember { mutableStateOf(true) }
+    var isEchoCancellationEnabled by remember { mutableStateOf(true) }
+    var isAutoGainControlEnabled by remember { mutableStateOf(true) }
+    var micSensitivity by remember { mutableFloatStateOf(0.85f) }
+    var isPushToTalkMode by remember { mutableStateOf(false) }
+    var hasJoinedZegoAudio by remember(roomId) { mutableStateOf(false) }
+    var hasRequestedBtConnectThisSession by remember { mutableStateOf(false) }
+
+    var isCameraActive by remember { mutableStateOf(false) }
+    var isFrontCamera by remember { mutableStateOf(true) }
+    var cameraBoxSize by remember { mutableStateOf(CameraBoxSize.SMALL) }
+    var cameraBoxShape by remember { mutableStateOf(CameraBoxShape.ROUNDED) }
+    var cameraLayoutMode by remember { mutableStateOf(YouTubeCameraLayoutMode.ALL_SMALL) }
+    var isCameraSettingsOpen by remember { mutableStateOf(false) }
+    var individuallyExpandedUserId by remember(roomId) { mutableStateOf<String?>(null) }
+    val locallyMutedAudioIds = remember { mutableStateMapOf<String, Boolean>() }
+
+    var isSendingAudioNote by remember { mutableStateOf(false) }
+    var isRecordingAudioNote by remember { mutableStateOf(false) }
+    var audioRecordSeconds by remember { mutableIntStateOf(0) }
+    var roomMediaRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var roomAudioFile by remember { mutableStateOf<File?>(null) }
+    var isSendingImage by remember { mutableStateOf(false) }
+
+    var selectedUserId by remember { mutableStateOf<String?>(null) }
+    var isInviteFriendsDialogOpen by remember { mutableStateOf(false) }
+    var friendsForInvite by remember {
+        mutableStateOf(CloudflareClient.getLocalFriends(context).filter { !it.isBlocked })
+    }
+    var isLoadingInviteFriends by remember { mutableStateOf(false) }
+    val invitedFriendIds = remember(roomId) { mutableStateListOf<String>() }
+
+    var grantedVideoControl by remember(roomId) { mutableStateOf(false) }
+    var grantedModerator by remember(roomId) { mutableStateOf(false) }
+
+    val roomUsers = remember(roomId) {
+        mutableStateListOf<YouTubeRoomUser>().apply {
+            if (!isStealthMode) {
+                add(
+                    YouTubeRoomUser(
+                        id = currentUserId,
+                        name = currentUserName,
+                        role = if (isHost) "مضيف الغرفة 👑" else if (isAppOwner) "مالك التطبيق 🛡️" else "لاعب",
+                        isHost = isHost,
+                        isOnline = true,
+                        isSpeaking = false,
+                        hasCameraActive = false,
+                        isFrontCamera = true,
+                        avatarBg = Color(0xFF2563EB),
+                        canChangeVideo = isHost || isAppOwner,
+                        avatarUrl = currentUserAvatar
+                    )
+                )
+            }
+        }
+    }
+
+    val myMemberRecord = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }
+    val hasPlaybackPermission = !isStealthMode && (isHost || isAppOwner || grantedVideoControl || grantedModerator || (myMemberRecord?.canChangeVideo == true))
+
+    val chatMessages = remember(roomId) {
+        mutableStateListOf(
+            YouTubeChatMessage(
+                id = "sys_ps1_welcome_$roomId",
+                sender = "النظام",
+                text = "مرحباً بك في $roomTitle! الدردشة والصوت والكاميرات متصلة مباشرة 🎮",
+                time = "الآن",
+                isMe = false,
+                avatarColor = Color(0xFF2563EB)
+            )
+        )
+    }
+    val chatListState = rememberLazyListState()
+    var chatInputText by remember { mutableStateOf("") }
 
     fun reloadDownloaded() {
         val list = Ps1GamesManager.getDownloadedGames(context)
@@ -124,7 +367,402 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    fun upsertRemoteUser(
+        uId: String,
+        uName: String,
+        role: String = "لاعب",
+        hasCam: Boolean? = null,
+        isFront: Boolean? = null,
+        isTalking: Boolean? = null,
+        voiceLevel: Float? = null,
+        avatarUrl: String = "",
+        canChangeVideo: Boolean? = null
+    ) {
+        if (uId.isBlank() || uId.equals(currentUserId, ignoreCase = true) || uId == "server" || uId.startsWith("stealth_")) return
+        val safeName = uName.ifBlank { "لاعب" }
+        if (avatarUrl.isNotBlank()) CloudflareClient.cacheUserAvatar(context, uId, safeName, avatarUrl)
+        val friendAvatar = friendsForInvite.find {
+            it.id.equals(uId, true) || (safeName != "لاعب" && (it.name.equals(safeName, true) || it.username.equals(safeName, true)))
+        }?.avatarUrl.orEmpty()
+        val resolvedAvatar = avatarUrl.ifBlank { friendAvatar }.ifBlank { CloudflareClient.getCachedUserAvatar(context, uId, safeName) }
+        val idx = roomUsers.indexOfFirst { it.id.equals(uId, true) }
+        val palette = listOf(Color(0xFF0284C7), Color(0xFF7C3AED), Color(0xFF059669), Color(0xFFD97706), Color(0xFFDB2777))
+        val avatarColor = palette[kotlin.math.abs(uId.lowercase().hashCode()) % palette.size]
+        if (idx >= 0) {
+            val prev = roomUsers[idx]
+            roomUsers[idx] = prev.copy(
+                name = if (safeName != "لاعب") safeName else prev.name,
+                role = if (role != "لاعب") role else prev.role,
+                isOnline = true,
+                hasCameraActive = hasCam ?: prev.hasCameraActive,
+                isFrontCamera = isFront ?: prev.isFrontCamera,
+                isSpeaking = isTalking ?: prev.isSpeaking,
+                canChangeVideo = canChangeVideo ?: (prev.canChangeVideo || role.contains("مضيف") || role.contains("مشرف")),
+                voiceLevel = voiceLevel ?: prev.voiceLevel,
+                avatarUrl = resolvedAvatar.ifBlank { prev.avatarUrl }
+            )
+        } else {
+            roomUsers.add(
+                YouTubeRoomUser(
+                    id = uId,
+                    name = safeName,
+                    role = role,
+                    isHost = role.contains("مضيف"),
+                    isOnline = true,
+                    isSpeaking = isTalking ?: false,
+                    hasCameraActive = hasCam ?: false,
+                    isFrontCamera = isFront ?: true,
+                    avatarBg = avatarColor,
+                    canChangeVideo = canChangeVideo ?: (role.contains("مضيف") || role.contains("مشرف")),
+                    voiceLevel = voiceLevel ?: 0.8f,
+                    avatarUrl = resolvedAvatar
+                )
+            )
+        }
+    }
+
+    fun exitRoomCleanly() {
+        if (isRoomDisposed) return
+        isRoomDisposed = true
+        stopEmbeddedGame()
+        remoteProtectedRoomUsers.clear()
+        AppSettingsManager.setRemoteRoomProtection(context, false)
+        activeDownloadCalls.values.forEach { runCatching { it.cancel() } }
+        activeDownloadCalls.clear()
+        try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
+        try { roomMediaRecorder?.release() } catch (_: Throwable) {}
+        roomMediaRecorder = null
+        if (RoomNavState.activeRoomId == roomId) RoomNavState.clear()
+        onBack()
+    }
+
+    val syncSocket = remember(roomId) {
+        MoviesSyncWebSocket(
+            context = context,
+            roomId = roomId,
+            isStealthMode = isStealthMode,
+            onMovieChangeReceived = { _, _, _ -> },
+            onPlaybackStateReceived = { _, _ -> },
+            onChatMessageReceived = { incoming ->
+                val converted = YouTubeChatMessage(
+                    id = if (chatMessages.any { it.id == incoming.id }) "${incoming.id}_${UUID.randomUUID().toString().take(6)}" else incoming.id,
+                    sender = incoming.sender,
+                    text = when {
+                        incoming.text.startsWith("[IMAGE]:") -> "📷 صورة"
+                        incoming.text.startsWith("[AUDIO]:") -> "🎤 رسالة صوتية"
+                        else -> incoming.text
+                    },
+                    time = incoming.time,
+                    isMe = false,
+                    avatarColor = incoming.avatarColor,
+                    imageUrl = if (incoming.text.startsWith("[IMAGE]:")) incoming.text.removePrefix("[IMAGE]:") else incoming.imageUrl,
+                    audioUrl = if (incoming.text.startsWith("[AUDIO]:")) incoming.text.removePrefix("[AUDIO]:").split("|").getOrNull(0) else incoming.audioUrl,
+                    audioDurationSec = if (incoming.text.startsWith("[AUDIO]:")) incoming.text.removePrefix("[AUDIO]:").split("|").getOrNull(1)?.toIntOrNull() ?: 0 else incoming.audioDurationSec
+                )
+                chatMessages.add(converted)
+                if (activeSubTab != Ps1RoomSubTab.CHAT) unreadChatCount++
+            },
+            onStateRequested = { client ->
+                if (!isStealthMode) {
+                    val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "لاعب"
+                    val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
+                    client.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, voiceLevel = curLevel, avatarUrl = currentUserAvatar, canChangeVideo = hasPlaybackPermission)
+                    client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
+                    if (isHost) {
+                        client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
+                    }
+                }
+            },
+            onMemberActionReceived = { targetId, action ->
+                val matchesMe = targetId.equals(currentUserId, ignoreCase = true) ||
+                    userAliases.any { it.equals(targetId.trim(), ignoreCase = true) }
+                if (matchesMe) {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
+                    when (action) {
+                        "KICK" -> {
+                            Toast.makeText(context, "تم إخراجك من الغرفة بواسطة المشرف", Toast.LENGTH_LONG).show()
+                            exitRoomCleanly()
+                        }
+                        "MUTE_VOICE" -> {
+                            isIntercomTalking = false
+                            ZegoCallManager.stopPublishingAudio()
+                            ZegoCallManager.setMicrophoneMute(true)
+                            RealVoipEngine.setMute(true)
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
+                        }
+                        "UNMUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
+                        "MUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
+                        "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
+                        "ALLOW_VIDEO" -> {
+                            grantedVideoControl = true
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                        }
+                        "RESTRICT_VIDEO" -> {
+                            grantedVideoControl = false
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                        }
+                        "SET_MODERATOR" -> {
+                            grantedModerator = true
+                            grantedVideoControl = true
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                        }
+                        "DEMOTE" -> {
+                            grantedModerator = false
+                            grantedVideoControl = false
+                            if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(role = "لاعب", canChangeVideo = false)
+                        }
+                    }
+                } else {
+                    val idx = roomUsers.indexOfFirst { it.id.equals(targetId, ignoreCase = true) }
+                    if (idx >= 0) {
+                        when (action) {
+                            "KICK" -> roomUsers.removeAll { it.id.equals(targetId, ignoreCase = true) }
+                            "MUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = true, isSpeaking = false)
+                            "UNMUTE_VOICE" -> roomUsers[idx] = roomUsers[idx].copy(isMutedVoice = false)
+                            "MUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = true)
+                            "UNMUTE_CHAT" -> roomUsers[idx] = roomUsers[idx].copy(isMutedChat = false)
+                            "ALLOW_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = true)
+                            "RESTRICT_VIDEO" -> roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = false)
+                            "SET_MODERATOR" -> roomUsers[idx] = roomUsers[idx].copy(role = "مشرف 🛡️", canChangeVideo = true)
+                            "DEMOTE" -> roomUsers[idx] = roomUsers[idx].copy(role = "لاعب", canChangeVideo = false)
+                        }
+                    }
+                }
+            },
+            onVoiceStateReceived = { uId, uName, talking -> upsertRemoteUser(uId, uName, isTalking = talking) },
+            onVoiceLevelReceived = { uId, talking, level -> upsertRemoteUser(uId, "لاعب", isTalking = talking, voiceLevel = level) },
+            onCameraStateReceived = { uId, uName, camOn, front -> upsertRemoteUser(uId, uName, hasCam = camOn, isFront = front) },
+            onPresenceReceived = { uId, uName, status ->
+                if (status == "offline") roomUsers.removeAll { it.id.equals(uId, true) }
+                else upsertRemoteUser(uId, uName)
+            },
+            onMemberHelloReceived = { uId, uName, role, camOn, front, talking -> upsertRemoteUser(uId, uName, role = role, hasCam = camOn, isFront = front, isTalking = talking) },
+            onMemberPermissionHelloReceived = { uId, canChange ->
+                val idx = roomUsers.indexOfFirst { it.id.equals(uId, ignoreCase = true) }
+                if (idx >= 0) roomUsers[idx] = roomUsers[idx].copy(canChangeVideo = canChange || roomUsers[idx].canChangeVideo)
+            },
+            onMemberAvatarHelloReceived = { uId, avatarUrl -> upsertRemoteUser(uId, "لاعب", avatarUrl = avatarUrl) },
+            onRoomPrivacyReceived = { uId, preventShot ->
+                if (preventShot) remoteProtectedRoomUsers[uId] = true else remoteProtectedRoomUsers.remove(uId)
+                AppSettingsManager.setRemoteRoomProtection(context, remoteProtectedRoomUsers.isNotEmpty())
+            },
+            onCameraLayoutReceived = { modeStr, _, shapeStr ->
+                try { cameraLayoutMode = YouTubeCameraLayoutMode.valueOf(modeStr) } catch (_: Throwable) {}
+                try { cameraBoxShape = CameraBoxShape.valueOf(shapeStr) } catch (_: Throwable) {}
+            },
+            onVideoAudioShareStateReceived = { _, _ -> },
+            onRoomClosed = {
+                Toast.makeText(context, "تم إغلاق الغرفة من قبل المشرف", Toast.LENGTH_LONG).show()
+                exitRoomCleanly()
+            }
+        )
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            isCameraActive = true
+            hasJoinedZegoAudio = true
+            ZegoCallManager.startWatchPartyCamera(context.applicationContext, zegoAudioRoomId, currentUserId, isFrontCamera)
+            syncSocket.broadcastCameraState(true, isFrontCamera)
+        }
+    }
+    val audioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { perms ->
+        if (perms[Manifest.permission.RECORD_AUDIO] == true) {
+            hasJoinedZegoAudio = true
+            isIntercomTalking = true
+            try {
+                ZegoCallManager.setSpeakerEnabled(context.applicationContext, isIntercomLoudspeaker)
+                ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled)
+                ZegoCallManager.startPublishingAudio(context.applicationContext, zegoAudioRoomId, currentUserId)
+            } catch (_: Throwable) {}
+            syncSocket.broadcastVoiceState(true, ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f))
+        }
+    }
+    val imagePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri == null || isStealthMode) return@rememberLauncherForActivityResult
+        isSendingImage = true
+        coroutineScope.launch(Dispatchers.IO) {
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null || bytes.isEmpty()) {
+                    withContext(Dispatchers.Main) { isSendingImage = false }
+                    return@launch
+                }
+                CloudflareClient.uploadMediaFile(context, bytes, "ps1_img_${System.currentTimeMillis()}.jpg", "image/jpeg") { ok, r2Url ->
+                    coroutineScope.launch(Dispatchers.Main) {
+                        isSendingImage = false
+                        if (ok && !r2Url.isNullOrBlank()) {
+                            chatMessages.add(YouTubeChatMessage("p_${System.currentTimeMillis()}", currentUserName, "📷 صورة", "الآن", true, imageUrl = r2Url))
+                            syncSocket.broadcastChatMessage("[IMAGE]:$r2Url")
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) { isSendingImage = false }
+            }
+        }
+    }
+
+    fun stopAudioNote(send: Boolean) {
+        if (!isRecordingAudioNote) return
+        val dur = audioRecordSeconds.coerceAtLeast(1)
+        isRecordingAudioNote = false
+        try { roomMediaRecorder?.stop() } catch (_: Exception) {}
+        try { roomMediaRecorder?.release() } catch (_: Exception) {}
+        roomMediaRecorder = null
+        val outFile = roomAudioFile
+        roomAudioFile = null
+        if (send && outFile != null && outFile.exists() && outFile.length() > 800L) {
+            isSendingAudioNote = true
+            coroutineScope.launch(Dispatchers.IO) {
+                try {
+                    val bytes = outFile.readBytes()
+                    CloudflareClient.uploadMediaFile(context, bytes, "ps1_voice_${System.currentTimeMillis()}.m4a", "audio/mp4") { ok, r2Url ->
+                        coroutineScope.launch(Dispatchers.Main) {
+                            isSendingAudioNote = false
+                            if (ok && !r2Url.isNullOrBlank()) {
+                                chatMessages.add(YouTubeChatMessage("pv_${System.currentTimeMillis()}", currentUserName, "🎤 رسالة صوتية", "الآن", true, audioUrl = r2Url, audioDurationSec = dur))
+                                syncSocket.broadcastChatMessage("[AUDIO]:$r2Url|$dur")
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    withContext(Dispatchers.Main) { isSendingAudioNote = false }
+                } finally { try { outFile.delete() } catch (_: Exception) {} }
+            }
+        } else {
+            try { outFile?.delete() } catch (_: Exception) {}
+        }
+    }
+
+    fun startAudioNote() {
+        if (isRecordingAudioNote || isStealthMode) return
+        if (isIntercomTalking) {
+            isIntercomTalking = false
+            try { ZegoCallManager.stopPublishingAudio() } catch (_: Throwable) {}
+            syncSocket.broadcastVoiceState(false, 0.15f)
+        }
+        try {
+            val dir = File(context.cacheDir, "room_voice_notes").apply { mkdirs() }
+            val outFile = File(dir, "ps1_voice_${System.currentTimeMillis()}.m4a")
+            @Suppress("DEPRECATION")
+            val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else MediaRecorder()
+            rec.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(96000)
+                setAudioSamplingRate(44100)
+                setOutputFile(outFile.absolutePath)
+                prepare()
+                start()
+            }
+            roomMediaRecorder = rec
+            roomAudioFile = outFile
+            audioRecordSeconds = 0
+            isRecordingAudioNote = true
+        } catch (_: Exception) {
+            isRecordingAudioNote = false
+        }
+    }
+
+    val voiceNotePermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startAudioNote()
+    }
+
+    LaunchedEffect(isRecordingAudioNote) {
+        while (isRecordingAudioNote) {
+            delay(1000)
+            audioRecordSeconds++
+            if (audioRecordSeconds >= 120) stopAudioNote(true)
+        }
+    }
+
+    fun toggleCamera() {
+        if (isStealthMode) return
+        if (isCameraActive) {
+            isCameraActive = false
+            ZegoCallManager.stopWatchPartyCamera()
+            syncSocket.broadcastCameraState(false, isFrontCamera)
+        } else {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                isCameraActive = true
+                hasJoinedZegoAudio = true
+                ZegoCallManager.startWatchPartyCamera(context.applicationContext, zegoAudioRoomId, currentUserId, isFrontCamera)
+                syncSocket.broadcastCameraState(true, isFrontCamera)
+            } else cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun setTalking(talk: Boolean) {
+        if (isStealthMode) { isIntercomTalking = false; return }
+        if (talk && roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.isMutedVoice == true) {
+            Toast.makeText(context, "المايكروفون مكتوم من قبل المشرف 🔇", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (talk) {
+            val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val hasBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED else true
+            if (!hasMic) {
+                val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBt && !hasRequestedBtConnectThisSession) {
+                    needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+                    hasRequestedBtConnectThisSession = true
+                }
+                audioPermLauncher.launch(needed.toTypedArray())
+                return
+            }
+            hasJoinedZegoAudio = true
+            isIntercomTalking = true
+            try {
+                ZegoCallManager.setSpeakerEnabled(context.applicationContext, isIntercomLoudspeaker)
+                ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled)
+                ZegoCallManager.startPublishingAudio(context.applicationContext, zegoAudioRoomId, currentUserId)
+            } catch (_: Throwable) {}
+            syncSocket.broadcastVoiceState(true, ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f))
+        } else {
+            isIntercomTalking = false
+            if (hasJoinedZegoAudio) try { ZegoCallManager.stopPublishingAudio() } catch (_: Throwable) {}
+            syncSocket.broadcastVoiceState(false, 0.15f)
+        }
+    }
+
+    var roomPermissionsReady by remember(roomId) {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val entryPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        roomPermissionsReady = true
+    }
+
+    LaunchedEffect(activeSubTab) { if (activeSubTab == Ps1RoomSubTab.CHAT) unreadChatCount = 0 }
+    LaunchedEffect(chatMessages.size, activeSubTab) {
+        if (activeSubTab == Ps1RoomSubTab.CHAT && chatMessages.isNotEmpty()) {
+            try { chatListState.animateScrollToItem(chatMessages.size - 1) } catch (_: Throwable) {}
+        }
+    }
+
+    LaunchedEffect(isCameraActive, isFrontCamera, isIntercomTalking, micSensitivity) {
+        val currentVoiceLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
+        val idx = roomUsers.indexOfFirst { it.id.equals(currentUserId, ignoreCase = true) }
+        if (idx >= 0) {
+            roomUsers[idx] = roomUsers[idx].copy(
+                hasCameraActive = isCameraActive,
+                isFrontCamera = isFrontCamera,
+                isSpeaking = isIntercomTalking,
+                voiceLevel = currentVoiceLevel
+            )
+        }
+    }
+
+    LaunchedEffect(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled) {
+        ZegoCallManager.setAudioProcessingOptions(isNoiseSuppressionEnabled, isEchoCancellationEnabled, isAutoGainControlEnabled)
+    }
+
+    // Initial load: games, catalog, silent Admin BIOS/config sync, permissions, room socket
+    LaunchedEffect(roomId) {
         reloadDownloaded()
         val cached = Ps1GamesManager.getCachedCatalog(context)
         if (cached.isNotEmpty()) {
@@ -132,30 +770,61 @@ fun Ps1GamesRoomScreen(
             catalogGames.addAll(cached)
         }
         refreshCatalog(showErrorToast = false)
-    }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            activeDownloadCalls.values.forEach { runCatching { it.cancel() } }
-            activeDownloadCalls.clear()
+        // Silent BIOS & emulator config sync from standalone Admin app
+        Ps1GamesManager.fetchAndSyncEmulatorConfig(context) { cfg, _ ->
+            emulatorConfig = cfg
+            gameVolume = cfg.defaultVolume.coerceIn(0f, 1f)
+            hapticEnabled = cfg.hapticsDefault
+        }
+
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic || !hasCam) entryPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+        else roomPermissionsReady = true
+
+        delay(150)
+        syncSocket.connect()
+        if (!isStealthMode && !isRoomDisposed) {
+            delay(350)
+            val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "لاعب"
+            syncSocket.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, avatarUrl = currentUserAvatar, canChangeVideo = hasPlaybackPermission)
+            syncSocket.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
         }
     }
 
-    fun launchPs1Activity(action: String, game: Ps1GameItem? = selectedGame, rName: String = "", rCode: String = "", rPass: String = "") {
+    LaunchedEffect(zegoAudioRoomId, roomPermissionsReady) {
+        if (!roomPermissionsReady || isRoomDisposed) return@LaunchedEffect
+        hasJoinedZegoAudio = true
         try {
-            val intent = Intent(context, MainActivity::class.java).apply {
-                putExtra("ACTION", action)
-                if (rName.isNotBlank()) putExtra("ROOM_NAME", rName)
-                if (rCode.isNotBlank()) putExtra("ROOM_CODE", rCode)
-                if (rPass.isNotBlank()) putExtra("ROOM_PASS", rPass)
-                if (game != null && game.localPath.isNotBlank() && File(game.localPath).exists()) {
-                    putExtra("ROM_PATH", game.localPath)
-                    putExtra("ROM_TITLE", game.title)
-                }
-            }
-            context.startActivity(intent)
-        } catch (_: Throwable) {
-            Toast.makeText(context, "تعذر تشغيل محاكي PS1", Toast.LENGTH_SHORT).show()
+            ZegoCallManager.joinWatchParty(
+                context = context.applicationContext,
+                roomId = zegoAudioRoomId,
+                userId = currentUserId,
+                userName = currentUserName,
+                isStealthMode = isStealthMode,
+                roomType = "ps1"
+            )
+        } catch (_: Throwable) {}
+    }
+
+    DisposableEffect(roomId, zegoAudioRoomId) {
+        onDispose {
+            stopEmbeddedGame()
+            activeDownloadCalls.values.forEach { runCatching { it.cancel() } }
+            activeDownloadCalls.clear()
+            remoteProtectedRoomUsers.clear()
+            AppSettingsManager.setRemoteRoomProtection(context, false)
+            try { roomMediaRecorder?.stop() } catch (_: Throwable) {}
+            try { roomMediaRecorder?.release() } catch (_: Throwable) {}
+            roomMediaRecorder = null
+            try { syncSocket.disconnect() } catch (_: Throwable) {}
+            try {
+                ZegoCallManager.stopWatchPartyCamera()
+                ZegoCallManager.stopPublishingAudio()
+                ZegoCallManager.endCall(context.applicationContext, zegoAudioRoomId)
+                RealVoipEngine.stopVoipSession(context.applicationContext, zegoAudioRoomId)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -193,53 +862,28 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    val localRomPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val (ok, imported) = withContext(Dispatchers.IO) {
-                    Ps1GamesManager.importLocalRom(context, uri)
-                }
-                if (ok && imported != null) {
-                    reloadDownloaded()
-                    selectedGame = imported
-                    Toast.makeText(context, "تمت إضافة «${imported.title}» إلى منصة الألعاب", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, "تعذر استيراد ملف اللعبة", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    val localBiosPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val (ok, msg) = withContext(Dispatchers.IO) {
-                    Ps1GamesManager.importLocalBios(context, uri)
-                }
-                Toast.makeText(
-                    context,
-                    if (ok) "تم حفظ ملف BIOS: $msg" else msg,
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-    }
-
     BackHandler {
         when {
+            isFullscreenPlay -> isFullscreenPlay = false
             isDownloadCatalogOpen -> isDownloadCatalogOpen = false
+            selectedUserId != null -> selectedUserId = null
+            isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             activeSubTab != Ps1RoomSubTab.PLATFORM -> activeSubTab = Ps1RoomSubTab.PLATFORM
             else -> isExitConfirmDialogOpen = true
         }
     }
 
+    val roomScreenBg = if (roomTokens.isBlueGlass) Color.Transparent
+    else if (isDark) DarkBg
+    else if (AppSettingsManager.bgThemeState.value == "default") Color(0xFFF4F8FD)
+    else getAppScreenBackground()
+
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        val density = LocalDensity.current
+        val isKeyboardOpen = WindowInsets.ime.getBottom(density) > 0
+        val isCompactChatTyping = isKeyboardOpen && activeSubTab == Ps1RoomSubTab.CHAT
         val playerHeight by animateDpAsState(
-            targetValue = if (isPlayerExpanded) 286.dp else 212.dp,
+            targetValue = if (isPlayerExpanded && !isKeyboardOpen) 286.dp else 212.dp,
             animationSpec = tween(220),
             label = "ps1_player_height"
         )
@@ -250,6 +894,7 @@ fun Ps1GamesRoomScreen(
                 .background(roomScreenBg)
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .imePadding()
         ) {
             Column(
                 modifier = Modifier
@@ -257,7 +902,7 @@ fun Ps1GamesRoomScreen(
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // 1. EXACT SAME HEADER AS TV / MOVIES / YOUTUBE ROOMS
+                // 1. EXACT SAME HEADER AS YOUTUBE / TV / MOVIES ROOMS
                 SharedMediaRoomHeader(
                     roomTitle = roomTitle,
                     isDark = isDark,
@@ -265,171 +910,413 @@ fun Ps1GamesRoomScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
 
-                // 2. EXACT SAME ROUNDED 24.dp TOP DISPLAY STAGE
-                Ps1GameStageBox(
+                // 2. EXACT SAME ROUNDED 24.dp TOP STAGE — EMBEDDED PS1 EMULATOR OR PREVIEW
+                Ps1EmbeddedStageBox(
                     selectedGame = selectedGame,
+                    isGameRunning = isGameRunning,
+                    isEmulatorLoading = isEmulatorLoading,
+                    isFullscreenPlay = isFullscreenPlay,
+                    emulatorErrorText = emulatorErrorText,
                     height = playerHeight,
                     isDark = isDark,
+                    showTouchControls = showTouchControls,
+                    dpadScale = dpadScale,
+                    actionScale = actionScale,
+                    controlsAlpha = controlsAlpha,
+                    hapticEnabled = hapticEnabled,
+                    onOverlayCreated = { touchOverlayRef = it },
+                    onTouchMaskChanged = { gamepadManager.updateTouchMask(it) },
                     onPlayClick = {
                         val game = selectedGame
                         if (game != null && game.isDownloaded) {
-                            launchPs1Activity("SINGLE", game = game)
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            startEmbeddedGame(game)
                         } else {
+                            refreshCatalog(showErrorToast = false)
                             isDownloadCatalogOpen = true
                         }
                     },
-                    onOpenDownloadsClick = {
+                    onStopClick = { stopEmbeddedGame() },
+                    onToggleFullscreen = { isFullscreenPlay = !isFullscreenPlay },
+                    onToggleTouchControls = { showTouchControls = !showTouchControls },
+                    onOpenStoreClick = {
                         refreshCatalog(showErrorToast = false)
                         isDownloadCatalogOpen = true
                     }
                 )
 
-                Spacer(modifier = Modifier.height(7.dp))
+                val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
+                val activeCamCount = roomUsers.count { it.hasCameraActive }
 
-                // 3. "تحميل ألعاب" BUTTON POSITIONED DIRECTLY ABOVE "منصة الألعاب"
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        onClick = {
-                            refreshCatalog(showErrorToast = false)
-                            isDownloadCatalogOpen = true
-                        },
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color.Transparent,
-                        shadowElevation = 3.dp,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                    ) {
-                        Box(
+                // 3. EXACT SAME ROUNDED 22.dp DOCK BAR — ALL ROOM BUTTONS + GAMEPAD
+                AnimatedVisibility(visible = !isCompactChatTyping) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Spacer(modifier = Modifier.height(7.dp))
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = if (isDark) DarkSurface else Color.White,
+                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                            shadowElevation = 2.dp,
                             modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(
-                                            if (isDark) Color(0xFF1D4ED8) else tokens.primaryLight,
-                                            if (isDark) Color(0xFF1E3A8A) else tokens.primaryDark
-                                        )
-                                    ),
-                                    RoundedCornerShape(16.dp)
-                                )
-                                .border(0.8.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .height(60.dp)
                         ) {
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 4.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(1.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.CloudDownload,
-                                    contentDescription = "تحميل ألعاب",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "تحميل ألعاب",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                                if (catalogGames.isNotEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .background(Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
-                                            .padding(horizontal = 6.dp, vertical = 1.dp)
-                                    ) {
-                                        Text(
-                                            text = "${catalogGames.size}",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = Color.White
-                                        )
-                                    }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.SportsEsports,
+                                        label = "الألعاب",
+                                        isActive = activeSubTab == Ps1RoomSubTab.PLATFORM,
+                                        badgeCount = if (downloadedGames.isNotEmpty()) downloadedGames.size else null,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.PLATFORM }
+                                }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.ChatBubbleOutline,
+                                        label = "الدردشة",
+                                        isActive = activeSubTab == Ps1RoomSubTab.CHAT,
+                                        badgeCount = unreadChatCount,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.CHAT }
+                                }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.Videocam,
+                                        label = "الكاميرا",
+                                        isActive = activeSubTab == Ps1RoomSubTab.CAMERAS,
+                                        badgeCount = activeCamCount,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.CAMERAS }
+                                }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.RecordVoiceOver,
+                                        label = "الصوت",
+                                        isActive = activeSubTab == Ps1RoomSubTab.INTERCOM,
+                                        showLiveDot = anySpeaking,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.INTERCOM }
+                                }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.PeopleOutline,
+                                        label = "الأعضاء",
+                                        isActive = activeSubTab == Ps1RoomSubTab.USERS,
+                                        badgeCount = roomUsers.size,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.USERS }
+                                }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.Gamepad,
+                                        label = "التحكم",
+                                        isActive = activeSubTab == Ps1RoomSubTab.GAMEPAD,
+                                        showLiveDot = isGameRunning,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.GAMEPAD }
+                                }
+                                Box(Modifier.weight(1f), Alignment.Center) {
+                                    YouTubeDockIconButton(
+                                        icon = Icons.Default.Settings,
+                                        label = "الضبط",
+                                        isActive = activeSubTab == Ps1RoomSubTab.SETTINGS,
+                                        isDark = isDark
+                                    ) { activeSubTab = Ps1RoomSubTab.SETTINGS }
                                 }
                             }
                         }
                     }
-
-                    // Spacer matching the second dock column so "تحميل ألعاب" sits cleanly above "منصة الألعاب"
-                    Box(modifier = Modifier.weight(1f))
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(7.dp))
 
-                // 4. EXACT SAME ROUNDED 22.dp DOCK BAR — ONLY "منصة الألعاب" & "تحكم"
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = if (isDark) DarkSurface else Color.White,
-                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
-                    shadowElevation = 2.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(60.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.weight(1f), Alignment.Center) {
-                            YouTubeDockIconButton(
-                                icon = Icons.Default.SportsEsports,
-                                label = "منصة الألعاب",
-                                isActive = activeSubTab == Ps1RoomSubTab.PLATFORM,
-                                badgeCount = if (downloadedGames.isNotEmpty()) downloadedGames.size else null,
-                                isDark = isDark
-                            ) { activeSubTab = Ps1RoomSubTab.PLATFORM }
-                        }
-                        Box(Modifier.weight(1f), Alignment.Center) {
-                            YouTubeDockIconButton(
-                                icon = Icons.Default.Tune,
-                                label = "تحكم",
-                                isActive = activeSubTab == Ps1RoomSubTab.CONTROL,
-                                isDark = isDark
-                            ) { activeSubTab = Ps1RoomSubTab.CONTROL }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // 5. TAB CONTENT AREA
+                // 4. ACTIVE TAB CONTENT
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (activeSubTab) {
                         Ps1RoomSubTab.PLATFORM -> {
-                            Ps1DownloadedGamesPanel(
+                            Ps1PlatformTabContent(
                                 games = downloadedGames,
                                 selectedGame = selectedGame,
+                                runningGameId = runningGameId,
+                                catalogCount = catalogGames.size,
                                 isDark = isDark,
-                                onSelectGame = { selectedGame = it },
-                                onPlayGame = {
-                                    selectedGame = it
-                                    launchPs1Activity("SINGLE", game = it)
-                                },
-                                onDeleteGame = { gameToDelete = it },
-                                onOpenDownloadCatalog = {
+                                onOpenGameStore = {
                                     refreshCatalog(showErrorToast = false)
                                     isDownloadCatalogOpen = true
+                                },
+                                onSelectGame = { selectedGame = it },
+                                onPlayGame = { game ->
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    startEmbeddedGame(game)
+                                },
+                                onDeleteGame = { gameToDelete = it }
+                            )
+                        }
+
+                        Ps1RoomSubTab.CHAT -> {
+                            val isChatMuted = isStealthMode || (roomUsers.find { it.id == currentUserId }?.isMutedChat == true)
+                            SharedMediaChatPanel(
+                                messages = chatMessages,
+                                chatListState = chatListState,
+                                chatInputText = chatInputText,
+                                onChatInputChange = { chatInputText = it },
+                                isCompactChatTyping = isCompactChatTyping,
+                                isStealthMode = isStealthMode,
+                                isChatMuted = isChatMuted,
+                                isRecordingAudioNote = isRecordingAudioNote,
+                                audioRecordSeconds = audioRecordSeconds,
+                                isSendingImage = isSendingImage,
+                                isSendingAudioNote = isSendingAudioNote,
+                                isIntercomTalking = isIntercomTalking,
+                                isDark = isDark,
+                                onSendText = { txt ->
+                                    chatMessages.add(YouTubeChatMessage("pc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(5)}", currentUserName, txt, "الآن", true))
+                                    syncSocket.broadcastChatMessage(txt)
+                                    chatInputText = ""
+                                },
+                                onSendEmoji = { emoji ->
+                                    chatMessages.add(YouTubeChatMessage("pc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(5)}", currentUserName, emoji, "الآن", true))
+                                    syncSocket.broadcastChatMessage(emoji)
+                                },
+                                onPickImage = { imagePickerLauncher.launch("image/*") },
+                                onStartAudioNote = {
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startAudioNote()
+                                    else voiceNotePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                },
+                                onStopAudioNote = { send -> stopAudioNote(send) },
+                                onToggleIntercom = { setTalking(!isIntercomTalking) }
+                            )
+                        }
+
+                        Ps1RoomSubTab.CAMERAS -> {
+                            val meUser = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }
+                                ?: YouTubeRoomUser(currentUserId, currentUserName, if (isHost) "مضيف الغرفة 👑" else "لاعب", isHost = isHost, avatarUrl = currentUserAvatar)
+                            val camEntries = remember(roomUsers.toList(), isStealthMode) {
+                                val list = mutableListOf<YouTubeRoomUser>()
+                                if (!isStealthMode) list.add(meUser)
+                                list.addAll(roomUsers.filter { !it.id.equals(currentUserId, true) })
+                                list.distinctBy { it.id.lowercase() }
+                            }
+                            SharedMediaCamerasPanel(
+                                allCameraEntries = camEntries,
+                                currentUserId = currentUserId,
+                                isHost = isHost,
+                                isStealthMode = isStealthMode,
+                                isDark = isDark,
+                                isCameraActive = isCameraActive,
+                                isFrontCamera = isFrontCamera,
+                                isIntercomTalking = isIntercomTalking,
+                                isMyVoiceModMuted = myMemberRecord?.isMutedVoice == true,
+                                cameraBoxShape = cameraBoxShape,
+                                cameraLayoutMode = cameraLayoutMode,
+                                individuallyExpandedUserId = individuallyExpandedUserId,
+                                locallyMutedAudioIds = locallyMutedAudioIds,
+                                isCameraSettingsOpen = isCameraSettingsOpen,
+                                onToggleCameraSettings = { isCameraSettingsOpen = !isCameraSettingsOpen },
+                                onToggleLocalCamera = { toggleCamera() },
+                                onFlipLocalCamera = {
+                                    isFrontCamera = !isFrontCamera
+                                    if (isCameraActive) ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
+                                    syncSocket.broadcastCameraState(isCameraActive, isFrontCamera)
+                                },
+                                onToggleIntercom = { setTalking(!isIntercomTalking) },
+                                onSelectLayoutMode = { mode ->
+                                    cameraLayoutMode = mode
+                                    individuallyExpandedUserId = null
+                                    syncSocket.broadcastCameraLayout(mode.name, cameraBoxSize.name, cameraBoxShape.name)
+                                },
+                                onSelectBoxShape = { shape ->
+                                    cameraBoxShape = shape
+                                    syncSocket.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, shape.name)
+                                },
+                                onSelectIndividualExpand = { individuallyExpandedUserId = it }
+                            )
+                        }
+
+                        Ps1RoomSubTab.INTERCOM -> {
+                            SharedMediaIntercomPanel(
+                                roomUsers = roomUsers,
+                                currentUserId = currentUserId,
+                                zegoAudioRoomId = zegoAudioRoomId,
+                                roomTypeTag = "ps1",
+                                isHost = isHost,
+                                isAppOwner = isAppOwner,
+                                isDark = isDark,
+                                isMutedByMod = myMemberRecord?.isMutedVoice == true,
+                                isIntercomTalking = isIntercomTalking,
+                                isPushToTalkMode = isPushToTalkMode,
+                                isIntercomLoudspeaker = isIntercomLoudspeaker,
+                                isNoiseSuppressionEnabled = isNoiseSuppressionEnabled,
+                                isEchoCancellationEnabled = isEchoCancellationEnabled,
+                                isAutoGainControlEnabled = isAutoGainControlEnabled,
+                                micSensitivity = micSensitivity,
+                                shareVideoAudioEnabled = false,
+                                onTogglePushToTalk = {
+                                    isPushToTalkMode = !isPushToTalkMode
+                                    if (isPushToTalkMode && isIntercomTalking) setTalking(false)
+                                },
+                                onToggleLoudspeaker = { isIntercomLoudspeaker = it },
+                                onSetTalkingState = { setTalking(it) },
+                                onToggleIntercom = { setTalking(!isIntercomTalking) },
+                                onMicSensitivityChange = { micSensitivity = it },
+                                onNoiseSuppressionChange = { isNoiseSuppressionEnabled = it },
+                                onEchoCancellationChange = { isEchoCancellationEnabled = it },
+                                onAutoGainChange = { isAutoGainControlEnabled = it },
+                                onShareVideoAudioChange = {}
+                            )
+                        }
+
+                        Ps1RoomSubTab.USERS -> {
+                            SharedMediaUsersPanel(
+                                roomUsers = roomUsers,
+                                currentUserId = currentUserId,
+                                isHost = isHost,
+                                isAppOwner = isAppOwner,
+                                isStealthMode = isStealthMode,
+                                isDark = isDark,
+                                selectedUserId = selectedUserId,
+                                onSelectUserId = { selectedUserId = it },
+                                onAction = { target, action ->
+                                    val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
+                                    when (action) {
+                                        "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
+                                        "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
+                                        "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "لاعب", canChangeVideo = false)
+                                        "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)
+                                        "RESTRICT_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = false)
+                                        "MUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = true)
+                                        "UNMUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = false)
+                                        "MUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = true)
+                                        "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
+                                    }
+                                    syncSocket.broadcastMemberAction(target.id, action)
+                                },
+                                onGreetUser = { u ->
+                                    val msg = "مرحباً يا ${u.name}! 👋"
+                                    chatMessages.add(YouTubeChatMessage("pg_${System.currentTimeMillis()}", currentUserName, msg, "الآن", true))
+                                    syncSocket.broadcastChatMessage(msg)
+                                    selectedUserId = null
+                                },
+                                onLeaveClick = { isExitConfirmDialogOpen = true },
+                                onInviteFriendsClick = {
+                                    isLoadingInviteFriends = true
+                                    isInviteFriendsDialogOpen = true
+                                    CloudflareClient.getFriendsList(context) { loaded ->
+                                        friendsForInvite = loaded.filter { !it.isBlocked }
+                                        isLoadingInviteFriends = false
+                                    }
                                 }
                             )
                         }
 
-                        Ps1RoomSubTab.CONTROL -> {
+                        Ps1RoomSubTab.GAMEPAD -> {
+                            Ps1GamepadSettingsPanel(
+                                isDark = isDark,
+                                isGameRunning = isGameRunning,
+                                selectedGameTitle = selectedGame?.title,
+                                showTouchControls = showTouchControls,
+                                dpadScale = dpadScale,
+                                actionScale = actionScale,
+                                controlsAlpha = controlsAlpha,
+                                hapticEnabled = hapticEnabled,
+                                onToggleTouchControls = { showTouchControls = it },
+                                onDpadScaleChange = { dpadScale = it },
+                                onActionScaleChange = { actionScale = it },
+                                onControlsAlphaChange = { controlsAlpha = it },
+                                onHapticChange = { hapticEnabled = it },
+                                onResetDefaults = {
+                                    dpadScale = 1.0f
+                                    actionScale = 1.0f
+                                    controlsAlpha = 0.75f
+                                    hapticEnabled = true
+                                    showTouchControls = true
+                                },
+                                onFullscreenToggle = {
+                                    if (isGameRunning) {
+                                        isFullscreenPlay = true
+                                    } else {
+                                        val game = selectedGame
+                                        if (game != null && game.isDownloaded) {
+                                            startEmbeddedGame(game)
+                                            isFullscreenPlay = true
+                                        } else {
+                                            Toast.makeText(context, "اختر لعبة من «الألعاب» لتشغيلها أولاً", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
+                        Ps1RoomSubTab.SETTINGS -> {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .verticalScroll(rememberScrollState()),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // Play & launch control card
+                                // 1. Room Identity Card (matching TvChannelsRoomScreen)
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isDark) DarkSurface else Color.White,
+                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
+                                                Text(
+                                                    text = roomTitle,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isHost) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.5f) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
+                                            ) {
+                                                Text(
+                                                    text = if (isHost) "مضيف الغرفة 👑" else "لاعب متصل 🎮",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isHost) Color(0xFF2563EB) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "معرّف الغرفة: $roomId • كود الانضمام: $roomCode",
+                                            fontSize = 10.sp,
+                                            fontFamily = TajawalFontFamily,
+                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                                        )
+                                    }
+                                }
+
+                                // 2. Display & Audio Controls (NO legacy emulator button, NO BIOS/ROM pickers!)
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = if (isDark) DarkSurface else Color.White,
@@ -442,182 +1329,114 @@ fun Ps1GamesRoomScreen(
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "التحكم في التشغيل والغرفة",
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                                )
-                                                Text(
-                                                    text = selectedGame?.let { "اللعبة المحددة: ${it.title}" } ?: "لم يتم اختيار لعبة بعد",
-                                                    fontSize = 11.sp,
-                                                    fontFamily = TajawalFontFamily,
-                                                    color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-
-                                        Button(
-                                            onClick = { launchPs1Activity("SINGLE", game = selectedGame) },
-                                            shape = RoundedCornerShape(13.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                            modifier = Modifier.fillMaxWidth().height(44.dp)
-                                        ) {
-                                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Icon(Icons.Default.Tune, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(19.dp))
                                             Text(
-                                                text = if (selectedGame != null) "تشغيل فردي الآن" else "فتح محاكي PS1",
-                                                fontSize = 13.sp,
+                                                text = "إعدادات العرض والصوت",
+                                                fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                fontFamily = TajawalFontFamily
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
                                             )
                                         }
 
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = { multiplayerExpanded = !multiplayerExpanded },
-                                                shape = RoundedCornerShape(12.dp),
-                                                border = BorderStroke(1.dp, Color(0xFF2563EB).copy(alpha = 0.55f)),
-                                                modifier = Modifier.weight(1f).height(42.dp)
-                                            ) {
-                                                Icon(Icons.Default.Groups, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(5.dp))
-                                                Text("لعب جماعي أونلاين", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB), maxLines = 1)
-                                            }
-                                            OutlinedButton(
-                                                onClick = { localRomPicker.launch(arrayOf("*/*")) },
-                                                shape = RoundedCornerShape(12.dp),
-                                                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFCBD5E1)),
-                                                modifier = Modifier.weight(1f).height(42.dp)
-                                            ) {
-                                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = if (isDark) DarkTextPrimary else Color(0xFF334155), modifier = Modifier.size(17.dp))
-                                                Spacer(modifier = Modifier.width(5.dp))
-                                                Text("استيراد من الهاتف", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF334155), maxLines = 1)
-                                            }
-                                        }
-
-                                        AnimatedVisibility(visible = multiplayerExpanded) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2E8F0))
-                                                OutlinedTextField(
-                                                    value = roomNameInput,
-                                                    onValueChange = { roomNameInput = it },
-                                                    label = { Text("اسم غرفة اللعب (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.5.sp) },
-                                                    singleLine = true,
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                )
-                                                OutlinedTextField(
-                                                    value = roomCodeInput,
-                                                    onValueChange = { roomCodeInput = it.uppercase().trim() },
-                                                    label = { Text("كود الغرفة للانضمام", fontFamily = TajawalFontFamily, fontSize = 11.5.sp) },
-                                                    singleLine = true,
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                )
-                                                OutlinedTextField(
-                                                    value = roomPassInput,
-                                                    onValueChange = { roomPassInput = it },
-                                                    label = { Text("كلمة المرور (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.5.sp) },
-                                                    singleLine = true,
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                )
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Button(
-                                                        onClick = {
-                                                            launchPs1Activity(
-                                                                action = "CREATE",
-                                                                game = selectedGame,
-                                                                rName = roomNameInput.trim(),
-                                                                rPass = roomPassInput.trim()
-                                                            )
-                                                        },
-                                                        shape = RoundedCornerShape(12.dp),
-                                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
-                                                        modifier = Modifier.weight(1f).height(42.dp)
-                                                    ) {
-                                                        Text("إنشاء غرفة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
-                                                    }
-                                                    Button(
-                                                        onClick = {
-                                                            if (roomCodeInput.isBlank()) {
-                                                                Toast.makeText(context, "يرجى إدخال كود الغرفة أولاً", Toast.LENGTH_SHORT).show()
-                                                            } else {
-                                                                launchPs1Activity(
-                                                                    action = "JOIN",
-                                                                    game = selectedGame,
-                                                                    rCode = roomCodeInput.trim(),
-                                                                    rPass = roomPassInput.trim()
-                                                                )
-                                                            }
-                                                        },
-                                                        shape = RoundedCornerShape(12.dp),
-                                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
-                                                        modifier = Modifier.weight(1f).height(42.dp)
-                                                    ) {
-                                                        Text("انضمام بكود", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Display & emulator options card
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (isDark) DarkSurface else Color.White,
-                                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = "إعدادات العرض والمحاكي",
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = TajawalFontFamily,
-                                            color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                                        )
                                         SettingsSwitchRow(
                                             title = "تكبير شاشة العرض",
-                                            subtitle = "توسيع إطار معاينة اللعبة في الأعلى",
+                                            subtitle = "توسيع إطار شاشة اللعبة في الأعلى",
                                             checked = isPlayerExpanded,
                                             isDark = isDark
                                         ) { isPlayerExpanded = it }
 
-                                        OutlinedButton(
-                                            onClick = { localBiosPicker.launch(arrayOf("*/*")) },
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.fillMaxWidth().height(42.dp)
+                                        SettingsSwitchRow(
+                                            title = "كتم صوت اللعبة",
+                                            subtitle = "إيقاف صوت اللعبة مؤقتاً أثناء التحدث",
+                                            checked = isGameMuted,
+                                            isDark = isDark
+                                        ) { isGameMuted = it }
+
+                                        Column(modifier = Modifier.padding(top = 2.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isGameMuted || gameVolume == 0f) Icons.Default.VolumeOff else if (gameVolume > 0.5f) Icons.Default.VolumeUp else Icons.Default.VolumeDown,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF2563EB),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Text(
+                                                        text = "مستوى صوت اللعبة",
+                                                        fontSize = 11.sp,
+                                                        fontFamily = TajawalFontFamily,
+                                                        color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                                                    )
+                                                }
+                                                Text(
+                                                    text = if (isGameMuted) "مكتوم" else "${(gameVolume * 100).toInt()}%",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFF2563EB)
+                                                )
+                                            }
+                                            Slider(
+                                                value = gameVolume,
+                                                onValueChange = {
+                                                    gameVolume = it
+                                                    if (isGameMuted && it > 0.01f) isGameMuted = false
+                                                },
+                                                valueRange = 0f..1f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = Color(0xFF2563EB),
+                                                    activeTrackColor = Color(0xFF2563EB),
+                                                    inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFE2EAFD)
+                                                )
+                                            )
+                                        }
+
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isDark) Color(0xFF052E16) else Color(0xFFF0FDF4),
+                                            border = BorderStroke(1.dp, if (isDark) Color(0xFF14532D) else Color(0xFFBBF7D0)),
+                                            modifier = Modifier.fillMaxWidth()
                                         ) {
-                                            Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("اختيار ملف BIOS مخصص (اختياري)", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(Icons.Default.Verified, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(16.dp))
+                                                Text(
+                                                    text = "ملف BIOS وإعدادات المحرك تدار وتحدث تلقائياً من السحابة ولا تحتاج أي ضبط يدوي.",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D)
+                                                )
+                                            }
                                         }
                                     }
                                 }
 
-                                // Exit room card matching other rooms
+                                // 3. Microphone Sensitivity Bar (matching TvChannelsRoomScreen)
+                                MicrophoneSensitivitySliderCard(
+                                    micSensitivity = micSensitivity,
+                                    onSensitivityChange = {
+                                        micSensitivity = it
+                                        if (isIntercomTalking) syncSocket.broadcastVoiceState(true, ((it - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f))
+                                    },
+                                    isDark = isDark
+                                )
+
+                                // 4. Exit Room Card
                                 SharedMediaExitRoomSettingsCard(
-                                    isHost = false,
-                                    isStealthMode = false,
+                                    isHost = isHost,
+                                    isStealthMode = isStealthMode,
                                     canDeleteRoom = false,
                                     isDark = isDark,
                                     onLeaveClick = { isExitConfirmDialogOpen = true }
@@ -630,7 +1449,117 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // NEARLY FULL-SCREEN CATALOG OVERLAY (opened from "تحميل ألعاب" button)
+    // Fullscreen Embedded Game Overlay (keeps core alive inside the same room!)
+    if (isFullscreenPlay && isGameRunning) {
+        Dialog(
+            onDismissRequest = { isFullscreenPlay = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                securePolicy = AppSettingsManager.composeRoomSecurePolicy()
+            )
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            val surface = GameSurfaceView(ctx).apply {
+                                layoutParams = FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
+                            }
+                            val overlay = VirtualTouchOverlayView(ctx).apply {
+                                layoutParams = FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
+                                isControlsVisible = showTouchControls
+                                this.dpadScale = dpadScale
+                                this.actionScale = actionScale
+                                this.controlsAlpha = controlsAlpha
+                                this.hapticEnabled = hapticEnabled
+                                onInputMaskChanged = { gamepadManager.updateTouchMask(it) }
+                            }
+                            addView(surface)
+                            addView(overlay)
+                            touchOverlayRef = overlay
+                        }
+                    },
+                    update = { container ->
+                        val overlay = container.getChildAt(1) as? VirtualTouchOverlayView
+                        if (overlay != null) {
+                            overlay.isControlsVisible = showTouchControls
+                            overlay.dpadScale = dpadScale
+                            overlay.actionScale = actionScale
+                            overlay.controlsAlpha = controlsAlpha
+                            overlay.hapticEnabled = hapticEnabled
+                            overlay.refreshLayout()
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Subtle top action controls in fullscreen
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            onClick = { isFullscreenPlay = false },
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.6f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
+                        ) {
+                            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.FullscreenExit, contentDescription = "تصغير", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        Surface(
+                            onClick = { showTouchControls = !showTouchControls },
+                            shape = CircleShape,
+                            color = if (showTouchControls) Color(0xFF2563EB).copy(alpha = 0.8f) else Color.Black.copy(alpha = 0.6f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
+                        ) {
+                            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.Gamepad, contentDescription = "إظهار/إخفاء عصا التحكم", tint = Color.White, modifier = Modifier.size(19.dp))
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = { stopEmbeddedGame() },
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFFDC2626).copy(alpha = 0.88f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Text("إيقاف", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // NEARLY FULL-SCREEN GAME STORE OVERLAY (opened from "متجر الألعاب" button inside "الألعاب")
     if (isDownloadCatalogOpen) {
         Ps1CatalogOverlayDialog(
             games = catalogGames,
@@ -651,13 +1580,10 @@ fun Ps1GamesRoomScreen(
             onPlayDownloaded = { game ->
                 val localMatch = downloadedGames.firstOrNull { it.id == game.id } ?: game
                 isDownloadCatalogOpen = false
-                selectedGame = localMatch
                 activeSubTab = Ps1RoomSubTab.PLATFORM
-                launchPs1Activity("SINGLE", game = localMatch)
+                startEmbeddedGame(localMatch)
             },
-            onDeleteDownloaded = { game ->
-                gameToDelete = game
-            },
+            onDeleteDownloaded = { game -> gameToDelete = game },
             onDismiss = { isDownloadCatalogOpen = false }
         )
     }
@@ -667,8 +1593,22 @@ fun Ps1GamesRoomScreen(
             onDismiss = { isExitConfirmDialogOpen = false },
             onConfirmExit = {
                 isExitConfirmDialogOpen = false
-                onBack()
+                exitRoomCleanly()
             }
+        )
+    }
+
+    if (isInviteFriendsDialogOpen) {
+        SharedMediaInviteFriendsDialog(
+            roomId = roomId,
+            roomTitle = roomTitle,
+            roomCode = roomCode,
+            privacyMode = RoomPrivacyMode.PUBLIC,
+            currentUserId = currentUserId,
+            friendsForInvite = friendsForInvite,
+            isLoadingInviteFriends = isLoadingInviteFriends,
+            invitedFriendIds = invitedFriendIds,
+            onDismiss = { isInviteFriendsDialogOpen = false }
         )
     }
 
@@ -679,6 +1619,7 @@ fun Ps1GamesRoomScreen(
             text = { Text("هل تريد حذف «${target.title}» من جهازك لتوفير المساحة؟", fontFamily = TajawalFontFamily) },
             confirmButton = {
                 TextButton(onClick = {
+                    if (runningGameId == target.id) stopEmbeddedGame()
                     Ps1GamesManager.deleteDownloadedGame(context, target)
                     reloadDownloaded()
                     val idx = catalogGames.indexOfFirst { it.id == target.id }
@@ -701,12 +1642,26 @@ fun Ps1GamesRoomScreen(
 }
 
 @Composable
-private fun Ps1GameStageBox(
+private fun Ps1EmbeddedStageBox(
     selectedGame: Ps1GameItem?,
+    isGameRunning: Boolean,
+    isEmulatorLoading: Boolean,
+    isFullscreenPlay: Boolean,
+    emulatorErrorText: String,
     height: androidx.compose.ui.unit.Dp,
     isDark: Boolean,
+    showTouchControls: Boolean,
+    dpadScale: Float,
+    actionScale: Float,
+    controlsAlpha: Float,
+    hapticEnabled: Boolean,
+    onOverlayCreated: (VirtualTouchOverlayView) -> Unit,
+    onTouchMaskChanged: (Int) -> Unit,
     onPlayClick: () -> Unit,
-    onOpenDownloadsClick: () -> Unit
+    onStopClick: () -> Unit,
+    onToggleFullscreen: () -> Unit,
+    onToggleTouchControls: () -> Unit,
+    onOpenStoreClick: () -> Unit
 ) {
     val coverModel: Any? = remember(selectedGame?.localCoverPath, selectedGame?.coverUrl) {
         when {
@@ -725,134 +1680,259 @@ private fun Ps1GameStageBox(
             .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
         contentAlignment = Alignment.Center
     ) {
-        if (selectedGame != null) {
-            if (coverModel != null) {
-                AsyncImage(
-                    model = coverModel,
-                    contentDescription = selectedGame.title,
-                    contentScale = ContentScale.Crop,
+        when {
+            isGameRunning && !isFullscreenPlay -> {
+                AndroidView(
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            val surface = GameSurfaceView(ctx).apply {
+                                layoutParams = FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
+                            }
+                            val overlay = VirtualTouchOverlayView(ctx).apply {
+                                layoutParams = FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
+                                isControlsVisible = showTouchControls
+                                this.dpadScale = dpadScale
+                                this.actionScale = actionScale
+                                this.controlsAlpha = controlsAlpha
+                                this.hapticEnabled = hapticEnabled
+                                onInputMaskChanged = onTouchMaskChanged
+                            }
+                            addView(surface)
+                            addView(overlay)
+                            onOverlayCreated(overlay)
+                        }
+                    },
+                    update = { container ->
+                        val overlay = container.getChildAt(1) as? VirtualTouchOverlayView
+                        if (overlay != null) {
+                            overlay.isControlsVisible = showTouchControls
+                            overlay.dpadScale = dpadScale
+                            overlay.actionScale = actionScale
+                            overlay.controlsAlpha = controlsAlpha
+                            overlay.hapticEnabled = hapticEnabled
+                            overlay.refreshLayout()
+                        }
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF1D4ED8), Color(0xFF020617))))
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = 0.25f),
-                                Color.Black.copy(alpha = 0.45f),
-                                Color.Black.copy(alpha = 0.85f)
-                            )
-                        )
-                    )
-            )
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+
+                // Compact overlay action bar in top corner
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xFF2563EB)
+                        onClick = onToggleTouchControls,
+                        shape = CircleShape,
+                        color = if (showTouchControls) Color(0xFF2563EB).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.62f)
                     ) {
-                        Text(
-                            text = selectedGame.category,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = TajawalFontFamily,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
+                        Box(modifier = Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Gamepad, contentDescription = "عصا التحكم", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
                     }
-                    Text(
-                        text = Ps1GamesManager.formatFileSize(selectedGame.fileSize),
-                        fontSize = 10.5.sp,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFFBFDBFE)
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = selectedGame.title,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = TajawalFontFamily,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp)
-                    )
-                    Button(
-                        onClick = onPlayClick,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.height(36.dp)
+                    Surface(
+                        onClick = onToggleFullscreen,
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.62f)
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("تشغيل", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                        Box(modifier = Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Fullscreen, contentDescription = "ملء الشاشة", tint = Color.White, modifier = Modifier.size(17.dp))
+                        }
+                    }
+                    Surface(
+                        onClick = onStopClick,
+                        shape = CircleShape,
+                        color = Color(0xFFDC2626).copy(alpha = 0.88f)
+                    ) {
+                        Box(modifier = Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Stop, contentDescription = "إيقاف", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
-        } else {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(20.dp)
-            ) {
+
+            isGameRunning && isFullscreenPlay -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Fullscreen, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(36.dp))
+                    Text(
+                        text = "اللعبة تعمل حالياً بملء الشاشة",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White
+                    )
+                }
+            }
+
+            isEmulatorLoading -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(color = Color(0xFF60A5FA), strokeWidth = 3.dp, modifier = Modifier.size(34.dp))
+                    Text(
+                        text = "جاري تشغيل اللعبة داخل الغرفة...",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White
+                    )
+                }
+            }
+
+            selectedGame != null -> {
+                if (coverModel != null) {
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = selectedGame.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF1D4ED8), Color(0xFF020617))))
+                    )
+                }
                 Box(
                     modifier = Modifier
-                        .size(54.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF1E3A8A).copy(alpha = 0.65f))
-                        .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.5f), CircleShape),
-                    contentAlignment = Alignment.Center
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Black.copy(alpha = 0.22f),
+                                    Color.Black.copy(alpha = 0.48f),
+                                    Color.Black.copy(alpha = 0.86f)
+                                )
+                            )
+                        )
+                )
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF93C5FD), modifier = Modifier.size(28.dp))
+                    if (emulatorErrorText.isNotBlank()) {
+                        Text(
+                            text = emulatorErrorText,
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFFFCA5A5),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFF2563EB)) {
+                            Text(
+                                text = selectedGame.category,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                        Text(
+                            text = Ps1GamesManager.formatFileSize(selectedGame.fileSize),
+                            fontSize = 10.5.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFFBFDBFE)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = selectedGame.title,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Button(
+                            onClick = onPlayClick,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("تشغيل", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                        }
+                    }
                 }
-                Text(
-                    text = "بانتظار اختيار لعبة PS1",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = Color.White,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = "اضغط على زر «تحميل ألعاب» لإضافة ألعابك، ثم اخترها من «منصة الألعاب»",
-                    fontSize = 11.sp,
-                    fontFamily = TajawalFontFamily,
-                    color = Color(0xFF94A3B8),
-                    textAlign = TextAlign.Center
-                )
-                Button(
-                    onClick = onOpenDownloadsClick,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                    modifier = Modifier.height(34.dp)
+            }
+
+            else -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(20.dp)
                 ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("تصفح الألعاب المتاحة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF1E3A8A).copy(alpha = 0.65f))
+                            .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.5f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF93C5FD), modifier = Modifier.size(28.dp))
+                    }
+                    Text(
+                        text = "بانتظار اختيار لعبة PS1",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "افتح «متجر الألعاب» داخل تبويب الألعاب لتحميل الألعاب والبدء مباشرة",
+                        fontSize = 11.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = Color(0xFF94A3B8),
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = onOpenStoreClick,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(Icons.Default.Storefront, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("متجر الألعاب", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                    }
                 }
             }
         }
@@ -860,170 +1940,474 @@ private fun Ps1GameStageBox(
 }
 
 @Composable
-private fun Ps1DownloadedGamesPanel(
+private fun Ps1PlatformTabContent(
     games: List<Ps1GameItem>,
     selectedGame: Ps1GameItem?,
+    runningGameId: String?,
+    catalogCount: Int,
     isDark: Boolean,
+    onOpenGameStore: () -> Unit,
     onSelectGame: (Ps1GameItem) -> Unit,
     onPlayGame: (Ps1GameItem) -> Unit,
-    onDeleteGame: (Ps1GameItem) -> Unit,
-    onOpenDownloadCatalog: () -> Unit
+    onDeleteGame: (Ps1GameItem) -> Unit
 ) {
-    if (games.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = if (isDark) DarkSurface else Color.White,
-                border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+    val tokens = appTokens()
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // SLEEK "متجر الألعاب" BUTTON AT THE TOP INSIDE "منصة الألعاب"
+        Surface(
+            onClick = onOpenGameStore,
+            shape = RoundedCornerShape(18.dp),
+            color = Color.Transparent,
+            shadowElevation = 3.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                if (isDark) Color(0xFF1D4ED8) else tokens.primaryLight,
+                                if (isDark) Color(0xFF1E3A8A) else tokens.primaryDark
+                            )
+                        ),
+                        RoundedCornerShape(18.dp)
+                    )
+                    .border(0.9.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Column(
-                    modifier = Modifier.padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
-                        Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(28.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.2f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Storefront,
+                                contentDescription = "متجر الألعاب",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "متجر الألعاب",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color.White,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "تصفح وتحميل الألعاب المتوفرة",
+                                fontSize = 9.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = Color.White.copy(alpha = 0.82f),
+                                maxLines = 1
+                            )
+                        }
                     }
-                    Text(
-                        text = "لا توجد ألعاب محملة حالياً",
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = TajawalFontFamily,
-                        color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
-                    )
-                    Text(
-                        text = "اضغط على «تحميل ألعاب» لتحميل الألعاب التي تمت إضافتها عبر تطبيق الأدمن.",
-                        fontSize = 11.5.sp,
-                        fontFamily = TajawalFontFamily,
-                        color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
-                        textAlign = TextAlign.Center
-                    )
-                    Button(
-                        onClick = onOpenDownloadCatalog,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("تحميل ألعاب الآن", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                        if (catalogCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .background(Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "$catalogCount لعبة",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Default.CloudDownload,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }
         }
-        return
-    }
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(bottom = 14.dp)
-    ) {
-        items(games, key = { it.id }) { game ->
-            val isSelected = selectedGame?.id == game.id
-            val coverModel: Any? = remember(game.localCoverPath, game.coverUrl) {
-                when {
-                    game.localCoverPath.isNotBlank() && File(game.localCoverPath).exists() -> File(game.localCoverPath)
-                    game.coverUrl.isNotBlank() -> game.coverUrl
-                    else -> null
-                }
-            }
-
-            Surface(
-                onClick = { onSelectGame(game) },
-                shape = RoundedCornerShape(18.dp),
-                color = if (isDark) DarkSurface else Color.White,
-                border = BorderStroke(
-                    width = if (isSelected) 1.8.dp else 1.dp,
-                    color = if (isSelected) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))
-                ),
-                shadowElevation = if (isSelected) 4.dp else 1.dp,
-                modifier = Modifier.fillMaxWidth()
+        // DOWNLOADED GAMES AS BEAUTIFUL SQUARE CARDS BELOW THE STORE BUTTON
+        if (games.isEmpty()) {
+            Box(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentAlignment = Alignment.Center
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(112.dp)
-                            .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
-                            .background(Color(0xFF0F172A))
-                            .clickable { onPlayGame(game) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (coverModel != null) {
-                            AsyncImage(
-                                model = coverModel,
-                                contentDescription = game.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.SportsEsports,
-                                contentDescription = null,
-                                tint = Color(0xFF60A5FA),
-                                modifier = Modifier.size(38.dp)
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(6.dp)
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.58f))
-                                .clickable { onDeleteGame(game) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "حذف", tint = Color(0xFFFCA5A5), modifier = Modifier.size(15.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(6.dp)
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF2563EB).copy(alpha = 0.92f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "تشغيل", tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
-                    }
-
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (isDark) DarkSurface else Color.White,
+                    border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp)
+                ) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                        modifier = Modifier.padding(22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(CircleShape)
+                                .background(if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(26.dp))
+                        }
                         Text(
-                            text = game.title,
-                            fontSize = 12.5.sp,
+                            text = "لا توجد ألعاب محملة حالياً",
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
-                            color = if (isSelected) (if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)) else (if (isDark) DarkTextPrimary else Color(0xFF0F172A)),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                            textAlign = TextAlign.Center
                         )
                         Text(
-                            text = Ps1GamesManager.formatFileSize(game.fileSize),
-                            fontSize = 10.sp,
+                            text = "اضغط على «متجر الألعاب» بالأعلى لتحميل ألعابك لتظهر هنا بشكل مربعات أنيقة.",
+                            fontSize = 11.sp,
                             fontFamily = TajawalFontFamily,
                             color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
-                            maxLines = 1
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
             }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 14.dp)
+            ) {
+                items(games, key = { it.id }) { game ->
+                    val isSelected = selectedGame?.id == game.id
+                    val isRunning = runningGameId == game.id
+                    val coverModel: Any? = remember(game.localCoverPath, game.coverUrl) {
+                        when {
+                            game.localCoverPath.isNotBlank() && File(game.localCoverPath).exists() -> File(game.localCoverPath)
+                            game.coverUrl.isNotBlank() -> game.coverUrl
+                            else -> null
+                        }
+                    }
+
+                    Surface(
+                        onClick = { onSelectGame(game) },
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (isDark) DarkSurface else Color.White,
+                        border = BorderStroke(
+                            width = if (isRunning) 2.dp else if (isSelected) 1.6.dp else 1.dp,
+                            color = when {
+                                isRunning -> Color(0xFF22C55E)
+                                isSelected -> Color(0xFF2563EB)
+                                isDark -> DarkBorder
+                                else -> Color(0xFFE2EAFD)
+                            }
+                        ),
+                        shadowElevation = if (isSelected || isRunning) 4.dp else 1.5.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            // TRUE SQUARE COVER (aspectRatio(1f))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                                    .background(Color(0xFF0F172A))
+                                    .clickable { onPlayGame(game) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (coverModel != null) {
+                                    AsyncImage(
+                                        model = coverModel,
+                                        contentDescription = game.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF1E3A8A)))),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SportsEsports,
+                                            contentDescription = null,
+                                            tint = Color(0xFF60A5FA),
+                                            modifier = Modifier.size(44.dp)
+                                        )
+                                    }
+                                }
+
+                                // Delete button corner
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(7.dp)
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.6f))
+                                        .clickable { onDeleteGame(game) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "حذف", tint = Color(0xFFFCA5A5), modifier = Modifier.size(16.dp))
+                                }
+
+                                // Play badge corner
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(7.dp)
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isRunning) Color(0xFF16A34A) else Color(0xFF2563EB).copy(alpha = 0.92f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isRunning) Icons.Default.GraphicEq else Icons.Default.PlayArrow,
+                                        contentDescription = "تشغيل",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            // Game Name underneath square cover
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = game.title,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = when {
+                                        isRunning -> Color(0xFF16A34A)
+                                        isSelected -> if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+                                        isDark -> DarkTextPrimary
+                                        else -> Color(0xFF0F172A)
+                                    },
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun Ps1GamepadSettingsPanel(
+    isDark: Boolean,
+    isGameRunning: Boolean,
+    selectedGameTitle: String?,
+    showTouchControls: Boolean,
+    dpadScale: Float,
+    actionScale: Float,
+    controlsAlpha: Float,
+    hapticEnabled: Boolean,
+    onToggleTouchControls: (Boolean) -> Unit,
+    onDpadScaleChange: (Float) -> Unit,
+    onActionScaleChange: (Float) -> Unit,
+    onControlsAlphaChange: (Float) -> Unit,
+    onHapticChange: (Boolean) -> Unit,
+    onResetDefaults: () -> Unit,
+    onFullscreenToggle: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = if (isDark) DarkSurface else Color.White,
+            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Gamepad, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(20.dp))
+                        Column {
+                            Text(
+                                text = "عصا التحكم الافتراضية",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                            )
+                            Text(
+                                text = selectedGameTitle?.let { "اللعبة: $it" } ?: "جاهزة للعمل مع أي يد Bluetooth أو لمس",
+                                fontSize = 10.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = onFullscreenToggle,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(Icons.Default.Fullscreen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isGameRunning) "ملء الشاشة" else "ابدأ اللعب",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
+
+                SettingsSwitchRow(
+                    title = "إظهار أزرار اللمس على الشاشة",
+                    subtitle = "عرض عصا التحكم D-Pad وأزرار اللعب فوق اللعبة",
+                    checked = showTouchControls,
+                    isDark = isDark,
+                    onCheckedChange = onToggleTouchControls
+                )
+
+                SettingsSwitchRow(
+                    title = "اهتزاز لمسي عند الضغط",
+                    subtitle = "تفعيل استجابة الاهتزاز الخفيف أثناء اللعب",
+                    checked = hapticEnabled,
+                    isDark = isDark,
+                    onCheckedChange = onHapticChange
+                )
+
+                GamepadSliderItem(
+                    label = "حجم أسهم الاتجاه (D-Pad)",
+                    value = dpadScale,
+                    valueRange = 0.7f..1.4f,
+                    valueLabel = "${(dpadScale * 100).toInt()}%",
+                    isDark = isDark,
+                    onValueChange = onDpadScaleChange
+                )
+
+                GamepadSliderItem(
+                    label = "حجم أزرار الأوامر (X / O / Δ / □)",
+                    value = actionScale,
+                    valueRange = 0.7f..1.4f,
+                    valueLabel = "${(actionScale * 100).toInt()}%",
+                    isDark = isDark,
+                    onValueChange = onActionScaleChange
+                )
+
+                GamepadSliderItem(
+                    label = "شفافية أزرار التحكم",
+                    value = controlsAlpha,
+                    valueRange = 0.25f..1.0f,
+                    valueLabel = "${(controlsAlpha * 100).toInt()}%",
+                    isDark = isDark,
+                    onValueChange = onControlsAlphaChange
+                )
+
+                OutlinedButton(
+                    onClick = onResetDefaults,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(40.dp)
+                ) {
+                    Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("إعادة ضبط الحجم الافتراضي", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GamepadSliderItem(
+    label: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    valueLabel: String,
+    isDark: Boolean,
+    onValueChange: (Float) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = TajawalFontFamily,
+                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+            )
+            Text(
+                text = valueLabel,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF2563EB)
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            colors = SliderDefaults.colors(
+                thumbColor = Color(0xFF2563EB),
+                activeTrackColor = Color(0xFF2563EB),
+                inactiveTrackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+            )
+        )
     }
 }
 
@@ -1081,7 +2465,6 @@ private fun Ps1CatalogOverlayDialog(
                         .padding(horizontal = 14.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Header
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1099,18 +2482,18 @@ private fun Ps1CatalogOverlayDialog(
                                     .background(Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF1D4ED8)))),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.CloudDownload, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                                Icon(Icons.Default.Storefront, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
                             }
                             Column {
                                 Text(
-                                    text = "متجر تحميل ألعاب PS1",
+                                    text = "متجر الألعاب",
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     fontFamily = TajawalFontFamily,
                                     color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
                                 )
                                 Text(
-                                    text = "الألعاب المضافة عبر لوحة الأدمن (${games.size})",
+                                    text = "الألعاب المضافة من لوحة الأدمن (${games.size})",
                                     fontSize = 11.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
@@ -1184,7 +2567,6 @@ private fun Ps1CatalogOverlayDialog(
                         }
                     }
 
-                    // Categories row
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(categories) { cat ->
                             val active = cat == selectedCategory
@@ -1223,7 +2605,6 @@ private fun Ps1CatalogOverlayDialog(
                         }
                     }
 
-                    // Catalog list
                     when {
                         isLoading && games.isEmpty() -> {
                             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -1290,8 +2671,8 @@ private fun Ps1CatalogOverlayDialog(
                                             ) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .size(width = 86.dp, height = 74.dp)
-                                                        .clip(RoundedCornerShape(13.dp))
+                                                        .size(width = 78.dp, height = 78.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
                                                         .background(Color(0xFF0F172A)),
                                                     contentAlignment = Alignment.Center
                                                 ) {
