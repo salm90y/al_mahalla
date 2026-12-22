@@ -717,6 +717,12 @@ object Ps1GamesManager {
     // =========================================================================
     // GAMES ROOMS LOBBY (Create / List / Delete / Join by Code)
     // =========================================================================
+    private fun privacyToApiValue(mode: RoomPrivacyMode): String = when (mode) {
+        RoomPrivacyMode.INVITE_ONLY, RoomPrivacyMode.ONLY_ME -> "PRIVATE"
+        RoomPrivacyMode.FRIENDS -> "FRIENDS"
+        RoomPrivacyMode.PUBLIC -> "PUBLIC"
+    }
+
     private fun roomToJson(r: Ps1RoomItem): JSONObject = JSONObject().apply {
         put("room_id", r.roomId)
         put("room_code", r.roomCode)
@@ -726,14 +732,14 @@ object Ps1GamesManager {
         put("cover_url", r.coverUrl)
         put("host_id", r.hostId)
         put("host_name", r.hostName)
-        put("privacy_mode", r.privacyMode.name)
+        put("privacy_mode", privacyToApiValue(r.privacyMode))
         put("members_count", r.membersCount)
         put("created_at", r.createdAt)
     }
 
     private fun roomFromJson(o: JSONObject): Ps1RoomItem {
         val priv = when (o.optString("privacy_mode", "PUBLIC").uppercase()) {
-            "PRIVATE" -> RoomPrivacyMode.PRIVATE
+            "PRIVATE", "INVITE_ONLY", "ONLY_ME" -> RoomPrivacyMode.INVITE_ONLY
             "FRIENDS" -> RoomPrivacyMode.FRIENDS
             else -> RoomPrivacyMode.PUBLIC
         }
@@ -820,7 +826,7 @@ object Ps1GamesManager {
         val payload = JSONObject().apply {
             put("title", cleanTitle)
             put("platform", platform.trim().lowercase().ifBlank { "ps1" })
-            put("privacy_mode", privacyMode.name)
+            put("privacy_mode", privacyToApiValue(privacyMode))
             put("current_game_title", currentGameTitle.trim())
             put("cover_url", coverUrl.trim())
             put("host_id", CloudflareClient.getCurrentUserId(context))
