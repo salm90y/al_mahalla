@@ -439,7 +439,8 @@ fun AdminDashboardRoot(
                         onOpenBroadcasts = { selectedTab = 2 },
                         onOpenData = { selectedTab = 3 },
                         onOpenZegoMonitor = { selectedTab = 6 },
-                        onOpenRoomMedia = { selectedTab = 7 }
+                        onOpenRoomMedia = { selectedTab = 7 },
+                        onOpenPs1Games = { selectedTab = 9 }
                     )
                     1 -> AccountsConsoleTab(
                         users = allUsers,
@@ -517,6 +518,7 @@ fun AdminDashboardRoot(
                         onToggleTheme = onToggleTheme,
                         onOpenAppUpdates = { selectedTab = 5 },
                         onOpenProxyManager = { selectedTab = 8 },
+                        onOpenPs1Games = { selectedTab = 9 },
                         onRefresh = { refreshAllData() },
                         onSignOut = onSignOut
                     )
@@ -536,6 +538,10 @@ fun AdminDashboardRoot(
                         onProxiesChanged = { updatedList -> browserProxies = updatedList },
                         onBack = { selectedTab = 4 }
                     )
+                    9 -> AdminPs1GamesTab(
+                        isDark = isDark,
+                        onBack = { selectedTab = 0 }
+                    )
                 }
             }
         }
@@ -551,7 +557,8 @@ private fun ConsoleCommandTab(
     onOpenBroadcasts: () -> Unit,
     onOpenData: () -> Unit,
     onOpenZegoMonitor: () -> Unit,
-    onOpenRoomMedia: () -> Unit
+    onOpenRoomMedia: () -> Unit,
+    onOpenPs1Games: () -> Unit
 ) {
     val panel = if (isDark) ConsolePanelDark else ConsolePanelLight
     val elevated = if (isDark) ConsoleElevatedDark else ConsoleElevatedLight
@@ -711,6 +718,62 @@ private fun ConsoleCommandTab(
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
                         color = primaryAccent
+                    )
+                }
+            }
+        }
+
+        // Quick Shortcut Banner to PS1 Games Catalog Manager
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CommandGold.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, CommandGold.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenPs1Games)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SportsEsports,
+                            contentDescription = null,
+                            tint = CommandGold,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "إدارة ألعاب PS1 (رفع ونشر الألعاب)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "إضافة الألعاب وأغلفتها لتظهر في زر تحميل الألعاب بالتطبيق الرئيسي",
+                                fontSize = 10.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+                    Text(
+                        text = "إدارة",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = CommandGold
                     )
                 }
             }
@@ -2546,6 +2609,7 @@ private fun SystemSettingsTab(
     onToggleTheme: (Boolean) -> Unit,
     onOpenAppUpdates: () -> Unit,
     onOpenProxyManager: () -> Unit,
+    onOpenPs1Games: () -> Unit,
     onRefresh: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -2698,6 +2762,34 @@ private fun SystemSettingsTab(
                         }
                     }
                     Icon(Icons.Default.CloudUpload, contentDescription = null, tint = primaryAccent)
+                }
+            }
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(1.dp, CommandGold.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenPs1Games() }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Default.SportsEsports, contentDescription = null, tint = CommandGold)
+                        Column {
+                            Text("إدارة ألعاب PS1 (إضافة ونشر الألعاب)", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            Text("رفع الألعاب وأغلفتها لتظهر في منصة ألعاب التطبيق الرئيسي", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                        }
+                    }
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, tint = CommandGold)
                 }
             }
         }

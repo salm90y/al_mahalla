@@ -6353,6 +6353,491 @@ var index_default = {
         headers.set("Access-Control-Allow-Origin", "*");
         return new Response(object.body, { status: 200, headers });
       }
+      const ensurePs1GamesTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS ps1_games (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              description TEXT DEFAULT '',
+              cover_key TEXT DEFAULT '',
+              cover_url TEXT DEFAULT '',
+              rom_key TEXT DEFAULT '',
+              rom_url TEXT DEFAULT '',
+              file_name TEXT DEFAULT '',
+              file_size INTEGER DEFAULT 0,
+              category TEXT DEFAULT '\u0643\u0644\u0627\u0633\u064A\u0643',
+              published_by TEXT DEFAULT '',
+              created_at INTEGER NOT NULL
+            )`
+          ).run();
+          await env.DB.prepare(
+            `CREATE INDEX IF NOT EXISTS idx_ps1_games_created ON ps1_games(created_at DESC)`
+          ).run();
+        } catch (_) {
+        }
+      };
+      const buildPs1GameDownloadUrl = (origin, key) => `${origin}/api/ps1/games/download?key=${encodeURIComponent(String(key || ""))}`;
+      const isSafeHttpUrl = (raw) => {
+        const s = String(raw || "").trim();
+        if (!s) return true;
+        try {
+          const parsed = new URL(s);
+          return parsed.protocol === "https:" || parsed.protocol === "http:";
+        } catch {
+          return false;
+        }
+      };
+      const formatPs1GamePayload = (g, origin) => {
+        const coverKey = String(g?.cover_key || "").trim();
+        const rawCoverUrl = String(g?.cover_url || "").trim();
+        const coverUrl = coverKey ? buildPs1GameDownloadUrl(origin, coverKey) : rawCoverUrl;
+        const romKey = String(g?.rom_key || "").trim();
+        const rawRomUrl = String(g?.rom_url || "").trim();
+        const romUrl = romKey ? buildPs1GameDownloadUrl(origin, romKey) : rawRomUrl;
+        const fileSize = Math.max(0, Number(g?.file_size || 0));
+        const createdAt = Number(g?.created_at || 0);
+        return {
+          id: String(g?.id || ""),
+          title: String(g?.title || ""),
+          description: String(g?.description || ""),
+          cover_key: coverKey,
+          cover_url: coverUrl,
+          rom_key: romKey,
+          rom_url: romUrl,
+          file_name: String(g?.file_name || ""),
+          file_size: fileSize,
+          category: String(g?.category || "\u0643\u0644\u0627\u0633\u064A\u0643"),
+          published_by: String(g?.published_by || ""),
+          created_at: createdAt,
+          coverKey,
+          coverUrl,
+          romKey,
+          romUrl,
+          fileName: String(g?.file_name || ""),
+          fileSize,
+          publishedBy: String(g?.published_by || ""),
+          createdAt
+        };
+      };
+      const readPs1GamesList = async () => {
+        const byId = /* @__PURE__ */ new Map();
+        if (env.DB) {
+          const queryAll = async () => {
+            const rows = await env.DB.prepare(
+              `SELECT id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, published_by, created_at
+               FROM ps1_games ORDER BY created_at DESC LIMIT 200`
+            ).all();
+            for (const row of rows?.results || []) {
+              if (row?.id) byId.set(String(row.id), row);
+            }
+          };
+          try {
+            await queryAll();
+          } catch (_) {
+            await ensurePs1GamesTable();
+            await queryAll().catch(() => {
+            });
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const kvRaw = await env.SESSIONS.get("ps1_games_catalog_v1");
+            const kvList = kvRaw ? JSON.parse(kvRaw) : [];
+            if (Array.isArray(kvList)) {
+              for (const row of kvList) {
+                if (row?.id && !byId.has(String(row.id))) {
+                  byId.set(String(row.id), row);
+                }
+              }
+            }
+          } catch (_) {
+          }
+        }
+        return Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+      };
+      const savePs1GameRecord = async (record) => {
+        if (env.DB) {
+          const insertToDb = async () => {
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO ps1_games (id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, published_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              record.id,
+              record.title,
+              record.description,
+              record.cover_key,
+              record.cover_url,
+              record.rom_key,
+              record.rom_url,
+              record.file_name,
+              record.file_size,
+              record.category,
+              record.published_by,
+              record.created_at
+            ).run();
+          };
+          try {
+            await insertToDb();
+          } catch (_) {
+            await ensurePs1GamesTable();
+            await insertToDb().catch(() => {
+            });
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_games_catalog_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            const next = [record, ...Array.isArray(arr) ? arr.filter((x) => x?.id !== record.id) : []].sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 200);
+            await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
+          } catch (_) {
+          }
+        }
+      };
+      const guessPs1ContentType = (key) => {
+        const low = key.toLowerCase();
+        if (low.endsWith(".png")) return "image/png";
+        if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+        if (low.endsWith(".webp")) return "image/webp";
+        if (low.endsWith(".gif")) return "image/gif";
+        if (low.endsWith(".cue")) return "text/plain; charset=utf-8";
+        return "application/octet-stream";
+      };
+      if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && method === "GET") {
+        if (url.pathname === "/api/admin/ps1-games") {
+          const auth = await getAuthUser();
+          const adminCheck = await checkAdminAuthorized(auth);
+          if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        }
+        const rows = await readPs1GamesList();
+        return json({
+          success: true,
+          games: rows.map((r) => formatPs1GamePayload(r, url.origin))
+        });
+      }
+      if (url.pathname === "/api/ps1/games/download" && (method === "GET" || method === "HEAD")) {
+        if (!env.MEDIA_BUCKET) return new Response("Storage unavailable", { status: 500 });
+        let key = String(url.searchParams.get("key") || "").trim();
+        try {
+          key = decodeURIComponent(key).trim();
+        } catch (_) {
+        }
+        if (!key.startsWith("ps1_games/") || key.includes("..")) {
+          return new Response("Invalid game asset key", { status: 400 });
+        }
+        const isCover = key.startsWith("ps1_games/covers/");
+        const contentType = guessPs1ContentType(key);
+        const fileName = (key.split("/").pop() || "ps1_file").replace(/["\r\n]/g, "_");
+        const rangeHeader = request.headers.get("Range");
+        if (method === "HEAD") {
+          const headObj = await env.MEDIA_BUCKET.head(key);
+          if (!headObj) return new Response("File not found", { status: 404 });
+          const headers2 = new Headers();
+          headObj.writeHttpMetadata(headers2);
+          headers2.set("Content-Type", contentType);
+          headers2.set("Content-Length", String(headObj.size));
+          headers2.set("Accept-Ranges", "bytes");
+          headers2.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+          headers2.set("etag", headObj.httpEtag);
+          headers2.set("Access-Control-Allow-Origin", "*");
+          if (!isCover) headers2.set("Content-Disposition", `attachment; filename="${fileName}"`);
+          return new Response(null, { status: 200, headers: headers2 });
+        }
+        if (rangeHeader) {
+          const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+          if (m) {
+            const headObj = await env.MEDIA_BUCKET.head(key);
+            if (!headObj) return new Response("File not found", { status: 404 });
+            const totalSize = headObj.size;
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(Number(m[2]), totalSize - 1) : totalSize - 1;
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+              return new Response("Range Not Satisfiable", {
+                status: 416,
+                headers: { "Content-Range": `bytes */${totalSize}`, "Access-Control-Allow-Origin": "*" }
+              });
+            }
+            const length = end - start + 1;
+            const rangedObj = await env.MEDIA_BUCKET.get(key, { range: { offset: start, length } });
+            if (!rangedObj) return new Response("File not found", { status: 404 });
+            const headers2 = new Headers();
+            rangedObj.writeHttpMetadata(headers2);
+            headers2.set("Content-Type", contentType);
+            headers2.set("Content-Length", String(length));
+            headers2.set("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+            headers2.set("Accept-Ranges", "bytes");
+            headers2.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+            headers2.set("etag", rangedObj.httpEtag);
+            headers2.set("Access-Control-Allow-Origin", "*");
+            if (!isCover) headers2.set("Content-Disposition", `attachment; filename="${fileName}"`);
+            return new Response(rangedObj.body, { status: 206, headers: headers2 });
+          }
+        }
+        const obj = await env.MEDIA_BUCKET.get(key);
+        if (!obj) return new Response("File not found", { status: 404 });
+        const headers = new Headers();
+        obj.writeHttpMetadata(headers);
+        headers.set("Content-Type", contentType);
+        headers.set("Content-Length", String(obj.size));
+        headers.set("Accept-Ranges", "bytes");
+        headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+        headers.set("etag", obj.httpEtag);
+        headers.set("Access-Control-Allow-Origin", "*");
+        if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
+        return new Response(obj.body, { status: 200, headers });
+      }
+      if (url.pathname === "/api/admin/ps1-games/cover" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "cover.jpg").trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-80) || "cover.jpg";
+        const ext = safeName.includes(".") ? "" : ".jpg";
+        const coverKey = `ps1_games/covers/${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}${ext}`;
+        const buf = await request.arrayBuffer();
+        if (!buf || buf.byteLength < 64) {
+          return json({ error: "\u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u0641\u0627\u0631\u063A\u0629 \u0623\u0648 \u062A\u0627\u0644\u0641\u0629" }, 400);
+        }
+        if (buf.byteLength > 12 * 1024 * 1024) {
+          return json({ error: "\u062D\u062C\u0645 \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u064A\u062C\u0628 \u0623\u0644\u0627 \u064A\u062A\u062C\u0627\u0648\u0632 12 \u0645\u064A\u062C\u0627\u0628\u0627\u064A\u062A" }, 400);
+        }
+        await env.MEDIA_BUCKET.put(coverKey, buf, {
+          httpMetadata: { contentType: guessPs1ContentType(coverKey) },
+          customMetadata: { uploader: auth?.id || "admin" }
+        });
+        return json({
+          success: true,
+          cover_key: coverKey,
+          cover_url: buildPs1GameDownloadUrl(url.origin, coverKey)
+        });
+      }
+      if (url.pathname === "/api/admin/ps1-games" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        const body = await request.json().catch(() => ({}));
+        const title = String(body.title || "").trim().slice(0, 120);
+        const description = String(body.description || "").trim().slice(0, 1e3);
+        const category = String(body.category || "\u0643\u0644\u0627\u0633\u064A\u0643").trim().slice(0, 40) || "\u0643\u0644\u0627\u0633\u064A\u0643";
+        const coverKey = String(body.cover_key || body.coverKey || "").trim();
+        const coverUrlRaw = String(body.cover_url || body.coverUrl || "").trim();
+        const romKey = String(body.rom_key || body.romKey || "").trim();
+        const romUrlRaw = String(body.rom_url || body.romUrl || "").trim();
+        const rawFileName = String(body.file_name || body.fileName || "").trim();
+        const fileSize = Math.max(0, Math.floor(Number(body.file_size || body.fileSize || 0)));
+        if (!title) return json({ error: "\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0627\u0633\u0645 \u0627\u0644\u0644\u0639\u0628\u0629" }, 400);
+        if (coverKey && (!coverKey.startsWith("ps1_games/covers/") || coverKey.includes(".."))) {
+          return json({ error: "\u0645\u0641\u062A\u0627\u062D \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        if (romKey && (!romKey.startsWith("ps1_games/roms/") || romKey.includes(".."))) {
+          return json({ error: "\u0645\u0641\u062A\u0627\u062D \u0645\u0644\u0641 \u0627\u0644\u0644\u0639\u0628\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        if (!romKey && !romUrlRaw) {
+          return json({ error: "\u064A\u0631\u062C\u0649 \u0627\u062E\u062A\u064A\u0627\u0631 \u0645\u0644\u0641 \u0627\u0644\u0644\u0639\u0628\u0629 \u0623\u0648 \u0625\u062F\u062E\u0627\u0644 \u0631\u0627\u0628\u0637 \u062A\u062D\u0645\u064A\u0644 \u0645\u0628\u0627\u0634\u0631" }, 400);
+        }
+        if (coverUrlRaw && !isSafeHttpUrl(coverUrlRaw)) {
+          return json({ error: "\u0631\u0627\u0628\u0637 \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        if (romUrlRaw && !isSafeHttpUrl(romUrlRaw)) {
+          return json({ error: "\u0631\u0627\u0628\u0637 \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u0644\u0639\u0628\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        const safeFileName = (rawFileName || (romKey ? romKey.split("/").pop() || "" : "") || `${title.replace(/[^a-zA-Z0-9._-]/g, "_")}.bin`).slice(0, 160);
+        const now = Date.now();
+        const gameId = `ps1_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const record = {
+          id: gameId,
+          title,
+          description,
+          cover_key: coverKey,
+          cover_url: coverKey ? buildPs1GameDownloadUrl(url.origin, coverKey) : coverUrlRaw,
+          rom_key: romKey,
+          rom_url: romKey ? buildPs1GameDownloadUrl(url.origin, romKey) : romUrlRaw,
+          file_name: safeFileName,
+          file_size: fileSize,
+          category,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await savePs1GameRecord(record);
+        return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-games/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const title = decodeURIComponent(request.headers.get("X-Game-Title") || url.searchParams.get("title") || "").trim().slice(0, 120);
+        const description = decodeURIComponent(request.headers.get("X-Game-Description") || url.searchParams.get("description") || "").trim().slice(0, 1e3);
+        const category = decodeURIComponent(request.headers.get("X-Game-Category") || url.searchParams.get("category") || "\u0643\u0644\u0627\u0633\u064A\u0643").trim().slice(0, 40) || "\u0643\u0644\u0627\u0633\u064A\u0643";
+        const coverKey = decodeURIComponent(request.headers.get("X-Cover-Key") || "").trim();
+        const coverUrlRaw = decodeURIComponent(request.headers.get("X-Cover-Url") || "").trim();
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "ps1_game.bin").trim();
+        if (!title) return json({ error: "\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0627\u0633\u0645 \u0627\u0644\u0644\u0639\u0628\u0629" }, 400);
+        if (coverKey && (!coverKey.startsWith("ps1_games/covers/") || coverKey.includes(".."))) {
+          return json({ error: "\u0645\u0641\u062A\u0627\u062D \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        if (coverUrlRaw && !isSafeHttpUrl(coverUrlRaw)) {
+          return json({ error: "\u0631\u0627\u0628\u0637 \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "ps1_game.bin";
+        const now = Date.now();
+        const gameId = `ps1_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const romKey = `ps1_games/roms/${gameId}_${safeName}`;
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        let fileSize = 0;
+        if (request.body && contentLength > 0) {
+          const putRes = await env.MEDIA_BUCKET.put(romKey, request.body, {
+            httpMetadata: { contentType: guessPs1ContentType(romKey) },
+            customMetadata: { uploader: auth?.id || "admin", gameId, fileName: safeName }
+          });
+          fileSize = Number(putRes?.size || contentLength);
+        } else {
+          const buf = await request.arrayBuffer();
+          if (!buf || buf.byteLength < 1024) return json({ error: "\u0645\u0644\u0641 \u0627\u0644\u0644\u0639\u0628\u0629 \u0641\u0627\u0631\u063A \u0623\u0648 \u062A\u0627\u0644\u0641" }, 400);
+          await env.MEDIA_BUCKET.put(romKey, buf, {
+            httpMetadata: { contentType: guessPs1ContentType(romKey) },
+            customMetadata: { uploader: auth?.id || "admin", gameId, fileName: safeName }
+          });
+          fileSize = buf.byteLength;
+        }
+        const record = {
+          id: gameId,
+          title,
+          description,
+          cover_key: coverKey,
+          cover_url: coverKey ? buildPs1GameDownloadUrl(url.origin, coverKey) : coverUrlRaw,
+          rom_key: romKey,
+          rom_url: buildPs1GameDownloadUrl(url.origin, romKey),
+          file_name: safeName,
+          file_size: fileSize,
+          category,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await savePs1GameRecord(record);
+        return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-games/multipart/start" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const body = await request.json().catch(() => ({}));
+        const title = String(body.title || "").trim();
+        const rawFileName = String(body.file_name || "ps1_game.bin").trim();
+        if (!title) return json({ error: "\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0627\u0633\u0645 \u0627\u0644\u0644\u0639\u0628\u0629" }, 400);
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "ps1_game.bin";
+        const now = Date.now();
+        const gameId = `ps1_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const romKey = `ps1_games/roms/${gameId}_${safeName}`;
+        const mpu = await env.MEDIA_BUCKET.createMultipartUpload(romKey, {
+          httpMetadata: { contentType: guessPs1ContentType(romKey) },
+          customMetadata: { uploader: auth?.id || "admin", gameId, fileName: safeName }
+        });
+        return json({ success: true, upload_id: mpu.uploadId, rom_key: romKey, game_id: gameId, file_name: safeName });
+      }
+      if (url.pathname === "/api/admin/ps1-games/multipart/part" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const romKey = String(url.searchParams.get("romKey") || request.headers.get("X-Rom-Key") || "").trim();
+        const uploadId = String(url.searchParams.get("uploadId") || request.headers.get("X-Upload-Id") || "").trim();
+        const partNumber = Math.floor(Number(url.searchParams.get("partNumber") || request.headers.get("X-Part-Number") || "0"));
+        if (!romKey.startsWith("ps1_games/roms/") || romKey.includes("..") || !uploadId || partNumber < 1) {
+          return json({ error: "\u0645\u0639\u0627\u0645\u0644\u0627\u062A \u0627\u0644\u062C\u0632\u0621 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629" }, 400);
+        }
+        const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(romKey, uploadId);
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        const uploadedPart = request.body && contentLength > 0 ? await mpu.uploadPart(partNumber, request.body) : await mpu.uploadPart(partNumber, await request.arrayBuffer());
+        return json({ success: true, partNumber: uploadedPart.partNumber, etag: uploadedPart.etag });
+      }
+      if (url.pathname === "/api/admin/ps1-games/multipart/complete" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const body = await request.json().catch(() => ({}));
+        const romKey = String(body.rom_key || "").trim();
+        const uploadId = String(body.upload_id || "").trim();
+        const title = String(body.title || "").trim().slice(0, 120);
+        const description = String(body.description || "").trim().slice(0, 1e3);
+        const category = String(body.category || "\u0643\u0644\u0627\u0633\u064A\u0643").trim().slice(0, 40) || "\u0643\u0644\u0627\u0633\u064A\u0643";
+        const coverKey = String(body.cover_key || "").trim();
+        const coverUrlRaw = String(body.cover_url || "").trim();
+        const fileName = String(body.file_name || romKey.split("/").pop() || "ps1_game.bin").trim();
+        const fileSize = Math.max(0, Math.floor(Number(body.file_size || 0)));
+        const gameId = String(body.game_id || `ps1_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).trim();
+        const parts = Array.isArray(body.parts) ? body.parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag || "") })) : [];
+        if (!romKey.startsWith("ps1_games/roms/") || romKey.includes("..") || !uploadId || parts.length === 0 || !title) {
+          return json({ error: "\u0628\u064A\u0627\u0646\u0627\u062A \u0625\u062A\u0645\u0627\u0645 \u0631\u0641\u0639 \u0627\u0644\u0644\u0639\u0628\u0629 \u063A\u064A\u0631 \u0645\u0643\u062A\u0645\u0644\u0629" }, 400);
+        }
+        if (coverKey && (!coverKey.startsWith("ps1_games/covers/") || coverKey.includes(".."))) {
+          return json({ error: "\u0645\u0641\u062A\u0627\u062D \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        if (coverUrlRaw && !isSafeHttpUrl(coverUrlRaw)) {
+          return json({ error: "\u0631\u0627\u0628\u0637 \u0635\u0648\u0631\u0629 \u0627\u0644\u063A\u0644\u0627\u0641 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(romKey, uploadId);
+        const completed = await mpu.complete(parts);
+        const now = Date.now();
+        const record = {
+          id: gameId,
+          title,
+          description,
+          cover_key: coverKey,
+          cover_url: coverKey ? buildPs1GameDownloadUrl(url.origin, coverKey) : coverUrlRaw,
+          rom_key: romKey,
+          rom_url: buildPs1GameDownloadUrl(url.origin, romKey),
+          file_name: fileName,
+          file_size: Number(completed?.size || fileSize),
+          category,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await savePs1GameRecord(record);
+        return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+      if (url.pathname.startsWith("/api/admin/ps1-games/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        const targetId = decodeURIComponent(url.pathname.slice("/api/admin/ps1-games/".length)).trim();
+        if (!targetId || targetId.includes("/")) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0644\u0639\u0628\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        const existing = (await readPs1GamesList()).find((g) => String(g?.id) === targetId);
+        if (env.DB) {
+          try {
+            await ensurePs1GamesTable();
+            await env.DB.prepare(`DELETE FROM ps1_games WHERE id = ?`).bind(targetId).run();
+          } catch (_) {
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_games_catalog_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(arr)) {
+              const next = arr.filter((x) => String(x?.id) !== targetId);
+              await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
+            }
+          } catch (_) {
+          }
+        }
+        if (env.MEDIA_BUCKET && existing) {
+          if (existing.rom_key && String(existing.rom_key).startsWith("ps1_games/")) {
+            await env.MEDIA_BUCKET.delete(String(existing.rom_key)).catch(() => {
+            });
+          }
+          if (existing.cover_key && String(existing.cover_key).startsWith("ps1_games/")) {
+            await env.MEDIA_BUCKET.delete(String(existing.cover_key)).catch(() => {
+            });
+          }
+        }
+        return json({ success: true, deleted_id: targetId });
+      }
       if (url.pathname === "/api/admin/media" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);

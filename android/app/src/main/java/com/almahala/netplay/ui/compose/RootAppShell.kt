@@ -683,6 +683,12 @@ fun RootAppShell() {
                         onBack = { navController.popBackStack() }
                     )
                 }
+                composable("ps1_room") {
+                    Ps1GamesRoomScreen(
+                        roomTitle = "غرفة ألعاب PS1",
+                        onBack = { navController.popBackStack() }
+                    )
+                }
                 composable("admin_dashboard") {
                     AdminDashboardScreen(navController = navController)
                 }

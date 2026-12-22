@@ -636,6 +636,7 @@ fun RoomCategoryThumbnail(
             RoomType.MOVIES_SERIES -> MoviesThumbArt()
             RoomType.TV_CHANNELS -> TvThumbArt()
             RoomType.M3U_ADMIN -> M3uThumbArt()
+            RoomType.PS1_GAMES -> Ps1ThumbArt()
         }
     }
 }
@@ -1053,6 +1054,112 @@ private fun M3uThumbArt() {
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 22.dp)
         )
+    }
+}
+
+@Composable
+private fun Ps1ThumbArt() {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0xFF1D4ED8), Color(0xFF0F172A), Color(0xFF030712)),
+                    center = Offset(0.5f, 0.45f),
+                    radius = 230f
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+
+            // Soft cyan floor halo
+            drawOval(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFF38BDF8).copy(alpha = 0.42f), Color.Transparent),
+                    center = Offset(w * 0.5f, h * 0.78f),
+                    radius = w * 0.48f
+                ),
+                topLeft = Offset(w * 0.06f, h * 0.62f),
+                size = Size(w * 0.88f, h * 0.28f)
+            )
+
+            // Stylized classic PS1 controller silhouette
+            val bodyW = w * 0.68f
+            val bodyH = h * 0.28f
+            val bx = (w - bodyW) / 2f
+            val by = h * 0.30f
+
+            // Left & right angled grips
+            drawCircle(
+                brush = Brush.linearGradient(listOf(Color(0xFFE2E8F0), Color(0xFF64748B))),
+                radius = w * 0.145f,
+                center = Offset(bx + bodyW * 0.17f, by + bodyH * 0.92f)
+            )
+            drawCircle(
+                brush = Brush.linearGradient(listOf(Color(0xFFE2E8F0), Color(0xFF64748B))),
+                radius = w * 0.145f,
+                center = Offset(bx + bodyW * 0.83f, by + bodyH * 0.92f)
+            )
+
+            // Main controller plate
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFF1F5F9), Color(0xFFCBD5E1), Color(0xFF94A3B8)),
+                    start = Offset(bx, by),
+                    end = Offset(bx, by + bodyH)
+                ),
+                topLeft = Offset(bx, by),
+                size = Size(bodyW, bodyH),
+                cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx())
+            )
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.85f),
+                topLeft = Offset(bx, by),
+                size = Size(bodyW, bodyH),
+                cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx()),
+                style = Stroke(width = 1.4f)
+            )
+
+            // Left D-pad
+            val dcx = bx + bodyW * 0.24f
+            val dcy = by + bodyH * 0.50f
+            drawRect(Color(0xFF334155), Offset(dcx - 8f, dcy - 3f), Size(16f, 6f))
+            drawRect(Color(0xFF334155), Offset(dcx - 3f, dcy - 8f), Size(6f, 16f))
+
+            // Right classic 4 action buttons
+            val bcx = bx + bodyW * 0.76f
+            val bcy = by + bodyH * 0.50f
+            drawCircle(Color(0xFF22C55E), radius = 3.6f, center = Offset(bcx, bcy - 7f)) // Triangle
+            drawCircle(Color(0xFFEF4444), radius = 3.6f, center = Offset(bcx + 7f, bcy)) // Circle
+            drawCircle(Color(0xFF3B82F6), radius = 3.6f, center = Offset(bcx, bcy + 7f)) // Cross
+            drawCircle(Color(0xFFEC4899), radius = 3.6f, center = Offset(bcx - 7f, bcy)) // Square
+
+            // Center analog sticks
+            drawCircle(Color(0xFF1E293B), radius = 6.2f, center = Offset(w * 0.42f, by + bodyH * 0.86f))
+            drawCircle(Color(0xFF1E293B), radius = 6.2f, center = Offset(w * 0.58f, by + bodyH * 0.86f))
+            drawCircle(Color(0xFF475569), radius = 3.4f, center = Offset(w * 0.42f, by + bodyH * 0.86f))
+            drawCircle(Color(0xFF475569), radius = 3.4f, center = Offset(w * 0.58f, by + bodyH * 0.86f))
+        }
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF0284C7),
+            border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.65f)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 10.dp)
+        ) {
+            Text(
+                text = "PS1",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.sp,
+                color = Color.White,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+            )
+        }
     }
 }
 

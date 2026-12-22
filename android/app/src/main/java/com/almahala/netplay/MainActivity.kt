@@ -174,9 +174,8 @@ virtualTouchOverlay = VirtualTouchOverlayView(this).apply {
 }
 
             root.addView(virtualTouchOverlay)
-            handleIntentAction()
             // Setup In-Room Click Handlers
-setupRoomListeners()
+            setupRoomListeners()
             // Check if deep linked with ?room=CODE
     val roomParam = intent?.data?.getQueryParameter("room")
             if (!roomParam.isNullOrEmpty()) {
@@ -200,9 +199,17 @@ setupRoomListeners()
 
     private var globalNetplayEngine: GlobalInternetNetplayEngine? = null
     private var directSocketEngine: DirectSocketNetplayEngine? = null
+    private var pendingRomPath: String = ""
+    private var pendingRomTitle: String = ""
+
     private fun handleIntentAction() {
 
         val action = intent?.getStringExtra("ACTION") ?: "SINGLE"
+        pendingRomPath = intent?.getStringExtra("ROM_PATH")?.trim().orEmpty()
+        pendingRomTitle = intent?.getStringExtra("ROM_TITLE")?.trim().orEmpty()
+        if (pendingRomTitle.isNotBlank()) {
+            currentRomName = pendingRomTitle
+        }
                 when (action) {
 
             "CREATE" -> {
@@ -228,6 +235,31 @@ setupRoomListeners()
 }
 }
 }
+
+    private fun loadPendingRomIfProvided() {
+        val path = pendingRomPath
+        if (path.isBlank()) return
+        pendingRomPath = ""
+        val manager = coreManager ?: return
+        val label = pendingRomTitle.ifBlank { java.io.File(path).nameWithoutExtension }
+        val scope = activityScope ?: return
+        scope.launch(Dispatchers.IO) {
+            val ok = runCatching { manager.loadGame(path) }.getOrDefault(false)
+            runOnUiThread {
+                if (ok) {
+                    currentRomName = label
+                    temporaryStateStore?.clear()
+                    Toast.makeText(this@MainActivity, "تم تشغيل: $label 🎮", Toast.LENGTH_SHORT).show()
+                    if (matchCoordinator?.isHost == true) {
+                        globalNetplayEngine?.sendGameInfo(label)
+                    }
+                } else {
+                    val detail = manager.getLastError().ifBlank { "تعذر تحميل ملف اللعبة" }
+                    Toast.makeText(this@MainActivity, "فشل تشغيل $label: $detail", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
 
     private fun startHostGame(roomName: String, roomPass: String) {
 
@@ -303,6 +335,7 @@ val currentF = matchCoordinator?.getCurrentFrameNumber() ?: 0L
         startGameSurface()
         startGameLoop()
         ps1AudioPlayer?.start()
+        loadPendingRomIfProvided()
     
 }
 
@@ -395,7 +428,11 @@ val engine = GlobalInternetNetplayEngine(this, netplaySession?.myPlayerName ?: "
         startGameSurface()
         startGameLoop()
         ps1AudioPlayer?.start()
-        Toast.makeText(this, "تم بدء تشغيل Combat 3 بنجاح 🎮", Toast.LENGTH_SHORT).show()
+        if (pendingRomPath.isNotBlank()) {
+            loadPendingRomIfProvided()
+        } else {
+            Toast.makeText(this, "تم بدء تشغيل $currentRomName بنجاح 🎮", Toast.LENGTH_SHORT).show()
+        }
     
 }
 

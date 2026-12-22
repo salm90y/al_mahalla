@@ -7071,6 +7071,545 @@ export default {
         return new Response(object.body, { status: 200, headers });
       }
 
+      // =========================================================================
+      // PS1 GAMES CATALOG PIPELINE (Admin App Upload/Add -> D1/KV/R2 -> Main App)
+      // =========================================================================
+      const ensurePs1GamesTable = async () => {
+        if (!env.DB) return;
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS ps1_games (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              description TEXT DEFAULT '',
+              cover_key TEXT DEFAULT '',
+              cover_url TEXT DEFAULT '',
+              rom_key TEXT DEFAULT '',
+              rom_url TEXT DEFAULT '',
+              file_name TEXT DEFAULT '',
+              file_size INTEGER DEFAULT 0,
+              category TEXT DEFAULT 'كلاسيك',
+              published_by TEXT DEFAULT '',
+              created_at INTEGER NOT NULL
+            )`
+          ).run();
+          await env.DB.prepare(
+            `CREATE INDEX IF NOT EXISTS idx_ps1_games_created ON ps1_games(created_at DESC)`
+          ).run();
+        } catch (_) {}
+      };
+
+      const buildPs1GameDownloadUrl = (origin: string, key: string) =>
+        `${origin}/api/ps1/games/download?key=${encodeURIComponent(String(key || ""))}`;
+
+      const isSafeHttpUrl = (raw: string): boolean => {
+        const s = String(raw || "").trim();
+        if (!s) return true;
+        try {
+          const parsed = new URL(s);
+          return parsed.protocol === "https:" || parsed.protocol === "http:";
+        } catch {
+          return false;
+        }
+      };
+
+      const formatPs1GamePayload = (g: any, origin: string) => {
+        const coverKey = String(g?.cover_key || "").trim();
+        const rawCoverUrl = String(g?.cover_url || "").trim();
+        const coverUrl = coverKey ? buildPs1GameDownloadUrl(origin, coverKey) : rawCoverUrl;
+        const romKey = String(g?.rom_key || "").trim();
+        const rawRomUrl = String(g?.rom_url || "").trim();
+        const romUrl = romKey ? buildPs1GameDownloadUrl(origin, romKey) : rawRomUrl;
+        const fileSize = Math.max(0, Number(g?.file_size || 0));
+        const createdAt = Number(g?.created_at || 0);
+        return {
+          id: String(g?.id || ""),
+          title: String(g?.title || ""),
+          description: String(g?.description || ""),
+          cover_key: coverKey,
+          cover_url: coverUrl,
+          rom_key: romKey,
+          rom_url: romUrl,
+          file_name: String(g?.file_name || ""),
+          file_size: fileSize,
+          category: String(g?.category || "كلاسيك"),
+          published_by: String(g?.published_by || ""),
+          created_at: createdAt,
+          coverKey,
+          coverUrl,
+          romKey,
+          romUrl,
+          fileName: String(g?.file_name || ""),
+          fileSize,
+          publishedBy: String(g?.published_by || ""),
+          createdAt
+        };
+      };
+
+      const readPs1GamesList = async (): Promise<any[]> => {
+        const byId = new Map<string, any>();
+        if (env.DB) {
+          const queryAll = async () => {
+            const rows = await env.DB!.prepare(
+              `SELECT id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, published_by, created_at
+               FROM ps1_games ORDER BY created_at DESC LIMIT 200`
+            ).all<any>();
+            for (const row of (rows?.results || []) as any[]) {
+              if (row?.id) byId.set(String(row.id), row);
+            }
+          };
+          try {
+            await queryAll();
+          } catch (_) {
+            await ensurePs1GamesTable();
+            await queryAll().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const kvRaw = await env.SESSIONS.get("ps1_games_catalog_v1");
+            const kvList = kvRaw ? JSON.parse(kvRaw) : [];
+            if (Array.isArray(kvList)) {
+              for (const row of kvList) {
+                if (row?.id && !byId.has(String(row.id))) {
+                  byId.set(String(row.id), row);
+                }
+              }
+            }
+          } catch (_) {}
+        }
+        return Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+      };
+
+      const savePs1GameRecord = async (record: {
+        id: string;
+        title: string;
+        description: string;
+        cover_key: string;
+        cover_url: string;
+        rom_key: string;
+        rom_url: string;
+        file_name: string;
+        file_size: number;
+        category: string;
+        published_by: string;
+        created_at: number;
+      }) => {
+        if (env.DB) {
+          const insertToDb = async () => {
+            await env.DB!.prepare(
+              `INSERT OR REPLACE INTO ps1_games (id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, published_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).bind(
+              record.id,
+              record.title,
+              record.description,
+              record.cover_key,
+              record.cover_url,
+              record.rom_key,
+              record.rom_url,
+              record.file_name,
+              record.file_size,
+              record.category,
+              record.published_by,
+              record.created_at
+            ).run();
+          };
+          try {
+            await insertToDb();
+          } catch (_) {
+            await ensurePs1GamesTable();
+            await insertToDb().catch(() => {});
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_games_catalog_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            const next = [record, ...(Array.isArray(arr) ? arr.filter((x: any) => x?.id !== record.id) : [])]
+              .sort((a: any, b: any) => Number(b?.created_at || 0) - Number(a?.created_at || 0))
+              .slice(0, 200);
+            await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
+          } catch (_) {}
+        }
+      };
+
+      const guessPs1ContentType = (key: string): string => {
+        const low = key.toLowerCase();
+        if (low.endsWith(".png")) return "image/png";
+        if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+        if (low.endsWith(".webp")) return "image/webp";
+        if (low.endsWith(".gif")) return "image/gif";
+        if (low.endsWith(".cue")) return "text/plain; charset=utf-8";
+        return "application/octet-stream";
+      };
+
+      // Public / Main App: GET /api/ps1/games - List all PS1 games published by Admin
+      if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && method === "GET") {
+        if (url.pathname === "/api/admin/ps1-games") {
+          const auth = await getAuthUser();
+          const adminCheck = await checkAdminAuthorized(auth);
+          if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        }
+        const rows = await readPs1GamesList();
+        return json({
+          success: true,
+          games: rows.map((r) => formatPs1GamePayload(r, url.origin))
+        });
+      }
+
+      // Public / Main App: GET / HEAD /api/ps1/games/download?key=...
+      if (url.pathname === "/api/ps1/games/download" && (method === "GET" || method === "HEAD")) {
+        if (!env.MEDIA_BUCKET) return new Response("Storage unavailable", { status: 500 });
+        let key = String(url.searchParams.get("key") || "").trim();
+        try {
+          key = decodeURIComponent(key).trim();
+        } catch (_) {}
+        if (!key.startsWith("ps1_games/") || key.includes("..")) {
+          return new Response("Invalid game asset key", { status: 400 });
+        }
+        const isCover = key.startsWith("ps1_games/covers/");
+        const contentType = guessPs1ContentType(key);
+        const fileName = (key.split("/").pop() || "ps1_file").replace(/["\r\n]/g, "_");
+        const rangeHeader = request.headers.get("Range");
+
+        if (method === "HEAD") {
+          const headObj = await env.MEDIA_BUCKET.head(key);
+          if (!headObj) return new Response("File not found", { status: 404 });
+          const headers = new Headers();
+          headObj.writeHttpMetadata(headers);
+          headers.set("Content-Type", contentType);
+          headers.set("Content-Length", String(headObj.size));
+          headers.set("Accept-Ranges", "bytes");
+          headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+          headers.set("etag", headObj.httpEtag);
+          headers.set("Access-Control-Allow-Origin", "*");
+          if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
+          return new Response(null, { status: 200, headers });
+        }
+
+        if (rangeHeader) {
+          const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+          if (m) {
+            const headObj = await env.MEDIA_BUCKET.head(key);
+            if (!headObj) return new Response("File not found", { status: 404 });
+            const totalSize = headObj.size;
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(Number(m[2]), totalSize - 1) : (totalSize - 1);
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+              return new Response("Range Not Satisfiable", {
+                status: 416,
+                headers: { "Content-Range": `bytes */${totalSize}`, "Access-Control-Allow-Origin": "*" }
+              });
+            }
+            const length = end - start + 1;
+            const rangedObj = await env.MEDIA_BUCKET.get(key, { range: { offset: start, length } });
+            if (!rangedObj) return new Response("File not found", { status: 404 });
+            const headers = new Headers();
+            rangedObj.writeHttpMetadata(headers);
+            headers.set("Content-Type", contentType);
+            headers.set("Content-Length", String(length));
+            headers.set("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+            headers.set("Accept-Ranges", "bytes");
+            headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+            headers.set("etag", rangedObj.httpEtag);
+            headers.set("Access-Control-Allow-Origin", "*");
+            if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
+            return new Response(rangedObj.body, { status: 206, headers });
+          }
+        }
+
+        const obj = await env.MEDIA_BUCKET.get(key);
+        if (!obj) return new Response("File not found", { status: 404 });
+        const headers = new Headers();
+        obj.writeHttpMetadata(headers);
+        headers.set("Content-Type", contentType);
+        headers.set("Content-Length", String(obj.size));
+        headers.set("Accept-Ranges", "bytes");
+        headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+        headers.set("etag", obj.httpEtag);
+        headers.set("Access-Control-Allow-Origin", "*");
+        if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
+        return new Response(obj.body, { status: 200, headers });
+      }
+
+      // Admin: POST /api/admin/ps1-games/cover - Upload game cover image to R2
+      if (url.pathname === "/api/admin/ps1-games/cover" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "cover.jpg").trim();
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-80) || "cover.jpg";
+        const ext = safeName.includes(".") ? "" : ".jpg";
+        const coverKey = `ps1_games/covers/${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}${ext}`;
+        const buf = await request.arrayBuffer();
+        if (!buf || buf.byteLength < 64) {
+          return json({ error: "صورة الغلاف فارغة أو تالفة" }, 400);
+        }
+        if (buf.byteLength > 12 * 1024 * 1024) {
+          return json({ error: "حجم صورة الغلاف يجب ألا يتجاوز 12 ميجابايت" }, 400);
+        }
+        await env.MEDIA_BUCKET.put(coverKey, buf, {
+          httpMetadata: { contentType: guessPs1ContentType(coverKey) },
+          customMetadata: { uploader: auth?.id || "admin" }
+        });
+        return json({
+          success: true,
+          cover_key: coverKey,
+          cover_url: buildPs1GameDownloadUrl(url.origin, coverKey)
+        });
+      }
+
+      // Admin: POST /api/admin/ps1-games - Add a game entry (external ROM URL or already-uploaded R2 key)
+      if (url.pathname === "/api/admin/ps1-games" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const title = String(body.title || "").trim().slice(0, 120);
+        const description = String(body.description || "").trim().slice(0, 1000);
+        const category = String(body.category || "كلاسيك").trim().slice(0, 40) || "كلاسيك";
+        const coverKey = String(body.cover_key || body.coverKey || "").trim();
+        const coverUrlRaw = String(body.cover_url || body.coverUrl || "").trim();
+        const romKey = String(body.rom_key || body.romKey || "").trim();
+        const romUrlRaw = String(body.rom_url || body.romUrl || "").trim();
+        const rawFileName = String(body.file_name || body.fileName || "").trim();
+        const fileSize = Math.max(0, Math.floor(Number(body.file_size || body.fileSize || 0)));
+
+        if (!title) return json({ error: "يرجى إدخال اسم اللعبة" }, 400);
+        if (coverKey && (!coverKey.startsWith("ps1_games/covers/") || coverKey.includes(".."))) {
+          return json({ error: "مفتاح صورة الغلاف غير صالح" }, 400);
+        }
+        if (romKey && (!romKey.startsWith("ps1_games/roms/") || romKey.includes(".."))) {
+          return json({ error: "مفتاح ملف اللعبة غير صالح" }, 400);
+        }
+        if (!romKey && !romUrlRaw) {
+          return json({ error: "يرجى اختيار ملف اللعبة أو إدخال رابط تحميل مباشر" }, 400);
+        }
+        if (coverUrlRaw && !isSafeHttpUrl(coverUrlRaw)) {
+          return json({ error: "رابط صورة الغلاف غير صالح" }, 400);
+        }
+        if (romUrlRaw && !isSafeHttpUrl(romUrlRaw)) {
+          return json({ error: "رابط تحميل اللعبة غير صالح" }, 400);
+        }
+
+        const safeFileName = (rawFileName || (romKey ? romKey.split("/").pop() || "" : "") || `${title.replace(/[^a-zA-Z0-9._-]/g, "_")}.bin`).slice(0, 160);
+        const now = Date.now();
+        const gameId = `ps1_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const record = {
+          id: gameId,
+          title,
+          description,
+          cover_key: coverKey,
+          cover_url: coverKey ? buildPs1GameDownloadUrl(url.origin, coverKey) : coverUrlRaw,
+          rom_key: romKey,
+          rom_url: romKey ? buildPs1GameDownloadUrl(url.origin, romKey) : romUrlRaw,
+          file_name: safeFileName,
+          file_size: fileSize,
+          category,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await savePs1GameRecord(record);
+        return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+
+      // Admin: POST /api/admin/ps1-games/upload - Single-request streaming ROM upload to R2 (<= ~45MB)
+      if (url.pathname === "/api/admin/ps1-games/upload" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const title = decodeURIComponent(request.headers.get("X-Game-Title") || url.searchParams.get("title") || "").trim().slice(0, 120);
+        const description = decodeURIComponent(request.headers.get("X-Game-Description") || url.searchParams.get("description") || "").trim().slice(0, 1000);
+        const category = decodeURIComponent(request.headers.get("X-Game-Category") || url.searchParams.get("category") || "كلاسيك").trim().slice(0, 40) || "كلاسيك";
+        const coverKey = decodeURIComponent(request.headers.get("X-Cover-Key") || "").trim();
+        const coverUrlRaw = decodeURIComponent(request.headers.get("X-Cover-Url") || "").trim();
+        const rawFileName = decodeURIComponent(request.headers.get("X-File-Name") || url.searchParams.get("fileName") || "ps1_game.bin").trim();
+
+        if (!title) return json({ error: "يرجى إدخال اسم اللعبة" }, 400);
+        if (coverKey && (!coverKey.startsWith("ps1_games/covers/") || coverKey.includes(".."))) {
+          return json({ error: "مفتاح صورة الغلاف غير صالح" }, 400);
+        }
+        if (coverUrlRaw && !isSafeHttpUrl(coverUrlRaw)) {
+          return json({ error: "رابط صورة الغلاف غير صالح" }, 400);
+        }
+
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "ps1_game.bin";
+        const now = Date.now();
+        const gameId = `ps1_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const romKey = `ps1_games/roms/${gameId}_${safeName}`;
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        let fileSize = 0;
+
+        if (request.body && contentLength > 0) {
+          const putRes = await env.MEDIA_BUCKET.put(romKey, request.body, {
+            httpMetadata: { contentType: guessPs1ContentType(romKey) },
+            customMetadata: { uploader: auth?.id || "admin", gameId, fileName: safeName }
+          });
+          fileSize = Number(putRes?.size || contentLength);
+        } else {
+          const buf = await request.arrayBuffer();
+          if (!buf || buf.byteLength < 1024) return json({ error: "ملف اللعبة فارغ أو تالف" }, 400);
+          await env.MEDIA_BUCKET.put(romKey, buf, {
+            httpMetadata: { contentType: guessPs1ContentType(romKey) },
+            customMetadata: { uploader: auth?.id || "admin", gameId, fileName: safeName }
+          });
+          fileSize = buf.byteLength;
+        }
+
+        const record = {
+          id: gameId,
+          title,
+          description,
+          cover_key: coverKey,
+          cover_url: coverKey ? buildPs1GameDownloadUrl(url.origin, coverKey) : coverUrlRaw,
+          rom_key: romKey,
+          rom_url: buildPs1GameDownloadUrl(url.origin, romKey),
+          file_name: safeName,
+          file_size: fileSize,
+          category,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await savePs1GameRecord(record);
+        return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+
+      // Admin: R2 Multipart ROM upload endpoints for large PS1 ISOs/BINs/CHDs
+      if (url.pathname === "/api/admin/ps1-games/multipart/start" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const title = String(body.title || "").trim();
+        const rawFileName = String(body.file_name || "ps1_game.bin").trim();
+        if (!title) return json({ error: "يرجى إدخال اسم اللعبة" }, 400);
+
+        const safeName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "ps1_game.bin";
+        const now = Date.now();
+        const gameId = `ps1_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        const romKey = `ps1_games/roms/${gameId}_${safeName}`;
+        const mpu = await env.MEDIA_BUCKET.createMultipartUpload(romKey, {
+          httpMetadata: { contentType: guessPs1ContentType(romKey) },
+          customMetadata: { uploader: auth?.id || "admin", gameId, fileName: safeName }
+        });
+        return json({ success: true, upload_id: mpu.uploadId, rom_key: romKey, game_id: gameId, file_name: safeName });
+      }
+
+      if (url.pathname === "/api/admin/ps1-games/multipart/part" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const romKey = String(url.searchParams.get("romKey") || request.headers.get("X-Rom-Key") || "").trim();
+        const uploadId = String(url.searchParams.get("uploadId") || request.headers.get("X-Upload-Id") || "").trim();
+        const partNumber = Math.floor(Number(url.searchParams.get("partNumber") || request.headers.get("X-Part-Number") || "0"));
+        if (!romKey.startsWith("ps1_games/roms/") || romKey.includes("..") || !uploadId || partNumber < 1) {
+          return json({ error: "معاملات الجزء غير صالحة" }, 400);
+        }
+        const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(romKey, uploadId);
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        const uploadedPart = (request.body && contentLength > 0)
+          ? await mpu.uploadPart(partNumber, request.body)
+          : await mpu.uploadPart(partNumber, await request.arrayBuffer());
+        return json({ success: true, partNumber: uploadedPart.partNumber, etag: uploadedPart.etag });
+      }
+
+      if (url.pathname === "/api/admin/ps1-games/multipart/complete" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const romKey = String(body.rom_key || "").trim();
+        const uploadId = String(body.upload_id || "").trim();
+        const title = String(body.title || "").trim().slice(0, 120);
+        const description = String(body.description || "").trim().slice(0, 1000);
+        const category = String(body.category || "كلاسيك").trim().slice(0, 40) || "كلاسيك";
+        const coverKey = String(body.cover_key || "").trim();
+        const coverUrlRaw = String(body.cover_url || "").trim();
+        const fileName = String(body.file_name || romKey.split("/").pop() || "ps1_game.bin").trim();
+        const fileSize = Math.max(0, Math.floor(Number(body.file_size || 0)));
+        const gameId = String(body.game_id || `ps1_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).trim();
+        const parts = Array.isArray(body.parts)
+          ? body.parts.map((p: any) => ({ partNumber: Number(p.partNumber), etag: String(p.etag || "") }))
+          : [];
+
+        if (!romKey.startsWith("ps1_games/roms/") || romKey.includes("..") || !uploadId || parts.length === 0 || !title) {
+          return json({ error: "بيانات إتمام رفع اللعبة غير مكتملة" }, 400);
+        }
+        if (coverKey && (!coverKey.startsWith("ps1_games/covers/") || coverKey.includes(".."))) {
+          return json({ error: "مفتاح صورة الغلاف غير صالح" }, 400);
+        }
+        if (coverUrlRaw && !isSafeHttpUrl(coverUrlRaw)) {
+          return json({ error: "رابط صورة الغلاف غير صالح" }, 400);
+        }
+        const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(romKey, uploadId);
+        const completed = await mpu.complete(parts);
+        const now = Date.now();
+        const record = {
+          id: gameId,
+          title,
+          description,
+          cover_key: coverKey,
+          cover_url: coverKey ? buildPs1GameDownloadUrl(url.origin, coverKey) : coverUrlRaw,
+          rom_key: romKey,
+          rom_url: buildPs1GameDownloadUrl(url.origin, romKey),
+          file_name: fileName,
+          file_size: Number(completed?.size || fileSize),
+          category,
+          published_by: adminCheck.resolvedEmail || auth?.username || "admin",
+          created_at: now
+        };
+        await savePs1GameRecord(record);
+        return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+
+      // Admin: DELETE /api/admin/ps1-games/:id - Delete game from catalog and R2
+      if (url.pathname.startsWith("/api/admin/ps1-games/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        const targetId = decodeURIComponent(url.pathname.slice("/api/admin/ps1-games/".length)).trim();
+        if (!targetId || targetId.includes("/")) return json({ error: "معرف اللعبة غير صالح" }, 400);
+
+        const existing = (await readPs1GamesList()).find((g) => String(g?.id) === targetId);
+        if (env.DB) {
+          try {
+            await ensurePs1GamesTable();
+            await env.DB.prepare(`DELETE FROM ps1_games WHERE id = ?`).bind(targetId).run();
+          } catch (_) {}
+        }
+        if (env.SESSIONS) {
+          try {
+            const raw = await env.SESSIONS.get("ps1_games_catalog_v1");
+            const arr = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(arr)) {
+              const next = arr.filter((x: any) => String(x?.id) !== targetId);
+              await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
+            }
+          } catch (_) {}
+        }
+        if (env.MEDIA_BUCKET && existing) {
+          if (existing.rom_key && String(existing.rom_key).startsWith("ps1_games/")) {
+            await env.MEDIA_BUCKET.delete(String(existing.rom_key)).catch(() => {});
+          }
+          if (existing.cover_key && String(existing.cover_key).startsWith("ps1_games/")) {
+            await env.MEDIA_BUCKET.delete(String(existing.cover_key)).catch(() => {});
+          }
+        }
+        return json({ success: true, deleted_id: targetId });
+      }
+
       // Admin: GET /api/admin/media - List R2 objects & storage usage (normalized URLs + categorized)
       if (url.pathname === "/api/admin/media" && method === "GET") {
         const auth = await getAuthUser();

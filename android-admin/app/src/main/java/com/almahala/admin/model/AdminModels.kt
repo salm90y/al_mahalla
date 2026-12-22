@@ -282,6 +282,21 @@ data class AdminBrowserProxyItem(
     val updatedAt: Long = 0L
 )
 
+data class AdminPs1GameItem(
+    val id: String,
+    val title: String,
+    val description: String = "",
+    val coverKey: String = "",
+    val coverUrl: String = "",
+    val romKey: String = "",
+    val romUrl: String = "",
+    val fileName: String = "",
+    val fileSize: Long = 0L,
+    val category: String = "كلاسيك",
+    val publishedBy: String = "",
+    val createdAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

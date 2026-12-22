@@ -1,5 +1,6 @@
 package com.almahala.netplay.ui.compose
 
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -32,17 +33,20 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation.NavController
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.MainActivity
 import com.almahala.netplay.network.CloudflareClient
 
 enum class RoomType {
     YOUTUBE,
     MOVIES_SERIES,
     TV_CHANNELS,
-    M3U_ADMIN
+    M3U_ADMIN,
+    PS1_GAMES
 }
 
 private enum class RoomFilterCategory(val label: String, val icon: ImageVector) {
@@ -50,7 +54,8 @@ private enum class RoomFilterCategory(val label: String, val icon: ImageVector) 
     LIVE("بث مباشر", Icons.Default.WifiTethering),
     MOVIES("أفلام ومسلسلات", Icons.Default.Movie),
     TV("قنوات تلفزيونية", Icons.Default.Tv),
-    M3U("ملفات M3U", Icons.Default.PlaylistPlay)
+    M3U("ملفات M3U", Icons.Default.PlaylistPlay),
+    GAMES("ألعاب PS1", Icons.Default.SportsEsports)
 }
 
 data class RoomItemData(
@@ -105,6 +110,7 @@ fun RoomsScreen(
     var tvMembersCount by remember { mutableStateOf(0) }
 
     var selectedCategory by remember { mutableStateOf(RoomFilterCategory.ALL) }
+    var showPs1RoomDialog by remember { mutableStateOf(false) }
 
     fun refreshM3uRooms() {
         CloudflareClient.fetchAccessibleM3uRooms(context) { list ->
@@ -258,6 +264,21 @@ fun RoomsScreen(
                     )
                 )
             }
+            add(
+                RoomItemData(
+                    type = RoomType.PS1_GAMES,
+                    title = "غرفة ألعاب PS1",
+                    subtitle = "محاكي بلايستيشن 1 ولعب جماعي أونلاين",
+                    icon = Icons.Default.SportsEsports,
+                    badgeText = "PS1",
+                    featureChip1 = "لعب جماعي",
+                    featureChip1Icon = Icons.Default.SportsEsports,
+                    featureChip2 = "مزامنة مباشرة",
+                    isLiveChip = false,
+                    activeRoomsCount = 0,
+                    activeMembersCount = 0
+                )
+            )
         }
     }
 
@@ -268,6 +289,7 @@ fun RoomsScreen(
             if (allowMovies) add(RoomFilterCategory.MOVIES)
             if (allowTv) add(RoomFilterCategory.TV)
             if (hasM3uAccess) add(RoomFilterCategory.M3U)
+            add(RoomFilterCategory.GAMES)
         }
     }
 
@@ -283,6 +305,7 @@ fun RoomsScreen(
             RoomType.MOVIES_SERIES -> if (allowMovies) navController.navigate("movies_lobby")
             RoomType.TV_CHANNELS -> if (allowTv) navController.navigate("tv_lobby")
             RoomType.M3U_ADMIN -> if (hasM3uAccess) navController.navigate("m3u_lobby")
+            RoomType.PS1_GAMES -> navController.navigate("ps1_room") { launchSingleTop = true }
         }
     }
 
@@ -293,6 +316,7 @@ fun RoomsScreen(
             RoomFilterCategory.MOVIES -> allContentRooms.filter { it.type == RoomType.MOVIES_SERIES }
             RoomFilterCategory.TV -> allContentRooms.filter { it.type == RoomType.TV_CHANNELS }
             RoomFilterCategory.M3U -> allContentRooms.filter { it.type == RoomType.M3U_ADMIN }
+            RoomFilterCategory.GAMES -> allContentRooms.filter { it.type == RoomType.PS1_GAMES }
         }
     }
 
@@ -305,6 +329,7 @@ fun RoomsScreen(
                 RoomFilterCategory.MOVIES -> t == "movies"
                 RoomFilterCategory.TV -> t == "tv"
                 RoomFilterCategory.M3U -> t == "m3u"
+                RoomFilterCategory.GAMES -> t == "ps1" || t == "games"
             }
         }
     }
@@ -772,6 +797,267 @@ fun RoomsScreen(
                                 room = room,
                                 onClick = { openRoom(room) }
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showPs1RoomDialog) {
+        Ps1GamesRoomDialog(
+            onDismiss = { showPs1RoomDialog = false },
+            onStartSingle = {
+                showPs1RoomDialog = false
+                try {
+                    val intent = Intent(context, MainActivity::class.java).apply {
+                        putExtra("ACTION", "SINGLE")
+                    }
+                    context.startActivity(intent)
+                } catch (_: Throwable) {
+                    Toast.makeText(context, "تعذر فتح غرفة ألعاب PS1", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onCreateRoom = { roomName, roomPass ->
+                showPs1RoomDialog = false
+                try {
+                    val intent = Intent(context, MainActivity::class.java).apply {
+                        putExtra("ACTION", "CREATE")
+                        putExtra("ROOM_NAME", roomName)
+                        putExtra("ROOM_PASS", roomPass)
+                    }
+                    context.startActivity(intent)
+                } catch (_: Throwable) {
+                    Toast.makeText(context, "تعذر إنشاء غرفة ألعاب PS1", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onJoinRoom = { roomCode, roomPass ->
+                showPs1RoomDialog = false
+                try {
+                    val intent = Intent(context, MainActivity::class.java).apply {
+                        putExtra("ACTION", "JOIN")
+                        putExtra("ROOM_CODE", roomCode)
+                        putExtra("ROOM_PASS", roomPass)
+                    }
+                    context.startActivity(intent)
+                } catch (_: Throwable) {
+                    Toast.makeText(context, "تعذر الانضمام إلى غرفة ألعاب PS1", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun Ps1GamesRoomDialog(
+    onDismiss: () -> Unit,
+    onStartSingle: () -> Unit,
+    onCreateRoom: (roomName: String, roomPass: String) -> Unit,
+    onJoinRoom: (roomCode: String, roomPass: String) -> Unit
+) {
+    val tokens = appTokens()
+    var mode by remember { mutableStateOf(0) } // 0: اختيار, 1: إنشاء, 2: انضمام
+    var roomName by remember { mutableStateOf("") }
+    var roomCode by remember { mutableStateOf("") }
+    var roomPass by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf("") }
+
+    Dialog(onDismissRequest = onDismiss) {
+        BlueGlassSurfaceCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 26.dp,
+            elevation = 14.dp,
+            showCornerWave = true,
+            accentBorder = true
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Brush.linearGradient(listOf(tokens.primaryLight, tokens.primaryDark))),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SportsEsports,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "غرفة ألعاب PS1",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = TajawalFontFamily,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "محاكي بلايستيشن 1 ولعب جماعي أونلاين",
+                                fontSize = 11.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = tokens.textSecondary
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "إغلاق",
+                            tint = tokens.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                when (mode) {
+                    0 -> {
+                        Button(
+                            onClick = onStartSingle,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("تشغيل اللعب الفردي", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                        }
+
+                        OutlinedButton(
+                            onClick = { errorText = ""; roomPass = ""; mode = 1 },
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.2.dp, tokens.primary.copy(alpha = 0.65f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = tokens.primaryDark),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(19.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("إنشاء غرفة لعب جماعي", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                        }
+
+                        OutlinedButton(
+                            onClick = { errorText = ""; roomPass = ""; mode = 2 },
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.2.dp, tokens.borderStrong),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = tokens.textPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(19.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("الانضمام بكود غرفة", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                        }
+                    }
+
+                    1 -> {
+                        OutlinedTextField(
+                            value = roomName,
+                            onValueChange = { roomName = it; errorText = "" },
+                            label = { Text("اسم الغرفة (اختياري)", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = roomPass,
+                            onValueChange = { roomPass = it },
+                            label = { Text("كلمة مرور الغرفة (اختياري)", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { errorText = ""; mode = 0 },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            ) {
+                                Text("رجوع", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                            }
+                            Button(
+                                onClick = { onCreateRoom(roomName.trim(), roomPass.trim()) },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                                modifier = Modifier.weight(1.4f).height(46.dp)
+                            ) {
+                                Text("إنشاء ودخول", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    2 -> {
+                        OutlinedTextField(
+                            value = roomCode,
+                            onValueChange = { roomCode = it.uppercase().trim(); errorText = "" },
+                            label = { Text("كود الغرفة", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = roomPass,
+                            onValueChange = { roomPass = it },
+                            label = { Text("كلمة المرور (إن وجدت)", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (errorText.isNotBlank()) {
+                            Text(
+                                text = errorText,
+                                fontSize = 12.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFFDC2626)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { errorText = ""; mode = 0 },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            ) {
+                                Text("رجوع", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                            }
+                            Button(
+                                onClick = {
+                                    if (roomCode.isBlank()) {
+                                        errorText = "يرجى إدخال كود الغرفة أولاً"
+                                    } else {
+                                        onJoinRoom(roomCode.trim(), roomPass.trim())
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = tokens.primary),
+                                modifier = Modifier.weight(1.4f).height(46.dp)
+                            ) {
+                                Text("انضمام الآن", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
