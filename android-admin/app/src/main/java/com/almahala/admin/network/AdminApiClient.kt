@@ -3377,6 +3377,16 @@ object AdminApiClient {
                         apkUploadClient.newCall(req).execute().use { resp ->
                             if (resp.isSuccessful) {
                                 uploadedCount++
+                                if (task.emuId == "ps1") {
+                                    val cfgReq = Request.Builder()
+                                        .url("$baseUrl/api/admin/ps1-config/bios/upload")
+                                        .addHeader("Authorization", "Bearer $token")
+                                        .addHeader("X-Admin-App", "true")
+                                        .addHeader("X-File-Name", URLEncoder.encode(task.uploadFileName, "UTF-8"))
+                                        .post(payloadBytes.toRequestBody(contentType.toMediaTypeOrNull()))
+                                        .build()
+                                    runCatching { apkUploadClient.newCall(cfgReq).execute().use { } }
+                                }
                             } else {
                                 val raw = resp.body?.string() ?: "{}"
                                 lastErr = runCatching { JSONObject(raw).optString("error") }.getOrNull()
