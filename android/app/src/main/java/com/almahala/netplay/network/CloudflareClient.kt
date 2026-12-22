@@ -865,7 +865,7 @@ fun clearAuthToken(context: Context) {
         timeoutMs: Long = 2500L
     ): ZegoRuntimeAuth {
         val fallbackAppId = 1477087305L
-        val fallbackAppSign = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
+        val fallbackAppSign = ""
         val prefs = getPrefs(context)
         val cachedAppId = prefs.getLong("zego_app_id", fallbackAppId).let { if (it > 0L) it else fallbackAppId }
         val cachedAppSign = prefs.getString("zego_app_sign", fallbackAppSign).orEmpty().trim().ifEmpty { fallbackAppSign }
@@ -970,7 +970,7 @@ fun clearAuthToken(context: Context) {
 
     fun getZegoConfig(context: Context, callback: (Boolean, Long, String) -> Unit) {
         val fallbackAppId = 1477087305L
-        val fallbackAppSign = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d"
+        val fallbackAppSign = ""
         val prefs = getPrefs(context)
         val cachedAppId = prefs.getLong("zego_app_id", fallbackAppId).let { if (it > 0L) it else fallbackAppId }
         val cachedAppSign = prefs.getString("zego_app_sign", fallbackAppSign).orEmpty().ifEmpty { fallbackAppSign }

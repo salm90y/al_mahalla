@@ -18,3 +18,14 @@ local.properties
 .cxx/
 capture/
 bin/
+
+# Signing keys and secrets (never commit)
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+
+# Do not expose built backend bundle or AI Studio scratch assets in public/
+public/worker.js
+public/assets/aistudio/
