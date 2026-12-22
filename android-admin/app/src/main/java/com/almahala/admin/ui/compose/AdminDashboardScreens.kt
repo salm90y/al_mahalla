@@ -2594,7 +2594,14 @@ private fun SystemSettingsTab(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("معلومات الخادم المرتبط", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                     ServerHealthRow("نقطة الاتصال", AdminApiClient.getBaseUrl(context), true, textPrimary, textMuted)
-                    ServerHealthRow("قاعدة بيانات D1", if (stats?.d1Healthy != false) "تعمل بكفاءة" else "وضع الطوارئ KV", stats?.d1Healthy != false, textPrimary, textMuted)
+                    val d1StatusText = if (stats?.d1Healthy != false) {
+                        "تعمل بكفاءة"
+                    } else if (!stats?.d1Error.isNullOrBlank()) {
+                        "وضع الطوارئ KV — ${stats?.d1Error}"
+                    } else {
+                        "وضع الطوارئ KV (مزامنة تلقائية مع D1)"
+                    }
+                    ServerHealthRow("قاعدة بيانات D1", d1StatusText, stats?.d1Healthy != false, textPrimary, textMuted)
                     ServerHealthRow("مساحة التخزين R2", if (stats?.r2Healthy != false) "متصلة" else "غير متصلة", stats?.r2Healthy != false, textPrimary, textMuted)
                     ServerHealthRow("ذاكرة الجلسات KV", if (stats?.kvHealthy != false) "متصلة" else "غير متصلة", stats?.kvHealthy != false, textPrimary, textMuted)
                 }

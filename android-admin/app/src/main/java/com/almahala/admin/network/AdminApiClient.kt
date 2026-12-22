@@ -314,6 +314,8 @@ object AdminApiClient {
                     r2OtherCount = s.optInt("r2_other_count", 0),
                     r2OtherBytes = s.optLong("r2_other_bytes", 0L),
                     d1Healthy = s.optBoolean("d1_healthy", true),
+                    d1Error = s.optString("d1_error", ""),
+                    d1Source = s.optString("d1_source", "d1"),
                     r2Healthy = s.optBoolean("r2_healthy", true),
                     kvHealthy = s.optBoolean("kv_healthy", true),
                     serverTime = s.optLong("server_time", System.currentTimeMillis())

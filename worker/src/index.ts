@@ -491,7 +491,11 @@ export class ChatRoomDO {
 
 // Isolate-level caches to eliminate redundant D1 reads and full-table scans
 let isolateSchemaReady = false;
+let isolateSchemaCooldownUntil = 0;
 let isolateD1CooldownUntil = 0;
+let isolateD1UsersCooldownUntil = 0;
+let isolateLastD1Error = "";
+let isolateLastKnownD1Users: any[] = [];
 let isolateRecentDeleteTs = 0;
 let isolateAdminStatsCache: { ts: number; data: any } | null = null;
 const isolateUserCache = new Map<string, { id: string; username: string; ts: number }>();
@@ -500,7 +504,7 @@ const isolatePresenceCache = new Map<string, { data: any; ts: number }>();
 const isolateIncomingCallD1Check = new Map<string, number>();
 const isolatePersistedUserIds = new Set<string>();
 const isolateLastDirKvWrite = { ts: 0, sig: "" };
-let isolateUnifiedUsersCache: { ts: number; users: any[]; d1Healthy: boolean } | null = null;
+let isolateUnifiedUsersCache: { ts: number; users: any[]; d1Healthy: boolean; d1Error?: string; d1Source?: string } | null = null;
 function invalidateUnifiedUsersCache() {
   isolateUnifiedUsersCache = null;
   isolateAdminStatsCache = null;
@@ -621,6 +625,20 @@ function isD1SchemaColumnError(err: any): boolean {
   );
 }
 
+function isD1HardQuotaError(err: any): boolean {
+  const msg = String(err?.message || err || "").toLowerCase();
+  if (!msg) return false;
+  if (msg.includes("subrequest")) return false;
+  return (
+    msg.includes("daily row") ||
+    msg.includes("storage limit") ||
+    msg.includes("quota exceeded") ||
+    msg.includes("rows read limit") ||
+    msg.includes("rows written limit") ||
+    (msg.includes("exceeded") && (msg.includes("limit") || msg.includes("quota") || msg.includes("row")))
+  );
+}
+
 function isD1QuotaOrLockError(err: any): boolean {
   const msg = String(err?.message || err || "").toLowerCase();
   if (!msg) return false;
@@ -631,7 +649,8 @@ function isD1QuotaOrLockError(err: any): boolean {
     msg.includes("has no column named") ||
     msg.includes("unique constraint") ||
     msg.includes("constraint failed") ||
-    msg.includes("syntax error")
+    msg.includes("syntax error") ||
+    msg.includes("subrequest")
   ) {
     return false;
   }
@@ -1144,8 +1163,8 @@ async function upsertUserRowInD1(
   u: any,
   passwordHashOverride?: string,
   forceOverwriteFields = false
-): Promise<{ ok: boolean; quotaError: boolean; username: string }> {
-  if (!db || !u?.id) return { ok: false, quotaError: !db, username: String(u?.username || "") };
+): Promise<{ ok: boolean; quotaError: boolean; hardQuota?: boolean; username: string }> {
+  if (!db || !u?.id) return { ok: false, quotaError: !db, hardQuota: false, username: String(u?.username || "") };
   const now = Date.now();
   const rawUnameCandidate = String(u.username || (u.email ? String(u.email).split("@")[0] : "") || "")
     .trim()
@@ -1277,7 +1296,7 @@ async function upsertUserRowInD1(
       return { ok: true, quotaError: false, username: candUsername };
     } catch (err: any) {
       if (isD1QuotaOrLockError(err)) {
-        return { ok: false, quotaError: true, username: candUsername };
+        return { ok: false, quotaError: true, hardQuota: isD1HardQuotaError(err), username: candUsername };
       }
       if (isD1SchemaColumnError(err)) {
         if (!schemaRetried) {
@@ -1430,11 +1449,16 @@ async function ensureAuthenticatedUserPersisted(
   await upsertUserRowInD1(env.DB, env, snap, undefined, false);
 }
 
-async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean; forceFresh?: boolean }): Promise<{ users: any[]; d1Healthy: boolean }> {
+async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean; forceFresh?: boolean }): Promise<{ users: any[]; d1Healthy: boolean; d1Error: string; d1Source: string }> {
   const allowBackfill = options?.allowBackfill === true;
   const forceFresh = options?.forceFresh === true;
-  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && (Date.now() - isolateUnifiedUsersCache.ts) < 15_000 && isolateUnifiedUsersCache.users.length > 0) {
-    return { users: isolateUnifiedUsersCache.users, d1Healthy: isolateUnifiedUsersCache.d1Healthy };
+  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && isolateUnifiedUsersCache.d1Healthy && (Date.now() - isolateUnifiedUsersCache.ts) < 15_000 && isolateUnifiedUsersCache.users.length > 0) {
+    return {
+      users: isolateUnifiedUsersCache.users,
+      d1Healthy: true,
+      d1Error: "",
+      d1Source: isolateUnifiedUsersCache.d1Source || "d1"
+    };
   }
   const byKey = new Map<string, any>();
   const emailToKey = new Map<string, string>();
@@ -1445,6 +1469,8 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
   let d1Healthy = true;
   let d1ReadDone = false;
   let d1RowsCount = 0;
+  let d1Error = "";
+  let d1Source = "d1";
 
   let deletedMap: Record<string, number> = {};
   let managerLegacySet = new Set<string>();
@@ -1638,69 +1664,111 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
   };
 
   const nowD1Check = Date.now();
-  if (env.DB && (forceFresh || nowD1Check >= isolateD1CooldownUntil)) {
+  if (env.DB && (forceFresh || allowBackfill || nowD1Check >= isolateD1UsersCooldownUntil)) {
     const fullUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, email_verified, block_friend_search, exact_username_search_only, hidden_from_search, room_permissions, admin_updated_at, created_at, last_seen
          FROM users
          WHERE COALESCE(password_hash, '') != 'auto_gen'
          ORDER BY created_at DESC
          LIMIT 5000`;
+    const coreUsersSql = `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, created_at, last_seen
+         FROM users
+         LIMIT 2000`;
     let d1Rows: any[] = [];
     let readDone = false;
+    let lastErr: any = null;
     try {
       const rows = await env.DB.prepare(fullUsersSql).all();
       d1Rows = rows.results || [];
       readDone = true;
     } catch (e: any) {
-      if (isD1QuotaOrLockError(e)) {
-        d1Healthy = false;
-        isolateD1CooldownUntil = Date.now() + 15_000;
-      } else if (isD1SchemaColumnError(e)) {
+      lastErr = e;
+      if (isD1SchemaColumnError(e)) {
         await ensureAllTables(env.DB, env, true).catch(() => {});
         try {
           const rows2 = await env.DB.prepare(fullUsersSql).all();
           d1Rows = rows2.results || [];
           readDone = true;
         } catch (e2: any) {
-          if (isD1QuotaOrLockError(e2)) {
-            d1Healthy = false;
-            isolateD1CooldownUntil = Date.now() + 15_000;
-          } else {
+          lastErr = e2;
+          try {
+            const rowsCore = await env.DB.prepare("SELECT * FROM users ORDER BY created_at DESC LIMIT 5000").all();
+            d1Rows = (rowsCore.results || []).filter((r: any) => r?.password_hash !== "auto_gen");
+            readDone = true;
+          } catch (e3: any) {
+            lastErr = e3;
             try {
-              const rowsCore = await env.DB.prepare("SELECT * FROM users ORDER BY created_at DESC LIMIT 5000").all();
-              d1Rows = (rowsCore.results || []).filter((r: any) => r?.password_hash !== "auto_gen");
+              const rowsLite = await env.DB.prepare(coreUsersSql).all();
+              d1Rows = rowsLite.results || [];
               readDone = true;
-            } catch (e3: any) {
-              d1Healthy = false;
-              if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 15_000;
+            } catch (e4: any) {
+              lastErr = e4;
             }
           }
         }
-      } else {
+      } else if (!isD1HardQuotaError(e)) {
+        // Retry once after brief jitter for transient D1 lock/busy/network errors
+        await new Promise((r) => setTimeout(r, 120));
         try {
-          const rowsCore = await env.DB.prepare("SELECT * FROM users LIMIT 5000").all();
-          d1Rows = (rowsCore.results || []).filter((r: any) => r?.password_hash !== "auto_gen");
+          const rowsRetry = await env.DB.prepare(fullUsersSql).all();
+          d1Rows = rowsRetry.results || [];
           readDone = true;
-        } catch (e3: any) {
-          d1Healthy = false;
-          if (isD1QuotaOrLockError(e3)) isolateD1CooldownUntil = Date.now() + 15_000;
+        } catch (e2: any) {
+          lastErr = e2;
+          try {
+            const rowsLite = await env.DB.prepare(coreUsersSql).all();
+            d1Rows = rowsLite.results || [];
+            readDone = true;
+          } catch (e3: any) {
+            lastErr = e3;
+            try {
+              const rowsCore = await env.DB.prepare("SELECT * FROM users LIMIT 5000").all();
+              d1Rows = (rowsCore.results || []).filter((r: any) => r?.password_hash !== "auto_gen");
+              readDone = true;
+            } catch (e4: any) {
+              lastErr = e4;
+            }
+          }
         }
       }
     }
     if (!readDone) {
       d1Healthy = false;
+      d1Source = "d1_mirror";
+      d1Error = String(lastErr?.message || lastErr || "D1 read failed").slice(0, 180);
+      isolateLastD1Error = d1Error;
+      isolateD1UsersCooldownUntil = Date.now() + (isD1HardQuotaError(lastErr) ? 15_000 : 3_000);
+      if (isD1HardQuotaError(lastErr)) {
+        isolateD1CooldownUntil = isolateD1UsersCooldownUntil;
+      }
     } else {
       d1ReadDone = true;
       d1RowsCount = d1Rows.length;
+      d1Source = "d1";
+      d1Error = "";
+      isolateLastD1Error = "";
+      isolateD1UsersCooldownUntil = 0;
+      isolateD1CooldownUntil = 0;
       if (d1Rows.length > 0) {
-        isolateD1CooldownUntil = 0;
+        const d1Snapshots: any[] = [];
         for (const r of d1Rows as any[]) {
           if (r?.id) d1Ids.add(String(r.id).toLowerCase());
+          d1Snapshots.push(buildCompactUserSnapshot(r));
+        }
+        if (d1Snapshots.length > 0) {
+          isolateLastKnownD1Users = d1Snapshots;
         }
         mergeIntoMap(d1Rows, "d1");
       }
     }
+  } else if (!env.DB) {
+    d1Healthy = false;
+    d1Source = "missing_binding";
+    d1Error = "Missing D1 DB binding";
+    isolateLastD1Error = d1Error;
   } else {
     d1Healthy = false;
+    d1Source = "d1_mirror";
+    d1Error = isolateLastD1Error || "D1 temporary cooldown";
   }
 
   let cachedDirRaw: string | null = preFetchedDirRaw;
@@ -1811,9 +1879,9 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       }
       const presKeyNames = ((presList?.keys || []) as any[]).map((k) => String(k?.name || "")).filter(Boolean);
 
-      const accountMap = accountKeysToFetch.length > 0 ? await kvBatchGetMap(env, accountKeysToFetch, 8) : new Map<string, string>();
+      const accountMap = accountKeysToFetch.length > 0 ? await kvBatchGetMap(env, accountKeysToFetch, 16) : new Map<string, string>();
       const volatileMap = (volatileKeysToFetch.length + presKeyNames.length) > 0
-        ? await kvBatchGetMap(env, [...presKeyNames, ...volatileKeysToFetch], 6)
+        ? await kvBatchGetMap(env, [...presKeyNames, ...volatileKeysToFetch], 8)
         : new Map<string, string>();
 
       const fetchedEntries = [...accountMap.entries(), ...volatileMap.entries()];
@@ -1895,7 +1963,10 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     } catch (_) {}
   }
 
-  // Fallback recovery: if transient failure left <=1 user while previous isolate cache held more, retain previous isolate users
+  // Fallback recovery: keep emergency mode anchored to the last known main D1 snapshot (never an isolated empty store)
+  if (!d1ReadDone && isolateLastKnownD1Users.length > 0) {
+    mergeIntoMap(isolateLastKnownD1Users, "kv_dir");
+  }
   if (byKey.size <= 1 && isolateUnifiedUsersCache && isolateUnifiedUsersCache.users.length > byKey.size) {
     mergeIntoMap(isolateUnifiedUsersCache.users, "kv_dir");
   }
@@ -1954,14 +2025,19 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     }
   }
 
-  // Bidirectional Real Sync: backfill KV/Session-only users into D1 ONLY on explicit sync (bounded <= 6 writes to stay well under Workers 50-subrequest limit)
+  // Bidirectional Real Sync: backfill KV/Session-only users into the same main D1 database
   let didNewSync = false;
-  if (allowBackfill && d1Healthy && env.DB) {
-    const kvMissingForD1 = finalList.filter((u) => u?.id && !d1Ids.has(String(u.id).toLowerCase()));
-    for (const u of kvMissingForD1.slice(0, 6)) {
+  if (d1Healthy && d1ReadDone && env.DB) {
+    const kvMissingForD1 = finalList.filter((u) => {
+      if (!u?.id) return false;
+      const missingInD1 = !d1Ids.has(String(u.id).toLowerCase());
+      return allowBackfill ? missingInD1 : (missingInD1 && !!u.needs_d1_sync);
+    });
+    const maxBackfillBatch = allowBackfill ? 6 : 3;
+    for (const u of kvMissingForD1.slice(0, maxBackfillBatch)) {
       const syncRes = await upsertUserRowInD1(env.DB, env, u, undefined, false);
       if (syncRes.quotaError) {
-        d1Healthy = false;
+        if (syncRes.hardQuota) d1Healthy = false;
         break;
       }
       if (syncRes.ok) {
@@ -1971,7 +2047,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
         didNewSync = true;
       }
     }
-    if (d1Healthy && d1MissingExplicitRoomPerms.size > 0) {
+    if (allowBackfill && d1Healthy && d1MissingExplicitRoomPerms.size > 0) {
       const toHealPerms = finalList.filter((u) => {
         const lid = String(u?.id || "").toLowerCase();
         return lid && d1MissingExplicitRoomPerms.has(lid) && explicitRoomPermsMap.get(lid) === true;
@@ -2016,7 +2092,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       (previousCachedCount === 0 && !cachedDirRaw && !cachedAdminRaw && finalList.length > 1)
     );
 
-  if (env.SESSIONS && canSafelyWriteDirectory && (allowBackfill || didNewSync || !d1ReadDone)) {
+  if (env.SESSIONS && canSafelyWriteDirectory && (allowBackfill || didNewSync || d1ReadDone || !cachedDirRaw || !cachedAdminRaw)) {
     const structSig = finalList
       .map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.hidden_from_search || 0}|${JSON.stringify(u.room_permissions || {})}|${u.auth_provider}`)
       .join(";");
@@ -2035,11 +2111,11 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     }
   }
 
-  if (finalList.length > 0 && !isSuspiciousSingleCollapse) {
-    isolateUnifiedUsersCache = { ts: Date.now(), users: finalList, d1Healthy };
+  if (finalList.length > 0 && !isSuspiciousSingleCollapse && d1Healthy) {
+    isolateUnifiedUsersCache = { ts: Date.now(), users: finalList, d1Healthy: true, d1Error: "", d1Source };
   }
 
-  return { users: finalList, d1Healthy };
+  return { users: finalList, d1Healthy, d1Error, d1Source };
 }
 
 // Crypto & Password Hashing using SHA-256 with Salt
@@ -3356,7 +3432,7 @@ function getOfficialTvRooms(customFirstChannel?: { streamUrl?: string; title?: s
 
 async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   if (!db) return;
-  if (!forceRefresh && isolateSchemaReady) return;
+  if (!forceRefresh && (isolateSchemaReady || Date.now() < isolateSchemaCooldownUntil)) return;
 
   let kvSchemaCached = false;
   if (!forceRefresh && env?.SESSIONS) {
@@ -3707,8 +3783,8 @@ async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   }
 
   if (quotaHit) {
-    // Allow requests to proceed with KV/R2 fallback without blocking on D1 quota
-    isolateSchemaReady = true;
+    // Back off temporarily instead of permanently skipping schema checks in this isolate
+    isolateSchemaCooldownUntil = Date.now() + 30_000;
     return;
   }
 
@@ -5458,6 +5534,8 @@ export default {
         const unified = await getAllUnifiedUsers(env);
         const allUsers = unified.users;
         let d1Healthy = unified.d1Healthy;
+        let d1Error = unified.d1Error || "";
+        const d1Source = unified.d1Source || (d1Healthy ? "d1" : "d1_mirror");
 
         const usersTotal = allUsers.length;
         const usersOnline = allUsers.filter((u: any) => u.status === "online" || Number(u.last_seen || 0) > onlineThreshold).length;
@@ -5476,27 +5554,36 @@ export default {
         const statsCacheFresh = !!isolateAdminStatsCache && (now - isolateAdminStatsCache.ts) < 45_000;
 
         if (!statsCacheFresh && env.DB && d1Healthy && now >= isolateD1CooldownUntil) {
-          try {
-            const [msgRow, convRow, friendRow, callRow, tvRow, bcastRow] = await Promise.all([
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM private_messages").first<any>(),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM conversations").first<any>(),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM friendships").first<any>(),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM active_calls WHERE status IN ('calling', 'ringing', 'connected') AND created_at > ?").bind(now - 600_000).first<any>(),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM tv_channels").first<any>(),
-              env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first<any>()
-            ]);
-
-            totalMessages = Number(msgRow?.cnt || 0);
-            totalConversations = Number(convRow?.cnt || 0);
-            totalFriendships = Number(friendRow?.cnt || 0);
-            activeCalls = Number(callRow?.cnt || 0);
-            totalTvChannels = Number(tvRow?.cnt || 0);
-            totalBroadcasts = Number(bcastRow?.cnt || 0);
-          } catch (e: any) {
-            if (isD1QuotaOrLockError(e)) {
-              d1Healthy = false;
-              isolateD1CooldownUntil = now + 15_000;
+          const safeCount = async (query: Promise<any>, fallbackVal: number): Promise<{ val: number; err: any }> => {
+            try {
+              const row = await query;
+              return { val: Number(row?.cnt || 0), err: null };
+            } catch (err: any) {
+              return { val: fallbackVal, err };
             }
+          };
+          const [msgRes, convRes, friendRes, callRes, tvRes, bcastRes] = await Promise.all([
+            safeCount(env.DB.prepare("SELECT COUNT(*) AS cnt FROM private_messages").first<any>(), totalMessages),
+            safeCount(env.DB.prepare("SELECT COUNT(*) AS cnt FROM conversations").first<any>(), totalConversations),
+            safeCount(env.DB.prepare("SELECT COUNT(*) AS cnt FROM friendships").first<any>(), totalFriendships),
+            safeCount(env.DB.prepare("SELECT COUNT(*) AS cnt FROM active_calls WHERE status IN ('calling', 'ringing', 'connected') AND created_at > ?").bind(now - 600_000).first<any>(), activeCalls),
+            safeCount(env.DB.prepare("SELECT COUNT(*) AS cnt FROM tv_channels").first<any>(), totalTvChannels),
+            safeCount(env.DB.prepare("SELECT COUNT(*) AS cnt FROM admin_broadcasts").first<any>(), totalBroadcasts)
+          ]);
+          totalMessages = msgRes.val;
+          totalConversations = convRes.val;
+          totalFriendships = friendRes.val;
+          activeCalls = callRes.val;
+          totalTvChannels = tvRes.val;
+          totalBroadcasts = bcastRes.val;
+
+          const countErrs = [msgRes.err, convRes.err, friendRes.err, callRes.err, tvRes.err, bcastRes.err].filter(Boolean);
+          const hardErr = countErrs.find((err) => isD1HardQuotaError(err));
+          if (hardErr) {
+            d1Healthy = false;
+            d1Error = String(hardErr?.message || hardErr).slice(0, 180);
+            isolateLastD1Error = d1Error;
+            isolateD1CooldownUntil = now + 15_000;
           }
         }
 
@@ -5531,8 +5618,10 @@ export default {
               roomsMap.set(rId, { type: String(row?.room_type || "youtube").toLowerCase(), viewers });
             }
           } catch (e: any) {
-            if (isD1QuotaOrLockError(e)) {
+            if (isD1HardQuotaError(e)) {
               d1Healthy = false;
+              d1Error = String(e?.message || e).slice(0, 180);
+              isolateLastD1Error = d1Error;
               isolateD1CooldownUntil = now + 15_000;
             }
           }
@@ -5705,6 +5794,8 @@ export default {
             r2_other_count: otherFilesCount,
             r2_other_bytes: otherBytes,
             d1_healthy: d1Healthy,
+            d1_error: d1Error,
+            d1_source: d1Source,
             r2_healthy: !!env.MEDIA_BUCKET,
             kv_healthy: !!env.SESSIONS,
             server_time: now
@@ -5801,9 +5892,9 @@ export default {
 
         const unified = await getAllUnifiedUsers(env, { allowBackfill: false });
         if (!unified.d1Healthy && unified.users.length === 0) {
-          return json({ error: "قاعدة البيانات مشغولة مؤقتاً، جاري إعادة المحاولة", users: [], d1_healthy: false }, 503);
+          return json({ error: "قاعدة البيانات مشغولة مؤقتاً، جاري إعادة المحاولة", users: [], d1_healthy: false, d1_error: unified.d1Error, d1_source: unified.d1Source }, 503);
         }
-        return json({ success: true, total: unified.users.length, users: unified.users, d1_healthy: unified.d1Healthy });
+        return json({ success: true, total: unified.users.length, users: unified.users, d1_healthy: unified.d1Healthy, d1_error: unified.d1Error, d1_source: unified.d1Source });
       }
 
       // Admin: POST /api/admin/sync - Force full bidirectional D1 <-> KV user & presence synchronization
@@ -5812,15 +5903,19 @@ export default {
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
 
+        isolateD1UsersCooldownUntil = 0;
+        isolateD1CooldownUntil = 0;
         const unified = await getAllUnifiedUsers(env, { allowBackfill: true, forceFresh: true });
         if (!unified.d1Healthy && unified.users.length === 0) {
-          return json({ error: "قاعدة البيانات مشغولة مؤقتاً", users: [], d1_healthy: false }, 503);
+          return json({ error: "قاعدة البيانات مشغولة مؤقتاً", users: [], d1_healthy: false, d1_error: unified.d1Error, d1_source: unified.d1Source }, 503);
         }
         return json({
           success: true,
           total: unified.users.length,
           users: unified.users,
           d1_healthy: unified.d1Healthy,
+          d1_error: unified.d1Error,
+          d1_source: unified.d1Source,
           server_time: Date.now()
         });
       }

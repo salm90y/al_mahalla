@@ -73,6 +73,8 @@ data class AdminStats(
     val r2OtherCount: Int = 0,
     val r2OtherBytes: Long = 0L,
     val d1Healthy: Boolean = true,
+    val d1Error: String = "",
+    val d1Source: String = "d1",
     val r2Healthy: Boolean = true,
     val kvHealthy: Boolean = true,
     val serverTime: Long = 0L
