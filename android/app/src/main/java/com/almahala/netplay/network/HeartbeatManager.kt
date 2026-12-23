@@ -65,7 +65,7 @@ object HeartbeatManager {
                 }
             }
             if (isRunning) {
-                handler.postDelayed(this, 15000)
+                handler.postDelayed(this, 90000)
             }
         }
     }

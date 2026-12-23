@@ -288,7 +288,7 @@ fun ZegoDiagnosticsMonitorTab(isDark: Boolean) {
 
     LaunchedEffect(autoRefreshEnabled) {
         while (autoRefreshEnabled) {
-            delay(5_000L)
+            delay(25_000L)
             loadDiagnostics(showSpinner = false)
         }
     }

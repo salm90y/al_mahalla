@@ -580,12 +580,16 @@ var isolatePresenceCache = /* @__PURE__ */ new Map();
 var isolateIncomingCallD1Check = /* @__PURE__ */ new Map();
 var isolatePersistedUserIds = /* @__PURE__ */ new Set();
 var isolateLastDirKvWrite = { ts: 0, sig: "" };
+var isolatePs1RoomsCache = null;
 var isolateUnifiedUsersCache = null;
 function invalidateUnifiedUsersCache() {
   isolateUnifiedUsersCache = null;
   isolateAdminStatsCache = null;
   isolateLastDirKvWrite.sig = "";
   isolateLastDirKvWrite.ts = 0;
+}
+function invalidatePs1RoomsCache() {
+  isolatePs1RoomsCache = null;
 }
 var isolateLastAdminBroadcastSig = { sig: "" };
 var isolateLastConvCacheSig = /* @__PURE__ */ new Map();
@@ -774,7 +778,7 @@ async function getExpandedPresenceAliases(env, id, username, email) {
   return Array.from(set);
 }
 async function overlayLivePresenceKv(env, list, idKey = "id", unameKey = "username", statusKey = "status", lastSeenKey = "last_seen") {
-  if (!env?.SESSIONS || !Array.isArray(list) || list.length === 0) return;
+  if (!Array.isArray(list) || list.length === 0) return;
   const now = Date.now();
   const sliced = list.slice(0, 60);
   const itemCandidates = [];
@@ -788,15 +792,38 @@ async function overlayLivePresenceKv(env, list, idKey = "id", unameKey = "userna
       if ((candidates.includes("u_ahmed_1986") || candidates.includes("ahmed") || candidates.includes(ADMIN_MANAGER_EMAIL)) && !candidates.includes("u_ahmed_1986")) {
         candidates.push("u_ahmed_1986");
       }
-      const pKeys = candidates.map((c) => `presence:${c}`);
-      itemCandidates.push({ item, keys: pKeys });
+      let ramEntry;
+      for (const c of candidates) {
+        const cached = isolatePresenceCache.get(c);
+        if (cached && now - cached.ts < 6e4) {
+          if (!ramEntry || Number(cached.data?.last_seen || 0) >= Number(ramEntry.data?.last_seen || 0)) {
+            ramEntry = cached;
+          }
+        }
+      }
+      if (ramEntry?.data) {
+        const ramSeen = Number(ramEntry.data.last_seen || 0);
+        const rowSeen = Number(item[lastSeenKey] || 0);
+        if (ramSeen >= rowSeen - 5e3) {
+          const ramStatus = String(ramEntry.data.status || "offline").toLowerCase();
+          item[statusKey] = ramStatus === "online" && now - ramSeen < 3e5 ? "online" : "offline";
+          item[lastSeenKey] = Math.max(ramSeen, rowSeen);
+        }
+        itemCandidates.push({ item, aliases: candidates, keys: [], hitRam: true });
+        continue;
+      }
+      const pKeys = candidates.slice(0, 2).map((c) => `presence:${c}`);
+      itemCandidates.push({ item, aliases: candidates, keys: pKeys, hitRam: false });
       for (const pk of pKeys) allPresKeys.push(pk);
     } catch (_) {
-      itemCandidates.push({ item, keys: [] });
+      itemCandidates.push({ item, aliases: [], keys: [], hitRam: true });
     }
   }
-  const presMap = allPresKeys.length > 0 ? await kvBatchGetMap(env, allPresKeys, 12) : /* @__PURE__ */ new Map();
-  for (const { item, keys } of itemCandidates) {
+  const shouldReadKv = !!env?.SESSIONS && Date.now() < isolateD1CooldownUntil && allPresKeys.length > 0;
+  const uniquePresKeys = shouldReadKv ? Array.from(new Set(allPresKeys)).slice(0, 40) : [];
+  const presMap = uniquePresKeys.length > 0 ? await kvBatchGetMap(env, uniquePresKeys, 8) : /* @__PURE__ */ new Map();
+  for (const { item, keys, hitRam } of itemCandidates) {
+    if (hitRam) continue;
     try {
       let bestKv = null;
       for (const pk of keys) {
@@ -1374,6 +1401,7 @@ async function isAccountDeletedKv(env, identity) {
 }
 async function ensureAuthenticatedUserPersisted(env, auth, profileHint) {
   if (!env?.DB || !auth?.id) return;
+  if (Date.now() < isolateD1CooldownUntil) return;
   const uidLower = String(auth.id).trim().toLowerCase();
   if (!uidLower || uidLower === "user_me" || uidLower.startsWith("probe_")) return;
   if (isolatePersistedUserIds.has(uidLower)) return;
@@ -1381,13 +1409,21 @@ async function ensureAuthenticatedUserPersisted(env, auth, profileHint) {
     return;
   }
   try {
-    const exists = await env.DB.prepare("SELECT id FROM users WHERE id = ? COLLATE NOCASE LIMIT 1").bind(auth.id).first();
+    let exists = await env.DB.prepare("SELECT id FROM users WHERE id = ? LIMIT 1").bind(auth.id).first();
+    if (!exists?.id && auth.id !== uidLower) {
+      exists = await env.DB.prepare("SELECT id FROM users WHERE id = ? LIMIT 1").bind(uidLower).first();
+    }
     if (exists?.id) {
       isolatePersistedUserIds.add(uidLower);
       return;
     }
   } catch (e) {
-    if (isD1QuotaOrLockError(e)) return;
+    if (isD1QuotaOrLockError(e)) {
+      if (isD1HardQuotaError(e)) {
+        isolateD1CooldownUntil = Date.now() + 6e5;
+      }
+      return;
+    }
     if (isD1SchemaColumnError(e)) {
       await ensureAllTables(env.DB, env, true).catch(() => {
       });
@@ -1428,13 +1464,16 @@ async function ensureAuthenticatedUserPersisted(env, auth, profileHint) {
 async function getAllUnifiedUsers(env, options) {
   const allowBackfill = options?.allowBackfill === true;
   const forceFresh = options?.forceFresh === true;
-  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && isolateUnifiedUsersCache.d1Healthy && Date.now() - isolateUnifiedUsersCache.ts < 15e3 && isolateUnifiedUsersCache.users.length > 0) {
-    return {
-      users: isolateUnifiedUsersCache.users,
-      d1Healthy: true,
-      d1Error: "",
-      d1Source: isolateUnifiedUsersCache.d1Source || "d1"
-    };
+  if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && isolateUnifiedUsersCache.users.length > 0) {
+    const maxAge = isolateUnifiedUsersCache.d1Healthy ? 12e4 : 6e4;
+    if (Date.now() - isolateUnifiedUsersCache.ts < maxAge) {
+      return {
+        users: isolateUnifiedUsersCache.users,
+        d1Healthy: isolateUnifiedUsersCache.d1Healthy,
+        d1Error: isolateUnifiedUsersCache.d1Error || "",
+        d1Source: isolateUnifiedUsersCache.d1Source || (isolateUnifiedUsersCache.d1Healthy ? "d1" : "d1_mirror")
+      };
+    }
   }
   const byKey = /* @__PURE__ */ new Map();
   const emailToKey = /* @__PURE__ */ new Map();
@@ -1453,11 +1492,8 @@ async function getAllUnifiedUsers(env, options) {
   let preFetchedAdminRaw = null;
   if (env.SESSIONS) {
     try {
-      const coreKvMap = await kvBatchGetMap(
-        env,
-        ["admin_deleted_users_v1", "manager_legacy_aliases", "users_directory_v1", "admin_users_cache"],
-        6
-      );
+      const keysToFetch = forceFresh || allowBackfill ? ["admin_deleted_users_v1", "manager_legacy_aliases", "users_directory_v1", "admin_users_cache"] : ["admin_deleted_users_v1", "manager_legacy_aliases", "users_directory_v1"];
+      const coreKvMap = await kvBatchGetMap(env, keysToFetch, 6);
       const delRaw = coreKvMap.get("admin_deleted_users_v1") || null;
       const legRaw = coreKvMap.get("manager_legacy_aliases") || null;
       preFetchedDirRaw = coreKvMap.get("users_directory_v1") || null;
@@ -1649,25 +1685,11 @@ async function getAllUnifiedUsers(env, options) {
       } else if (!isD1HardQuotaError(e)) {
         await new Promise((r) => setTimeout(r, 120));
         try {
-          const rowsRetry = await env.DB.prepare(fullUsersSql).all();
+          const rowsRetry = await env.DB.prepare(coreUsersSql).all();
           d1Rows = rowsRetry.results || [];
           readDone = true;
         } catch (e2) {
           lastErr = e2;
-          try {
-            const rowsLite = await env.DB.prepare(coreUsersSql).all();
-            d1Rows = rowsLite.results || [];
-            readDone = true;
-          } catch (e3) {
-            lastErr = e3;
-            try {
-              const rowsCore = await env.DB.prepare("SELECT * FROM users LIMIT 5000").all();
-              d1Rows = (rowsCore.results || []).filter((r) => r?.password_hash !== "auto_gen");
-              readDone = true;
-            } catch (e4) {
-              lastErr = e4;
-            }
-          }
         }
       }
     }
@@ -1676,7 +1698,8 @@ async function getAllUnifiedUsers(env, options) {
       d1Source = "d1_mirror";
       d1Error = String(lastErr?.message || lastErr || "D1 read failed").slice(0, 180);
       isolateLastD1Error = d1Error;
-      isolateD1UsersCooldownUntil = Date.now() + (isD1HardQuotaError(lastErr) ? 15e3 : 3e3);
+      const cooldownMs = isD1HardQuotaError(lastErr) ? 6e5 : 3e4;
+      isolateD1UsersCooldownUntil = Date.now() + cooldownMs;
       if (isD1HardQuotaError(lastErr)) {
         isolateD1CooldownUntil = isolateD1UsersCooldownUntil;
       }
@@ -1734,11 +1757,11 @@ async function getAllUnifiedUsers(env, options) {
     } catch (_) {
     }
   }
-  const needsDeepDiscovery = forceFresh || allowBackfill || !d1ReadDone || byKey.size <= 1 && (!cachedDirRaw && !cachedAdminRaw);
-  if (env.SESSIONS) {
+  const needsDeepDiscovery = forceFresh || allowBackfill || !d1ReadDone && !cachedDirRaw && !cachedAdminRaw;
+  if (env.SESSIONS && needsDeepDiscovery) {
     try {
       const emptyList = { keys: [], list_complete: true };
-      const [userDirList, oauthList, emailList, phoneList, profileList, permsList, sessionList, presList] = needsDeepDiscovery ? await Promise.all([
+      const [userDirList, oauthList, emailList, phoneList, profileList, permsList, sessionList, presList] = await Promise.all([
         env.SESSIONS.list({ prefix: "user_dir:", limit: 1e3 }).catch(() => emptyList),
         env.SESSIONS.list({ prefix: "oauth_user:", limit: 1e3 }).catch(() => emptyList),
         env.SESSIONS.list({ prefix: "email_user:", limit: 1e3 }).catch(() => emptyList),
@@ -1747,16 +1770,7 @@ async function getAllUnifiedUsers(env, options) {
         env.SESSIONS.list({ prefix: "user_perms:", limit: 1e3 }).catch(() => emptyList),
         env.SESSIONS.list({ prefix: "session:", limit: 1e3 }).catch(() => emptyList),
         env.SESSIONS.list({ prefix: "presence:", limit: 1e3 }).catch(() => emptyList)
-      ]) : [
-        emptyList,
-        emptyList,
-        emptyList,
-        emptyList,
-        emptyList,
-        emptyList,
-        emptyList,
-        await env.SESSIONS.list({ prefix: "presence:", limit: 1e3 }).catch(() => emptyList)
-      ];
+      ]);
       const dirMetaUsers = [];
       for (const k of userDirList?.keys || []) {
         const keySuffix = String(k?.name || "").slice("user_dir:".length).toLowerCase();
@@ -1915,6 +1929,10 @@ async function getAllUnifiedUsers(env, options) {
       const aliases = getPresenceAliases(item.id, item.username, item.email);
       let bestKv = null;
       for (const a of aliases) {
+        const ram = isolatePresenceCache.get(a)?.data;
+        if (ram && (!bestKv || Number(ram.last_seen || 0) >= Number(bestKv.last_seen || 0))) {
+          bestKv = ram;
+        }
         const p = presByAlias.get(a);
         if (p && (!bestKv || Number(p.last_seen || 0) >= Number(bestKv.last_seen || 0))) {
           bestKv = p;
@@ -1990,20 +2008,19 @@ async function getAllUnifiedUsers(env, options) {
   const recentAdminDelete = Date.now() - isolateRecentDeleteTs < 12e4;
   const isSuspiciousSingleCollapse = finalList.length <= 1 && !d1ReadDone && (previousCachedCount > 1 || !cachedDirRaw && !cachedAdminRaw);
   const canSafelyWriteDirectory = !isSuspiciousSingleCollapse && finalList.length > 0 && (previousCachedCount > 0 && finalList.length >= previousCachedCount || d1Healthy && d1ReadDone && d1RowsCount > 1 && (finalList.length >= previousCachedCount || recentAdminDelete) || previousCachedCount === 0 && !cachedDirRaw && !cachedAdminRaw && finalList.length > 1);
-  if (env.SESSIONS && canSafelyWriteDirectory && (allowBackfill || didNewSync || d1ReadDone || !cachedDirRaw || !cachedAdminRaw)) {
+  if (env.SESSIONS && canSafelyWriteDirectory && (allowBackfill || didNewSync || !cachedDirRaw || d1ReadDone)) {
     const structSig = finalList.map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.hidden_from_search || 0}|${JSON.stringify(u.room_permissions || {})}|${u.auth_provider}`).join(";");
     const nowWrite = Date.now();
-    const needsDirWrite = !cachedDirRaw || !cachedAdminRaw || didNewSync || isolateLastDirKvWrite.sig !== structSig && nowWrite - isolateLastDirKvWrite.ts > 6e4;
+    const needsDirWrite = !cachedDirRaw || didNewSync || allowBackfill && isolateLastDirKvWrite.sig !== structSig || isolateLastDirKvWrite.sig !== structSig && nowWrite - isolateLastDirKvWrite.ts > 9e5;
     if (needsDirWrite) {
       isolateLastDirKvWrite.sig = structSig;
       isolateLastDirKvWrite.ts = nowWrite;
       const dirJson = JSON.stringify(finalList.slice(0, 5e3));
       await safeKvPut(env, "users_directory_v1", dirJson);
-      await safeKvPut(env, "admin_users_cache", dirJson);
     }
   }
-  if (finalList.length > 0 && !isSuspiciousSingleCollapse && d1Healthy) {
-    isolateUnifiedUsersCache = { ts: Date.now(), users: finalList, d1Healthy: true, d1Error: "", d1Source };
+  if (finalList.length > 0 && !isSuspiciousSingleCollapse) {
+    isolateUnifiedUsersCache = { ts: Date.now(), users: finalList, d1Healthy, d1Error, d1Source };
   }
   return { users: finalList, d1Healthy, d1Error, d1Source };
 }
@@ -3508,7 +3525,7 @@ async function ensureAllTables(db, env, forceRefresh = false) {
     }
   }
   if (quotaHit) {
-    isolateSchemaCooldownUntil = Date.now() + 3e4;
+    isolateSchemaCooldownUntil = Date.now() + 6e5;
     return;
   }
   try {
@@ -5125,7 +5142,7 @@ var index_default = {
         let activeCalls = Number(isolateAdminStatsCache?.data?.activeCalls || 0);
         let totalTvChannels = Number(isolateAdminStatsCache?.data?.totalTvChannels || 0);
         let totalBroadcasts = Number(isolateAdminStatsCache?.data?.totalBroadcasts || 0);
-        const statsCacheFresh = !!isolateAdminStatsCache && now - isolateAdminStatsCache.ts < 45e3;
+        const statsCacheFresh = !!isolateAdminStatsCache && now - isolateAdminStatsCache.ts < 3e5;
         if (!statsCacheFresh && env.DB && d1Healthy && now >= isolateD1CooldownUntil) {
           const safeCount = async (query, fallbackVal) => {
             try {
@@ -5155,7 +5172,7 @@ var index_default = {
             d1Healthy = false;
             d1Error = String(hardErr?.message || hardErr).slice(0, 180);
             isolateLastD1Error = d1Error;
-            isolateD1CooldownUntil = now + 15e3;
+            isolateD1CooldownUntil = now + 6e5;
           }
         }
         if (totalBroadcasts === 0 && env.SESSIONS) {
@@ -5192,7 +5209,7 @@ var index_default = {
               d1Healthy = false;
               d1Error = String(e?.message || e).slice(0, 180);
               isolateLastD1Error = d1Error;
-              isolateD1CooldownUntil = now + 15e3;
+              isolateD1CooldownUntil = now + 6e5;
             }
           }
         }
@@ -8003,8 +8020,12 @@ var index_default = {
         }
       };
       const readPs1Rooms = async () => {
+        const nowRooms = Date.now();
+        if (isolatePs1RoomsCache && nowRooms - isolatePs1RoomsCache.ts < 6e4) {
+          return isolatePs1RoomsCache.rooms;
+        }
         const byId = /* @__PURE__ */ new Map();
-        if (env.DB) {
+        if (env.DB && nowRooms >= isolateD1CooldownUntil) {
           const queryAll = async () => {
             const rows = await env.DB.prepare(`SELECT * FROM ps1_rooms ORDER BY created_at DESC LIMIT 100`).all();
             for (const r of rows?.results || []) {
@@ -8013,13 +8034,17 @@ var index_default = {
           };
           try {
             await queryAll();
-          } catch (_) {
-            await ensurePs1RoomsTable();
-            await queryAll().catch(() => {
-            });
+          } catch (e) {
+            if (isD1HardQuotaError(e)) {
+              isolateD1CooldownUntil = Date.now() + 6e5;
+            } else {
+              await ensurePs1RoomsTable();
+              await queryAll().catch(() => {
+              });
+            }
           }
         }
-        if (env.SESSIONS) {
+        if (byId.size === 0 && env.SESSIONS) {
           try {
             const raw = await env.SESSIONS.get("ps1_rooms_v1");
             const arr = raw ? JSON.parse(raw) : [];
@@ -8031,10 +8056,13 @@ var index_default = {
           } catch (_) {
           }
         }
-        return Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        const sorted = Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        isolatePs1RoomsCache = { ts: Date.now(), rooms: sorted };
+        return sorted;
       };
       const savePs1Room = async (room) => {
-        if (env.DB) {
+        invalidatePs1RoomsCache();
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const writeOne = async () => {
             await env.DB.prepare(
               `INSERT OR REPLACE INTO ps1_rooms (
@@ -8120,7 +8148,8 @@ var index_default = {
         if (!adminCheck.allowed && !isHostOwner) {
           return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D \u0644\u0643 \u0628\u062D\u0630\u0641 \u0647\u0630\u0647 \u0627\u0644\u063A\u0631\u0641\u0629" }, 403);
         }
-        if (env.DB) {
+        invalidatePs1RoomsCache();
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           await ensurePs1RoomsTable();
           await env.DB.prepare(`DELETE FROM ps1_rooms WHERE room_id = ?`).bind(targetRoomId).run().catch(() => {
           });
@@ -8887,23 +8916,33 @@ var index_default = {
         const lowerTarget = targetUserId.toLowerCase();
         const now = Date.now();
         const cachedStatus = isolatePresenceCache.get(lowerTarget);
-        if (cachedStatus && now - cachedStatus.ts < 1e3) {
+        if (cachedStatus && now - cachedStatus.ts < 2e4) {
           return json({ ...cachedStatus.data, server_now: now });
         }
         let uDb = null;
-        if (env.DB) {
+        if (env.DB && now >= isolateD1CooldownUntil) {
           try {
             uDb = await env.DB.prepare(
               `SELECT id, username, display_name, email, avatar_url, status, role, last_seen, prevent_chat_screenshot, prevent_room_screenshot
-               FROM users
-               WHERE (id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE)
-                 AND COALESCE(password_hash, '') != 'auto_gen'
-               LIMIT 1`
-            ).bind(targetUserId, targetUserId, targetUserId).first();
-          } catch (_) {
+               FROM users WHERE id = ? AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+            ).bind(targetUserId).first();
+            if (!uDb) {
+              uDb = await env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, role, last_seen, prevent_chat_screenshot, prevent_room_screenshot
+                 FROM users WHERE username = ? COLLATE NOCASE AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+              ).bind(targetUserId).first();
+            }
+            if (!uDb && targetUserId.includes("@")) {
+              uDb = await env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, role, last_seen, prevent_chat_screenshot, prevent_room_screenshot
+                 FROM users WHERE email = ? COLLATE NOCASE AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+              ).bind(targetUserId).first();
+            }
+          } catch (e) {
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
-        const resolved = await resolveUserFast(targetUserId).catch(() => null);
+        const resolved = uDb ? null : await resolveUserFast(targetUserId).catch(() => null);
         const aliases = await getExpandedPresenceAliases(
           env,
           uDb?.id || resolved?.id || targetUserId,
@@ -8912,23 +8951,19 @@ var index_default = {
         );
         if (!aliases.includes(lowerTarget)) aliases.unshift(lowerTarget);
         let kvProfile = null;
-        if (env.SESSIONS) {
-          try {
-            const profId = String(uDb?.id || resolved?.id || targetUserId).trim();
-            const rawProf = await env.SESSIONS.get(`user_profile:${profId}`).catch(() => null) || await env.SESSIONS.get(`user_profile:${profId.toLowerCase()}`).catch(() => null) || await env.SESSIONS.get(`user_profile:${lowerTarget}`).catch(() => null);
-            if (rawProf) kvProfile = JSON.parse(rawProf);
-            if (!kvProfile) {
-              const dirRaw = await env.SESSIONS.get("users_directory_v1").catch(() => null);
-              if (dirRaw) {
-                const dirArr = JSON.parse(dirRaw);
-                if (Array.isArray(dirArr)) {
-                  kvProfile = dirArr.find(
-                    (u) => aliases.includes(String(u?.id || "").toLowerCase()) || aliases.includes(String(u?.username || "").toLowerCase()) || aliases.includes(String(u?.email || "").toLowerCase())
-                  ) || null;
-                }
-              }
+        if (!uDb) {
+          if (isolateUnifiedUsersCache?.users?.length) {
+            kvProfile = isolateUnifiedUsersCache.users.find(
+              (u) => aliases.includes(String(u?.id || "").toLowerCase()) || aliases.includes(String(u?.username || "").toLowerCase()) || aliases.includes(String(u?.email || "").toLowerCase())
+            ) || null;
+          }
+          if (!kvProfile && env.SESSIONS) {
+            try {
+              const profId = String(resolved?.id || targetUserId).trim();
+              const rawProf = await env.SESSIONS.get(`user_profile:${profId}`).catch(() => null) || (profId !== profId.toLowerCase() ? await env.SESSIONS.get(`user_profile:${profId.toLowerCase()}`).catch(() => null) : null);
+              if (rawProf) kvProfile = JSON.parse(rawProf);
+            } catch (_) {
             }
-          } catch (_) {
           }
         }
         const fullAliases = await getExpandedPresenceAliases(
@@ -8941,9 +8976,15 @@ var index_default = {
           if (!fullAliases.includes(a)) fullAliases.push(a);
         }
         let bestKvPres = null;
-        if (env.SESSIONS) {
+        for (const a of fullAliases) {
+          const ram = isolatePresenceCache.get(a)?.data;
+          if (ram && (!bestKvPres || Number(ram?.last_seen || 0) >= Number(bestKvPres?.last_seen || 0))) {
+            bestKvPres = ram;
+          }
+        }
+        if (!bestKvPres && env.SESSIONS && now < isolateD1CooldownUntil) {
           const kvReads = await Promise.all(
-            fullAliases.map((a) => env.SESSIONS.get(`presence:${a}`).catch(() => null))
+            fullAliases.slice(0, 2).map((a) => env.SESSIONS.get(`presence:${a}`).catch(() => null))
           );
           for (const raw of kvReads) {
             if (!raw) continue;
@@ -9025,17 +9066,18 @@ var index_default = {
         let callerExactUsernameOnly = !callerAdmin;
         if (!callerAdmin) {
           let callerProfile = null;
-          if (env.DB) {
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               callerProfile = await env.DB.prepare(
-                "SELECT role, block_friend_search, exact_username_search_only FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
+                "SELECT role, block_friend_search, exact_username_search_only FROM users WHERE id = ? LIMIT 1"
               ).bind(auth.id).first();
-            } catch (_) {
+            } catch (e) {
+              if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
             }
           }
           if (!callerProfile && env.SESSIONS) {
             try {
-              const rawProf = await env.SESSIONS.get(`user_profile:${auth.id}`) || await env.SESSIONS.get(`user_profile:${String(auth.id).toLowerCase()}`);
+              const rawProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
               if (rawProf) callerProfile = JSON.parse(rawProf);
             } catch (_) {
             }
@@ -9058,11 +9100,26 @@ var index_default = {
         if (!callerAdmin && callerExactUsernameOnly && !rawQuery) {
           return json({ success: true, users: [], search_blocked: false, exact_only: true });
         }
-        const unified = await getAllUnifiedUsers(env);
         const myIdLower = String(auth.id || "").toLowerCase();
         const myUsernameLower = String(auth.username || "").toLowerCase();
         const isMyManager = myIdLower === "u_ahmed_1986" || myUsernameLower === "ahmed" || String(auth.email || "").toLowerCase() === ADMIN_MANAGER_EMAIL;
-        let filtered = unified.users.filter((u) => {
+        let directCandidates = null;
+        if (!callerAdmin && callerExactUsernameOnly && rawQuery && env.DB && Date.now() >= isolateD1CooldownUntil) {
+          try {
+            const exactRow = await env.DB.prepare(
+              `SELECT id, username, display_name, email, avatar_url, auth_provider, status, role, hidden_from_search, last_seen, created_at
+               FROM users
+               WHERE username = ? COLLATE NOCASE AND COALESCE(password_hash, '') != 'auto_gen'
+               LIMIT 1`
+            ).bind(rawQuery).first();
+            directCandidates = exactRow ? [exactRow] : [];
+          } catch (e) {
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
+            directCandidates = null;
+          }
+        }
+        const sourceUsers = directCandidates !== null ? directCandidates : (await getAllUnifiedUsers(env)).users;
+        let filtered = sourceUsers.filter((u) => {
           const uid = String(u.id || "").toLowerCase();
           const uname = String(u.username || "").toLowerCase();
           if (!uid) return false;
@@ -9105,7 +9162,9 @@ var index_default = {
             created_at: Number(u.created_at || 0)
           };
         });
-        await overlayLivePresenceKv(env, results, "id", "username", "status", "last_seen");
+        if (results.length > 0) {
+          await overlayLivePresenceKv(env, results, "id", "username", "status", "last_seen");
+        }
         results.sort((a, b) => {
           if (rawQuery) {
             const aExact = String(a.username || "").toLowerCase() === rawQuery ? 0 : String(a.username || "").toLowerCase().startsWith(rawQuery) ? 1 : 2;
@@ -9191,61 +9250,42 @@ var index_default = {
         const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
         const now = Date.now();
         if (rawUserId && rawUserId !== "user_me" || rawUsername && rawUsername !== "\u0623\u0646\u0627") {
-          if (auth?.id) {
-            await ensureAuthenticatedUserPersisted(env, auth);
-          }
-          const resolved = await resolveUserFast(rawUserId && rawUserId !== "user_me" ? rawUserId : rawUsername).catch(() => null);
-          const finalId = resolved?.id || rawUserId || rawUsername;
-          const finalUsername = resolved?.username || rawUsername || finalId;
-          const finalEmail = auth?.email || resolved?.email || "";
-          const aliases = await getExpandedPresenceAliases(env, finalId, finalUsername, finalEmail);
-          if (rawUserId && !aliases.includes(rawUserId.toLowerCase()) && rawUserId.toLowerCase() !== "user_me") {
-            aliases.push(rawUserId.toLowerCase());
-          }
-          if (rawUsername && !aliases.includes(rawUsername.toLowerCase()) && rawUsername !== "\u0623\u0646\u0627") {
-            aliases.push(rawUsername.toLowerCase());
-          }
+          const finalId = rawUserId && rawUserId !== "user_me" ? rawUserId : rawUsername;
+          const finalUsername = rawUsername || finalId;
+          const finalEmail = auth?.email || "";
+          const aliases = getPresenceAliases(finalId, finalUsername, finalEmail);
           const primaryKey = aliases[0] || finalId.toLowerCase();
+          const ramPayload = {
+            success: true,
+            user_id: finalId,
+            username: finalUsername,
+            display_name: finalUsername,
+            is_online: true,
+            status: "online",
+            last_seen: now
+          };
           for (const a of aliases) {
-            isolatePresenceCache.delete(a);
+            const prev = isolatePresenceCache.get(a)?.data;
+            isolatePresenceCache.set(a, {
+              data: prev ? { ...prev, is_online: true, status: "online", last_seen: now } : ramPayload,
+              ts: now
+            });
           }
-          let d1Updated = false;
           const lastD1Write = isolateHeartbeatWrite.get(`d1:${primaryKey}`) || 0;
-          if (now - lastD1Write > 15e3) {
+          if (now - lastD1Write > 3e5 && env.DB && now >= isolateD1CooldownUntil) {
             isolateHeartbeatWrite.set(`d1:${primaryKey}`, now);
-            if (env.DB) {
-              try {
-                const res = await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, finalId).run();
-                d1Updated = Number(res?.meta?.changes || 0) > 0;
-                if (!d1Updated && auth?.id) {
-                  isolatePersistedUserIds.delete(String(auth.id).toLowerCase());
-                  await ensureAuthenticatedUserPersisted(env, auth);
-                  d1Updated = true;
-                }
-              } catch (_) {
+            try {
+              const res = await env.DB.prepare("UPDATE users SET status = 'online', last_seen = ? WHERE id = ?").bind(now, finalId).run();
+              const changed = Number(res?.meta?.changes || 0) > 0;
+              if (!changed && auth?.id) {
+                isolatePersistedUserIds.delete(String(auth.id).toLowerCase());
+                await ensureAuthenticatedUserPersisted(env, auth);
+              }
+            } catch (e) {
+              if (isD1HardQuotaError(e)) {
+                isolateD1CooldownUntil = now + 6e5;
               }
             }
-          } else {
-            d1Updated = true;
-          }
-          const lastKvWrite = isolateHeartbeatWrite.get(`kv:${primaryKey}`) || 0;
-          if (!d1Updated && now - lastKvWrite > 6e4 && env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
-            isolateHeartbeatWrite.set(`kv:${primaryKey}`, now);
-            const presPayload = JSON.stringify({
-              user_id: finalId,
-              username: finalUsername,
-              display_name: resolved?.display_name || finalUsername,
-              avatar_url: resolved?.avatar_url || "",
-              status: "online",
-              last_seen: now
-            });
-            const presKeys = Array.from(new Set(
-              [finalId.toLowerCase(), finalUsername.toLowerCase()].filter((k) => k && k !== "user_me" && k !== "\u0623\u0646\u0627")
-            ));
-            await Promise.all(
-              presKeys.map((k) => safeKvPut(env, `presence:${k}`, presPayload, { expirationTtl: 600 }).catch(() => {
-              }))
-            );
           }
         }
         return json({ success: true, status: "online", last_seen: now, server_now: now });
@@ -9256,42 +9296,24 @@ var index_default = {
         const rawUsername = String(auth?.username || request.headers.get("x-user-name") || "").trim();
         const now = Date.now();
         if (rawUserId || rawUsername) {
-          const resolved = await resolveUserFast(rawUserId || rawUsername).catch(() => null);
-          const finalId = resolved?.id || rawUserId || rawUsername;
-          const finalUsername = resolved?.username || rawUsername || finalId;
-          const aliases = await getExpandedPresenceAliases(env, finalId, finalUsername, auth?.email || resolved?.email || "");
+          const finalId = rawUserId || rawUsername;
+          const finalUsername = rawUsername || finalId;
+          const aliases = getPresenceAliases(finalId, finalUsername, auth?.email || "");
           const primaryKey = aliases[0] || finalId.toLowerCase();
           isolateHeartbeatWrite.delete(`kv:${primaryKey}`);
           isolateHeartbeatWrite.delete(`d1:${primaryKey}`);
           for (const a of aliases) {
-            isolatePresenceCache.delete(a);
-          }
-          if (env.SESSIONS) {
-            const offPayload = JSON.stringify({
-              user_id: finalId,
-              username: finalUsername,
-              status: "offline",
-              last_seen: now
+            const prev = isolatePresenceCache.get(a)?.data;
+            isolatePresenceCache.set(a, {
+              data: prev ? { ...prev, is_online: false, status: "offline", last_seen: now } : { success: true, user_id: finalId, username: finalUsername, display_name: finalUsername, is_online: false, status: "offline", last_seen: now },
+              ts: now
             });
-            await Promise.all(
-              aliases.map((a) => safeKvPut(env, `presence:${a}`, offPayload, { expirationTtl: 3600 }).catch(() => {
-              }))
-            );
-            try {
-              const rawProf = await env.SESSIONS.get(`user_profile:${finalId}`) || await env.SESSIONS.get(`user_profile:${finalId.toLowerCase()}`);
-              if (rawProf) {
-                const prof = JSON.parse(rawProf);
-                prof.status = "offline";
-                prof.last_seen = now;
-                await safeKvPut(env, `user_profile:${finalId}`, JSON.stringify(prof));
-              }
-            } catch (_) {
-            }
           }
-          if (env.DB) {
+          if (env.DB && now >= isolateD1CooldownUntil) {
             try {
-              await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE id = ? COLLATE NOCASE").bind(now, finalId).run();
-            } catch (_) {
+              await env.DB.prepare("UPDATE users SET status = 'offline', last_seen = ? WHERE id = ?").bind(now, finalId).run();
+            } catch (e) {
+              if (isD1HardQuotaError(e)) isolateD1CooldownUntil = now + 6e5;
             }
           }
         }
@@ -10108,10 +10130,10 @@ var index_default = {
                 await ensureAllTables(env.DB, env, true);
                 d1Messages = await queryD1Messages();
               } catch (e2) {
-                if (isD1QuotaOrLockError(e2)) isolateD1CooldownUntil = Date.now() + 15e3;
+                if (isD1QuotaOrLockError(e2)) isolateD1CooldownUntil = Date.now() + 6e5;
               }
             } else if (isD1QuotaOrLockError(e)) {
-              isolateD1CooldownUntil = Date.now() + 15e3;
+              isolateD1CooldownUntil = Date.now() + 6e5;
             }
           }
         }
@@ -10791,10 +10813,10 @@ var index_default = {
                 convRows = await queryD1Conversations();
                 d1Worked = true;
               } catch (d1Err2) {
-                if (isD1QuotaOrLockError(d1Err2)) isolateD1CooldownUntil = Date.now() + 15e3;
+                if (isD1QuotaOrLockError(d1Err2)) isolateD1CooldownUntil = Date.now() + 6e5;
               }
             } else if (isD1QuotaOrLockError(d1Err)) {
-              isolateD1CooldownUntil = Date.now() + 15e3;
+              isolateD1CooldownUntil = Date.now() + 6e5;
             }
           }
           for (const row of convRows) {
@@ -10841,7 +10863,7 @@ var index_default = {
             }
             d1Worked = true;
           } catch (pmErr) {
-            if (isD1QuotaOrLockError(pmErr)) isolateD1CooldownUntil = Date.now() + 15e3;
+            if (isD1QuotaOrLockError(pmErr)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
         if (env.SESSIONS && mergedConvsMap.size > 0) {
@@ -10909,19 +10931,31 @@ var index_default = {
               ]).filter((k) => k && k.toLowerCase() !== "\u0645\u0633\u062A\u062E\u062F\u0645")
             )).slice(0, 60);
             if (lookupKeys.length > 0) {
-              const ph = lookupKeys.map(() => "? COLLATE NOCASE").join(",");
+              const phExact = lookupKeys.map(() => "?").join(",");
               const uRowsRes = await env.DB.prepare(
-                `SELECT id, username, display_name, email, oauth_sub, avatar_url, status, last_seen, prevent_chat_screenshot, prevent_room_screenshot
+                `SELECT id, username, display_name, email, avatar_url, status, last_seen, prevent_chat_screenshot, prevent_room_screenshot
                  FROM users
-                 WHERE COALESCE(password_hash, '') != 'auto_gen'
-                   AND (id IN (${ph}) OR username IN (${ph}) OR email IN (${ph}) OR oauth_sub IN (${ph}))`
-              ).bind(...lookupKeys, ...lookupKeys, ...lookupKeys, ...lookupKeys).all();
+                 WHERE id IN (${phExact}) AND COALESCE(password_hash, '') != 'auto_gen'`
+              ).bind(...lookupKeys).all();
               const uByKey = /* @__PURE__ */ new Map();
               for (const u of uRowsRes?.results || []) {
                 if (u?.id) uByKey.set(String(u.id).toLowerCase(), u);
                 if (u?.username) uByKey.set(String(u.username).toLowerCase(), u);
                 if (u?.email) uByKey.set(String(u.email).toLowerCase(), u);
-                if (u?.oauth_sub) uByKey.set(String(u.oauth_sub).toLowerCase(), u);
+              }
+              const missingUnameKeys = lookupKeys.filter((k) => !uByKey.has(k.toLowerCase()));
+              if (missingUnameKeys.length > 0) {
+                const phU = missingUnameKeys.map(() => "? COLLATE NOCASE").join(",");
+                const uRows2 = await env.DB.prepare(
+                  `SELECT id, username, display_name, email, avatar_url, status, last_seen, prevent_chat_screenshot, prevent_room_screenshot
+                   FROM users
+                   WHERE username IN (${phU}) AND COALESCE(password_hash, '') != 'auto_gen'`
+                ).bind(...missingUnameKeys).all().catch(() => ({ results: [] }));
+                for (const u of uRows2?.results || []) {
+                  if (u?.id) uByKey.set(String(u.id).toLowerCase(), u);
+                  if (u?.username) uByKey.set(String(u.username).toLowerCase(), u);
+                  if (u?.email) uByKey.set(String(u.email).toLowerCase(), u);
+                }
               }
               for (const item of enrichedList) {
                 const dbU = uByKey.get(String(item.other_user_id || "").toLowerCase()) || uByKey.get(String(item.other_username || "").toLowerCase());
@@ -10966,6 +11000,14 @@ var index_default = {
           set.add("u_ahmed_1986");
           set.add("ahmed");
         }
+        return Array.from(set);
+      };
+      const getExactIdentityAliases = (u) => {
+        const set = new Set(getIdentityAliases2(u));
+        const rawId = String(u.id || "").trim();
+        const rawUn = String(u.username || "").trim();
+        if (rawId) set.add(rawId);
+        if (rawUn) set.add(rawUn);
         return Array.from(set);
       };
       const readKvArray = async (key) => {
@@ -11086,19 +11128,17 @@ var index_default = {
         let d1FriendsWorked = false;
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            const ph = myAliases.map(() => "?").join(",");
-            const u1Or = myAliases.map(() => "LOWER(f.user1_id) = ?").join(" OR ");
-            const u2Or = myAliases.map(() => "LOWER(f.user2_id) = ?").join(" OR ");
+            const exactAliases = getExactIdentityAliases(auth);
+            const ph = exactAliases.map(() => "?").join(",");
             const friends = await env.DB.prepare(
               `SELECT f.id as friendship_id, f.user1_id, f.user2_id, f.created_at as friendship_date, f.is_blocked, f.blocked_by, f.mute_until, f.mute_type,
                       u.id as joined_id, u.username as joined_username, u.display_name as joined_display_name, u.avatar_url as joined_avatar_url, u.status as joined_status, u.last_seen as joined_last_seen,
                       u.prevent_chat_screenshot as joined_prevent_chat, u.prevent_room_screenshot as joined_prevent_room
                FROM friendships f
-               LEFT JOIN users u ON (LOWER(u.id) = LOWER(CASE WHEN LOWER(f.user1_id) IN (${ph}) THEN f.user2_id ELSE f.user1_id END)
-                                  OR LOWER(u.username) = LOWER(CASE WHEN LOWER(f.user1_id) IN (${ph}) THEN f.user2_id ELSE f.user1_id END))
-               WHERE (${u1Or}) OR (${u2Or})
+               LEFT JOIN users u ON u.id = (CASE WHEN f.user1_id IN (${ph}) THEN f.user2_id ELSE f.user1_id END)
+               WHERE f.user1_id IN (${ph}) OR f.user2_id IN (${ph})
                ORDER BY f.created_at DESC`
-            ).bind(...myAliases, ...myAliases, ...myAliases, ...myAliases).all();
+            ).bind(...exactAliases, ...exactAliases, ...exactAliases).all();
             d1FriendsWorked = true;
             const d1Rows = friends.results || [];
             const missingProfKeys = [];
@@ -11152,7 +11192,7 @@ var index_default = {
               });
             }
           } catch (e) {
-            if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 15e3;
+            if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
         const finalFriends = Array.from(mergedByFriendId.values());
@@ -11192,13 +11232,34 @@ var index_default = {
         let targetUser = null;
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            targetUser = await env.DB.prepare(
-              `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
-               WHERE (LOWER(id) = ? OR LOWER(username) = ? OR LOWER(COALESCE(email, '')) = ?)
-                 AND COALESCE(password_hash, '') != 'auto_gen'
-               LIMIT 1`
-            ).bind(lookup, cleanTarget || lookup, cleanTarget || lookup).first();
-          } catch (_) {
+            const rawId = String(to_user_id || "").trim();
+            const rawTarget = String(to_username || to_email || "").trim().replace(/^@+/, "");
+            if (rawId) {
+              targetUser = await env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
+                 WHERE id = ? AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+              ).bind(rawId).first();
+            }
+            if (!targetUser && lookup) {
+              targetUser = await env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
+                 WHERE id = ? AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+              ).bind(lookup).first();
+            }
+            if (!targetUser && (rawTarget || lookup)) {
+              targetUser = await env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
+                 WHERE username = ? COLLATE NOCASE AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+              ).bind(rawTarget || lookup).first();
+            }
+            if (!targetUser && (rawTarget || lookup).includes("@")) {
+              targetUser = await env.DB.prepare(
+                `SELECT id, username, display_name, email, avatar_url, status, last_seen, hidden_from_search FROM users
+                 WHERE email = ? COLLATE NOCASE AND COALESCE(password_hash, '') != 'auto_gen' LIMIT 1`
+              ).bind(rawTarget || lookup).first();
+            }
+          } catch (e) {
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
         if (!targetUser) {
@@ -11306,15 +11367,16 @@ var index_default = {
         }
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            const toClause = myAliases.map(() => "LOWER(r.to_user_id) = ?").join(" OR ");
+            const exactAliases = getExactIdentityAliases(auth);
+            const phIn = exactAliases.map(() => "?").join(",");
             const reqs = await env.DB.prepare(`
               SELECT r.id, r.from_user_id, r.to_user_id, r.status, r.created_at,
                      u.username, u.display_name, u.avatar_url
               FROM friend_requests r
-              LEFT JOIN users u ON LOWER(u.id) = LOWER(r.from_user_id)
-              WHERE (${toClause}) AND r.status = 'pending'
+              LEFT JOIN users u ON u.id = r.from_user_id
+              WHERE r.to_user_id IN (${phIn}) AND r.status = 'pending'
               ORDER BY r.created_at DESC
-            `).bind(...myAliases).all();
+            `).bind(...exactAliases).all();
             for (const r of reqs.results || []) {
               const p = r.username ? null : await lookupUserProfileAny(r.from_user_id);
               byReqId.set(r.id, {
@@ -11324,7 +11386,8 @@ var index_default = {
                 avatar_url: r.avatar_url || p?.avatar_url || ""
               });
             }
-          } catch (_) {
+          } catch (e) {
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
         const list = Array.from(byReqId.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
@@ -11351,15 +11414,16 @@ var index_default = {
         }
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            const fromClause = myAliases.map(() => "LOWER(r.from_user_id) = ?").join(" OR ");
+            const exactAliases = getExactIdentityAliases(auth);
+            const phOut = exactAliases.map(() => "?").join(",");
             const reqs = await env.DB.prepare(`
               SELECT r.id, r.from_user_id, r.to_user_id, r.status, r.created_at,
                      u.username, u.display_name, u.avatar_url
               FROM friend_requests r
-              LEFT JOIN users u ON LOWER(u.id) = LOWER(r.to_user_id)
-              WHERE (${fromClause}) AND r.status = 'pending'
+              LEFT JOIN users u ON u.id = r.to_user_id
+              WHERE r.from_user_id IN (${phOut}) AND r.status = 'pending'
               ORDER BY r.created_at DESC
-            `).bind(...myAliases).all();
+            `).bind(...exactAliases).all();
             for (const r of reqs.results || []) {
               const p = r.username ? null : await lookupUserProfileAny(r.to_user_id);
               byReqId.set(r.id, {
@@ -11369,7 +11433,8 @@ var index_default = {
                 avatar_url: r.avatar_url || p?.avatar_url || ""
               });
             }
-          } catch (_) {
+          } catch (e) {
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
         const list = Array.from(byReqId.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
@@ -15491,30 +15556,8 @@ var index_default = {
           timestamp
         };
         let savedToD1 = false;
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            await env.DB.prepare(
-              `CREATE TABLE IF NOT EXISTS zego_diagnostics_logs (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                user_name TEXT DEFAULT '',
-                room_id TEXT NOT NULL,
-                room_type TEXT DEFAULT 'unknown',
-                device_model TEXT DEFAULT '',
-                android_version TEXT DEFAULT '',
-                permissions_status TEXT DEFAULT '',
-                zego_config_status TEXT DEFAULT '',
-                login_result TEXT DEFAULT '',
-                login_error_code INTEGER DEFAULT 0,
-                publish_status TEXT DEFAULT '',
-                publish_error_code INTEGER DEFAULT 0,
-                play_status TEXT DEFAULT '',
-                play_error_code INTEGER DEFAULT 0,
-                video_resolution TEXT DEFAULT '0x0',
-                audio_route TEXT DEFAULT '',
-                timestamp INTEGER NOT NULL
-              )`
-            ).run();
             await env.DB.prepare(
               `INSERT INTO zego_diagnostics_logs (
                 id, user_id, user_name, room_id, room_type, device_model, android_version,
@@ -15543,13 +15586,16 @@ var index_default = {
               entry.timestamp
             ).run();
             savedToD1 = true;
-            const cutoff = now - 48 * 60 * 60 * 1e3;
-            await env.DB.prepare("DELETE FROM zego_diagnostics_logs WHERE timestamp < ?").bind(cutoff).run().catch(() => {
-            });
-          } catch (_) {
+            if (Math.random() < 0.02) {
+              const cutoff = now - 48 * 60 * 60 * 1e3;
+              await env.DB.prepare("DELETE FROM zego_diagnostics_logs WHERE timestamp < ?").bind(cutoff).run().catch(() => {
+              });
+            }
+          } catch (e) {
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
-        if (env.SESSIONS) {
+        if (!savedToD1 && env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil && Math.random() < 0.1) {
           try {
             const rawKv = await env.SESSIONS.get("zego_diag_logs_cache_v1");
             const existing = rawKv ? JSON.parse(rawKv) : [];
@@ -15570,30 +15616,8 @@ var index_default = {
         const roomFilter = String(url.searchParams.get("room_id") || "").trim();
         const byId = /* @__PURE__ */ new Map();
         let d1Healthy = true;
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            await env.DB.prepare(
-              `CREATE TABLE IF NOT EXISTS zego_diagnostics_logs (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                user_name TEXT DEFAULT '',
-                room_id TEXT NOT NULL,
-                room_type TEXT DEFAULT 'unknown',
-                device_model TEXT DEFAULT '',
-                android_version TEXT DEFAULT '',
-                permissions_status TEXT DEFAULT '',
-                zego_config_status TEXT DEFAULT '',
-                login_result TEXT DEFAULT '',
-                login_error_code INTEGER DEFAULT 0,
-                publish_status TEXT DEFAULT '',
-                publish_error_code INTEGER DEFAULT 0,
-                play_status TEXT DEFAULT '',
-                play_error_code INTEGER DEFAULT 0,
-                video_resolution TEXT DEFAULT '0x0',
-                audio_route TEXT DEFAULT '',
-                timestamp INTEGER NOT NULL
-              )`
-            ).run();
             const q = roomFilter ? env.DB.prepare("SELECT * FROM zego_diagnostics_logs WHERE room_id = ? ORDER BY timestamp DESC LIMIT ?").bind(roomFilter, limitParam) : env.DB.prepare("SELECT * FROM zego_diagnostics_logs ORDER BY timestamp DESC LIMIT ?").bind(limitParam);
             const res = await q.all();
             for (const r of res?.results || []) {
@@ -15601,6 +15625,7 @@ var index_default = {
             }
           } catch (e) {
             if (isD1QuotaOrLockError(e)) d1Healthy = false;
+            if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
         if (env.SESSIONS) {
