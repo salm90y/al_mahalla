@@ -187,6 +187,7 @@ class CoreManager(private val context: Context) {
                             runCatching { tempFile.delete() }
                         }
                     }
+                    Unit
                 }
                 if (tempFile.isFile && tempFile.length() >= 80_000L) {
                     if (targetFile.exists()) targetFile.delete()
