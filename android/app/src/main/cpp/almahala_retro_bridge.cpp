@@ -741,5 +741,21 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRes
     g_last_r = 0;
 }
 
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeResetGame(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_core_mutex);
+    if (!g_game_loaded || !g_core_dl_handle) return;
+    auto fn_reset = (retro_reset_t)dlsym(g_core_dl_handle, "retro_reset");
+    if (fn_reset) {
+        fn_reset();
+    }
+    std::lock_guard<std::mutex> aLock(g_audio_mutex);
+    g_audio_write_idx = 0;
+    g_audio_read_idx = 0;
+    g_audio_available = 0;
+    g_resample_phase = 0.0;
+    g_last_l = 0;
+    g_last_r = 0;
+}
+
 } // extern "C"
 

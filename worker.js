@@ -8,9 +8,12 @@ var ChatRoomDO = class {
     this.currentGame = null;
     this.playerSlots = null;
     this.netplaySeq = 0;
+    this.lastNetplayFrame = null;
+    this.netplayModIds = /* @__PURE__ */ new Set();
     this.state = state;
     this.sessions = /* @__PURE__ */ new Map();
     this.authorizedUserIds = /* @__PURE__ */ new Set();
+    this.netplayModIds = /* @__PURE__ */ new Set();
     this.state.blockConcurrencyWhile(async () => {
       try {
         const storedVideo = await this.state.storage.get("currentVideo");
@@ -97,7 +100,9 @@ var ChatRoomDO = class {
       this.currentMovie = null;
       this.currentGame = null;
       this.playerSlots = null;
+      this.lastNetplayFrame = null;
       this.authorizedUserIds.clear();
+      this.netplayModIds.clear();
       this.persistVideoState(true);
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
@@ -176,6 +181,18 @@ var ChatRoomDO = class {
         } catch (_) {
         }
       }
+      if (this.lastNetplayFrame && Date.now() - this.lastNetplayFrame.updatedAt < 3e4) {
+        try {
+          server.send(JSON.stringify({
+            type: "netplay_frame_mirror",
+            gameId: this.lastNetplayFrame.gameId,
+            frameSeq: this.lastNetplayFrame.frameSeq,
+            jpegBase64: this.lastNetplayFrame.jpegBase64,
+            senderId: "server"
+          }));
+        } catch (_) {
+        }
+      }
       server.addEventListener("message", async (event) => {
         try {
           const session = this.sessions.get(server);
@@ -214,6 +231,31 @@ var ChatRoomDO = class {
               }
               if (data.type === "netplay_input") {
                 if (session?.isStealth) return;
+                const reqSlot = Number(data.playerSlot || 0);
+                const isHostOrMod = !!session && (session.isAdmin || this.netplayModIds.has(userId) || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase());
+                const isAssignedP1 = this.playerSlots && reqSlot === 1 && this.playerSlots.p1UserId.toLowerCase() === userId.toLowerCase();
+                const isAssignedP2 = this.playerSlots && reqSlot === 2 && this.playerSlots.p2UserId.toLowerCase() === userId.toLowerCase();
+                if (!isHostOrMod && !isAssignedP1 && !isAssignedP2) {
+                  return;
+                }
+                this.broadcast(JSON.stringify({
+                  ...data,
+                  senderId: userId
+                }), server);
+                return;
+              }
+              if (data.type === "netplay_heartbeat" || data.type === "netplay_frame_mirror") {
+                if (session?.isStealth) return;
+                const isHostOrMod = !!session && (session.isAdmin || this.netplayModIds.has(userId) || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase());
+                if (!isHostOrMod) return;
+                if (data.type === "netplay_frame_mirror" && data.jpegBase64 && String(data.jpegBase64).length <= 16e4) {
+                  this.lastNetplayFrame = {
+                    gameId: String(data.gameId || this.currentGame?.gameId || ""),
+                    frameSeq: Number(data.frameSeq || 0),
+                    jpegBase64: String(data.jpegBase64),
+                    updatedAt: nowMs
+                  };
+                }
                 this.broadcast(JSON.stringify({
                   ...data,
                   senderId: userId
@@ -255,8 +297,13 @@ var ChatRoomDO = class {
                 return;
               }
               const isAuthorizedController = session ? !session.isStealth && (session.isAdmin || this.authorizedUserIds.has(userId)) : false;
+              const isNetplayController = session ? !session.isStealth && (session.isAdmin || this.netplayModIds.has(userId) || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase()) : false;
               const isSyncEvent = data.type === "yt_sync_v2" || data.type === "yt_video_change" || data.type === "yt_playback_state";
               if (isSyncEvent && !isAuthorizedController) {
+                return;
+              }
+              const isNetplayControlEvent = data.type === "netplay_game" || data.type === "netplay_restart" || data.type === "netplay_slots" || data.type === "netplay_state_sync";
+              if (isNetplayControlEvent && !isNetplayController) {
                 return;
               }
               const targetUidPrecheck = typeof data.targetUserId === "string" ? data.targetUserId.trim() : "";
@@ -396,6 +443,18 @@ var ChatRoomDO = class {
                   this.currentMovie.positionSec = Number(data.positionSec || 0);
                   this.currentMovie.updatedAt = nowMs;
                 }
+              } else if (data.type === "member_action") {
+                const targetId = typeof data.targetId === "string" ? data.targetId.trim() : "";
+                const act = String(data.action || "").toUpperCase();
+                if (targetId && (isAuthorizedController || isNetplayController)) {
+                  if (act === "SET_MODERATOR") {
+                    this.netplayModIds.add(targetId);
+                    this.authorizedUserIds.add(targetId);
+                  } else if (act === "DEMOTE" || act === "KICK") {
+                    this.netplayModIds.delete(targetId);
+                    this.authorizedUserIds.delete(targetId);
+                  }
+                }
               } else if (data.type === "netplay_game") {
                 this.netplaySeq++;
                 const isRunning = !!data.isRunning;
@@ -411,13 +470,14 @@ var ChatRoomDO = class {
                     category: String(data.category || "\u0643\u0644\u0627\u0633\u064A\u0643"),
                     isRunning: true,
                     isPaused: !!data.isPaused,
-                    hostId: String(data.hostId || userId),
+                    hostId: String(data.hostId || this.currentGame?.hostId || userId),
                     seq: this.netplaySeq,
                     startedAt: Number(data.startedAt || nowMs),
                     updatedAt: nowMs
                   };
                 } else {
                   this.currentGame = null;
+                  this.lastNetplayFrame = null;
                 }
               } else if (data.type === "netplay_slots") {
                 this.playerSlots = {

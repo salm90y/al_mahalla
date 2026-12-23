@@ -480,7 +480,12 @@ class MoviesSyncWebSocket(
         requesterName: String,
         requestedSlot: Int
     ) -> Unit)? = null,
-    private val onNetplayResyncRequested: ((requesterId: String) -> Unit)? = null
+    private val onNetplayResyncRequested: ((requesterId: String) -> Unit)? = null,
+    private val isHostHint: Boolean = false,
+    private val onNetplayRestartReceived: ((gameId: String, frameSeq: Long) -> Unit)? = null,
+    private val onNetplayHeartbeatReceived: ((gameId: String, frameSeq: Long, isRunning: Boolean, isPaused: Boolean) -> Unit)? = null,
+    private val onNetplayFrameMirrorReceived: ((gameId: String, jpegBase64: String, frameSeq: Long) -> Unit)? = null,
+    private val onNetplayNeedMirrorReceived: ((requesterId: String) -> Unit)? = null
 ) {
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -505,7 +510,7 @@ class MoviesSyncWebSocket(
         val username = if (isStealthMode) "مجهول" else CloudflareClient.getCurrentUsername(context)
         val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
 
-        val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode"
+        val wsUrl = "$wsBase/ws/${Uri.encode(cleanRoomId)}?userId=${Uri.encode(userId)}&username=${Uri.encode(username)}&stealth=$isStealthMode&isHost=${isHostHint && !isStealthMode}"
         val request = Request.Builder().url(wsUrl).build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -728,6 +733,32 @@ class MoviesSyncWebSocket(
                             val reqId = obj.optString("requesterId", senderId)
                             if (reqId.isNotBlank() && !reqId.equals(myId, ignoreCase = true) && !reqId.startsWith("stealth_")) {
                                 mainHandler.post { onNetplayResyncRequested?.invoke(reqId) }
+                            }
+                        }
+                        "netplay_restart" -> {
+                            val gId = obj.optString("gameId", "")
+                            val fSeq = obj.optLong("frameSeq", 0L)
+                            mainHandler.post { onNetplayRestartReceived?.invoke(gId, fSeq) }
+                        }
+                        "netplay_heartbeat" -> {
+                            val gId = obj.optString("gameId", "")
+                            val fSeq = obj.optLong("frameSeq", 0L)
+                            val running = obj.optBoolean("isRunning", true)
+                            val paused = obj.optBoolean("isPaused", false)
+                            onNetplayHeartbeatReceived?.invoke(gId, fSeq, running, paused)
+                        }
+                        "netplay_frame_mirror" -> {
+                            val gId = obj.optString("gameId", "")
+                            val jpg = obj.optString("jpegBase64", "")
+                            val fSeq = obj.optLong("frameSeq", 0L)
+                            if (jpg.isNotBlank()) {
+                                onNetplayFrameMirrorReceived?.invoke(gId, jpg, fSeq)
+                            }
+                        }
+                        "netplay_need_mirror" -> {
+                            val reqId = obj.optString("requesterId", senderId)
+                            if (reqId.isNotBlank() && !reqId.equals(myId, ignoreCase = true)) {
+                                onNetplayNeedMirrorReceived?.invoke(reqId)
                             }
                         }
                         "yt_room_closed", "movie_room_closed", "tv_room_closed", "room_closed" -> {
@@ -1043,6 +1074,60 @@ class MoviesSyncWebSocket(
             put("requesterName", CloudflareClient.getCurrentUsername(context))
         }
         safeSend(payload)
+    }
+
+    fun broadcastNetplayRestart(gameId: String, frameSeq: Long) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "netplay_restart")
+            put("gameId", gameId)
+            put("frameSeq", frameSeq)
+        }
+        safeSend(payload)
+    }
+
+    fun sendNetplayHeartbeat(gameId: String, frameSeq: Long, isRunning: Boolean, isPaused: Boolean) {
+        if (isStealthMode || !isSocketOpen) return
+        try {
+            val payload = JSONObject().apply {
+                put("type", "netplay_heartbeat")
+                put("clientToken", clientToken)
+                put("senderId", CloudflareClient.getCurrentUserId(context))
+                put("gameId", gameId)
+                put("frameSeq", frameSeq)
+                put("isRunning", isRunning)
+                put("isPaused", isPaused)
+            }
+            webSocket?.send(payload.toString())
+        } catch (_: Exception) {}
+    }
+
+    fun sendNetplayFrameMirror(gameId: String, jpegBase64: String, frameSeq: Long) {
+        if (isStealthMode || !isSocketOpen) return
+        try {
+            val payload = JSONObject().apply {
+                put("type", "netplay_frame_mirror")
+                put("clientToken", clientToken)
+                put("senderId", CloudflareClient.getCurrentUserId(context))
+                put("gameId", gameId)
+                put("frameSeq", frameSeq)
+                put("jpegBase64", jpegBase64)
+            }
+            webSocket?.send(payload.toString())
+        } catch (_: Exception) {}
+    }
+
+    fun requestNetplayMirror() {
+        if (isStealthMode || !isSocketOpen) return
+        try {
+            val payload = JSONObject().apply {
+                put("type", "netplay_need_mirror")
+                put("clientToken", clientToken)
+                put("senderId", CloudflareClient.getCurrentUserId(context))
+                put("requesterId", CloudflareClient.getCurrentUserId(context))
+            }
+            webSocket?.send(payload.toString())
+        } catch (_: Exception) {}
     }
 
     fun disconnect() {

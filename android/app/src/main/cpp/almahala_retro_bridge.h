@@ -14,6 +14,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 JNIEXPORT jstring JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeGetLastError(JNIEnv *env, jobject thiz);
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRunFrame(JNIEnv *env, jobject thiz, jint p1_mask, jint p2_mask);
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnloadGame(JNIEnv *env, jobject thiz);
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeResetGame(JNIEnv *env, jobject thiz);
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetSurface(JNIEnv *env, jobject thiz, jobject surface);
 JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSaveState(JNIEnv *env, jobject thiz);
 JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeLoadState(JNIEnv *env, jobject thiz, jbyteArray state_bytes);

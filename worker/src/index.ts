@@ -83,11 +83,19 @@ export class ChatRoomDO {
     updatedAt: number;
   } | null = null;
   netplaySeq: number = 0;
+  lastNetplayFrame: {
+    gameId: string;
+    frameSeq: number;
+    jpegBase64: string;
+    updatedAt: number;
+  } | null = null;
+  netplayModIds: Set<string> = new Set();
 
   constructor(state: DurableObjectState) {
     this.state = state;
     this.sessions = new Map();
     this.authorizedUserIds = new Set();
+    this.netplayModIds = new Set();
     this.state.blockConcurrencyWhile(async () => {
       try {
         const storedVideo = await this.state.storage.get<any>("currentVideo");
@@ -178,7 +186,9 @@ export class ChatRoomDO {
       this.currentMovie = null;
       this.currentGame = null;
       this.playerSlots = null;
+      this.lastNetplayFrame = null;
       this.authorizedUserIds.clear();
+      this.netplayModIds.clear();
       this.persistVideoState(true);
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
       for (const [ws] of this.sessions) {
@@ -263,6 +273,17 @@ export class ChatRoomDO {
           }));
         } catch (_) {}
       }
+      if (this.lastNetplayFrame && (Date.now() - this.lastNetplayFrame.updatedAt) < 30000) {
+        try {
+          server.send(JSON.stringify({
+            type: "netplay_frame_mirror",
+            gameId: this.lastNetplayFrame.gameId,
+            frameSeq: this.lastNetplayFrame.frameSeq,
+            jpegBase64: this.lastNetplayFrame.jpegBase64,
+            senderId: "server"
+          }));
+        } catch (_) {}
+      }
 
       server.addEventListener("message", async (event) => {
         try {
@@ -301,9 +322,44 @@ export class ChatRoomDO {
                 return;
               }
 
-              // Ultra-low-latency Netplay controller input relay (zero storage writes, direct forward)
+              // Ultra-low-latency Netplay controller input relay (zero storage writes, slot-authorized only)
               if (data.type === "netplay_input") {
                 if (session?.isStealth) return;
+                const reqSlot = Number(data.playerSlot || 0);
+                const isHostOrMod = !!session && (
+                  session.isAdmin ||
+                  this.netplayModIds.has(userId) ||
+                  (this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase())
+                );
+                const isAssignedP1 = this.playerSlots && reqSlot === 1 && this.playerSlots.p1UserId.toLowerCase() === userId.toLowerCase();
+                const isAssignedP2 = this.playerSlots && reqSlot === 2 && this.playerSlots.p2UserId.toLowerCase() === userId.toLowerCase();
+                if (!isHostOrMod && !isAssignedP1 && !isAssignedP2) {
+                  return;
+                }
+                this.broadcast(JSON.stringify({
+                  ...data,
+                  senderId: userId
+                }), server);
+                return;
+              }
+
+              // Fast-path Netplay host clock heartbeat & live visual frame mirror (host/moderator only, zero storage writes)
+              if (data.type === "netplay_heartbeat" || data.type === "netplay_frame_mirror") {
+                if (session?.isStealth) return;
+                const isHostOrMod = !!session && (
+                  session.isAdmin ||
+                  this.netplayModIds.has(userId) ||
+                  (this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase())
+                );
+                if (!isHostOrMod) return;
+                if (data.type === "netplay_frame_mirror" && data.jpegBase64 && String(data.jpegBase64).length <= 160000) {
+                  this.lastNetplayFrame = {
+                    gameId: String(data.gameId || this.currentGame?.gameId || ""),
+                    frameSeq: Number(data.frameSeq || 0),
+                    jpegBase64: String(data.jpegBase64),
+                    updatedAt: nowMs
+                  };
+                }
                 this.broadcast(JSON.stringify({
                   ...data,
                   senderId: userId
@@ -350,9 +406,23 @@ export class ChatRoomDO {
                 ? (!session.isStealth && (session.isAdmin || this.authorizedUserIds.has(userId)))
                 : false;
 
+              const isNetplayController = session
+                ? (!session.isStealth && (
+                    session.isAdmin ||
+                    this.netplayModIds.has(userId) ||
+                    (this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase())
+                  ))
+                : false;
+
               const isSyncEvent = data.type === "yt_sync_v2" || data.type === "yt_video_change" || data.type === "yt_playback_state";
               if (isSyncEvent && !isAuthorizedController) {
                 // Single Source of Truth: drop any viewer playback/video mutation completely
+                return;
+              }
+
+              const isNetplayControlEvent = data.type === "netplay_game" || data.type === "netplay_restart" || data.type === "netplay_slots" || data.type === "netplay_state_sync";
+              if (isNetplayControlEvent && !isNetplayController) {
+                // Strict lock: guests CANNOT start, stop, restart, reassign slots, or push state unless granted Moderator by Host
                 return;
               }
 
@@ -506,6 +576,18 @@ export class ChatRoomDO {
                   this.currentMovie.positionSec = Number(data.positionSec || 0);
                   this.currentMovie.updatedAt = nowMs;
                 }
+              } else if (data.type === "member_action") {
+                const targetId = typeof data.targetId === "string" ? data.targetId.trim() : "";
+                const act = String(data.action || "").toUpperCase();
+                if (targetId && (isAuthorizedController || isNetplayController)) {
+                  if (act === "SET_MODERATOR") {
+                    this.netplayModIds.add(targetId);
+                    this.authorizedUserIds.add(targetId);
+                  } else if (act === "DEMOTE" || act === "KICK") {
+                    this.netplayModIds.delete(targetId);
+                    this.authorizedUserIds.delete(targetId);
+                  }
+                }
               } else if (data.type === "netplay_game") {
                 this.netplaySeq++;
                 const isRunning = !!data.isRunning;
@@ -521,13 +603,14 @@ export class ChatRoomDO {
                     category: String(data.category || "كلاسيك"),
                     isRunning: true,
                     isPaused: !!data.isPaused,
-                    hostId: String(data.hostId || userId),
+                    hostId: String(data.hostId || this.currentGame?.hostId || userId),
                     seq: this.netplaySeq,
                     startedAt: Number(data.startedAt || nowMs),
                     updatedAt: nowMs
                   };
                 } else {
                   this.currentGame = null;
+                  this.lastNetplayFrame = null;
                 }
               } else if (data.type === "netplay_slots") {
                 this.playerSlots = {

@@ -33,6 +33,7 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeGetLastError(): String
     external fun nativeRunFrame(p1Mask: Int, p2Mask: Int)
     external fun nativeUnloadGame()
+    external fun nativeResetGame()
     external fun nativeSetSurface(surface: Surface?)
     external fun nativeSaveState(): ByteArray?
     external fun nativeLoadState(stateBytes: ByteArray): Boolean
@@ -61,6 +62,10 @@ fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
 fun safeUnloadGame() {
         if (libraryLoaded) runCatching { nativeUnloadGame() }
             .onFailure { Log.e(TAG, "nativeUnloadGame failed", it) }
+    }
+    fun safeResetGame() {
+        if (libraryLoaded) runCatching { nativeResetGame() }
+            .onFailure { Log.e(TAG, "nativeResetGame failed", it) }
     }
 fun safeSetSurface(surface: Surface?) {
         if (libraryLoaded) runCatching { nativeSetSurface(surface) }
