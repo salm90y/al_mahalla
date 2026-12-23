@@ -2,11 +2,13 @@ package com.almahala.netplay.core
 import android.widget.*
 import android.util.Log
 import android.view.Surface
+import java.lang.ref.WeakReference
 
 object NativeCoreBridge {
     private const val TAG = "NativeCoreBridge"
     @Volatile private var libraryLoaded = false
     @Volatile private var loadAttempted = false
+    @Volatile private var activeSurfaceRef: WeakReference<Surface>? = null
     @Synchronized
 fun ensureLoaded(): Boolean {
         if (libraryLoaded) return true
@@ -41,6 +43,8 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeSetAudioMute(muted: Boolean)
     external fun nativeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int
     external fun nativeResetAudio()
+    external fun nativeSetMirrorCaptureEnabled(enabled: Boolean)
+    external fun nativeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray?
 fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
         if (ensureLoaded()) runCatching { nativeSetDirectories(systemPath, savePath) }.getOrElse {
             Log.e(TAG, "nativeSetDirectories failed", it); false
@@ -50,7 +54,11 @@ fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
             Log.e(TAG, "nativeLoadCore failed", it); false
         } else false
     fun safeLoadGame(gamePath: String): Boolean =
-        if (ensureLoaded()) runCatching { nativeLoadGame(gamePath) }.getOrElse {
+        if (ensureLoaded()) runCatching {
+            val ok = nativeLoadGame(gamePath)
+            if (ok) safeReattachActiveSurface()
+            ok
+        }.getOrElse {
             Log.e(TAG, "nativeLoadGame failed", it); false
         } else false
     fun lastError(): String =
@@ -68,8 +76,28 @@ fun safeUnloadGame() {
             .onFailure { Log.e(TAG, "nativeResetGame failed", it) }
     }
 fun safeSetSurface(surface: Surface?) {
+        if (surface != null) {
+            activeSurfaceRef = WeakReference(surface)
+        } else {
+            activeSurfaceRef = null
+        }
         if (libraryLoaded) runCatching { nativeSetSurface(surface) }
             .onFailure { Log.e(TAG, "nativeSetSurface failed", it) }
+    }
+    fun safeClearSurface(surface: Surface?) {
+        val current = activeSurfaceRef?.get()
+        // Never let a stale destroyed SurfaceView wipe out a newly attached active Surface!
+        if (surface != null && current != null && current !== surface) return
+        activeSurfaceRef = null
+        if (libraryLoaded) runCatching { nativeSetSurface(null) }
+            .onFailure { Log.e(TAG, "nativeSetSurface(null) failed", it) }
+    }
+    fun safeReattachActiveSurface() {
+        val current = activeSurfaceRef?.get()
+        if (current != null && runCatching { current.isValid }.getOrDefault(false) && libraryLoaded) {
+            runCatching { nativeSetSurface(current) }
+                .onFailure { Log.e(TAG, "safeReattachActiveSurface failed", it) }
+        }
     }
 fun safeSaveState(): ByteArray? =
         if (libraryLoaded) runCatching { nativeSaveState() }.getOrNull() else null
@@ -88,4 +116,11 @@ fun safeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int =
     fun safeResetAudio() {
         if (libraryLoaded) runCatching { nativeResetAudio() }
             .onFailure { Log.e(TAG, "nativeResetAudio failed", it) }
-    }}
+    }
+    fun safeSetMirrorCaptureEnabled(enabled: Boolean) {
+        if (libraryLoaded) runCatching { nativeSetMirrorCaptureEnabled(enabled) }
+            .onFailure { Log.e(TAG, "nativeSetMirrorCaptureEnabled failed", it) }
+    }
+    fun safeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray? =
+        if (libraryLoaded) runCatching { nativeGrabMirrorFrameRgb565(outDims) }.getOrNull() else null
+}

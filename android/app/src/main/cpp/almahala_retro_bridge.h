@@ -25,6 +25,10 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
 JNIEXPORT jint JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeReadAudio(JNIEnv *env, jobject thiz, jshortArray out_buffer, jint max_samples);
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeResetAudio(JNIEnv *env, jobject thiz);
 
+// Direct Framebuffer Mirror (immune to FLAG_SECURE / PixelCopy black frames)
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetMirrorCaptureEnabled(JNIEnv *env, jobject thiz, jboolean enabled);
+JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeGrabMirrorFrameRgb565(JNIEnv *env, jobject thiz, jintArray out_dims);
+
 #ifdef __cplusplus
 }
 #endif

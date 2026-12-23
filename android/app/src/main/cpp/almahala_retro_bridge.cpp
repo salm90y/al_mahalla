@@ -10,6 +10,7 @@
 #include <vector>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <sys/stat.h>
 
@@ -68,6 +69,13 @@ static std::mutex g_window_mutex;
 static std::mutex g_core_mutex;
 static unsigned g_last_window_w = 0;
 static unsigned g_last_window_h = 0;
+static int32_t g_last_window_format = -1;
+static std::mutex g_mirror_mutex;
+static std::vector<uint16_t> g_mirror_rgb565;
+static uint32_t g_mirror_w = 0;
+static uint32_t g_mirror_h = 0;
+static std::atomic<bool> g_mirror_capture_enabled{false};
+static std::atomic<uint64_t> g_mirror_last_capture_ms{0};
 static bool g_core_initialized = false;
 static bool g_game_loaded = false;
 static std::string g_system_directory;
@@ -118,8 +126,59 @@ static void retro_log_cb(enum retro_log_level level, const char *fmt, ...) {
  * allowing Android's hardware GPU (SurfaceFlinger) to handle scaling smoothly at 60 FPS
  * with near-zero CPU overhead.
  */
+static void capture_mirror_frame_if_needed(const void *data, unsigned width, unsigned height, size_t pitch) {
+    if (!g_mirror_capture_enabled.load(std::memory_order_relaxed)) return;
+    const uint64_t nowMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    uint64_t prevMs = g_mirror_last_capture_ms.load(std::memory_order_relaxed);
+    if (nowMs - prevMs < 180) return;
+    if (!g_mirror_last_capture_ms.compare_exchange_weak(prevMs, nowMs)) return;
+
+    const unsigned dstW = std::min(width, 320u);
+    const unsigned dstH = std::max(1u, std::min(240u, static_cast<unsigned>((static_cast<uint64_t>(height) * dstW) / std::max(1u, width))));
+    const auto *src = static_cast<const uint8_t *>(data);
+
+    std::lock_guard<std::mutex> mLock(g_mirror_mutex);
+    g_mirror_rgb565.resize(static_cast<size_t>(dstW) * dstH);
+    g_mirror_w = dstW;
+    g_mirror_h = dstH;
+
+    for (unsigned y = 0; y < dstH; ++y) {
+        const unsigned sy = (y * height) / dstH;
+        uint16_t *dstRow = g_mirror_rgb565.data() + static_cast<size_t>(y) * dstW;
+        if (g_pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
+            const auto *srcRow = reinterpret_cast<const uint16_t *>(src + sy * pitch);
+            for (unsigned x = 0; x < dstW; ++x) {
+                dstRow[x] = srcRow[(x * width) / dstW];
+            }
+        } else if (g_pixel_format == RETRO_PIXEL_FORMAT_0RGB1555) {
+            const auto *srcRow = reinterpret_cast<const uint16_t *>(src + sy * pitch);
+            for (unsigned x = 0; x < dstW; ++x) {
+                const uint16_t c = srcRow[(x * width) / dstW];
+                const uint16_t r = (c >> 10) & 0x1F;
+                const uint16_t g = (c >> 5) & 0x1F;
+                const uint16_t b_val = c & 0x1F;
+                dstRow[x] = static_cast<uint16_t>((r << 11) | (g << 6) | b_val);
+            }
+        } else {
+            const auto *srcRow = reinterpret_cast<const uint32_t *>(src + sy * pitch);
+            for (unsigned x = 0; x < dstW; ++x) {
+                const uint32_t c = srcRow[(x * width) / dstW];
+                const uint16_t r = (c >> 19) & 0x1F;
+                const uint16_t g = (c >> 10) & 0x3F;
+                const uint16_t b_val = (c >> 3) & 0x1F;
+                dstRow[x] = static_cast<uint16_t>((r << 11) | (g << 5) | b_val);
+            }
+        }
+    }
+}
+
 static void retro_video_refresh_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
     if (!data || !width || !height) return;
+
+    // Always update live mirror buffer when enabled (works even on FLAG_SECURE or detached surface)
+    capture_mirror_frame_if_needed(data, width, height, pitch);
 
     std::lock_guard<std::mutex> lock(g_window_mutex);
     if (!g_native_window) return;
@@ -127,14 +186,17 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
     const int32_t desiredFormat = (g_pixel_format == RETRO_PIXEL_FORMAT_RGB565)
         ? WINDOW_FORMAT_RGB_565
         : WINDOW_FORMAT_RGBA_8888;
-    if (g_last_window_w != width || g_last_window_h != height) {
+    if (g_last_window_w != width || g_last_window_h != height || g_last_window_format != desiredFormat) {
         int32_t res = ANativeWindow_setBuffersGeometry(g_native_window, static_cast<int32_t>(width), static_cast<int32_t>(height), desiredFormat);
+        int32_t appliedFormat = desiredFormat;
         if (res != 0 && desiredFormat == WINDOW_FORMAT_RGB_565) {
             res = ANativeWindow_setBuffersGeometry(g_native_window, static_cast<int32_t>(width), static_cast<int32_t>(height), WINDOW_FORMAT_RGBA_8888);
+            appliedFormat = WINDOW_FORMAT_RGBA_8888;
         }
         if (res == 0) {
             g_last_window_w = width;
             g_last_window_h = height;
+            g_last_window_format = appliedFormat;
         }
     }
 
@@ -142,6 +204,7 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
     if (ANativeWindow_lock(g_native_window, &b, nullptr) != 0) {
         g_last_window_w = 0;
         g_last_window_h = 0;
+        g_last_window_format = -1;
         return;
     }
     if (!b.bits || b.width <= 0 || b.height <= 0 || b.stride <= 0) {
@@ -157,11 +220,23 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
         auto *dst = static_cast<uint16_t *>(b.bits);
         const auto *src = static_cast<const uint8_t *>(data);
 
-        if (g_pixel_format == RETRO_PIXEL_FORMAT_RGB565 || g_pixel_format == RETRO_PIXEL_FORMAT_0RGB1555) {
+        if (g_pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
             for (unsigned y = 0; y < renderH; ++y) {
                 const auto *srcRow = reinterpret_cast<const uint16_t *>(src + y * pitch);
                 auto *dstRow = dst + y * dstStride;
                 memcpy(dstRow, srcRow, renderW * sizeof(uint16_t));
+            }
+        } else if (g_pixel_format == RETRO_PIXEL_FORMAT_0RGB1555) {
+            for (unsigned y = 0; y < renderH; ++y) {
+                const auto *srcRow = reinterpret_cast<const uint16_t *>(src + y * pitch);
+                auto *dstRow = dst + y * dstStride;
+                for (unsigned x = 0; x < renderW; ++x) {
+                    const uint16_t c = srcRow[x];
+                    const uint16_t r = (c >> 10) & 0x1F;
+                    const uint16_t g = (c >> 5) & 0x1F;
+                    const uint16_t b_val = c & 0x1F;
+                    dstRow[x] = static_cast<uint16_t>((r << 11) | (g << 6) | b_val);
+                }
             }
         } else if (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
             for (unsigned y = 0; y < renderH; ++y) {
@@ -643,13 +718,12 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_retro_unserialize = nullptr;
     }
 
+    // Do NOT release g_native_window during game unload/switch — the GameSurfaceView stays alive!
+    // Just reset cached geometry so the next game reconfigures buffer format/dimensions cleanly.
     std::lock_guard<std::mutex> lock(g_window_mutex);
-    if (g_native_window) {
-        ANativeWindow_release(g_native_window);
-        g_native_window = nullptr;
-    }
     g_last_window_w = 0;
     g_last_window_h = 0;
+    g_last_window_format = -1;
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetSurface(JNIEnv *env, jobject, jobject surface) {
@@ -660,6 +734,7 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
     }
     g_last_window_w = 0;
     g_last_window_h = 0;
+    g_last_window_format = -1;
     if (surface) {
         g_native_window = ANativeWindow_fromSurface(env, surface);
     }
@@ -755,6 +830,30 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRes
     g_resample_phase = 0.0;
     g_last_l = 0;
     g_last_r = 0;
+}
+
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetMirrorCaptureEnabled(JNIEnv *, jobject, jboolean enabled) {
+    const bool en = (enabled == JNI_TRUE);
+    g_mirror_capture_enabled.store(en, std::memory_order_relaxed);
+    if (!en) {
+        std::lock_guard<std::mutex> mLock(g_mirror_mutex);
+        g_mirror_rgb565.clear();
+        g_mirror_w = 0;
+        g_mirror_h = 0;
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeGrabMirrorFrameRgb565(JNIEnv *env, jobject, jintArray out_dims) {
+    if (!out_dims || env->GetArrayLength(out_dims) < 2) return nullptr;
+    std::lock_guard<std::mutex> mLock(g_mirror_mutex);
+    if (g_mirror_rgb565.empty() || g_mirror_w == 0 || g_mirror_h == 0) return nullptr;
+    jint dims[2] = { static_cast<jint>(g_mirror_w), static_cast<jint>(g_mirror_h) };
+    env->SetIntArrayRegion(out_dims, 0, 2, dims);
+    const jsize byteCount = static_cast<jsize>(g_mirror_rgb565.size() * sizeof(uint16_t));
+    jbyteArray arr = env->NewByteArray(byteCount);
+    if (!arr) return nullptr;
+    env->SetByteArrayRegion(arr, 0, byteCount, reinterpret_cast<const jbyte *>(g_mirror_rgb565.data()));
+    return arr;
 }
 
 } // extern "C"

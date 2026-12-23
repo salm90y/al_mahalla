@@ -457,52 +457,64 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Host live visual mirror via PixelCopy (API 26+) ONLY when a guest needs mirror frames (downloading / fallback)
+    // Host live visual mirror captured directly from native emulator framebuffer (works on all APIs & immune to FLAG_SECURE/PixelCopy black frames)
     DisposableEffect(isGameRunning, canControlGameRoom) {
-        if (!isGameRunning || !canControlGameRoom || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        if (!isGameRunning || !canControlGameRoom) {
+            NativeCoreBridge.safeSetMirrorCaptureEnabled(false)
             return@DisposableEffect onDispose { }
         }
-        val copyThread = HandlerThread("AlMahala-MirrorCopy").apply { start() }
-        val copyHandler = Handler(copyThread.looper)
         val mirrorJob = coroutineScope.launch(Dispatchers.IO) {
-            val captureBmp = Bitmap.createBitmap(320, 240, Bitmap.Config.RGB_565)
+            val dims = IntArray(2)
             val baos = ByteArrayOutputStream()
+            var reusableBmp: Bitmap? = null
+            var lastW = 0
+            var lastH = 0
+            var captureEnabled = false
             while (isGameRunningRef.get() && canControlGameRef.get()) {
-                if (System.currentTimeMillis() < needMirrorFramesUntilMs.get()) {
-                    val sv = hostSurfaceRef[0]?.get()
+                val shouldCapture = System.currentTimeMillis() < needMirrorFramesUntilMs.get()
+                if (shouldCapture != captureEnabled) {
+                    captureEnabled = shouldCapture
+                    NativeCoreBridge.safeSetMirrorCaptureEnabled(shouldCapture)
+                }
+                if (shouldCapture) {
                     val gId = runningGameIdRef.get()
-                    if (sv != null && sv.holder?.surface?.isValid == true && gId.isNotBlank()) {
+                    if (gId.isNotBlank()) {
                         try {
-                            val ok = kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { cont ->
-                                try {
-                                    PixelCopy.request(sv, captureBmp, { result ->
-                                        if (cont.isActive) cont.resumeWith(Result.success(result == PixelCopy.SUCCESS))
-                                    }, copyHandler)
-                                } catch (_: Throwable) {
-                                    if (cont.isActive) cont.resumeWith(Result.success(false))
+                            val rgb565Bytes = NativeCoreBridge.safeGrabMirrorFrameRgb565(dims)
+                            val w = dims[0]
+                            val h = dims[1]
+                            if (rgb565Bytes != null && w > 0 && h > 0 && rgb565Bytes.size >= w * h * 2) {
+                                if (reusableBmp == null || lastW != w || lastH != h) {
+                                    runCatching { reusableBmp?.recycle() }
+                                    reusableBmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+                                    lastW = w
+                                    lastH = h
                                 }
-                            }
-                            if (ok) {
+                                val bmp = reusableBmp!!
+                                val bb = java.nio.ByteBuffer.wrap(rgb565Bytes, 0, w * h * 2)
+                                bb.rewind()
+                                bmp.copyPixelsFromBuffer(bb)
                                 baos.reset()
-                                captureBmp.compress(Bitmap.CompressFormat.JPEG, 45, baos)
-                                val bytes = baos.toByteArray()
-                                if (bytes.isNotEmpty() && bytes.size <= 95_000) {
-                                    val jpgB64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 45, baos)
+                                val jpgBytes = baos.toByteArray()
+                                if (jpgBytes.isNotEmpty() && jpgBytes.size <= 95_000) {
+                                    val jpgB64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
                                     syncSocketHolder[0]?.sendNetplayFrameMirror(gId, jpgB64, emuFrameCounter.get())
                                 }
                             }
                         } catch (_: Throwable) {}
                     }
-                    delay(250)
+                    delay(240)
                 } else {
                     delay(500)
                 }
             }
-            runCatching { captureBmp.recycle() }
+            NativeCoreBridge.safeSetMirrorCaptureEnabled(false)
+            runCatching { reusableBmp?.recycle() }
         }
         onDispose {
             mirrorJob.cancel()
-            runCatching { copyThread.quitSafely() }
+            NativeCoreBridge.safeSetMirrorCaptureEnabled(false)
         }
     }
 
@@ -2473,6 +2485,11 @@ fun Ps1GamesRoomScreen(
                                 )
                             }
                         },
+                        update = { sv ->
+                            if (runCatching { sv.holder?.surface?.isValid == true }.getOrDefault(false)) {
+                                NativeCoreBridge.safeSetSurface(sv.holder.surface)
+                            }
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -2627,7 +2644,12 @@ private fun Ps1EmbeddedStageBox(
                             onHostSurfaceReady(this)
                         }
                     },
-                    update = { sv -> onHostSurfaceReady(sv) },
+                    update = { sv ->
+                        onHostSurfaceReady(sv)
+                        if (runCatching { sv.holder?.surface?.isValid == true }.getOrDefault(false)) {
+                            NativeCoreBridge.safeSetSurface(sv.holder.surface)
+                        }
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
             }
