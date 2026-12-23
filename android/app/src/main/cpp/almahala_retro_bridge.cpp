@@ -62,24 +62,6 @@ struct retro_log_callback {
     retro_log_printf_t log;
 };
 
-struct retro_game_geometry {
-    unsigned base_width;
-    unsigned base_height;
-    unsigned max_width;
-    unsigned max_height;
-    float aspect_ratio;
-};
-
-struct retro_system_timing {
-    double fps;
-    double sample_rate;
-};
-
-struct retro_system_av_info {
-    struct retro_game_geometry geometry;
-    struct retro_system_timing timing;
-};
-
 static void *g_core_dl_handle = nullptr;
 static ANativeWindow *g_native_window = nullptr;
 static std::mutex g_window_mutex;
