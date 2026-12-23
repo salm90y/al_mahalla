@@ -5,6 +5,7 @@
 #include <android/native_window_jni.h>
 #include <cstring>
 #include <cstdarg>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -32,6 +33,12 @@ static constexpr unsigned RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY = 31;
 static constexpr unsigned RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO = 32;
 static constexpr unsigned RETRO_ENVIRONMENT_SET_GEOMETRY = 37;
 static constexpr unsigned RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE = 47;
+static constexpr unsigned RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION = 52;
+static constexpr unsigned RETRO_ENVIRONMENT_SET_CORE_OPTIONS = 53;
+static constexpr unsigned RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL = 54;
+static constexpr unsigned RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2 = 67;
+static constexpr unsigned RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL = 68;
+static constexpr unsigned RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER = 56;
 static constexpr unsigned RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE_EXT = 60;
 
 struct retro_variable {
@@ -56,6 +63,7 @@ struct retro_log_callback {
 static void *g_core_dl_handle = nullptr;
 static ANativeWindow *g_native_window = nullptr;
 static std::mutex g_window_mutex;
+static std::mutex g_core_mutex;
 static unsigned g_last_window_w = 0;
 static unsigned g_last_window_h = 0;
 static bool g_core_initialized = false;
@@ -66,6 +74,8 @@ static std::string g_last_error;
 
 static retro_init_t g_retro_init = nullptr;
 static retro_deinit_t g_retro_deinit = nullptr;
+static retro_get_system_info_t g_retro_get_system_info = nullptr;
+static retro_set_controller_port_device_t g_retro_set_controller_port_device = nullptr;
 static retro_load_game_t g_retro_load_game = nullptr;
 static retro_unload_game_t g_retro_unload_game = nullptr;
 static retro_run_t g_retro_run = nullptr;
@@ -334,12 +344,22 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE_EXT:
             *static_cast<int *>(data) = 1 | 2; // Enable both Video & Audio
             return true;
+        case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+            *static_cast<unsigned *>(data) = 0;
+            return true;
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
         case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
         case RETRO_ENVIRONMENT_SET_GEOMETRY:
         case RETRO_ENVIRONMENT_SET_VARIABLES:
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
         case RETRO_ENVIRONMENT_GET_OVERSCAN:
             return true;
+        case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
+            *static_cast<unsigned *>(data) = 0; // Software rendering into ANativeWindow
+            return false;
         default:
             return false;
     }
@@ -374,6 +394,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
 JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeLoadCore(
         JNIEnv *env, jobject, jstring core_path) {
+    std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!core_path) { set_error("core path is null"); return JNI_FALSE; }
     if (g_core_dl_handle) return g_core_initialized ? JNI_TRUE : JNI_FALSE;
 
@@ -384,7 +405,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
     struct stat st{};
     if (stat(cp.c_str(), &st) != 0 || st.st_size <= 0) {
-        set_error("PS1 core file is missing or empty: " + cp);
+        set_error("core file is missing or empty: " + cp);
         return JNI_FALSE;
     }
 
@@ -398,6 +419,8 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
     g_retro_init = (retro_init_t)dlsym(g_core_dl_handle, "retro_init");
     g_retro_deinit = (retro_deinit_t)dlsym(g_core_dl_handle, "retro_deinit");
+    g_retro_get_system_info = (retro_get_system_info_t)dlsym(g_core_dl_handle, "retro_get_system_info");
+    g_retro_set_controller_port_device = (retro_set_controller_port_device_t)dlsym(g_core_dl_handle, "retro_set_controller_port_device");
     g_retro_load_game = (retro_load_game_t)dlsym(g_core_dl_handle, "retro_load_game");
     g_retro_unload_game = (retro_unload_game_t)dlsym(g_core_dl_handle, "retro_unload_game");
     g_retro_run = (retro_run_t)dlsym(g_core_dl_handle, "retro_run");
@@ -413,7 +436,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
     if (!g_retro_init || !g_retro_deinit || !g_retro_load_game || !g_retro_unload_game ||
         !g_retro_run || !se || !sv || !si || !sp) {
-        set_error("PS1 core is incompatible: required Libretro symbols are missing");
+        set_error("core is incompatible: required Libretro symbols are missing");
         dlclose(g_core_dl_handle);
         g_core_dl_handle = nullptr;
         return JNI_FALSE;
@@ -428,14 +451,15 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_retro_init();
     g_core_initialized = true;
     g_last_error.clear();
-    LOGI("PS1 core initialized: %s", cp.c_str());
+    LOGI("Core initialized: %s", cp.c_str());
     return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeLoadGame(
         JNIEnv *env, jobject, jstring game_path) {
+    std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_retro_load_game || !game_path) {
-        set_error("PS1 core is not initialized");
+        set_error("Emulator core is not initialized");
         return JNI_FALSE;
     }
     const char *p = env->GetStringUTFChars(game_path, nullptr);
@@ -449,16 +473,42 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         return JNI_FALSE;
     }
 
+    retro_system_info sys_info{};
+    bool need_fullpath = true;
+    if (g_retro_get_system_info) {
+        g_retro_get_system_info(&sys_info);
+        need_fullpath = sys_info.need_fullpath;
+    }
+
+    std::vector<uint8_t> rom_buffer;
     retro_game_info info{};
     info.path = gp.c_str();
+    if (!need_fullpath && st.st_size > 0 && st.st_size <= 128 * 1024 * 1024LL) {
+        std::ifstream ifs(gp, std::ios::binary);
+        if (ifs) {
+            rom_buffer.resize(static_cast<size_t>(st.st_size));
+            ifs.read(reinterpret_cast<char *>(rom_buffer.data()), static_cast<std::streamsize>(st.st_size));
+            if (ifs) {
+                info.data = rom_buffer.data();
+                info.size = rom_buffer.size();
+            } else {
+                rom_buffer.clear();
+            }
+        }
+    }
+
     const bool ok = g_retro_load_game(&info);
     g_game_loaded = ok;
     if (!ok) {
-        set_error("Libretro rejected the PS1 image: " + gp);
+        set_error("Libretro rejected the game image: " + gp);
         return JNI_FALSE;
     }
+    if (g_retro_set_controller_port_device) {
+        g_retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+        g_retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+    }
     g_last_error.clear();
-    LOGI("PS1 game loaded: %s (%lld bytes)", gp.c_str(), static_cast<long long>(st.st_size));
+    LOGI("Game loaded: %s (%lld bytes, need_fullpath=%d)", gp.c_str(), static_cast<long long>(st.st_size), need_fullpath ? 1 : 0);
     return JNI_TRUE;
 }
 
@@ -467,6 +517,7 @@ JNIEXPORT jstring JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_native
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRunFrame(JNIEnv*, jobject, jint p1, jint p2) {
+    std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_run) return;
     g_p1_input_mask = static_cast<uint16_t>(p1);
     g_p2_input_mask = static_cast<uint16_t>(p2);
@@ -474,20 +525,25 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRun
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnloadGame(JNIEnv*, jobject) {
-    if (g_game_loaded && g_retro_unload_game) g_retro_unload_game();
-    if (g_core_initialized && g_retro_deinit) g_retro_deinit();
-    g_game_loaded = false;
-    g_core_initialized = false;
-    if (g_core_dl_handle) dlclose(g_core_dl_handle);
-    g_core_dl_handle = nullptr;
-    g_retro_init = nullptr;
-    g_retro_deinit = nullptr;
-    g_retro_load_game = nullptr;
-    g_retro_unload_game = nullptr;
-    g_retro_run = nullptr;
-    g_retro_serialize_size = nullptr;
-    g_retro_serialize = nullptr;
-    g_retro_unserialize = nullptr;
+    {
+        std::lock_guard<std::mutex> coreLock(g_core_mutex);
+        if (g_game_loaded && g_retro_unload_game) g_retro_unload_game();
+        if (g_core_initialized && g_retro_deinit) g_retro_deinit();
+        g_game_loaded = false;
+        g_core_initialized = false;
+        if (g_core_dl_handle) dlclose(g_core_dl_handle);
+        g_core_dl_handle = nullptr;
+        g_retro_init = nullptr;
+        g_retro_deinit = nullptr;
+        g_retro_get_system_info = nullptr;
+        g_retro_set_controller_port_device = nullptr;
+        g_retro_load_game = nullptr;
+        g_retro_unload_game = nullptr;
+        g_retro_run = nullptr;
+        g_retro_serialize_size = nullptr;
+        g_retro_serialize = nullptr;
+        g_retro_unserialize = nullptr;
+    }
 
     std::lock_guard<std::mutex> lock(g_window_mutex);
     if (g_native_window) {
@@ -517,6 +573,7 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
 }
 
 JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSaveState(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_serialize_size || !g_retro_serialize) return nullptr;
     const size_t size = g_retro_serialize_size();
     if (size == 0) return nullptr;
@@ -528,6 +585,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nat
 }
 
 JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeLoadState(JNIEnv *env, jobject, jbyteArray state) {
+    std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_unserialize || !state) return JNI_FALSE;
     const jsize size = env->GetArrayLength(state);
     if (size <= 0) return JNI_FALSE;

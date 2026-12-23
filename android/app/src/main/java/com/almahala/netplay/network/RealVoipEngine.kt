@@ -11,7 +11,9 @@ import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * RealVoipEngine: Unified AudioManager, AudioFocus & hardware device routing coordinator
@@ -25,6 +27,10 @@ object RealVoipEngine {
     private val hasActiveSession = AtomicBoolean(false)
     @Volatile private var currentRoomId: String = ""
     private var audioFocusRequest: Any? = null
+    private val speakerRequestSeq = AtomicInteger(0)
+    private val audioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "RealVoipAudioRoute").apply { isDaemon = true }
+    }
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
@@ -128,13 +134,35 @@ object RealVoipEngine {
 
     /**
      * Route 1-to-1 communication audio across Speaker / Earpiece / Wired Headset / Bluetooth.
+     * Executed strictly off the main UI thread to prevent AudioService binder stalls / ANRs.
      */
     fun applyCommunicationRoute(context: Context, speakerOn: Boolean) {
+        val appCtx = context.applicationContext ?: context
+        val seq = speakerRequestSeq.incrementAndGet()
+        audioExecutor.execute {
+            if (seq != speakerRequestSeq.get()) return@execute
+            applyCommunicationRouteInternal(appCtx, speakerOn)
+        }
+    }
+
+    fun syncRouteOnlyAsync(context: Context, speakerOn: Boolean) {
+        isSpeaker.set(speakerOn)
+        if (!hasActiveSession.get()) return
+        val appCtx = context.applicationContext ?: context
+        val seq = speakerRequestSeq.incrementAndGet()
+        audioExecutor.execute {
+            if (seq != speakerRequestSeq.get()) return@execute
+            applyCommunicationRouteInternal(appCtx, speakerOn)
+        }
+    }
+
+    private fun applyCommunicationRouteInternal(context: Context, speakerOn: Boolean) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
             if (hasActiveSession.get() && am.mode != AudioManager.MODE_IN_COMMUNICATION) {
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
             }
+            var handledModernRoute = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devices = am.availableCommunicationDevices
                 val btOrWired = if (hasBluetoothConnectPermission(context)) {
@@ -159,12 +187,21 @@ object RealVoipEngine {
                     else -> devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
                 }
                 if (chosen != null) {
-                    val ok = am.setCommunicationDevice(chosen)
-                    Log.d(TAG, "[AUDIO-ROUTE] setCommunicationDevice(${chosen.type}:${chosen.productName}) -> ok=$ok")
+                    val currentDev = try { am.communicationDevice } catch (_: Throwable) { null }
+                    if (currentDev == null || currentDev.id != chosen.id) {
+                        val ok = am.setCommunicationDevice(chosen)
+                        Log.d(TAG, "[AUDIO-ROUTE] setCommunicationDevice(${chosen.type}:${chosen.productName}) -> ok=$ok")
+                    }
+                    handledModernRoute = true
                 }
             }
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = speakerOn
+            if (!handledModernRoute) {
+                @Suppress("DEPRECATION")
+                if (am.isSpeakerphoneOn != speakerOn) {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = speakerOn
+                }
+            }
         } catch (e: Throwable) {
             Log.w(TAG, "applyCommunicationRoute warning: ${e.message}")
         }
@@ -205,9 +242,9 @@ object RealVoipEngine {
         isOutgoing: Boolean,
         speakerOn: Boolean = true
     ) {
+        val appCtx = context.applicationContext ?: context
         if (hasActiveSession.get() && currentRoomId == roomId && roomId.isNotEmpty()) {
-            applyCommunicationRoute(context, isSpeaker.get())
-            logAudioState(context, "startVoipSession_reuse")
+            applyCommunicationRoute(appCtx, isSpeaker.get())
             return
         }
         currentRoomId = roomId
@@ -217,16 +254,25 @@ object RealVoipEngine {
 
         notifyVoipCallSessionChanged(true)
 
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        requestVoiceAudioFocus(audioManager)
-        try {
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            audioManager?.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.85f)
-            applyCommunicationRoute(context, speakerOn)
-            logAudioState(context, "startVoipSession(outgoing=$isOutgoing,speaker=$speakerOn)")
-        } catch (e: Exception) {
-            Log.w(TAG, "startVoipSession warning: ${e.message}")
+        val seq = speakerRequestSeq.incrementAndGet()
+        audioExecutor.execute {
+            val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            requestVoiceAudioFocus(audioManager)
+            try {
+                if (audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+                if (audioManager?.isMicrophoneMute == true) {
+                    audioManager.isMicrophoneMute = false
+                }
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.85f)
+                if (seq == speakerRequestSeq.get()) {
+                    applyCommunicationRouteInternal(appCtx, speakerOn)
+                }
+                logAudioState(appCtx, "startVoipSession(outgoing=$isOutgoing,speaker=$speakerOn)")
+            } catch (e: Throwable) {
+                Log.w(TAG, "startVoipSession warning: ${e.message}")
+            }
         }
     }
 
@@ -234,30 +280,33 @@ object RealVoipEngine {
      * Prepare Watch-Party audio environment without breaking USAGE_MEDIA video playback.
      */
     fun ensureWatchPartyAudioReady(context: Context, speakerOn: Boolean = true) {
-        try {
-            hasActiveSession.set(false)
-            currentRoomId = ""
-            isSpeaker.set(speakerOn)
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (audioManager != null) {
-                if (audioManager.mode != AudioManager.MODE_NORMAL) {
-                    audioManager.mode = AudioManager.MODE_NORMAL
+        val appCtx = context.applicationContext ?: context
+        hasActiveSession.set(false)
+        currentRoomId = ""
+        isSpeaker.set(speakerOn)
+        audioExecutor.execute {
+            try {
+                val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audioManager != null) {
+                    if (audioManager.mode != AudioManager.MODE_NORMAL) {
+                        audioManager.mode = AudioManager.MODE_NORMAL
+                    }
+                    if (audioManager.isMicrophoneMute) {
+                        audioManager.isMicrophoneMute = false
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        try {
+                            if (audioManager.communicationDevice != null) {
+                                audioManager.clearCommunicationDevice()
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
                 }
-                if (audioManager.isMicrophoneMute) {
-                    audioManager.isMicrophoneMute = false
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    try {
-                        if (audioManager.communicationDevice != null) {
-                            audioManager.clearCommunicationDevice()
-                        }
-                    } catch (_: Throwable) {}
-                }
-                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
+                logAudioState(appCtx, "ensureWatchPartyAudioReady(speaker=$speakerOn)")
+            } catch (e: Throwable) {
+                Log.w(TAG, "ensureWatchPartyAudioReady warning: ${e.message}")
             }
-            logAudioState(context, "ensureWatchPartyAudioReady(speaker=$speakerOn)")
-        } catch (e: Throwable) {
-            Log.w(TAG, "ensureWatchPartyAudioReady warning: ${e.message}")
         }
     }
 
@@ -265,19 +314,24 @@ object RealVoipEngine {
      * Unmute hardware mic and confirm audible communication volumes & route.
      */
     fun ensureAudioCaptureStarted(context: Context) {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        try {
-            if (hasActiveSession.get() && audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-            audioManager?.isMicrophoneMute = false
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.85f)
-            ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
-            if (hasActiveSession.get()) {
-                applyCommunicationRoute(context, isSpeaker.get())
-            }
-            logAudioState(context, "ensureAudioCaptureStarted")
-        } catch (_: Exception) {}
+        val appCtx = context.applicationContext ?: context
+        audioExecutor.execute {
+            val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            try {
+                if (hasActiveSession.get() && audioManager != null && audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+                if (audioManager?.isMicrophoneMute == true) {
+                    audioManager.isMicrophoneMute = false
+                }
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_VOICE_CALL, 0.85f)
+                ensureStreamVolumeAudible(audioManager, AudioManager.STREAM_MUSIC, 0.75f)
+                if (hasActiveSession.get()) {
+                    applyCommunicationRouteInternal(appCtx, isSpeaker.get())
+                }
+                logAudioState(appCtx, "ensureAudioCaptureStarted")
+            } catch (_: Throwable) {}
+        }
     }
 
     /**
@@ -292,16 +346,24 @@ object RealVoipEngine {
      * Switch Speaker / Earpiece / Bluetooth cleanly via both AudioManager and Agora RTC Engine.
      */
     fun setSpeaker(context: Context, speaker: Boolean) {
+        val appCtx = context.applicationContext ?: context
         isSpeaker.set(speaker)
-        try {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            audioManager?.isMicrophoneMute = false
-            if (hasActiveSession.get()) {
-                applyCommunicationRoute(context, speaker)
+        val seq = speakerRequestSeq.incrementAndGet()
+        audioExecutor.execute {
+            try {
+                val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audioManager?.isMicrophoneMute == true) {
+                    audioManager.isMicrophoneMute = false
+                }
+                if (seq == speakerRequestSeq.get() && hasActiveSession.get()) {
+                    applyCommunicationRouteInternal(appCtx, speaker)
+                }
+                logAudioState(appCtx, "setSpeaker($speaker)")
+            } catch (e: Throwable) {
+                Log.w(TAG, "setSpeaker warning: ${e.message}")
             }
-            logAudioState(context, "setSpeaker($speaker)")
-        } catch (_: Throwable) {}
-        ZegoCallManager.setSpeakerEnabled(context, speaker)
+        }
+        ZegoCallManager.setSpeakerEnabled(appCtx, speaker)
     }
 
     /**
@@ -313,27 +375,31 @@ object RealVoipEngine {
             Log.d(TAG, "stopVoipSession skipped for non-active room=$onlyIfRoomId (active=$currentRoomId)")
             return
         }
+        val appCtx = context.applicationContext ?: context
         val wasActive = hasActiveSession.getAndSet(false)
         isMuted.set(false)
         isSpeaker.set(false)
         currentRoomId = ""
+        speakerRequestSeq.incrementAndGet()
 
-        try {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            abandonVoiceAudioFocus(audioManager)
-            if (!ZegoCallManager.isRoomActive()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    try { audioManager?.clearCommunicationDevice() } catch (_: Throwable) {}
+        audioExecutor.execute {
+            try {
+                val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                abandonVoiceAudioFocus(audioManager)
+                if (!ZegoCallManager.isRoomActive()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        try { audioManager?.clearCommunicationDevice() } catch (_: Throwable) {}
+                    }
+                    audioManager?.mode = AudioManager.MODE_NORMAL
+                    @Suppress("DEPRECATION")
+                    audioManager?.isSpeakerphoneOn = false
                 }
-                audioManager?.mode = AudioManager.MODE_NORMAL
-                @Suppress("DEPRECATION")
-                audioManager?.isSpeakerphoneOn = false
-            }
-            audioManager?.isMicrophoneMute = false
-            if (wasActive) {
-                notifyVoipCallSessionChanged(false)
-            }
-            logAudioState(context, "stopVoipSession")
-        } catch (_: Exception) {}
+                audioManager?.isMicrophoneMute = false
+                if (wasActive) {
+                    notifyVoipCallSessionChanged(false)
+                }
+                logAudioState(appCtx, "stopVoipSession")
+            } catch (_: Throwable) {}
+        }
     }
 }

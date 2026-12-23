@@ -7,9 +7,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import com.almahala.admin.model.AdminBroadcast
 import com.almahala.admin.model.AdminCallActivity
 import com.almahala.admin.model.AdminCallRecordItem
@@ -2413,6 +2417,247 @@ object AdminApiClient {
         return name to size
     }
 
+    data class AutoRomMetadataResult(
+        val suggestedTitle: String,
+        val coverUri: Uri?,
+        val coverFileName: String
+    )
+
+    fun cleanGameTitleFromFilename(rawName: String, fallbackFolderName: String = ""): String {
+        val baseNoExt = rawName.substringAfterLast('/').substringAfterLast('\\')
+            .substringBeforeLast('.', rawName)
+            .trim()
+        val genericNames = setOf("track01", "track 01", "track_01", "game", "rom", "disc1", "disc 1", "disk1", "cd1", "data", "image", "ps1_file")
+        val sourceName = if (baseNoExt.lowercase() in genericNames && fallbackFolderName.isNotBlank()) {
+            fallbackFolderName.trim()
+        } else {
+            baseNoExt
+        }
+        var cleaned = sourceName
+            .replace(Regex("\\([^)]*\\)"), " ")
+            .replace(Regex("\\[[^\\]]*\\]"), " ")
+            .replace(Regex("[._]+"), " ")
+            .replace(Regex("\\s*-\\s*$"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isBlank()) {
+            cleaned = sourceName.replace(Regex("[._]+"), " ").replace(Regex("\\s+"), " ").trim()
+        }
+        return cleaned.take(100)
+    }
+
+    fun extractGameMetadataAndCoverFromRom(
+        context: Context,
+        romUri: Uri,
+        fileName: String
+    ): AutoRomMetadataResult {
+        val appCtx = context.applicationContext ?: context
+        val imageExts = setOf("jpg", "jpeg", "png", "webp")
+        var folderHint = ""
+        val maxCoverBytes = 10L * 1024L * 1024L
+
+        fun imagePriorityScore(entryName: String): Int {
+            val low = entryName.substringAfterLast('/').substringAfterLast('\\').lowercase()
+            return when {
+                low.contains("cover") || low.contains("front") || low.contains("boxart") || low.contains("box") -> 0
+                low.contains("poster") || low.contains("folder") || low.contains("thumb") -> 1
+                else -> 2
+            }
+        }
+
+        fun saveCoverBytes(bytes: ByteArray, suggestedName: String): Pair<Uri, String>? {
+            if (bytes.size < 128 || bytes.size > maxCoverBytes) return null
+            val ext = suggestedName.substringAfterLast('.', "jpg").lowercase().let {
+                if (it in imageExts) it else "jpg"
+            }
+            val dir = File(appCtx.cacheDir, "auto_covers").apply { if (!exists()) mkdirs() }
+            dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(15)?.forEach {
+                runCatching { it.delete() }
+            }
+            val cleanOutName = "cover_${System.currentTimeMillis()}.$ext"
+            val outFile = File(dir, cleanOutName)
+            FileOutputStream(outFile).use { it.write(bytes) }
+            return Uri.fromFile(outFile) to cleanOutName
+        }
+
+        fun copyUriToAutoCover(srcUri: Uri, suggestedName: String): Pair<Uri, String>? {
+            return runCatching {
+                appCtx.contentResolver.openInputStream(srcUri)?.use { input ->
+                    val buffer = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read == -1) break
+                        total += read
+                        if (total > maxCoverBytes) return@runCatching null
+                        buffer.write(chunk, 0, read)
+                    }
+                    saveCoverBytes(buffer.toByteArray(), suggestedName)
+                }
+            }.getOrNull()
+        }
+
+        var foundCover: Pair<Uri, String>? = null
+
+        // Derive folder hint from file path / DocumentId
+        val docId = runCatching {
+            if (DocumentsContract.isDocumentUri(appCtx, romUri)) DocumentsContract.getDocumentId(romUri) else null
+        }.getOrNull()
+        if (!docId.isNullOrBlank()) {
+            val pathPart = docId.substringAfter(':', docId).trimEnd('/')
+            val parent = pathPart.substringBeforeLast('/', "")
+            if (parent.isNotBlank()) {
+                folderHint = parent.substringAfterLast('/')
+            }
+        } else if ("file".equals(romUri.scheme, ignoreCase = true)) {
+            folderHint = File(romUri.path.orEmpty()).parentFile?.name.orEmpty()
+        }
+
+        // 1) Look inside .zip ROM archives (random-access ZipFile via /proc/self/fd first for instant lookup on 400MB+ files)
+        if (fileName.lowercase().endsWith(".zip")) {
+            runCatching {
+                appCtx.contentResolver.openFileDescriptor(romUri, "r")?.use { pfd ->
+                    val fdPath = "/proc/self/fd/${pfd.fd}"
+                    ZipFile(fdPath).use { zf ->
+                        val best = zf.entries().asSequence()
+                            .filter { e ->
+                                !e.isDirectory &&
+                                    e.size in 128L..maxCoverBytes &&
+                                    e.name.substringAfterLast('.', "").lowercase() in imageExts
+                            }
+                            .minByOrNull { imagePriorityScore(it.name) }
+                        if (best != null) {
+                            val bytes = zf.getInputStream(best).use { it.readBytes() }
+                            foundCover = saveCoverBytes(bytes, best.name.substringAfterLast('/').substringAfterLast('\\'))
+                        }
+                    }
+                }
+            }
+            if (foundCover == null) {
+                // Bounded ZipInputStream fallback only if /proc/self/fd failed (reads up to 64 entries / small archives)
+                runCatching {
+                    appCtx.contentResolver.openInputStream(romUri)?.use { rawIn ->
+                        ZipInputStream(rawIn.buffered()).use { zis ->
+                            var checked = 0
+                            var entry = zis.nextEntry
+                            while (entry != null && checked < 64) {
+                                checked++
+                                val ext = entry.name.substringAfterLast('.', "").lowercase()
+                                if (!entry.isDirectory && ext in imageExts && entry.size <= maxCoverBytes) {
+                                    val bytes = zis.readBytes()
+                                    foundCover = saveCoverBytes(bytes, entry.name.substringAfterLast('/').substringAfterLast('\\'))
+                                    if (foundCover != null) break
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Direct File sibling folder lookup (if file:// or /storage path exposed)
+        if (foundCover == null && "file".equals(romUri.scheme, ignoreCase = true)) {
+            runCatching {
+                val parentDir = File(romUri.path.orEmpty()).parentFile
+                if (parentDir != null && parentDir.isDirectory) {
+                    val siblingImg = parentDir.listFiles()
+                        ?.filter { it.isFile && it.length() in 128L..maxCoverBytes && it.extension.lowercase() in imageExts }
+                        ?.minByOrNull { imagePriorityScore(it.name) }
+                    if (siblingImg != null) {
+                        foundCover = copyUriToAutoCover(Uri.fromFile(siblingImg), siblingImg.name)
+                    }
+                }
+            }
+        }
+
+        // 3) External storage sibling folder lookup via docId path OR MediaStore.Images matching same folder
+        if (foundCover == null && !docId.isNullOrBlank()) {
+            val rawRelPath = docId.substringAfter(':', "")
+            val relParent = rawRelPath.substringBeforeLast('/', "")
+            if (relParent.isNotBlank()) {
+                // Try direct filesystem access first if user granted storage or public Download/Games dir is readable
+                runCatching {
+                    val candidateDirs = listOf(
+                        File("/storage/emulated/0/$relParent"),
+                        File(relParent)
+                    )
+                    for (dir in candidateDirs) {
+                        if (dir.isDirectory) {
+                            val imgFile = dir.listFiles()
+                                ?.filter { it.isFile && it.length() in 128L..maxCoverBytes && it.extension.lowercase() in imageExts }
+                                ?.minByOrNull { imagePriorityScore(it.name) }
+                            if (imgFile != null) {
+                                foundCover = copyUriToAutoCover(Uri.fromFile(imgFile), imgFile.name)
+                                if (foundCover != null) break
+                            }
+                        }
+                    }
+                }
+
+                // Try MediaStore.Images query filtered to matching RELATIVE_PATH (Android 10+) or DATA prefix
+                if (foundCover == null) {
+                    runCatching {
+                        val proj = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.RELATIVE_PATH, MediaStore.Images.Media.SIZE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.DATA, MediaStore.Images.Media.SIZE)
+                        }
+                        val folderSuffix = "${relParent.trimEnd('/')}/"
+                        val matches = mutableListOf<Triple<Uri, String, Int>>()
+                        appCtx.contentResolver.query(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            proj,
+                            null,
+                            null,
+                            "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+                        )?.use { c ->
+                            val idCol = c.getColumnIndex(MediaStore.Images.Media._ID)
+                            val nameCol = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                            val sizeCol = c.getColumnIndex(MediaStore.Images.Media.SIZE)
+                            val pathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                c.getColumnIndex(MediaStore.Images.Media.DATA)
+                            }
+                            while (c.moveToNext()) {
+                                val pathVal = if (pathCol >= 0) c.getString(pathCol).orEmpty() else ""
+                                val isSameFolder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    pathVal.equals(folderSuffix, ignoreCase = true) || pathVal.trimEnd('/').endsWith("/${relParent.substringAfterLast('/')}", ignoreCase = true)
+                                } else {
+                                    File(pathVal).parentFile?.absolutePath?.endsWith(relParent, ignoreCase = true) == true
+                                }
+                                if (isSameFolder && idCol >= 0) {
+                                    val imgName = if (nameCol >= 0) c.getString(nameCol).orEmpty() else "cover.jpg"
+                                    val imgSize = if (sizeCol >= 0) c.getLong(sizeCol) else 1024L
+                                    if (imgSize in 128L..maxCoverBytes) {
+                                        val contentUri = android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(idCol))
+                                        matches.add(Triple(contentUri, imgName, imagePriorityScore(imgName)))
+                                    }
+                                }
+                            }
+                        }
+                        val bestMatch = matches.minByOrNull { it.third }
+                        if (bestMatch != null) {
+                            foundCover = copyUriToAutoCover(bestMatch.first, bestMatch.second)
+                        }
+                    }
+                }
+            }
+        }
+
+        val cleanTitle = cleanGameTitleFromFilename(fileName, folderHint)
+        return AutoRomMetadataResult(
+            suggestedTitle = cleanTitle,
+            coverUri = foundCover?.first,
+            coverFileName = foundCover?.second.orEmpty()
+        )
+    }
+
     private fun parsePs1Game(context: Context, o: JSONObject): AdminPs1GameItem {
         val rawCover = o.optString("cover_url").ifBlank { o.optString("coverUrl") }
         val rawRom = o.optString("rom_url").ifBlank { o.optString("romUrl") }
@@ -2502,35 +2747,51 @@ object AdminApiClient {
         gameId: String,
         callback: (success: Boolean, error: String?) -> Unit
     ) {
-        val token = getAuthToken(context)
+        val appCtx = context.applicationContext ?: context
+        val token = getAuthToken(appCtx)
         if (token.isNullOrBlank()) {
             callback(false, "انتهت جلسة المدير")
             return
         }
-        val baseUrl = getBaseUrl(context).trimEnd('/')
-        val req = Request.Builder()
-            .url("$baseUrl/api/admin/ps1-games/${URLEncoder.encode(gameId, "UTF-8")}")
-            .addHeader("Authorization", "Bearer $token")
-            .addHeader("X-Admin-App", "true")
-            .delete()
-            .build()
+        val primaryBase = getBaseUrl(appCtx).trimEnd('/')
 
-        httpClient.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(false, "تعذر الحذف: ${e.message ?: "خطأ"}") }
-            }
+        fun runDelete(baseUrl: String, allowFallback: Boolean) {
+            val req = Request.Builder()
+                .url("$baseUrl/api/admin/ps1-games/${URLEncoder.encode(gameId, "UTF-8")}")
+                .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                .addHeader("Cache-Control", "no-cache")
+                .addHeader("Authorization", "Bearer $token")
+                .addHeader("X-Admin-App", "true")
+                .delete()
+                .build()
 
-            override fun onResponse(call: Call, response: Response) {
-                val raw = response.use { it.body?.string() ?: "{}" }
-                if (response.isSuccessful) {
-                    mainHandler.post { callback(true, null) }
-                } else {
-                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
-                        .ifBlank { "فشل حذف اللعبة (${response.code})" }
-                    mainHandler.post { callback(false, err) }
+            httpClient.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (allowFallback && !baseUrl.equals(DEFAULT_BASE_URL, ignoreCase = true)) {
+                        runDelete(DEFAULT_BASE_URL, false)
+                        return
+                    }
+                    mainHandler.post { callback(false, "تعذر الحذف: ${e.message ?: "خطأ"}") }
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    val raw = response.use { it.body?.string() ?: "{}" }
+                    if (response.isSuccessful) {
+                        mainHandler.post { callback(true, null) }
+                    } else {
+                        if (allowFallback && (response.code == 404 || response.code >= 500) && !baseUrl.equals(DEFAULT_BASE_URL, ignoreCase = true)) {
+                            runDelete(DEFAULT_BASE_URL, false)
+                            return
+                        }
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل حذف اللعبة (${response.code})" }
+                        mainHandler.post { callback(false, err) }
+                    }
+                }
+            })
+        }
+
+        runDelete(primaryBase, true)
     }
 
     fun publishPs1Game(

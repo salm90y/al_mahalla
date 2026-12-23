@@ -94,8 +94,14 @@ fun setMuted(muted: Boolean) {
     @Synchronized
 fun stop() {
         isPlaying = false
-        audioThread?.interrupt()
+        val t = audioThread
         audioThread = null
+        t?.interrupt()
+        try {
+            if (t != null && Thread.currentThread() !== t) {
+                t.join(250)
+            }
+        } catch (_: InterruptedException) {}
         try {
             audioTrack?.pause()
             audioTrack?.flush()

@@ -17,10 +17,12 @@ class CoreManager(private val context: Context) {
      * (PS1, Sega Genesis/Mega Drive, SNES, NES, GBA, or custom) and loads it
      * only when a game is actually started.
      */
+    @Synchronized
     fun loadCore(
         customCoreUrl: String = "",
         emulatorId: String = "ps1",
-        coreFileName: String = "pcsx_rearmed_libretro_android.so"
+        coreFileName: String = "pcsx_rearmed_libretro_android.so",
+        onStatus: ((String) -> Unit)? = null
     ): Boolean {
         lastUserError = ""
         val cleanEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }
@@ -67,7 +69,10 @@ class CoreManager(private val context: Context) {
             var assetExtracted = false
             try {
                 context.assets.open(assetName).use { input ->
-                    FileOutputStream(packagedCore).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+                    val part = File(coreDir, "$cleanCoreName.part")
+                    FileOutputStream(part).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+                    if (packagedCore.exists()) packagedCore.delete()
+                    part.renameTo(packagedCore)
                 }
                 packagedCore.setReadable(true, false)
                 packagedCore.setExecutable(true, false)
@@ -76,9 +81,10 @@ class CoreManager(private val context: Context) {
                 // Not in assets - download on demand
             }
             if (!assetExtracted) {
+                onStatus?.invoke("جاري تحميل محرك ${cleanEmuId.uppercase()}...")
                 val success = downloadCoreSync(packagedCore, abi, customCoreUrl, cleanEmuId, cleanCoreName)
                 if (!success) {
-                    lastUserError = "جاري تحميل محرك ${cleanEmuId.uppercase()} لأول مرة، يرجى التحقق من اتصال الإنترنت"
+                    lastUserError = "تعذر تحميل محرك ${cleanEmuId.uppercase()} — يرجى التحقق من اتصال الإنترنت"
                     return false
                 }
             }
@@ -89,11 +95,18 @@ class CoreManager(private val context: Context) {
             return false
         }
         isCoreLoaded = NativeCoreBridge.safeLoadCore(packagedCore.absolutePath)
-        if (!isCoreLoaded && customCoreUrl.isNotBlank()) {
-            // Custom core failed (possibly wrong ABI) — re-fetch exact matching ABI from Libretro buildbot
+        if (!isCoreLoaded) {
+            // Core might be corrupted or wrong ABI; delete and re-download clean copy
+            onStatus?.invoke("جاري تحديث محرك ${cleanEmuId.uppercase()}...")
             runCatching { packagedCore.delete() }
-            if (downloadCoreSync(packagedCore, abi, "", cleanEmuId, cleanCoreName)) {
+            if (downloadCoreSync(packagedCore, abi, customCoreUrl, cleanEmuId, cleanCoreName)) {
                 isCoreLoaded = NativeCoreBridge.safeLoadCore(packagedCore.absolutePath)
+            }
+            if (!isCoreLoaded && customCoreUrl.isNotBlank()) {
+                runCatching { packagedCore.delete() }
+                if (downloadCoreSync(packagedCore, abi, "", cleanEmuId, cleanCoreName)) {
+                    isCoreLoaded = NativeCoreBridge.safeLoadCore(packagedCore.absolutePath)
+                }
             }
         }
         if (isCoreLoaded) {
@@ -104,6 +117,32 @@ class CoreManager(private val context: Context) {
         }
         return isCoreLoaded
     }
+
+    private fun openStreamWithRedirects(urlStr: String): java.io.InputStream {
+        var currentUrl = urlStr
+        repeat(4) {
+            val conn = (java.net.URL(currentUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 30000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "AlMahala-RetroPlayer/1.0")
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                conn.disconnect()
+                if (loc.isBlank()) throw java.io.IOException("Redirect location empty ($code)")
+                currentUrl = java.net.URL(java.net.URL(currentUrl), loc).toString()
+            } else if (code in 200..299) {
+                return conn.inputStream
+            } else {
+                conn.disconnect()
+                throw java.io.IOException("HTTP $code")
+            }
+        }
+        throw java.io.IOException("Too many redirects")
+    }
+
     private fun downloadCoreSync(
         targetFile: File,
         abi: String,
@@ -124,46 +163,46 @@ class CoreManager(private val context: Context) {
         }.distinct()
 
         for (urlStr in candidates) {
+            val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
             try {
-                val url = java.net.URL(urlStr)
-                val conn = url.openConnection()
-                conn.connectTimeout = 15000
-                conn.readTimeout = 30000
                 val isRawSo = urlStr.substringBefore('?').lowercase().endsWith(".so")
-                if (isRawSo) {
-                    val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
-                    conn.getInputStream().use { input ->
-                        FileOutputStream(tempFile).use { out -> input.copyTo(out) }
-                    }
-                    if (tempFile.length() >= 100_000L) {
-                        if (targetFile.exists()) targetFile.delete()
-                        if (!tempFile.renameTo(targetFile)) {
-                            tempFile.copyTo(targetFile, overwrite = true)
-                            tempFile.delete()
-                        }
-                        targetFile.setReadable(true, false)
-                        targetFile.setExecutable(true, false)
-                        Log.i(tag, "Successfully fetched raw PS1 core from $urlStr")
-                        return true
+                openStreamWithRedirects(urlStr).use { inputStream ->
+                    if (isRawSo) {
+                        FileOutputStream(tempFile).use { out -> inputStream.copyTo(out) }
                     } else {
-                        tempFile.delete()
-                    }
-                } else {
-                    java.util.zip.ZipInputStream(conn.getInputStream()).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            if (entry.name.endsWith(".so")) {
-                                FileOutputStream(targetFile).use { out -> zis.copyTo(out) }
-                                targetFile.setReadable(true, false)
-                                targetFile.setExecutable(true, false)
-                                Log.i(tag, "Successfully fetched PS1 core from $urlStr (saving ~45MB APK space)")
-                                return true
+                        var extractedSo = false
+                        java.util.zip.ZipInputStream(inputStream.buffered()).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                if (!entry.isDirectory && entry.name.endsWith(".so", ignoreCase = true)) {
+                                    FileOutputStream(tempFile).use { out -> zis.copyTo(out) }
+                                    extractedSo = true
+                                    break
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
                             }
-                            entry = zis.nextEntry
+                        }
+                        if (!extractedSo) {
+                            runCatching { tempFile.delete() }
                         }
                     }
                 }
+                if (tempFile.isFile && tempFile.length() >= 80_000L) {
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!tempFile.renameTo(targetFile)) {
+                        tempFile.copyTo(targetFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                    targetFile.setReadable(true, false)
+                    targetFile.setExecutable(true, false)
+                    Log.i(tag, "Successfully fetched core from $urlStr (${targetFile.length()} bytes)")
+                    return true
+                } else {
+                    runCatching { tempFile.delete() }
+                }
             } catch (e: Exception) {
+                runCatching { tempFile.delete() }
                 Log.w(tag, "Could not fetch core from $urlStr, trying fallback... ${e.message}")
             }
         }
@@ -191,19 +230,22 @@ private fun selectSupportedAbi(): String {
             }
         }
     }
+    @Synchronized
     fun loadGame(
         romPath: String,
         customCoreUrl: String = "",
         emulatorId: String = "ps1",
-        coreFileName: String = "pcsx_rearmed_libretro_android.so"
+        coreFileName: String = "pcsx_rearmed_libretro_android.so",
+        onStatus: ((String) -> Unit)? = null
     ): Boolean {
         lastUserError = ""
         val cleanEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }
-        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(customCoreUrl, cleanEmuId, coreFileName)) {
+        onStatus?.invoke("جاري تهيئة المحرك...")
+        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(customCoreUrl, cleanEmuId, coreFileName, onStatus)) {
             return false
         }
         val file = File(romPath)
-        val minBytes = if (cleanEmuId == "ps1") 2352L else 1024L
+        val minBytes = if (cleanEmuId == "ps1") 2048L else 512L
         if (!file.isFile || file.length() < minBytes) {
             lastUserError = "ملف اللعبة غير صالح أو ناقص"
             return false
@@ -212,7 +254,7 @@ private fun selectSupportedAbi(): String {
         val actualPath = if (cleanEmuId == "ps1") {
             when (ext) {
                 "zip" -> {
-                    resolvePlayablePs1PathFromZip(file) ?: run {
+                    resolvePlayablePs1PathFromZip(file, onStatus) ?: run {
                         if (lastUserError.isBlank()) lastUserError = "لم يتم العثور على ملف تشغيل PS1 صالح داخل الأرشيف المضغوط"
                         return false
                     }
@@ -220,12 +262,14 @@ private fun selectSupportedAbi(): String {
                 "img", "bin" -> {
                     val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
                     if (!cue.isFile || cue.length() == 0L) {
-                        if (!createCueForRawPs1Image(file, cue)) {
-                            lastUserError = "تعذر إنشاء ملف CUE لصورة القرص"
-                            return false
+                        if (createCueForRawPs1Image(file, cue)) {
+                            cue.absolutePath
+                        } else {
+                            file.absolutePath
                         }
+                    } else {
+                        cue.absolutePath
                     }
-                    cue.absolutePath
                 }
                 "cue", "ccd", "iso", "chd", "pbp", "m3u" -> file.absolutePath
                 else -> {
@@ -236,16 +280,20 @@ private fun selectSupportedAbi(): String {
         } else {
             file.absolutePath
         }
+        onStatus?.invoke("جاري تشغيل اللعبة...")
         isGameLoaded = NativeCoreBridge.safeLoadGame(actualPath)
         if (!isGameLoaded) {
-            // Fallback to mock mode if native load fails
-            Log.w(tag, "Native load failed, falling back to mock mode.")
-            isGameLoaded = true
+            val nativeErr = NativeCoreBridge.lastError()
+            lastUserError = if (nativeErr.isNotBlank()) nativeErr else "تعذر تشغيل ملف اللعبة على هذا المحاكي"
+            Log.e(tag, "Native loadGame failed for $actualPath: $lastUserError")
         }
         return isGameLoaded
     }
 
-    private fun resolvePlayablePs1PathFromZip(zipFile: File): String? {
+    private fun resolvePlayablePs1PathFromZip(
+        zipFile: File,
+        onStatus: ((String) -> Unit)? = null
+    ): String? {
         return try {
             val safeFolderName = zipFile.nameWithoutExtension
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -261,26 +309,41 @@ private fun selectSupportedAbi(): String {
                     return null
                 }
                 val canonicalRoot = extractDir.canonicalPath + File.separator
-                java.util.zip.ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
-                    val buffer = ByteArray(32 * 1024)
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory) {
-                            val outFile = File(extractDir, entry.name)
-                            if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
-                                throw SecurityException("Unsafe zip entry: ${entry.name}")
-                            }
-                            outFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
-                            FileOutputStream(outFile).use { fos ->
+                val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "txt", "nfo")
+                onStatus?.invoke("جاري فك ضغط ملفات اللعبة...")
+                java.util.zip.ZipFile(zipFile).use { zf ->
+                    val entries = zf.entries().toList().filter { !it.isDirectory }
+                    val playableEntries = entries.filter {
+                        val ext = it.name.substringAfterLast('.', "").lowercase()
+                        ext !in imageExts
+                    }.ifEmpty { entries }
+                    val totalBytes = playableEntries.sumOf { it.size.coerceAtLeast(0L) }.coerceAtLeast(1L)
+                    var extractedBytes = 0L
+                    var lastReportPct = -1
+                    val buffer = ByteArray(64 * 1024)
+
+                    for (entry in playableEntries) {
+                        val normalizedName = entry.name.replace('\\', '/')
+                        val outFile = File(extractDir, normalizedName)
+                        if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
+                            throw SecurityException("Unsafe zip entry: ${entry.name}")
+                        }
+                        outFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                        zf.getInputStream(entry).use { zin ->
+                            java.io.BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { bos ->
                                 while (true) {
-                                    val count = zis.read(buffer)
+                                    val count = zin.read(buffer)
                                     if (count == -1) break
-                                    fos.write(buffer, 0, count)
+                                    bos.write(buffer, 0, count)
+                                    extractedBytes += count
+                                    val pct = ((extractedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                    if (pct != lastReportPct && (pct % 5 == 0 || pct == 100)) {
+                                        lastReportPct = pct
+                                        onStatus?.invoke("جاري فك ضغط اللعبة... $pct%")
+                                    }
                                 }
                             }
                         }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
                     }
                 }
                 runCatching { doneMarker.writeText("ok") }
@@ -295,7 +358,7 @@ private fun selectSupportedAbi(): String {
             val rawDisc = allExtracted
                 .filter {
                     (it.extension.equals("bin", ignoreCase = true) || it.extension.equals("img", ignoreCase = true)) &&
-                        it.length() >= 2352L
+                        it.length() >= 2048L
                 }
                 .maxByOrNull { it.length() }
             if (rawDisc != null) {
@@ -317,11 +380,16 @@ private fun selectSupportedAbi(): String {
 
     private fun createCueForRawPs1Image(imageFile: File, cueFile: File): Boolean {
         return try {
-            if (imageFile.length() % 2352L != 0L) return false
+            val len = imageFile.length()
+            val trackMode = when {
+                len > 0L && len % 2352L == 0L -> "MODE2/2352"
+                len > 0L && len % 2048L == 0L -> "MODE1/2048"
+                else -> return false
+            }
             val escaped = imageFile.name.replace("\"", "\\\"")
             cueFile.writeText(
                 "FILE \"$escaped\" BINARY\n" +
-                    "  TRACK 01 MODE2/2352\n" +
+                    "  TRACK 01 $trackMode\n" +
                     "    INDEX 01 00:00:00\n",
                 Charsets.US_ASCII
             )

@@ -609,6 +609,38 @@ object Ps1GamesManager {
         })
     }
 
+    fun ensurePs1BiosReadyBlocking(context: Context) {
+        if (hasLocalBios(context)) return
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/config").get()
+        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val bodyStr = resp.body?.string() ?: "{}"
+                val cfgObj = JSONObject(bodyStr).optJSONObject("config") ?: return@use
+                prefs(context).edit().putString(KEY_EMU_CONFIG, cfgObj.toString()).apply()
+                val cfg = getCachedEmulatorConfig(context)
+                if (cfg.autoSyncBios && cfg.biosUrl.isNotBlank()) {
+                    val safeBiosName = sanitizeFileName(cfg.biosFileName.ifBlank { "SCPH1001.BIN" }, ".BIN")
+                    val systemDir = File(context.filesDir, "system").apply { if (!exists()) mkdirs() }
+                    httpClient.newCall(Request.Builder().url(cfg.biosUrl).get().build()).execute().use { bResp ->
+                        if (bResp.isSuccessful) {
+                            val bytes = bResp.body?.bytes()
+                            if (bytes != null && bytes.size >= 256) {
+                                saveBiosWithAliases(systemDir, safeBiosName, "ps1", bytes)
+                                val sig = "${cfg.biosUrl}|${cfg.biosFileSize}|${cfg.updatedAt}"
+                                prefs(context).edit().putString(KEY_SYNCED_BIOS_SIG, sig).apply()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun saveBiosWithAliases(
         sysDir: File,
         safeName: String,

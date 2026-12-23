@@ -74,7 +74,6 @@ import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
 import com.almahala.netplay.ui.GameSurfaceView
-import com.almahala.netplay.ui.VirtualTouchOverlayView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -171,36 +170,23 @@ fun Ps1GamesRoomScreen(
     val gamepadManager = remember { GamepadManager() }
 
     var isEmulatorLoading by remember { mutableStateOf(false) }
+    var loadingStatusText by remember { mutableStateOf("جاري تجهيز المحاكي...") }
     var isGameRunning by remember { mutableStateOf(false) }
     var runningGameId by remember { mutableStateOf<String?>(null) }
     var emulatorErrorText by remember { mutableStateOf("") }
     var isGameMuted by remember { mutableStateOf(false) }
     var gameVolume by remember { mutableFloatStateOf(emulatorConfig.defaultVolume.coerceIn(0f, 1f)) }
 
-    // Virtual Gamepad Customization & Combined Touch Input State
+    // Gamepad Customization State (Clean display: physical controllers + dedicated التحكم tab, no screen clutter)
     var showTouchControls by remember { mutableStateOf(true) }
     var dpadScale by remember { mutableFloatStateOf(1.0f) }
     var actionScale by remember { mutableFloatStateOf(1.0f) }
     var controlsAlpha by remember { mutableFloatStateOf(0.75f) }
     var hapticEnabled by remember { mutableStateOf(emulatorConfig.hapticsDefault) }
-    var touchOverlayRef by remember { mutableStateOf<VirtualTouchOverlayView?>(null) }
-    var overlayTouchMask by remember { mutableIntStateOf(0) }
     var panelTouchMask by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(overlayTouchMask, panelTouchMask) {
-        gamepadManager.updateTouchMask(overlayTouchMask or panelTouchMask)
-    }
-
-    // Push live gamepad settings into the native overlay view
-    LaunchedEffect(touchOverlayRef, showTouchControls, dpadScale, actionScale, controlsAlpha, hapticEnabled, isGameRunning) {
-        touchOverlayRef?.let { overlay ->
-            overlay.isControlsVisible = isGameRunning && showTouchControls
-            overlay.dpadScale = dpadScale
-            overlay.actionScale = actionScale
-            overlay.controlsAlpha = controlsAlpha
-            overlay.hapticEnabled = hapticEnabled
-            overlay.refreshLayout()
-        }
+    LaunchedEffect(panelTouchMask) {
+        gamepadManager.updateTouchMask(panelTouchMask)
     }
 
     LaunchedEffect(gameVolume, isGameMuted, isGameRunning) {
@@ -234,31 +220,40 @@ fun Ps1GamesRoomScreen(
         isGameRunning = false
         isFullscreenPlay = false
         runningGameId = null
-        overlayTouchMask = 0
         panelTouchMask = 0
         gamepadManager.updateTouchMask(0)
-        runCatching { audioPlayer.stop() }
-        runCatching { coreManager.unload() }
+        coroutineScope.launch(Dispatchers.IO) {
+            runCatching { audioPlayer.stop() }
+            runCatching { coreManager.unload() }
+        }
     }
 
     fun startEmbeddedGame(game: Ps1GameItem) {
+        if (isEmulatorLoading) return
         if (!game.isDownloaded || game.localPath.isBlank() || !File(game.localPath).exists()) {
             Toast.makeText(context, "يرجى تحميل اللعبة أولاً من متجر الألعاب", Toast.LENGTH_SHORT).show()
             return
         }
         selectedGame = game
         emulatorErrorText = ""
+        loadingStatusText = "جاري تجهيز ملفات اللعبة..."
         isEmulatorLoading = true
         val targetPlatformId = game.platform.trim().lowercase().ifBlank { "ps1" }
         val matchedEmu = emulatorsList.firstOrNull { it.id.equals(targetPlatformId, true) }
             ?: Ps1GamesManager.getBuiltinEmulators().firstOrNull { it.id.equals(targetPlatformId, true) }
+        val wasRunning = isGameRunning
+        isGameRunning = false
+        runningGameId = null
         coroutineScope.launch {
-            if (isGameRunning) {
-                isGameRunning = false
-                runCatching { audioPlayer.stop() }
-                runCatching { coreManager.unload() }
-            }
             val (loaded, errMsg) = withContext(Dispatchers.IO) {
+                if (wasRunning) {
+                    runCatching { audioPlayer.stop() }
+                    runCatching { coreManager.unload() }
+                }
+                if (targetPlatformId == "ps1" || matchedEmu?.requiresBios == true) {
+                    withContext(Dispatchers.Main) { loadingStatusText = "جاري فحص ملفات النظام (BIOS)..." }
+                    Ps1GamesManager.ensurePs1BiosReadyBlocking(context)
+                }
                 val cfg = Ps1GamesManager.getCachedEmulatorConfig(context)
                 val coreUrl = matchedEmu?.coreUrl?.takeIf { it.isNotBlank() }
                     ?: if (targetPlatformId == "ps1") cfg.coreUrl else ""
@@ -268,7 +263,12 @@ fun Ps1GamesRoomScreen(
                     romPath = game.localPath,
                     customCoreUrl = coreUrl,
                     emulatorId = targetPlatformId,
-                    coreFileName = coreFile
+                    coreFileName = coreFile,
+                    onStatus = { status ->
+                        coroutineScope.launch(Dispatchers.Main) {
+                            loadingStatusText = status
+                        }
+                    }
                 )
                 ok to coreManager.getLastError()
             }
@@ -283,7 +283,7 @@ fun Ps1GamesRoomScreen(
                 }
                 Toast.makeText(context, "تم تشغيل «${game.title}»", Toast.LENGTH_SHORT).show()
             } else {
-                emulatorErrorText = errMsg.ifBlank { "تعذر تشغيل اللعبة. تأكد من جاهزية المحرك واتصال الإنترنت." }
+                emulatorErrorText = errMsg.ifBlank { "تعذر تشغيل اللعبة. تأكد من صيغة الملف وجاهزية المحرك." }
                 Toast.makeText(context, emulatorErrorText, Toast.LENGTH_LONG).show()
             }
         }
@@ -849,7 +849,15 @@ fun Ps1GamesRoomScreen(
 
     DisposableEffect(roomId, zegoAudioRoomId) {
         onDispose {
-            stopEmbeddedGame()
+            isGameRunning = false
+            isFullscreenPlay = false
+            runningGameId = null
+            panelTouchMask = 0
+            gamepadManager.updateTouchMask(0)
+            Thread {
+                runCatching { audioPlayer.stop() }
+                runCatching { coreManager.unload() }
+            }.start()
             activeDownloadCalls.values.forEach { runCatching { it.cancel() } }
             activeDownloadCalls.clear()
             remoteProtectedRoomUsers.clear()
@@ -949,22 +957,16 @@ fun Ps1GamesRoomScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
 
-                // 2. EXACT SAME ROUNDED 24.dp TOP STAGE — EMBEDDED PS1 EMULATOR OR PREVIEW
+                // 2. CLEAN TOP GAME DISPLAY STAGE — ZERO BUTTONS OR TOUCH OVERLAYS ON VIDEO SCREEN
                 Ps1EmbeddedStageBox(
                     selectedGame = selectedGame,
                     isGameRunning = isGameRunning,
                     isEmulatorLoading = isEmulatorLoading,
+                    loadingStatusText = loadingStatusText,
                     isFullscreenPlay = isFullscreenPlay,
                     emulatorErrorText = emulatorErrorText,
                     height = playerHeight,
                     isDark = isDark,
-                    showTouchControls = showTouchControls,
-                    dpadScale = dpadScale,
-                    actionScale = actionScale,
-                    controlsAlpha = controlsAlpha,
-                    hapticEnabled = hapticEnabled,
-                    onOverlayCreated = { touchOverlayRef = it },
-                    onTouchMaskChanged = { overlayTouchMask = it },
                     onPlayClick = {
                         val game = selectedGame
                         if (game != null && game.isDownloaded) {
@@ -975,14 +977,61 @@ fun Ps1GamesRoomScreen(
                             isDownloadCatalogOpen = true
                         }
                     },
-                    onStopClick = { stopEmbeddedGame() },
-                    onToggleFullscreen = { isFullscreenPlay = !isFullscreenPlay },
-                    onToggleTouchControls = { showTouchControls = !showTouchControls },
                     onOpenStoreClick = {
                         refreshCatalog(showErrorToast = false)
                         isDownloadCatalogOpen = true
                     }
                 )
+
+                // Sleek external bar BELOW screen when a game is running (keeps game display 100% clean)
+                if (isGameRunning && !isCompactChatTyping) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            onClick = { isFullscreenPlay = !isFullscreenPlay },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isDark) DarkSurface else Color.White,
+                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                            modifier = Modifier.weight(1f).height(30.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                                Icon(Icons.Default.Fullscreen, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("ملء الشاشة", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                            }
+                        }
+                        Surface(
+                            onClick = { isGameMuted = !isGameMuted },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isDark) DarkSurface else Color.White,
+                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE)),
+                            modifier = Modifier.weight(1f).height(30.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                                Icon(if (isGameMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, contentDescription = null, tint = if (isGameMuted) Color(0xFFDC2626) else Color(0xFF2563EB), modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (isGameMuted) "صامت" else "صوت", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+                            }
+                        }
+                        Surface(
+                            onClick = { stopEmbeddedGame() },
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFFDC2626).copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.4f)),
+                            modifier = Modifier.weight(1f).height(30.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                                Icon(Icons.Default.Stop, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("إيقاف", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFFDC2626))
+                            }
+                        }
+                    }
+                }
 
                 val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
                 val activeCamCount = roomUsers.count { it.hasCameraActive }
@@ -1494,7 +1543,7 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Fullscreen Embedded Game Overlay (keeps core alive inside the same room!)
+    // Fullscreen Pure Clean Game Display (Zero overlay buttons or controls — press Back to exit)
     if (isFullscreenPlay && isGameRunning) {
         Dialog(
             onDismissRequest = { isFullscreenPlay = false },
@@ -1510,96 +1559,15 @@ fun Ps1GamesRoomScreen(
             ) {
                 AndroidView(
                     factory = { ctx ->
-                        FrameLayout(ctx).apply {
+                        GameSurfaceView(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            val surface = GameSurfaceView(ctx).apply {
-                                layoutParams = FrameLayout.LayoutParams(
-                                    FrameLayout.LayoutParams.MATCH_PARENT,
-                                    FrameLayout.LayoutParams.MATCH_PARENT
-                                )
-                            }
-                            val overlay = VirtualTouchOverlayView(ctx).apply {
-                                layoutParams = FrameLayout.LayoutParams(
-                                    FrameLayout.LayoutParams.MATCH_PARENT,
-                                    FrameLayout.LayoutParams.MATCH_PARENT
-                                )
-                                isControlsVisible = showTouchControls
-                                this.dpadScale = dpadScale
-                                this.actionScale = actionScale
-                                this.controlsAlpha = controlsAlpha
-                                this.hapticEnabled = hapticEnabled
-                                onInputMaskChanged = { gamepadManager.updateTouchMask(it) }
-                            }
-                            addView(surface)
-                            addView(overlay)
-                            touchOverlayRef = overlay
-                        }
-                    },
-                    update = { container ->
-                        val overlay = container.getChildAt(1) as? VirtualTouchOverlayView
-                        if (overlay != null) {
-                            overlay.isControlsVisible = showTouchControls
-                            overlay.dpadScale = dpadScale
-                            overlay.actionScale = actionScale
-                            overlay.controlsAlpha = controlsAlpha
-                            overlay.hapticEnabled = hapticEnabled
-                            overlay.refreshLayout()
                         }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
-
-                // Subtle top action controls in fullscreen
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            onClick = { isFullscreenPlay = false },
-                            shape = CircleShape,
-                            color = Color.Black.copy(alpha = 0.6f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
-                        ) {
-                            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.FullscreenExit, contentDescription = "تصغير", tint = Color.White, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                        Surface(
-                            onClick = { showTouchControls = !showTouchControls },
-                            shape = CircleShape,
-                            color = if (showTouchControls) Color(0xFF2563EB).copy(alpha = 0.8f) else Color.Black.copy(alpha = 0.6f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
-                        ) {
-                            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.Gamepad, contentDescription = "إظهار/إخفاء عصا التحكم", tint = Color.White, modifier = Modifier.size(19.dp))
-                            }
-                        }
-                    }
-
-                    Surface(
-                        onClick = { stopEmbeddedGame() },
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0xFFDC2626).copy(alpha = 0.88f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                            Text("إيقاف", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
-                        }
-                    }
-                }
             }
         }
     }
@@ -1691,21 +1659,12 @@ private fun Ps1EmbeddedStageBox(
     selectedGame: Ps1GameItem?,
     isGameRunning: Boolean,
     isEmulatorLoading: Boolean,
+    loadingStatusText: String,
     isFullscreenPlay: Boolean,
     emulatorErrorText: String,
     height: androidx.compose.ui.unit.Dp,
     isDark: Boolean,
-    showTouchControls: Boolean,
-    dpadScale: Float,
-    actionScale: Float,
-    controlsAlpha: Float,
-    hapticEnabled: Boolean,
-    onOverlayCreated: (VirtualTouchOverlayView) -> Unit,
-    onTouchMaskChanged: (Int) -> Unit,
     onPlayClick: () -> Unit,
-    onStopClick: () -> Unit,
-    onToggleFullscreen: () -> Unit,
-    onToggleTouchControls: () -> Unit,
     onOpenStoreClick: () -> Unit
 ) {
     val coverModel: Any? = remember(selectedGame?.localCoverPath, selectedGame?.coverUrl) {
@@ -1727,85 +1686,18 @@ private fun Ps1EmbeddedStageBox(
     ) {
         when {
             isGameRunning && !isFullscreenPlay -> {
+                // Clean pure GameSurfaceView — zero overlay buttons or touch controls inside the video display
                 AndroidView(
                     factory = { ctx ->
-                        FrameLayout(ctx).apply {
+                        GameSurfaceView(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            val surface = GameSurfaceView(ctx).apply {
-                                layoutParams = FrameLayout.LayoutParams(
-                                    FrameLayout.LayoutParams.MATCH_PARENT,
-                                    FrameLayout.LayoutParams.MATCH_PARENT
-                                )
-                            }
-                            val overlay = VirtualTouchOverlayView(ctx).apply {
-                                layoutParams = FrameLayout.LayoutParams(
-                                    FrameLayout.LayoutParams.MATCH_PARENT,
-                                    FrameLayout.LayoutParams.MATCH_PARENT
-                                )
-                                isControlsVisible = showTouchControls
-                                this.dpadScale = dpadScale
-                                this.actionScale = actionScale
-                                this.controlsAlpha = controlsAlpha
-                                this.hapticEnabled = hapticEnabled
-                                onInputMaskChanged = onTouchMaskChanged
-                            }
-                            addView(surface)
-                            addView(overlay)
-                            onOverlayCreated(overlay)
-                        }
-                    },
-                    update = { container ->
-                        val overlay = container.getChildAt(1) as? VirtualTouchOverlayView
-                        if (overlay != null) {
-                            overlay.isControlsVisible = showTouchControls
-                            overlay.dpadScale = dpadScale
-                            overlay.actionScale = actionScale
-                            overlay.controlsAlpha = controlsAlpha
-                            overlay.hapticEnabled = hapticEnabled
-                            overlay.refreshLayout()
                         }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
-
-                // Compact overlay action bar in top corner
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Surface(
-                        onClick = onToggleTouchControls,
-                        shape = CircleShape,
-                        color = if (showTouchControls) Color(0xFF2563EB).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.62f)
-                    ) {
-                        Box(modifier = Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Gamepad, contentDescription = "عصا التحكم", tint = Color.White, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                    Surface(
-                        onClick = onToggleFullscreen,
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.62f)
-                    ) {
-                        Box(modifier = Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Fullscreen, contentDescription = "ملء الشاشة", tint = Color.White, modifier = Modifier.size(17.dp))
-                        }
-                    }
-                    Surface(
-                        onClick = onStopClick,
-                        shape = CircleShape,
-                        color = Color(0xFFDC2626).copy(alpha = 0.88f)
-                    ) {
-                        Box(modifier = Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Stop, contentDescription = "إيقاف", tint = Color.White, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
             }
 
             isGameRunning && isFullscreenPlay -> {
@@ -1827,15 +1719,17 @@ private fun Ps1EmbeddedStageBox(
             isEmulatorLoading -> {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(16.dp)
                 ) {
                     CircularProgressIndicator(color = Color(0xFF60A5FA), strokeWidth = 3.dp, modifier = Modifier.size(34.dp))
                     Text(
-                        text = "جاري تشغيل اللعبة داخل الغرفة...",
+                        text = loadingStatusText.ifBlank { "جاري تشغيل اللعبة..." },
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
-                        color = Color.White
+                        color = Color.White,
+                        textAlign = TextAlign.Center
                     )
                 }
             }
@@ -3171,10 +3065,12 @@ private fun Ps1CatalogOverlayDialog(
                         }
 
                         else -> {
-                            LazyColumn(
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(3),
                                 modifier = Modifier.weight(1f).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                                contentPadding = PaddingValues(bottom = 8.dp)
+                                contentPadding = PaddingValues(bottom = 10.dp)
                             ) {
                                 items(filtered, key = { it.id }) { game ->
                                     val isDownloading = activeIds.contains(game.id)
@@ -3183,155 +3079,176 @@ private fun Ps1CatalogOverlayDialog(
                                     val isDownloaded = game.isDownloaded && game.localPath.isNotBlank() && File(game.localPath).exists()
 
                                     Surface(
-                                        shape = RoundedCornerShape(18.dp),
+                                        onClick = {
+                                            if (isDownloaded) onPlayDownloaded(game)
+                                            else if (!isDownloading) onDownload(game)
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
                                         color = if (isDark) DarkSurface else Color.White,
                                         border = BorderStroke(
                                             1.dp,
-                                            if (isDownloaded) Color(0xFF22C55E).copy(alpha = 0.55f) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))
+                                            if (isDownloaded) Color(0xFF22C55E).copy(alpha = 0.65f) else (if (isDark) DarkBorder else Color(0xFFE2EAFD))
                                         ),
                                         shadowElevation = 2.dp,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Column(
-                                            modifier = Modifier.padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            modifier = Modifier.padding(6.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(5.dp)
                                         ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            // Compact Square Cover Box
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(1f)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(Color(0xFF0F172A)),
+                                                contentAlignment = Alignment.Center
                                             ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(width = 78.dp, height = 78.dp)
-                                                        .clip(RoundedCornerShape(14.dp))
-                                                        .background(Color(0xFF0F172A)),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    if (game.coverUrl.isNotBlank()) {
-                                                        AsyncImage(
-                                                            model = game.coverUrl,
-                                                            contentDescription = game.title,
-                                                            contentScale = ContentScale.Crop,
-                                                            modifier = Modifier.fillMaxSize()
+                                                if (game.coverUrl.isNotBlank()) {
+                                                    AsyncImage(
+                                                        model = game.coverUrl,
+                                                        contentDescription = game.title,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(30.dp))
+                                                }
+
+                                                // Subtle size tag at bottom-start
+                                                if (game.fileSize > 0L) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomStart)
+                                                            .padding(4.dp)
+                                                            .background(Color.Black.copy(alpha = 0.66f), RoundedCornerShape(6.dp))
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = Ps1GamesManager.formatFileSize(game.fileSize),
+                                                            fontSize = 8.5.sp,
+                                                            fontFamily = TajawalFontFamily,
+                                                            color = Color.White,
+                                                            maxLines = 1
                                                         )
-                                                    } else {
-                                                        Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(32.dp))
                                                     }
                                                 }
 
-                                                Column(
-                                                    modifier = Modifier.weight(1f),
-                                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                                ) {
-                                                    Text(
-                                                        text = game.title,
-                                                        fontSize = 13.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontFamily = TajawalFontFamily,
-                                                        color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    if (game.description.isNotBlank()) {
-                                                        Text(
-                                                            text = game.description,
-                                                            fontSize = 10.5.sp,
-                                                            fontFamily = TajawalFontFamily,
-                                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
-                                                    }
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                // Downloaded status badge or Delete icon on top corner
+                                                if (isDownloaded) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopEnd)
+                                                            .padding(4.dp)
+                                                            .size(20.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(0xFF16A34A)),
+                                                        contentAlignment = Alignment.Center
                                                     ) {
-                                                        Surface(
-                                                            shape = RoundedCornerShape(6.dp),
-                                                            color = if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.45f) else Color(0xFFEFF6FF)
-                                                        ) {
-                                                            Text(
-                                                                text = game.category,
-                                                                fontSize = 9.5.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                fontFamily = TajawalFontFamily,
-                                                                color = Color(0xFF2563EB),
-                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                            )
-                                                        }
-                                                        Text(
-                                                            text = Ps1GamesManager.formatFileSize(game.fileSize),
-                                                            fontSize = 10.sp,
-                                                            fontFamily = TajawalFontFamily,
-                                                            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
-                                                        )
+                                                        Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
                                                     }
                                                 }
                                             }
 
-                                            if (isDownloading) {
-                                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                    LinearProgressIndicator(
-                                                        progress = { (progressPct / 100f).coerceIn(0f, 1f) },
-                                                        color = Color(0xFF2563EB),
-                                                        trackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE),
-                                                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
-                                                    )
+                                            // Sleek Title Directly Underneath the Square Cover
+                                            Text(
+                                                text = game.title,
+                                                fontSize = 11.sp,
+                                                lineHeight = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 2,
+                                                minLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp)
+                                            )
+
+                                            // Compact Footer Action / Progress
+                                            when {
+                                                isDownloading -> {
+                                                    Column(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                                    ) {
+                                                        LinearProgressIndicator(
+                                                            progress = { (progressPct / 100f).coerceIn(0f, 1f) },
+                                                            color = Color(0xFF2563EB),
+                                                            trackColor = if (isDark) DarkBorder else Color(0xFFDBEAFE),
+                                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                                                        )
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                text = if (bytesPair != null && bytesPair.second > 0L) "$progressPct%" else "...",
+                                                                fontSize = 9.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontFamily = TajawalFontFamily,
+                                                                color = Color(0xFF2563EB)
+                                                            )
+                                                            Text(
+                                                                text = "إلغاء",
+                                                                fontSize = 9.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontFamily = TajawalFontFamily,
+                                                                color = Color(0xFFDC2626),
+                                                                modifier = Modifier.clickable { onCancelDownload(game.id) }
+                                                            )
+                                                        }
+                                                    }
+                                                }
+
+                                                isDownloaded -> {
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                         verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        val progressText = if (bytesPair != null && bytesPair.second > 0L) {
-                                                            "$progressPct% • ${Ps1GamesManager.formatFileSize(bytesPair.first)} / ${Ps1GamesManager.formatFileSize(bytesPair.second)}"
-                                                        } else {
-                                                            "جاري التحميل... ${if (bytesPair != null) Ps1GamesManager.formatFileSize(bytesPair.first) else ""}"
-                                                        }
-                                                        Text(progressText, fontSize = 10.5.sp, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB), fontWeight = FontWeight.Bold)
-                                                        TextButton(
-                                                            onClick = { onCancelDownload(game.id) },
-                                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                                        Surface(
+                                                            onClick = { onPlayDownloaded(game) },
+                                                            shape = RoundedCornerShape(9.dp),
+                                                            color = Color(0xFF16A34A),
+                                                            modifier = Modifier.weight(1f).height(28.dp)
                                                         ) {
-                                                            Text("إلغاء", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = Color(0xFFDC2626))
+                                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                                                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                                                Spacer(modifier = Modifier.width(2.dp))
+                                                                Text("تشغيل", fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                                            }
+                                                        }
+                                                        Surface(
+                                                            onClick = { onDeleteDownloaded(game) },
+                                                            shape = RoundedCornerShape(9.dp),
+                                                            color = Color(0xFFFEF2F2),
+                                                            border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                                            modifier = Modifier.size(28.dp)
+                                                        ) {
+                                                            Box(contentAlignment = Alignment.Center) {
+                                                                Icon(Icons.Default.DeleteOutline, contentDescription = "حذف", tint = Color(0xFFDC2626), modifier = Modifier.size(14.dp))
+                                                            }
                                                         }
                                                     }
                                                 }
-                                            } else if (isDownloaded) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Button(
-                                                        onClick = { onPlayDownloaded(game) },
-                                                        shape = RoundedCornerShape(12.dp),
-                                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
-                                                        modifier = Modifier.weight(1f).height(38.dp)
+
+                                                else -> {
+                                                    Surface(
+                                                        onClick = { onDownload(game) },
+                                                        shape = RoundedCornerShape(9.dp),
+                                                        color = Color(0xFF2563EB),
+                                                        modifier = Modifier.fillMaxWidth().height(28.dp)
                                                     ) {
-                                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                        Spacer(modifier = Modifier.width(5.dp))
-                                                        Text("تم التحميل • تشغيل", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
+                                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                                                            Icon(Icons.Default.CloudDownload, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                                            Spacer(modifier = Modifier.width(4.dp))
+                                                            Text("تحميل", fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color.White)
+                                                        }
                                                     }
-                                                    OutlinedButton(
-                                                        onClick = { onDeleteDownloaded(game) },
-                                                        shape = RoundedCornerShape(12.dp),
-                                                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
-                                                        contentPadding = PaddingValues(horizontal = 12.dp),
-                                                        modifier = Modifier.height(38.dp)
-                                                    ) {
-                                                        Icon(Icons.Default.DeleteOutline, contentDescription = "حذف", tint = Color(0xFFDC2626), modifier = Modifier.size(18.dp))
-                                                    }
-                                                }
-                                            } else {
-                                                Button(
-                                                    onClick = { onDownload(game) },
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                                                    modifier = Modifier.fillMaxWidth().height(38.dp)
-                                                ) {
-                                                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Text("تحميل إلى منصة الألعاب", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily)
                                                 }
                                             }
                                         }

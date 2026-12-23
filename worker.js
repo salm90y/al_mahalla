@@ -6847,11 +6847,35 @@ var index_default = {
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
         const targetId = decodeURIComponent(url.pathname.slice("/api/admin/ps1-games/".length)).trim();
-        if (!targetId || targetId.includes("/")) return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0644\u0639\u0628\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
-        const existing = (await readPs1GamesList()).find((g) => String(g?.id) === targetId);
+        if (!targetId || targetId.includes("/") || targetId.includes("..")) {
+          return json({ error: "\u0645\u0639\u0631\u0641 \u0627\u0644\u0644\u0639\u0628\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+        }
+        const keysToDelete = /* @__PURE__ */ new Set();
+        const collectKeysFromRecord = (rec) => {
+          if (!rec || typeof rec !== "object") return;
+          for (const rawKey of [rec.rom_key, rec.romKey, rec.cover_key, rec.coverKey]) {
+            const k = String(rawKey || "").trim();
+            if (k.startsWith("ps1_games/") && !k.includes("..")) keysToDelete.add(k);
+          }
+          for (const rawUrl of [rec.rom_url, rec.romUrl, rec.cover_url, rec.coverUrl]) {
+            const u = String(rawUrl || "").trim();
+            if (!u) continue;
+            try {
+              const parsed = new URL(u.startsWith("http") ? u : `${url.origin}${u.startsWith("/") ? "" : "/"}${u}`);
+              const qKey = String(parsed.searchParams.get("key") || "").trim();
+              if (qKey.startsWith("ps1_games/") && !qKey.includes("..")) keysToDelete.add(qKey);
+            } catch (_) {
+            }
+          }
+        };
+        const existingList = await readPs1GamesList();
+        const existing = existingList.find((g) => String(g?.id) === targetId);
+        collectKeysFromRecord(existing);
         if (env.DB) {
           try {
             await ensurePs1GamesTable();
+            const d1Row = await env.DB.prepare(`SELECT * FROM ps1_games WHERE id = ?`).bind(targetId).first().catch(() => null);
+            collectKeysFromRecord(d1Row);
             await env.DB.prepare(`DELETE FROM ps1_games WHERE id = ?`).bind(targetId).run();
           } catch (_) {
           }
@@ -6861,23 +6885,32 @@ var index_default = {
             const raw = await env.SESSIONS.get("ps1_games_catalog_v1");
             const arr = raw ? JSON.parse(raw) : [];
             if (Array.isArray(arr)) {
+              for (const row of arr) {
+                if (String(row?.id) === targetId) collectKeysFromRecord(row);
+              }
               const next = arr.filter((x) => String(x?.id) !== targetId);
               await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
             }
           } catch (_) {
           }
         }
-        if (env.MEDIA_BUCKET && existing) {
-          if (existing.rom_key && String(existing.rom_key).startsWith("ps1_games/")) {
-            await env.MEDIA_BUCKET.delete(String(existing.rom_key)).catch(() => {
-            });
+        let deletedR2Count = 0;
+        if (env.MEDIA_BUCKET) {
+          try {
+            const listed = await env.MEDIA_BUCKET.list({ prefix: `ps1_games/roms/${targetId}_` });
+            for (const obj of listed?.objects || []) {
+              if (obj?.key && String(obj.key).startsWith("ps1_games/")) {
+                keysToDelete.add(String(obj.key));
+              }
+            }
+          } catch (_) {
           }
-          if (existing.cover_key && String(existing.cover_key).startsWith("ps1_games/")) {
-            await env.MEDIA_BUCKET.delete(String(existing.cover_key)).catch(() => {
-            });
+          for (const key of keysToDelete) {
+            const ok = await env.MEDIA_BUCKET.delete(key).then(() => true).catch(() => false);
+            if (ok) deletedR2Count++;
           }
         }
-        return json({ success: true, deleted_id: targetId });
+        return json({ success: true, deleted_id: targetId, deleted_r2_keys: deletedR2Count });
       }
       const ensurePs1ConfigTable = async () => {
         if (!env.DB) return;

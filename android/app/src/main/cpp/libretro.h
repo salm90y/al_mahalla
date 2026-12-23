@@ -89,6 +89,7 @@ typedef void (*retro_set_audio_sample_t)(retro_audio_sample_t);
 typedef void (*retro_set_audio_sample_batch_t)(retro_audio_sample_batch_t);
 typedef void (*retro_set_input_poll_t)(retro_input_poll_t);
 typedef void (*retro_set_input_state_t)(retro_input_state_t);
+typedef void (*retro_set_controller_port_device_t)(unsigned port, unsigned device);
 typedef bool (*retro_load_game_t)(const struct retro_game_info *game);
 typedef void (*retro_unload_game_t)(void);
 typedef void (*retro_run_t)(void);

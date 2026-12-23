@@ -23,6 +23,7 @@ import io.agora.rtc2.UserInfo
 import io.agora.rtc2.audio.AudioTrackConfig
 import io.agora.rtc2.video.CameraCapturerConfiguration
 import io.agora.rtc2.video.VideoCanvas
+import io.agora.rtc2.video.VideoEncoderConfiguration
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -475,6 +476,23 @@ object ZegoCallManager {
         )
     }
 
+    private fun applyNaturalCameraFraming(engine: RtcEngine) {
+        try {
+            val cfg = VideoEncoderConfiguration(
+                VideoEncoderConfiguration.VideoDimensions(640, 480),
+                VideoEncoderConfiguration.FRAME_RATE.FRAME_RATE_FPS_24,
+                VideoEncoderConfiguration.STANDARD_BITRATE,
+                VideoEncoderConfiguration.ORIENTATION_MODE.ORIENTATION_MODE_ADAPTIVE
+            )
+            engine.setVideoEncoderConfiguration(cfg)
+        } catch (e: Throwable) {
+            Log.w(TAG, "[AGORA-CAM] setVideoEncoderConfiguration warning: ${e.message}")
+        }
+        try {
+            engine.setCameraZoomFactor(1.0f)
+        } catch (_: Throwable) {}
+    }
+
     private fun applyCameraDirection(engine: RtcEngine, front: Boolean, forceSwitchIfActive: Boolean = false) {
         try {
             val dir = if (front) {
@@ -487,6 +505,7 @@ object ZegoCallManager {
                 engine.switchCamera()
             }
             appliedCameraFront = front
+            applyNaturalCameraFraming(engine)
         } catch (e: Throwable) {
             Log.w(TAG, "[AGORA-CAM] applyCameraDirection warning: ${e.message}")
         }
@@ -678,8 +697,9 @@ object ZegoCallManager {
                 engine.enableVideo()
                 engine.enableLocalVideo(true)
                 engine.muteLocalVideoStream(false)
-                engine.setupLocalVideo(VideoCanvas(readyView, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                engine.setupLocalVideo(VideoCanvas(readyView, VideoCanvas.RENDER_MODE_FIT, 0))
                 engine.startPreview()
+                applyNaturalCameraFraming(engine)
                 attachedLocalSurface = readyView
                 isPreviewActive = true
                 Log.d(TAG, "[AGORA-PUBLISH] Local preview bound (watchParty=$isWatchParty, front=${isFrontCamera.get()})")
@@ -733,7 +753,7 @@ object ZegoCallManager {
                 if (!forceRebind && prevViewHash == viewHash && (isWatchPartyMode || attachedRemoteSurface === view)) {
                     return
                 }
-                engine.setupRemoteVideo(VideoCanvas(view, VideoCanvas.RENDER_MODE_HIDDEN, uid))
+                engine.setupRemoteVideo(VideoCanvas(view, VideoCanvas.RENDER_MODE_FIT, uid))
                 watchPartyBoundViews[uid] = viewHash
                 if (!isWatchPartyMode) {
                     attachedRemoteSurface = view
@@ -746,7 +766,7 @@ object ZegoCallManager {
             } else {
                 watchPartyBoundViews.remove(uid)
                 if (!isWatchPartyMode && attachedRemoteUid == uid) {
-                    engine.setupRemoteVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, uid))
+                    engine.setupRemoteVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, uid))
                     attachedRemoteSurface = null
                     attachedRemoteUid = 0
                 }
@@ -772,7 +792,7 @@ object ZegoCallManager {
                 } else if (view == null && localVideoView == null) {
                     attachedLocalSurface = null
                     isPreviewActive = false
-                    engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                    engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, 0))
                     if (!isCameraOn.get() && !isWatchPartyCameraOn.get()) {
                         engine.stopPreview()
                     }
@@ -822,7 +842,7 @@ object ZegoCallManager {
                 } else if (view == null && watchPartyLocalView == null) {
                     attachedLocalSurface = null
                     isPreviewActive = false
-                    engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                    engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, 0))
                     engine.stopPreview()
                 }
             } catch (e: Throwable) {
@@ -855,7 +875,7 @@ object ZegoCallManager {
                 if (view == null) {
                     if (watchPartyRemoteViews[rawKey] == null && watchPartyRemoteViews[alphaKey] == null) {
                         watchPartyBoundViews.remove(remoteUid)
-                        engine.setupRemoteVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, remoteUid))
+                        engine.setupRemoteVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, remoteUid))
                     }
                     return@runOnMain
                 }
@@ -1018,6 +1038,9 @@ object ZegoCallManager {
                                     } else {
                                         created.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
                                         created.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
+                                    }
+                                    if (forVideoCall || forWatchParty) {
+                                        applyNaturalCameraFraming(created)
                                     }
                                     if (forVideoCall) {
                                         created.enableVideo()
@@ -1448,7 +1471,7 @@ object ZegoCallManager {
                             isRemoteVideoEnabledState = false
                             try { onRemoteVideoEnabledChanged?.invoke(false) } catch (_: Throwable) {}
                         }
-                        try { agoraEngine?.setupRemoteVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, uid)) } catch (_: Throwable) {}
+                        try { agoraEngine?.setupRemoteVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, uid)) } catch (_: Throwable) {}
                         if (isWatchPartyMode) {
                             bumpWatchPartyRevision()
                         }
@@ -1605,13 +1628,6 @@ object ZegoCallManager {
 
             override fun onAudioRouteChanged(routing: Int) {
                 Log.d(TAG, "[AGORA-ROUTE] onAudioRouteChanged routing=$routing")
-                if (!isWatchPartyMode) {
-                    appContextRef?.let { ctx ->
-                        if (RealVoipEngine.isSessionActive()) {
-                            RealVoipEngine.ensureAudioCaptureStarted(ctx)
-                        }
-                    }
-                }
             }
 
             override fun onLeaveChannel(stats: RtcStats?) {
@@ -1743,7 +1759,7 @@ object ZegoCallManager {
                 }
             } else {
                 engine.stopPreview()
-                engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, 0))
                 attachedLocalSurface = null
                 isPreviewActive = false
                 engine.enableLocalVideo(false)
@@ -2210,7 +2226,7 @@ object ZegoCallManager {
             try {
                 val engine = agoraEngine ?: return@runOnMain
                 engine.stopPreview()
-                engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, 0))
                 attachedLocalSurface = null
                 isPreviewActive = false
                 engine.enableLocalVideo(false)
@@ -2492,16 +2508,15 @@ object ZegoCallManager {
 
     fun setSpeakerEnabled(context: Context, enabled: Boolean) {
         isSpeakerOn.set(enabled)
+        if (!isWatchPartyMode && RealVoipEngine.isSessionActive()) {
+            RealVoipEngine.syncRouteOnlyAsync(context, enabled)
+        }
         runOnMain {
             try {
-                if (!isWatchPartyMode && RealVoipEngine.isSessionActive()) {
-                    RealVoipEngine.applyCommunicationRoute(context, enabled)
-                }
                 agoraEngine?.let { engine ->
                     engine.setDefaultAudioRoutetoSpeakerphone(enabled)
                     engine.setEnableSpeakerphone(enabled)
                 }
-                pushTelemetry(forceImmediate = false)
             } catch (e: Throwable) {
                 Log.w(TAG, "[AGORA-ERROR] setSpeakerEnabled error: ${e.message}")
             }
@@ -2530,7 +2545,7 @@ object ZegoCallManager {
                         isPreviewActive = false
                         attachedLocalSurface = null
                         engine.stopPreview()
-                        engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                        engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, 0))
                         engine.enableLocalVideo(false)
                         engine.muteLocalVideoStream(true)
                     }
@@ -2696,7 +2711,7 @@ object ZegoCallManager {
             try {
                 val engine = agoraEngine ?: return@runOnMain
                 try { engine.stopPreview() } catch (_: Throwable) {}
-                try { engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_HIDDEN, 0)) } catch (_: Throwable) {}
+                try { engine.setupLocalVideo(VideoCanvas(null, VideoCanvas.RENDER_MODE_FIT, 0)) } catch (_: Throwable) {}
                 try { engine.enableLocalVideo(false) } catch (_: Throwable) {}
                 try { engine.muteLocalVideoStream(true) } catch (_: Throwable) {}
                 try { engine.enableLocalAudio(false) } catch (_: Throwable) {}

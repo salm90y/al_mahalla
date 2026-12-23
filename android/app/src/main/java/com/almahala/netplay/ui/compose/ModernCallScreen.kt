@@ -187,12 +187,10 @@ fun ModernCallScreen(
             onMinimize = onMinimize,
             onToggleMute = { next ->
                 CallSignalingManager.isMuted = next
-                RealVoipEngine.setMute(next)
                 onToggleMute(next)
             },
             onToggleSpeaker = { next ->
                 CallSignalingManager.isSpeakerOn = next
-                RealVoipEngine.setSpeaker(context, next)
                 onToggleSpeaker(next)
             },
             onToggleCamera = { next ->
@@ -223,12 +221,10 @@ fun ModernCallScreen(
             onMinimize = onMinimize,
             onToggleMute = { next ->
                 CallSignalingManager.isMuted = next
-                RealVoipEngine.setMute(next)
                 onToggleMute(next)
             },
             onToggleSpeaker = { next ->
                 CallSignalingManager.isSpeakerOn = next
-                RealVoipEngine.setSpeaker(context, next)
                 onToggleSpeaker(next)
             },
             onToggleCamera = { next ->

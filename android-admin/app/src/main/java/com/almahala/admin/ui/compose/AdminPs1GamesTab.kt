@@ -33,6 +33,9 @@ import com.almahala.admin.model.AdminPs1GameItem
 import com.almahala.admin.model.formatByteSize
 import com.almahala.admin.model.formatTimestampArabic
 import com.almahala.admin.network.AdminApiClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AdminPs1GamesTab(
@@ -76,6 +79,10 @@ fun AdminPs1GamesTab(
     var bulkSyncPct by remember { mutableStateOf(0) }
     var bulkSyncLabel by remember { mutableStateOf("") }
     val bundledBiosMap = remember { AdminApiClient.loadBundledBiosStatus(context) }
+
+    val adminScope = rememberCoroutineScope()
+    var autoSuggestedTitle by remember { mutableStateOf("") }
+    var userPickedCoverManually by remember { mutableStateOf(false) }
 
     var selectedCoverUri by remember { mutableStateOf<Uri?>(null) }
     var selectedCoverName by remember { mutableStateOf("") }
@@ -237,6 +244,7 @@ fun AdminPs1GamesTab(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
+            userPickedCoverManually = true
             selectedCoverUri = uri
             val (name, _) = AdminApiClient.inspectPickedFileNameAndSize(context, uri)
             selectedCoverName = name
@@ -253,6 +261,26 @@ fun AdminPs1GamesTab(
             selectedRomName = name
             selectedRomSize = size
             romUrlInput = ""
+
+            val quickTitle = AdminApiClient.cleanGameTitleFromFilename(name)
+            if (titleInput.isBlank() || titleInput == autoSuggestedTitle) {
+                titleInput = quickTitle
+                autoSuggestedTitle = quickTitle
+            }
+            adminScope.launch {
+                val meta = withContext(Dispatchers.IO) {
+                    AdminApiClient.extractGameMetadataAndCoverFromRom(context, uri, name)
+                }
+                if (meta.suggestedTitle.isNotBlank() && (titleInput.isBlank() || titleInput == autoSuggestedTitle)) {
+                    titleInput = meta.suggestedTitle
+                    autoSuggestedTitle = meta.suggestedTitle
+                }
+                if (!userPickedCoverManually && meta.coverUri != null) {
+                    selectedCoverUri = meta.coverUri
+                    selectedCoverName = "تلقائي: ${meta.coverFileName}"
+                    coverUrlInput = ""
+                }
+            }
         }
     }
 
@@ -727,9 +755,24 @@ fun AdminPs1GamesTab(
 
                     HorizontalDivider(color = border)
 
-                    // Cover image section
-                    Text("صورة غلاف اللعبة", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                    // Cover image section (auto-extracted from ROM archive/folder or picked manually)
+                    Text("صورة غلاف اللعبة (تُجلب تلقائياً من ملف اللعبة أو المجلد)", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (selectedCoverUri != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(elevated)
+                            ) {
+                                AsyncImage(
+                                    model = selectedCoverUri,
+                                    contentDescription = "معاينة الغلاف",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                         OutlinedButton(
                             onClick = { coverPicker.launch(arrayOf("image/*")) },
                             shape = RoundedCornerShape(10.dp),
@@ -749,6 +792,16 @@ fun AdminPs1GamesTab(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
+                            IconButton(
+                                onClick = {
+                                    selectedCoverUri = null
+                                    selectedCoverName = ""
+                                    userPickedCoverManually = false
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "إزالة الصورة", tint = CommandRose, modifier = Modifier.size(16.dp))
+                            }
                         }
                     }
                     if (selectedCoverUri == null) {
@@ -891,9 +944,11 @@ fun AdminPs1GamesTab(
                                         lastPublishedMessage = "تم حفظ ونشر «$savedTitle» بنجاح ويظهر الآن في الأسفل وفي متجر الألعاب"
                                         Toast.makeText(context, "تم نشر اللعبة بنجاح وتظهر الآن في التطبيق الرئيسي", Toast.LENGTH_LONG).show()
                                         titleInput = ""
+                                        autoSuggestedTitle = ""
                                         descInput = ""
                                         selectedCoverUri = null
                                         selectedCoverName = ""
+                                        userPickedCoverManually = false
                                         coverUrlInput = ""
                                         selectedRomUri = null
                                         selectedRomName = ""
@@ -1068,13 +1123,14 @@ fun AdminPs1GamesTab(
     deletingGame?.let { target ->
         AlertDialog(
             onDismissRequest = { deletingGame = null },
-            title = { Text("حذف لعبة PS1", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold) },
-            text = { Text("هل تريد حذف «${target.title}» من قائمة التحميل وملفات السيرفر؟", fontFamily = TajawalFontFamily) },
+            title = { Text("حذف اللعبة نهائياً", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold) },
+            text = { Text("هل تريد حذف «${target.title}» نهائياً من قاعدة البيانات ومساحة التخزين؟", fontFamily = TajawalFontFamily) },
             confirmButton = {
                 TextButton(onClick = {
                     AdminApiClient.deletePs1Game(context, target.id) { ok, err ->
                         if (ok) {
-                            Toast.makeText(context, "تم حذف اللعبة بنجاح", Toast.LENGTH_SHORT).show()
+                            games = games.filterNot { it.id == target.id }
+                            Toast.makeText(context, "تم حذف اللعبة نهائياً من قاعدة البيانات والتخزين", Toast.LENGTH_SHORT).show()
                             reloadGames()
                         } else {
                             Toast.makeText(context, err ?: "تعذر حذف اللعبة", Toast.LENGTH_SHORT).show()
@@ -1082,7 +1138,7 @@ fun AdminPs1GamesTab(
                     }
                     deletingGame = null
                 }) {
-                    Text("حذف", color = CommandRose, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                    Text("حذف نهائي", color = CommandRose, fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {

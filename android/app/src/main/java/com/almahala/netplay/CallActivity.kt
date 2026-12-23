@@ -330,13 +330,11 @@ class CallActivity : AppCompatActivity() {
                     onToggleMute = { muted ->
                         try {
                             RealVoipEngine.setMute(muted)
-                            ZegoCallManager.setMicrophoneMute(muted)
                         } catch (_: Exception) {}
                     },
                     onToggleSpeaker = { speaker ->
                         try {
                             RealVoipEngine.setSpeaker(this@CallActivity, speaker)
-                            ZegoCallManager.setSpeakerEnabled(this@CallActivity, speaker)
                         } catch (_: Exception) {}
                         updateProximityWakeLock()
                     },
