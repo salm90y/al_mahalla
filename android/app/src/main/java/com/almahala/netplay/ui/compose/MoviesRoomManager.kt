@@ -481,12 +481,14 @@ class MoviesSyncWebSocket(
         requestedSlot: Int
     ) -> Unit)? = null,
     private val onNetplayResyncRequested: ((requesterId: String) -> Unit)? = null,
-    private val isHostHint: Boolean = false,
+    @Volatile private var isHostHint: Boolean = false,
     private val onNetplayRestartReceived: ((gameId: String, frameSeq: Long) -> Unit)? = null,
     private val onNetplayHeartbeatReceived: ((gameId: String, frameSeq: Long, isRunning: Boolean, isPaused: Boolean) -> Unit)? = null,
     private val onNetplayFrameMirrorReceived: ((gameId: String, jpegBase64: String, frameSeq: Long) -> Unit)? = null,
     private val onNetplayNeedMirrorReceived: ((requesterId: String) -> Unit)? = null
 ) {
+    @Volatile var lastNetplayGameSenderId: String = ""
+        private set
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientToken: String = UUID.randomUUID().toString()
@@ -495,6 +497,18 @@ class MoviesSyncWebSocket(
     private var isSocketOpen: Boolean = false
     private var reconnectAttempt: Int = 0
     private val client = MoviesRoomManager.sharedSyncHttpClient
+
+    fun updateHostHint(nextIsHost: Boolean) {
+        if (isHostHint == nextIsHost) return
+        isHostHint = nextIsHost
+        if (!isManuallyClosed && webSocket != null) {
+            isSocketOpen = false
+            try { webSocket?.close(1000, "Role updated") } catch (_: Exception) {}
+            webSocket = null
+            reconnectAttempt = 0
+            openSocket()
+        }
+    }
 
     fun connect() {
         isManuallyClosed = false
@@ -693,6 +707,7 @@ class MoviesSyncWebSocket(
                             val isPaused = obj.optBoolean("isPaused", false)
                             val hostId = obj.optString("hostId", senderId)
                             val seq = obj.optLong("seq", 0L)
+                            lastNetplayGameSenderId = senderId
                             mainHandler.post {
                                 onNetplayGameReceived?.invoke(
                                     gameId, title, platform, romUrl, coverUrl,

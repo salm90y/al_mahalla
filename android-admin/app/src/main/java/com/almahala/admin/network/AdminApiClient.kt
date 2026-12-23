@@ -2423,6 +2423,405 @@ object AdminApiClient {
         val coverFileName: String
     )
 
+    data class BatchDetectedGame(
+        val id: String,
+        val title: String,
+        val platform: String,
+        val romUri: Uri,
+        val romFileName: String,
+        val romSize: Long,
+        val coverUri: Uri? = null,
+        val coverFileName: String = "",
+        val isTempFile: Boolean = false,
+        val included: Boolean = true
+    )
+
+    private val batchRomExtensions = setOf(
+        "bin", "iso", "img", "chd", "pbp", "cue", "cso", "mdf",
+        "gen", "md", "smd", "gg", "sms", "sg",
+        "sfc", "smc", "fig",
+        "nes", "fds", "unf",
+        "gba", "gbc", "gb",
+        "z64", "n64", "v64",
+        "a26", "a78", "lnx",
+        "pce", "ngp", "ngc"
+    )
+    private val batchImageExtensions = setOf("jpg", "jpeg", "png", "webp")
+
+    fun detectPlatformFromExtensionOrFolder(
+        fileName: String,
+        parentFolder: String = "",
+        defaultPlatform: String = "ps1"
+    ): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val folder = parentFolder.lowercase()
+        return when (ext) {
+            "gen", "md", "smd", "sms", "gg", "sg" -> "genesis"
+            "sfc", "smc", "fig" -> "snes"
+            "nes", "fds", "unf" -> "nes"
+            "gba" -> "gba"
+            "gbc" -> "gbc"
+            "gb" -> "gb"
+            "z64", "n64", "v64" -> "n64"
+            "a26", "a78" -> "atari2600"
+            "cso" -> "psp"
+            "chd", "pbp", "iso", "img", "cue", "mdf" -> {
+                if (folder.contains("psp")) "psp" else "ps1"
+            }
+            "bin" -> when {
+                folder.contains("sega") || folder.contains("genesis") || folder.contains("mega") || folder.contains("سيجا") -> "genesis"
+                folder.contains("snes") || folder.contains("super") -> "snes"
+                folder.contains("nes") -> "nes"
+                folder.contains("gba") -> "gba"
+                folder.contains("n64") -> "n64"
+                folder.contains("atari") -> "atari2600"
+                folder.contains("psp") -> "psp"
+                else -> "ps1"
+            }
+            else -> when {
+                folder.contains("sega") || folder.contains("genesis") || folder.contains("mega") || folder.contains("سيجا") -> "genesis"
+                folder.contains("snes") || folder.contains("super nintendo") -> "snes"
+                folder.contains("nes") || folder.contains("famicom") -> "nes"
+                folder.contains("gba") -> "gba"
+                folder.contains("gbc") -> "gbc"
+                folder.contains("gb") -> "gb"
+                folder.contains("n64") -> "n64"
+                folder.contains("psp") -> "psp"
+                folder.contains("atari") -> "atari2600"
+                folder.contains("arcade") || folder.contains("mame") || folder.contains("neogeo") -> "arcade"
+                folder.contains("ps1") || folder.contains("psx") || folder.contains("playstation") -> "ps1"
+                else -> defaultPlatform.trim().lowercase().ifBlank { "ps1" }
+            }
+        }
+    }
+
+    private fun normalizeBaseKeyForMatch(name: String): String {
+        return name.substringAfterLast('/').substringAfterLast('\\')
+            .substringBeforeLast('.', name)
+            .lowercase()
+            .replace(Regex("\\([^)]*\\)"), "")
+            .replace(Regex("\\[[^\\]]*\\]"), "")
+            .replace(Regex("[^a-z0-9\\u0600-\\u06FF]+"), "")
+            .trim()
+    }
+
+    private fun extractBatchTempDir(context: Context): File {
+        val dir = File(context.cacheDir, "batch_games_extract")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun clearBatchTempFiles(context: Context) {
+        runCatching {
+            File(context.cacheDir, "batch_games_extract").deleteRecursively()
+        }
+    }
+
+    fun extractBatchGamesFromZip(
+        context: Context,
+        zipUri: Uri,
+        defaultPlatform: String = "ps1"
+    ): List<BatchDetectedGame> {
+        val appCtx = context.applicationContext ?: context
+        val workDir = File(extractBatchTempDir(appCtx), "pack_${System.currentTimeMillis()}").apply { mkdirs() }
+        val extractedRoms = mutableListOf<Triple<File, String, String>>() // file, entryPath, parentFolder
+        val extractedCovers = mutableListOf<Triple<File, String, String>>() // file, entryPath, parentFolder
+        val maxEntries = 250
+        val maxCoverBytes = 10L * 1024L * 1024L
+
+        fun saveStreamToFile(input: java.io.InputStream, dest: File, maxBytes: Long = Long.MAX_VALUE): Long {
+            var total = 0L
+            dest.parentFile?.mkdirs()
+            FileOutputStream(dest).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val r = input.read(buf)
+                    if (r == -1) break
+                    total += r
+                    if (total > maxBytes) {
+                        out.close()
+                        dest.delete()
+                        return -1L
+                    }
+                    out.write(buf, 0, r)
+                }
+            }
+            return total
+        }
+
+        fun isUsefulRomEntry(path: String): Boolean {
+            val low = path.lowercase()
+            if (low.contains("__macosx/") || low.startsWith(".")) return false
+            val base = low.substringAfterLast('/').substringAfterLast('\\')
+            if (base.startsWith(".")) return false
+            val ext = base.substringAfterLast('.', "")
+            if (ext !in batchRomExtensions && ext != "zip") return false
+            return true
+        }
+
+        fun safeExtractName(entryPath: String, index: Int): String {
+            val base = entryPath.substringAfterLast('/').substringAfterLast('\\')
+                .replace(Regex("[^a-zA-Z0-9._()\\- \\u0600-\\u06FF]"), "_")
+                .trim()
+                .ifBlank { "game_$index.bin" }
+            return "${index}_$base"
+        }
+
+        // First try random-access ZipFile via /proc/self/fd (fast and handles large packs cleanly)
+        var parsedViaZipFile = false
+        runCatching {
+            appCtx.contentResolver.openFileDescriptor(zipUri, "r")?.use { pfd ->
+                ZipFile("/proc/self/fd/${pfd.fd}").use { zf ->
+                    parsedViaZipFile = true
+                    var idx = 0
+                    val entries = zf.entries()
+                    while (entries.hasMoreElements() && idx < maxEntries) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        val entryName = entry.name.replace('\\', '/')
+                        if (entryName.contains("..")) continue
+                        val parentFolder = entryName.substringBeforeLast('/', "")
+                        val ext = entryName.substringAfterLast('.', "").lowercase()
+                        if (ext in batchImageExtensions && !entryName.lowercase().contains("__macosx/")) {
+                            if (entry.size in 128L..maxCoverBytes) {
+                                val outFile = File(workDir, "covers/${safeExtractName(entryName, idx)}")
+                                val written = zf.getInputStream(entry).use { saveStreamToFile(it, outFile, maxCoverBytes) }
+                                if (written >= 128L) {
+                                    extractedCovers.add(Triple(outFile, entryName, parentFolder))
+                                }
+                            }
+                            idx++
+                        } else if (isUsefulRomEntry(entryName)) {
+                            val outFile = File(workDir, "roms/${safeExtractName(entryName, idx)}")
+                            val written = zf.getInputStream(entry).use { saveStreamToFile(it, outFile) }
+                            if (written > 1024L) {
+                                extractedRoms.add(Triple(outFile, entryName, parentFolder))
+                            }
+                            idx++
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!parsedViaZipFile) {
+            runCatching {
+                appCtx.contentResolver.openInputStream(zipUri)?.use { rawIn ->
+                    ZipInputStream(rawIn.buffered()).use { zis ->
+                        var idx = 0
+                        var entry = zis.nextEntry
+                        while (entry != null && idx < maxEntries) {
+                            if (!entry.isDirectory) {
+                                val entryName = entry.name.replace('\\', '/')
+                                if (!entryName.contains("..")) {
+                                    val parentFolder = entryName.substringBeforeLast('/', "")
+                                    val ext = entryName.substringAfterLast('.', "").lowercase()
+                                    if (ext in batchImageExtensions && !entryName.lowercase().contains("__macosx/")) {
+                                        val outFile = File(workDir, "covers/${safeExtractName(entryName, idx)}")
+                                        val written = saveStreamToFile(zis, outFile, maxCoverBytes)
+                                        if (written >= 128L) {
+                                            extractedCovers.add(Triple(outFile, entryName, parentFolder))
+                                        }
+                                    } else if (isUsefulRomEntry(entryName)) {
+                                        val outFile = File(workDir, "roms/${safeExtractName(entryName, idx)}")
+                                        val written = saveStreamToFile(zis, outFile)
+                                        if (written > 1024L) {
+                                            extractedRoms.add(Triple(outFile, entryName, parentFolder))
+                                        }
+                                    }
+                                    idx++
+                                }
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                        }
+                    }
+                }
+            }
+        }
+
+        // Skip duplicate .cue companions if a matching .bin/.img/.iso exists (keep the main playable file; or prefer .chd/.iso/.pbp)
+        val nonCueKeys = extractedRoms
+            .filter { !it.second.lowercase().endsWith(".cue") }
+            .map { "${it.third.lowercase()}|${normalizeBaseKeyForMatch(it.second)}" }
+            .toSet()
+
+        val filteredRoms = extractedRoms.filter { (_, entryPath, parent) ->
+            val low = entryPath.lowercase()
+            if (low.endsWith(".cue")) {
+                val key = "${parent.lowercase()}|${normalizeBaseKeyForMatch(entryPath)}"
+                key !in nonCueKeys
+            } else true
+        }
+
+        // If the ZIP actually contained just ONE single game ROM (e.g. a single-game zip), treat the ZIP itself as that game?
+        // Only keep extracted items when >= 1 ROM found.
+        return filteredRoms.mapIndexed { idx, (romFile, entryPath, parentFolder) ->
+            val displayName = entryPath.substringAfterLast('/')
+            val folderLeaf = parentFolder.substringAfterLast('/')
+            val romKey = normalizeBaseKeyForMatch(displayName)
+            val matchedCover = extractedCovers.firstOrNull { (_, cPath, _) ->
+                normalizeBaseKeyForMatch(cPath) == romKey
+            } ?: if (folderLeaf.isNotBlank()) {
+                extractedCovers.firstOrNull { (_, _, cParent) ->
+                    cParent.equals(parentFolder, ignoreCase = true)
+                }
+            } else null
+            val detectedPlatform = detectPlatformFromExtensionOrFolder(displayName, parentFolder, defaultPlatform)
+            val cleanTitle = cleanGameTitleFromFilename(displayName, folderLeaf)
+            BatchDetectedGame(
+                id = "zip_${System.currentTimeMillis()}_$idx",
+                title = cleanTitle.ifBlank { displayName.substringBeforeLast('.') },
+                platform = detectedPlatform,
+                romUri = Uri.fromFile(romFile),
+                romFileName = displayName,
+                romSize = romFile.length(),
+                coverUri = matchedCover?.first?.let { Uri.fromFile(it) },
+                coverFileName = matchedCover?.second?.substringAfterLast('/').orEmpty(),
+                isTempFile = true,
+                included = true
+            )
+        }
+    }
+
+    fun extractBatchGamesFromFolder(
+        context: Context,
+        treeUri: Uri,
+        defaultPlatform: String = "ps1"
+    ): List<BatchDetectedGame> {
+        val appCtx = context.applicationContext ?: context
+        val foundRoms = mutableListOf<Triple<Uri, String, String>>() // uri, fileName, folderPath
+        val foundSizes = mutableMapOf<String, Long>()
+        val foundCovers = mutableListOf<Triple<Uri, String, String>>()
+        val maxDepth = 4
+        val maxItems = 300
+
+        fun walk(parentDocId: String, folderPath: String, depth: Int) {
+            if (depth > maxDepth || (foundRoms.size + foundCovers.size) >= maxItems) return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val proj = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            runCatching {
+                appCtx.contentResolver.query(childrenUri, proj, null, null, null)?.use { cursor ->
+                    while (cursor.moveToNext() && (foundRoms.size + foundCovers.size) < maxItems) {
+                        val docId = cursor.getString(0) ?: continue
+                        val name = cursor.getString(1) ?: continue
+                        val mime = cursor.getString(2).orEmpty()
+                        val size = if (!cursor.isNull(3)) cursor.getLong(3) else 0L
+                        if (name.startsWith(".")) continue
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            val nextPath = if (folderPath.isBlank()) name else "$folderPath/$name"
+                            walk(docId, nextPath, depth + 1)
+                        } else {
+                            val ext = name.substringAfterLast('.', "").lowercase()
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            if (ext in batchImageExtensions) {
+                                foundCovers.add(Triple(docUri, name, folderPath))
+                            } else if (ext in batchRomExtensions || ext == "zip") {
+                                foundRoms.add(Triple(docUri, name, folderPath))
+                                foundSizes[docUri.toString()] = size
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return emptyList()
+        val rootFolderName = rootDocId.substringAfter(':', rootDocId).substringAfterLast('/').trim()
+        walk(rootDocId, rootFolderName, 0)
+
+        val nonCueKeys = foundRoms
+            .filter { !it.second.lowercase().endsWith(".cue") }
+            .map { "${it.third.lowercase()}|${normalizeBaseKeyForMatch(it.second)}" }
+            .toSet()
+
+        val filteredRoms = foundRoms.filter { (_, name, folder) ->
+            if (name.lowercase().endsWith(".cue")) {
+                "${folder.lowercase()}|${normalizeBaseKeyForMatch(name)}" !in nonCueKeys
+            } else true
+        }
+
+        return filteredRoms.mapIndexed { idx, (uri, name, folderPath) ->
+            val folderLeaf = folderPath.substringAfterLast('/')
+            val romKey = normalizeBaseKeyForMatch(name)
+            val matchedCover = foundCovers.firstOrNull { (_, cName, _) ->
+                normalizeBaseKeyForMatch(cName) == romKey
+            } ?: foundCovers.firstOrNull { (_, _, cFolder) ->
+                cFolder.equals(folderPath, ignoreCase = true)
+            }
+            val size = foundSizes[uri.toString()] ?: inspectPickedFileNameAndSize(appCtx, uri).second
+            val detectedPlatform = detectPlatformFromExtensionOrFolder(name, folderPath, defaultPlatform)
+            BatchDetectedGame(
+                id = "dir_${System.currentTimeMillis()}_$idx",
+                title = cleanGameTitleFromFilename(name, folderLeaf).ifBlank { name.substringBeforeLast('.') },
+                platform = detectedPlatform,
+                romUri = uri,
+                romFileName = name,
+                romSize = size,
+                coverUri = matchedCover?.first,
+                coverFileName = matchedCover?.second.orEmpty(),
+                isTempFile = false,
+                included = true
+            )
+        }
+    }
+
+    fun extractBatchGamesFromUris(
+        context: Context,
+        uris: List<Uri>,
+        defaultPlatform: String = "ps1"
+    ): List<BatchDetectedGame> {
+        val appCtx = context.applicationContext ?: context
+        val results = mutableListOf<BatchDetectedGame>()
+        val looseRoms = mutableListOf<Triple<Uri, String, Long>>()
+        val looseCovers = mutableListOf<Pair<Uri, String>>()
+
+        for (uri in uris) {
+            val (name, size) = inspectPickedFileNameAndSize(appCtx, uri)
+            val ext = name.substringAfterLast('.', "").lowercase()
+            when {
+                ext in batchImageExtensions -> looseCovers.add(uri to name)
+                ext == "zip" -> {
+                    val extracted = extractBatchGamesFromZip(appCtx, uri, defaultPlatform)
+                    if (extracted.size > 1) {
+                        results.addAll(extracted)
+                    } else if (extracted.size == 1) {
+                        results.add(extracted.first())
+                    } else {
+                        looseRoms.add(Triple(uri, name, size))
+                    }
+                }
+                ext in batchRomExtensions -> looseRoms.add(Triple(uri, name, size))
+            }
+        }
+
+        looseRoms.forEachIndexed { idx, (uri, name, size) ->
+            val key = normalizeBaseKeyForMatch(name)
+            val matchedCover = looseCovers.firstOrNull { (_, cName) -> normalizeBaseKeyForMatch(cName) == key }
+            val detectedPlatform = detectPlatformFromExtensionOrFolder(name, "", defaultPlatform)
+            results.add(
+                BatchDetectedGame(
+                    id = "multi_${System.currentTimeMillis()}_$idx",
+                    title = cleanGameTitleFromFilename(name).ifBlank { name.substringBeforeLast('.') },
+                    platform = detectedPlatform,
+                    romUri = uri,
+                    romFileName = name,
+                    romSize = size,
+                    coverUri = matchedCover?.first,
+                    coverFileName = matchedCover?.second.orEmpty(),
+                    isTempFile = false,
+                    included = true
+                )
+            )
+        }
+        return results
+    }
+
     fun cleanGameTitleFromFilename(rawName: String, fallbackFolderName: String = ""): String {
         val baseNoExt = rawName.substringAfterLast('/').substringAfterLast('\\')
             .substringBeforeLast('.', rawName)

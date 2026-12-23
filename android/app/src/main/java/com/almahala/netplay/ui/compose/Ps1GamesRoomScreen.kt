@@ -313,7 +313,7 @@ fun Ps1GamesRoomScreen(
                     continue
                 }
 
-                val isAuthoritativeHost = isHostRef.get() || (canControlGameRef.get() && hostFrameRef.get() == 0L)
+                val isAuthoritativeHost = isHostRef.get()
                 val localFrameBefore = emuFrameCounter.get()
                 val remoteHostFrame = hostFrameRef.get()
                 val remoteHostAtMs = hostFrameReceivedAtMs.get()
@@ -401,7 +401,7 @@ fun Ps1GamesRoomScreen(
 
     fun sendHostStateSnapshot(targetUserId: String = "", force: Boolean = false) {
         val gId = runningGameId ?: return
-        if (!canControlGameRef.get() || !isGameRunningRef.get()) return
+        if (!isHostRef.get() || !isGameRunningRef.get()) return
         val nowMs = System.currentTimeMillis()
         if (!force && (nowMs - lastHostSnapshotMsRef.get() < 4000L)) return
         if (!isSnapshotInFlightRef.compareAndSet(false, true)) return
@@ -441,9 +441,9 @@ fun Ps1GamesRoomScreen(
 
     // Host authoritative lightweight clock heartbeat every 250ms (zero storage, zero hitching!)
     // Savestates are ONLY sent on start/pause/restart/join/real-resync instead of hammering every 2s.
-    LaunchedEffect(isGameRunning, canControlGameRoom, runningGameId) {
-        if (!isGameRunning || !canControlGameRoom) return@LaunchedEffect
-        while (isGameRunning && canControlGameRoom) {
+    LaunchedEffect(isGameRunning, isHost, runningGameId) {
+        if (!isGameRunning || !isHost) return@LaunchedEffect
+        while (isGameRunning && isHost) {
             val gId = runningGameIdRef.get()
             if (gId.isNotBlank()) {
                 syncSocketHolder[0]?.sendNetplayHeartbeat(
@@ -458,8 +458,8 @@ fun Ps1GamesRoomScreen(
     }
 
     // Host live visual mirror captured directly from native emulator framebuffer (works on all APIs & immune to FLAG_SECURE/PixelCopy black frames)
-    DisposableEffect(isGameRunning, canControlGameRoom) {
-        if (!isGameRunning || !canControlGameRoom) {
+    DisposableEffect(isGameRunning, isHost) {
+        if (!isGameRunning || !isHost) {
             NativeCoreBridge.safeSetMirrorCaptureEnabled(false)
             return@DisposableEffect onDispose { }
         }
@@ -470,7 +470,7 @@ fun Ps1GamesRoomScreen(
             var lastW = 0
             var lastH = 0
             var captureEnabled = false
-            while (isGameRunningRef.get() && canControlGameRef.get()) {
+            while (isGameRunningRef.get() && isHostRef.get()) {
                 val shouldCapture = System.currentTimeMillis() < needMirrorFramesUntilMs.get()
                 if (shouldCapture != captureEnabled) {
                     captureEnabled = shouldCapture
@@ -518,17 +518,17 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Guest auto-request live Host mirror while downloading or before exact savestate lock is achieved
-    LaunchedEffect(canControlGameRoom, isGameRunning, hasExactStateSync, syncedRemoteGame?.id) {
-        if (canControlGameRoom || isStealthMode) return@LaunchedEffect
-        while (!canControlGameRoom && (!isGameRunning || !hasExactStateSync) && syncedRemoteGame != null) {
+    // Guest & Moderator auto-request live Host mirror while downloading or before exact savestate lock is achieved
+    LaunchedEffect(isHost, isGameRunning, hasExactStateSync, syncedRemoteGame?.id) {
+        if (isHost || isStealthMode) return@LaunchedEffect
+        while (!isHost && (!isGameRunning || !hasExactStateSync) && syncedRemoteGame != null) {
             syncSocketHolder[0]?.requestNetplayMirror()
             delay(5000)
         }
     }
 
     fun applyIncomingStateSnapshot(gameId: String, stateBase64: String, isGzipped: Boolean, frameSeq: Long) {
-        if (canControlGameRef.get()) return
+        if (isHostRef.get()) return
         if (!isGameRunningRef.get() || runningGameIdRef.get() != gameId) return
         // Avoid piling up multiple heavy savestate decodes/reloads concurrently
         if (!isApplyingStateRef.compareAndSet(false, true)) return
@@ -594,7 +594,7 @@ fun Ps1GamesRoomScreen(
     }
 
     fun applyIncomingFrameMirror(gameId: String, jpegBase64: String, frameSeq: Long) {
-        if (canControlGameRef.get()) return
+        if (isHostRef.get()) return
         if (frameSeq > 0L) {
             hostFrameRef.set(frameSeq)
             hostFrameReceivedAtMs.set(System.currentTimeMillis())
@@ -608,7 +608,7 @@ fun Ps1GamesRoomScreen(
                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@launch
                 val imgBmp = bmp.asImageBitmap()
                 withContext(Dispatchers.Main) {
-                    if (!canControlGameRoom && (!isGameRunning || !hasExactStateSync) && (syncedRemoteGame == null || syncedRemoteGame?.id == gameId || runningGameId == gameId)) {
+                    if (!isHost && (!isGameRunning || !hasExactStateSync) && (syncedRemoteGame == null || syncedRemoteGame?.id == gameId || runningGameId == gameId)) {
                         mirrorFrameBitmap = imgBmp
                     }
                 }
@@ -810,7 +810,7 @@ fun Ps1GamesRoomScreen(
                     audioPlayer.start()
                 }
                 if (canControlGameRef.get() && !fromRemoteSync) {
-                    if (p1UserId.isBlank()) {
+                    if (isHostRef.get() && p1UserId.isBlank()) {
                         broadcastCurrentSlots(currentUserId, currentUserName, p2UserId, p2UserName)
                     }
                     syncSocketHolder[0]?.broadcastNetplayGame(
@@ -826,18 +826,38 @@ fun Ps1GamesRoomScreen(
                         isPaused = false,
                         hostId = roomHostId.ifBlank { currentUserId }
                     )
-                    syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
-                    coroutineScope.launch {
-                        delay(900)
-                        if (isGameRunning && runningGameId == game.id) {
-                            sendHostStateSnapshot(force = true)
+                    if (isHostRef.get()) {
+                        syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
+                        coroutineScope.launch {
+                            delay(900)
+                            if (isGameRunning && runningGameId == game.id) {
+                                sendHostStateSnapshot(force = true)
+                            }
+                        }
+                    } else {
+                        // Moderator switched the room's game: stay synced with the single authoritative Host leader
+                        syncedRemoteGame = game
+                        syncStatusLabel = "تم إرسال اللعبة للمضيف والغرفة — جاري المزامنة..."
+                        coroutineScope.launch {
+                            delay(1200)
+                            syncSocketHolder[0]?.requestNetplayResync()
                         }
                     }
                 } else if (fromRemoteSync) {
-                    syncStatusLabel = "جاري المزامنة مع المضيف..."
-                    coroutineScope.launch {
-                        delay(500)
-                        syncSocketHolder[0]?.requestNetplayResync()
+                    if (isHostRef.get()) {
+                        syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
+                        coroutineScope.launch {
+                            delay(900)
+                            if (isGameRunning && runningGameId == game.id) {
+                                sendHostStateSnapshot(force = true)
+                            }
+                        }
+                    } else {
+                        syncStatusLabel = "جاري المزامنة مع المضيف..."
+                        coroutineScope.launch {
+                            delay(500)
+                            syncSocketHolder[0]?.requestNetplayResync()
+                        }
                     }
                 }
                 Toast.makeText(context, "تم تشغيل «${game.title}»", Toast.LENGTH_SHORT).show()
@@ -1034,7 +1054,9 @@ fun Ps1GamesRoomScreen(
         isPaused: Boolean,
         hostId: String
     ) {
-        if (isHostRef.get()) return
+        val lastSender = syncSocketHolder[0]?.lastNetplayGameSenderId.orEmpty()
+        val isRemoteModCommand = lastSender.isNotBlank() && lastSender != "server" && !lastSender.equals(currentUserId, ignoreCase = true)
+        if (isHostRef.get() && !isRemoteModCommand) return
         if (hostId.isNotBlank() && roomHostId.isBlank()) roomHostId = hostId
         if (!isRunning || gameId.isBlank()) {
             syncedRemoteGame = null
@@ -1088,6 +1110,8 @@ fun Ps1GamesRoomScreen(
         } else {
             selectedGame = remoteGame
             pendingAutoLaunchGameId = remoteGame.id
+            downloadProgressMap[remoteGame.id] = downloadProgressMap[remoteGame.id] ?: 0
+            downloadBytesMap[remoteGame.id] = downloadBytesMap[remoteGame.id] ?: (0L to remoteGame.fileSize)
             syncStatusLabel = "المضيف يبث «${remoteGame.title}» — جاري التحميل..."
             if (remoteGame.romUrl.isNotBlank()) {
                 startDownloadRef[0]?.invoke(remoteGame, true)
@@ -1159,8 +1183,8 @@ fun Ps1GamesRoomScreen(
                                 fileSize = activeG.fileSize,
                                 category = activeG.category,
                                 isRunning = true,
-                                isPaused = false,
-                                hostId = currentUserId
+                                isPaused = isGamePausedRef.get(),
+                                hostId = roomHostId.ifBlank { currentUserId }
                             )
                         }
                     }
@@ -1280,7 +1304,7 @@ fun Ps1GamesRoomScreen(
                 }
             },
             onNetplayResyncRequested = { reqId ->
-                if (canControlGameRef.get() && isGameRunningRef.get()) {
+                if (isHostRef.get() && isGameRunningRef.get()) {
                     // Throttle guest resync bursts so Host core mutex never freezes
                     sendHostStateSnapshot(targetUserId = reqId, force = false)
                 }
@@ -1321,13 +1345,35 @@ fun Ps1GamesRoomScreen(
                 applyIncomingFrameMirror(gId, jpgB64, fSeq)
             },
             onNetplayNeedMirrorReceived = { _ ->
-                if (canControlGameRef.get()) {
+                if (isHostRef.get()) {
                     needMirrorFramesUntilMs.set(System.currentTimeMillis() + 12_000L)
                 }
             }
         )
     }
     syncSocketHolder[0] = syncSocket
+
+    LaunchedEffect(isHost) {
+        syncSocket.updateHostHint(isHost)
+        if (isHost && isGameRunning && selectedGame != null) {
+            val activeG = selectedGame!!
+            syncSocket.broadcastNetplaySlots(p1UserId, p1UserName, p2UserId, p2UserName)
+            syncSocket.broadcastNetplayGame(
+                gameId = activeG.id,
+                title = activeG.title,
+                platform = activeG.platform,
+                romUrl = activeG.romUrl,
+                coverUrl = activeG.coverUrl,
+                fileName = activeG.fileName,
+                fileSize = activeG.fileSize,
+                category = activeG.category,
+                isRunning = true,
+                isPaused = isGamePausedRef.get(),
+                hostId = roomHostId.ifBlank { currentUserId }
+            )
+            sendHostStateSnapshot(force = true)
+        }
+    }
 
     val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -1556,9 +1602,8 @@ fun Ps1GamesRoomScreen(
             catalogGames.clear()
             catalogGames.addAll(cached)
         }
-        if (canControlGameRoom) {
-            refreshCatalog(showErrorToast = false)
-        }
+        // Silently hydrate catalog for all members so Host-broadcast games resolve cover/ROM URL immediately (Store UI stays locked for Guests!)
+        refreshCatalog(showErrorToast = false)
 
         // Silent BIOS & emulator config sync from standalone Admin app
         Ps1GamesManager.fetchAndSyncEmulatorConfig(context) { cfg, _ ->
@@ -1737,9 +1782,10 @@ fun Ps1GamesRoomScreen(
                     emulatorErrorText = emulatorErrorText,
                     downloadProgressPct = stageDownloadPct,
                     downloadBytes = stageDownloadBytes,
-                    isRemoteHostBroadcast = !canControlGameRoom && syncedRemoteGame?.id == selectedGame?.id,
+                    isRemoteHostBroadcast = !isHost && syncedRemoteGame?.id == selectedGame?.id,
                     canControlGameRoom = canControlGameRoom,
-                    mirrorFrameBitmap = if (!canControlGameRoom && (!isGameRunning || !hasExactStateSync)) mirrorFrameBitmap else null,
+                    isHost = isHost,
+                    mirrorFrameBitmap = if (!isHost && (!isGameRunning || !hasExactStateSync)) mirrorFrameBitmap else null,
                     isHostGamePaused = isHostGamePaused,
                     onHostSurfaceReady = { sv -> hostSurfaceRef[0] = WeakReference(sv) },
                     height = playerHeight,
@@ -2467,7 +2513,7 @@ fun Ps1GamesRoomScreen(
                     .fillMaxSize()
                     .background(Color.Black)
             ) {
-                val mirrorSnap = if (!canControlGameRoom && !hasExactStateSync) mirrorFrameBitmap else null
+                val mirrorSnap = if (!isHost && !hasExactStateSync) mirrorFrameBitmap else null
                 if (mirrorSnap != null) {
                     Image(
                         bitmap = mirrorSnap,
@@ -2501,6 +2547,7 @@ fun Ps1GamesRoomScreen(
     if (isDownloadCatalogOpen && canControlGameRoom) {
         Ps1CatalogOverlayDialog(
             games = catalogGames.toList(),
+            emulators = emulatorsList.toList(),
             isLoading = isCatalogLoading,
             errorText = catalogError,
             downloadProgressMap = downloadProgressMap,
@@ -2596,6 +2643,7 @@ private fun Ps1EmbeddedStageBox(
     downloadBytes: Pair<Long, Long>? = null,
     isRemoteHostBroadcast: Boolean = false,
     canControlGameRoom: Boolean = true,
+    isHost: Boolean = canControlGameRoom,
     mirrorFrameBitmap: ImageBitmap? = null,
     isHostGamePaused: Boolean = false,
     onHostSurfaceReady: (GameSurfaceView) -> Unit = {},
@@ -2622,7 +2670,7 @@ private fun Ps1EmbeddedStageBox(
         contentAlignment = Alignment.Center
     ) {
         when {
-            isGameRunning && !isFullscreenPlay && mirrorFrameBitmap != null && !canControlGameRoom -> {
+            isGameRunning && !isFullscreenPlay && mirrorFrameBitmap != null && !isHost -> {
                 // Exact live Host screen mirror while guest core finishes initial savestate lock
                 Image(
                     bitmap = mirrorFrameBitmap,
@@ -4223,6 +4271,7 @@ private fun GamepadSliderItem(
 @Composable
 private fun Ps1CatalogOverlayDialog(
     games: List<Ps1GameItem>,
+    emulators: List<EmulatorPlatform> = emptyList(),
     isLoading: Boolean,
     errorText: String,
     downloadProgressMap: Map<String, Int>,
@@ -4238,17 +4287,65 @@ private fun Ps1CatalogOverlayDialog(
     onDismiss: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var selectedPlatform by remember { mutableStateOf("all") }
     var selectedCategory by remember { mutableStateOf("الكل") }
 
-    val categories = remember(games) {
-        listOf("الكل") + games.map { it.category }.filter { it.isNotBlank() }.distinct()
+    val platformLabelMap = remember(emulators) {
+        val base = linkedMapOf(
+            "ps1" to "PS1",
+            "genesis" to "سيجا",
+            "sega" to "سيجا",
+            "megadrive" to "سيجا",
+            "snes" to "SNES",
+            "nes" to "NES",
+            "gba" to "GBA",
+            "gbc" to "GBC",
+            "gb" to "GB",
+            "n64" to "N64",
+            "psp" to "PSP",
+            "atari2600" to "Atari",
+            "arcade" to "Arcade"
+        )
+        emulators.forEach { emu ->
+            val pid = emu.id.trim().lowercase()
+            if (pid.isNotBlank()) base[pid] = emu.shortName.ifBlank { emu.name.ifBlank { pid.uppercase() } }
+        }
+        base
     }
 
-    val filtered = remember(games, searchQuery, selectedCategory) {
+    val platformTabs = remember(games, emulators, platformLabelMap) {
+        val counts = games.groupingBy { it.platform.trim().lowercase().ifBlank { "ps1" } }.eachCount()
+        val orderedIds = buildList {
+            emulators.forEach { emu ->
+                val id = emu.id.trim().lowercase()
+                if (id.isNotBlank() && !contains(id)) add(id)
+            }
+            counts.keys.forEach { id ->
+                if (!contains(id)) add(id)
+            }
+        }
+        listOf(Triple("all", "الكل", games.size)) + orderedIds.map { id ->
+            Triple(id, platformLabelMap[id] ?: id.uppercase(), counts[id] ?: 0)
+        }.filter { it.third > 0 || emulators.any { e -> e.id.equals(it.first, ignoreCase = true) } }
+    }
+
+    val platformScopedGames = remember(games, selectedPlatform) {
+        if (selectedPlatform == "all") games
+        else games.filter { g ->
+            val gp = g.platform.trim().lowercase().ifBlank { "ps1" }
+            gp == selectedPlatform || (selectedPlatform == "genesis" && (gp == "sega" || gp == "megadrive"))
+        }
+    }
+
+    val categories = remember(platformScopedGames) {
+        listOf("الكل") + platformScopedGames.map { it.category }.filter { it.isNotBlank() }.distinct()
+    }
+
+    val filtered = remember(platformScopedGames, searchQuery, selectedCategory) {
         val q = searchQuery.trim()
-        games.filter { g ->
+        platformScopedGames.filter { g ->
             (selectedCategory == "الكل" || g.category == selectedCategory) &&
-                (q.isEmpty() || g.title.contains(q, true) || g.description.contains(q, true) || g.category.contains(q, true))
+                (q.isEmpty() || g.title.contains(q, true) || g.description.contains(q, true) || g.category.contains(q, true) || g.platform.contains(q, true))
         }
     }
 
@@ -4377,23 +4474,61 @@ private fun Ps1CatalogOverlayDialog(
                         }
                     }
 
+                    // Emulator platform divider tabs (PS1, Sega, SNES, NES, GBA, etc.)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(categories) { cat ->
-                            val active = cat == selectedCategory
+                        items(platformTabs, key = { it.first }) { (pid, label, count) ->
+                            val active = pid == selectedPlatform
                             Surface(
-                                onClick = { selectedCategory = cat },
+                                onClick = {
+                                    selectedPlatform = pid
+                                    selectedCategory = "الكل"
+                                },
                                 shape = RoundedCornerShape(14.dp),
-                                color = if (active) Color(0xFF2563EB) else (if (isDark) DarkSurface else Color.White),
-                                border = BorderStroke(1.dp, if (active) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE)))
+                                color = if (active) Color(0xFF1D4ED8) else (if (isDark) DarkSurface else Color.White),
+                                border = BorderStroke(1.2.dp, if (active) Color(0xFF38BDF8) else (if (isDark) DarkBorder else Color(0xFFBFDBFE)))
                             ) {
-                                Text(
-                                    text = cat,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = if (active) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (pid == "all") Icons.Default.Apps else Icons.Default.VideogameAsset,
+                                        contentDescription = null,
+                                        tint = if (active) Color.White else Color(0xFF2563EB),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "$label ($count)",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = if (active) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF1E293B))
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (categories.size > 1) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(categories) { cat ->
+                                val active = cat == selectedCategory
+                                Surface(
+                                    onClick = { selectedCategory = cat },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (active) Color(0xFF2563EB).copy(alpha = 0.16f) else (if (isDark) DarkSurface else Color.White),
+                                    border = BorderStroke(1.dp, if (active) Color(0xFF2563EB) else (if (isDark) DarkBorder else Color(0xFFDBEAFE)))
+                                ) {
+                                    Text(
+                                        text = cat,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = if (active) Color(0xFF2563EB) else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                                    )
+                                }
                             }
                         }
                     }

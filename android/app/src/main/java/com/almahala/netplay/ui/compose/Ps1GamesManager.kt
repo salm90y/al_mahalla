@@ -288,10 +288,6 @@ object Ps1GamesManager {
                 .cacheControl(CacheControl.FORCE_NETWORK)
                 .addHeader("Cache-Control", "no-cache")
                 .get()
-            CloudflareClient.getAuthToken(appCtx)?.takeIf { it.isNotBlank() }?.let { token ->
-                reqBuilder.addHeader("Authorization", "Bearer $token")
-            }
-
             httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (allowFallback && !baseUrl.equals(defaultBase, ignoreCase = true)) {
@@ -374,11 +370,6 @@ object Ps1GamesManager {
             .url(resolvedRomUrl)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
-        CloudflareClient.getAuthToken(context)?.takeIf {
-            it.isNotBlank() && resolvedRomUrl.startsWith(activeBase)
-        }?.let { token ->
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
 
         val call = httpClient.newCall(reqBuilder.build())
         call.enqueue(object : Callback {
@@ -547,9 +538,6 @@ object Ps1GamesManager {
     ) {
         val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
         val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/config").get()
-        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
 
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -613,9 +601,6 @@ object Ps1GamesManager {
         if (hasLocalBios(context)) return
         val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
         val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/config").get()
-        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
         runCatching {
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use
@@ -737,9 +722,6 @@ object Ps1GamesManager {
     ) {
         val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
         val reqBuilder = Request.Builder().url("$baseUrl/api/emulators").get()
-        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 val cached = getCachedEmulators(context)
@@ -854,9 +836,6 @@ object Ps1GamesManager {
     fun fetchRooms(context: Context, onComplete: (List<Ps1RoomItem>) -> Unit) {
         val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
         val reqBuilder = Request.Builder().url("$baseUrl/api/ps1/rooms").get()
-        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
         httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 val local = loadRoomsLocally(context)

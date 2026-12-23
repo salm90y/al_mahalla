@@ -10,6 +10,7 @@ var ChatRoomDO = class {
     this.netplaySeq = 0;
     this.lastNetplayFrame = null;
     this.netplayModIds = /* @__PURE__ */ new Set();
+    this.roomHostId = "";
     this.state = state;
     this.sessions = /* @__PURE__ */ new Map();
     this.authorizedUserIds = /* @__PURE__ */ new Set();
@@ -122,8 +123,13 @@ var ChatRoomDO = class {
       const userId = url.searchParams.get("userId") || "anonymous";
       const username = url.searchParams.get("username") || "Guest";
       const isStealth = url.searchParams.get("stealth") === "true" || userId.startsWith("stealth_") || username === "\u0645\u062C\u0647\u0648\u0644";
+      const resolvedHostId = (url.searchParams.get("resolvedHostId") || "").trim();
+      if (resolvedHostId && !this.roomHostId) {
+        this.roomHostId = resolvedHostId;
+      }
+      const matchesResolvedHost = !!this.roomHostId && userId !== "anonymous" && userId !== "user_me" && this.roomHostId.toLowerCase() === userId.toLowerCase();
       const hasExplicitRole = url.searchParams.has("isHost") || url.searchParams.has("isAdmin");
-      const isAdmin = !isStealth && (url.searchParams.get("isHost") === "true" || url.searchParams.get("isAdmin") === "true");
+      const isAdmin = !isStealth && (url.searchParams.get("isHost") === "true" || url.searchParams.get("isAdmin") === "true" || matchesResolvedHost);
       if (isAdmin && userId !== "anonymous" && userId !== "user_me") {
         this.authorizedUserIds.add(userId);
       }
@@ -232,9 +238,10 @@ var ChatRoomDO = class {
               if (data.type === "netplay_input") {
                 if (session?.isStealth) return;
                 const reqSlot = Number(data.playerSlot || 0);
-                const isHostOrMod = !!session && (session.isAdmin || this.netplayModIds.has(userId) || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase());
-                const isAssignedP1 = this.playerSlots && reqSlot === 1 && this.playerSlots.p1UserId.toLowerCase() === userId.toLowerCase();
-                const isAssignedP2 = this.playerSlots && reqSlot === 2 && this.playerSlots.p2UserId.toLowerCase() === userId.toLowerCase();
+                const uidLower = userId.toLowerCase();
+                const isHostOrMod = !!session && (session.isAdmin || this.netplayModIds.has(uidLower) || this.roomHostId && this.roomHostId.toLowerCase() === uidLower || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === uidLower);
+                const isAssignedP1 = this.playerSlots && reqSlot === 1 && this.playerSlots.p1UserId.toLowerCase() === uidLower;
+                const isAssignedP2 = this.playerSlots && reqSlot === 2 && this.playerSlots.p2UserId.toLowerCase() === uidLower;
                 if (!isHostOrMod && !isAssignedP1 && !isAssignedP2) {
                   return;
                 }
@@ -246,7 +253,8 @@ var ChatRoomDO = class {
               }
               if (data.type === "netplay_heartbeat" || data.type === "netplay_frame_mirror") {
                 if (session?.isStealth) return;
-                const isHostOrMod = !!session && (session.isAdmin || this.netplayModIds.has(userId) || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase());
+                const uidLower = userId.toLowerCase();
+                const isHostOrMod = !!session && (session.isAdmin || this.netplayModIds.has(uidLower) || this.roomHostId && this.roomHostId.toLowerCase() === uidLower || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === uidLower);
                 if (!isHostOrMod) return;
                 if (data.type === "netplay_frame_mirror" && data.jpegBase64 && String(data.jpegBase64).length <= 16e4) {
                   this.lastNetplayFrame = {
@@ -297,7 +305,8 @@ var ChatRoomDO = class {
                 return;
               }
               const isAuthorizedController = session ? !session.isStealth && (session.isAdmin || this.authorizedUserIds.has(userId)) : false;
-              const isNetplayController = session ? !session.isStealth && (session.isAdmin || this.netplayModIds.has(userId) || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === userId.toLowerCase()) : false;
+              const uidLowerCtrl = userId.toLowerCase();
+              const isNetplayController = session ? !session.isStealth && (session.isAdmin || this.netplayModIds.has(uidLowerCtrl) || this.roomHostId && this.roomHostId.toLowerCase() === uidLowerCtrl || this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === uidLowerCtrl) : false;
               const isSyncEvent = data.type === "yt_sync_v2" || data.type === "yt_video_change" || data.type === "yt_playback_state";
               if (isSyncEvent && !isAuthorizedController) {
                 return;
@@ -445,13 +454,14 @@ var ChatRoomDO = class {
                 }
               } else if (data.type === "member_action") {
                 const targetId = typeof data.targetId === "string" ? data.targetId.trim() : "";
+                const targetIdLower = targetId.toLowerCase();
                 const act = String(data.action || "").toUpperCase();
                 if (targetId && (isAuthorizedController || isNetplayController)) {
                   if (act === "SET_MODERATOR") {
-                    this.netplayModIds.add(targetId);
+                    this.netplayModIds.add(targetIdLower);
                     this.authorizedUserIds.add(targetId);
                   } else if (act === "DEMOTE" || act === "KICK") {
-                    this.netplayModIds.delete(targetId);
+                    this.netplayModIds.delete(targetIdLower);
                     this.authorizedUserIds.delete(targetId);
                   }
                 }
@@ -459,6 +469,7 @@ var ChatRoomDO = class {
                 this.netplaySeq++;
                 const isRunning = !!data.isRunning;
                 if (isRunning && data.gameId) {
+                  const authoritativeHostId = String(this.roomHostId || this.currentGame?.hostId || data.hostId || userId);
                   this.currentGame = {
                     gameId: String(data.gameId || "").trim(),
                     title: String(data.title || "\u0644\u0639\u0628\u0629"),
@@ -470,7 +481,7 @@ var ChatRoomDO = class {
                     category: String(data.category || "\u0643\u0644\u0627\u0633\u064A\u0643"),
                     isRunning: true,
                     isPaused: !!data.isPaused,
-                    hostId: String(data.hostId || this.currentGame?.hostId || userId),
+                    hostId: authoritativeHostId,
                     seq: this.netplaySeq,
                     startedAt: Number(data.startedAt || nowMs),
                     updatedAt: nowMs
@@ -4112,11 +4123,20 @@ var index_default = {
         }
       }
       if (url.pathname.startsWith("/ws/")) {
-        const roomId = url.pathname.replace("/ws/", "");
+        const roomId = decodeURIComponent(url.pathname.replace("/ws/", ""));
         const id = env.CHAT_ROOM.idFromName(roomId);
         const obj = env.CHAT_ROOM.get(id);
         const wsUrl = new URL(request.url);
         wsUrl.pathname = "/websocket";
+        if (roomId.startsWith("gm_") || roomId.startsWith("ps1_")) {
+          try {
+            const matchedRoom = (await readPs1Rooms()).find((r) => String(r?.room_id || "").toLowerCase() === roomId.toLowerCase());
+            if (matchedRoom?.host_id) {
+              wsUrl.searchParams.set("resolvedHostId", String(matchedRoom.host_id).trim());
+            }
+          } catch (_) {
+          }
+        }
         return obj.fetch(new Request(wsUrl.toString(), request));
       }
       if ((url.pathname === "/auth/register" || url.pathname === "/api/auth/register") && method === "POST") {

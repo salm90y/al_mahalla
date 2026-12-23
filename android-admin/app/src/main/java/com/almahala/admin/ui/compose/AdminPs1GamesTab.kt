@@ -100,6 +100,18 @@ fun AdminPs1GamesTab(
     var progressStage by remember { mutableStateOf("") }
 
     var deletingGame by remember { mutableStateOf<AdminPs1GameItem?>(null) }
+    var selectedStoreFilterPlatform by remember { mutableStateOf("all") }
+
+    // Batch Multi-Game Upload (ZIP Pack / Folder / Multiple Files)
+    var isScanningBatch by remember { mutableStateOf(false) }
+    var batchQueue by remember { mutableStateOf<List<AdminApiClient.BatchDetectedGame>>(emptyList()) }
+    var isBatchDialogOpen by remember { mutableStateOf(false) }
+    var isBatchUploading by remember { mutableStateOf(false) }
+    var batchUploadedCount by remember { mutableStateOf(0) }
+    var batchTotalCount by remember { mutableStateOf(0) }
+    var batchCurrentTitle by remember { mutableStateOf("") }
+    var batchCurrentPct by remember { mutableStateOf(0) }
+    var batchFailedCount by remember { mutableStateOf(0) }
 
     // 0 = Games Catalog, 1 = Emulator & BIOS Settings, 2 = Multi-Emulators Manager
     var activeSubTab by remember { mutableStateOf(0) }
@@ -282,6 +294,122 @@ fun AdminPs1GamesTab(
                 }
             }
         }
+    }
+
+    val batchZipPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            isScanningBatch = true
+            adminScope.launch {
+                val found = withContext(Dispatchers.IO) {
+                    AdminApiClient.extractBatchGamesFromZip(context, uri, selectedPlatform)
+                }
+                isScanningBatch = false
+                if (found.isEmpty()) {
+                    Toast.makeText(context, "لم يتم العثور على ملفات ألعاب مدعومة داخل الملف المضغوط", Toast.LENGTH_LONG).show()
+                } else {
+                    batchQueue = found
+                    isBatchDialogOpen = true
+                }
+            }
+        }
+    }
+
+    val batchFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            isScanningBatch = true
+            adminScope.launch {
+                val found = withContext(Dispatchers.IO) {
+                    AdminApiClient.extractBatchGamesFromFolder(context, treeUri, selectedPlatform)
+                }
+                isScanningBatch = false
+                if (found.isEmpty()) {
+                    Toast.makeText(context, "لم يتم العثور على ملفات ألعاب مدعومة داخل هذا المجلد", Toast.LENGTH_LONG).show()
+                } else {
+                    batchQueue = found
+                    isBatchDialogOpen = true
+                }
+            }
+        }
+    }
+
+    val batchMultiPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            isScanningBatch = true
+            adminScope.launch {
+                val found = withContext(Dispatchers.IO) {
+                    AdminApiClient.extractBatchGamesFromUris(context, uris, selectedPlatform)
+                }
+                isScanningBatch = false
+                if (found.isEmpty()) {
+                    Toast.makeText(context, "لم يتم العثور على ملفات ألعاب مدعومة بين الملفات المحددة", Toast.LENGTH_LONG).show()
+                } else {
+                    batchQueue = found
+                    isBatchDialogOpen = true
+                }
+            }
+        }
+    }
+
+    fun startSequentialBatchUpload(itemsToUpload: List<AdminApiClient.BatchDetectedGame>) {
+        if (itemsToUpload.isEmpty() || isBatchUploading) return
+        isBatchUploading = true
+        batchUploadedCount = 0
+        batchFailedCount = 0
+        batchTotalCount = itemsToUpload.size
+        batchCurrentPct = 0
+
+        fun uploadNext(index: Int) {
+            if (index >= itemsToUpload.size) {
+                isBatchUploading = false
+                batchCurrentPct = 100
+                val okCount = batchUploadedCount
+                val failCount = batchFailedCount
+                lastPublishedMessage = if (failCount == 0) {
+                    "تم رفع ونشر $okCount لعبة بنجاح دفعة واحدة وتظهر الآن في المتجر مقسمة حسب كل محاكي!"
+                } else {
+                    "تم رفع $okCount لعبة بنجاح (تعذر رفع $failCount)"
+                }
+                Toast.makeText(context, lastPublishedMessage, Toast.LENGTH_LONG).show()
+                isBatchDialogOpen = false
+                batchQueue = emptyList()
+                AdminApiClient.clearBatchTempFiles(context)
+                reloadGames()
+                return
+            }
+            val item = itemsToUpload[index]
+            batchCurrentTitle = item.title
+            batchCurrentPct = 0
+            AdminApiClient.publishPs1Game(
+                context = context,
+                title = item.title,
+                description = "",
+                category = selectedCategory,
+                coverUri = item.coverUri,
+                coverUrlInput = "",
+                romUri = item.romUri,
+                romUrlInput = "",
+                onProgress = { pct, _, _, _ -> batchCurrentPct = pct },
+                callback = { ok, saved, _ ->
+                    if (ok) {
+                        batchUploadedCount++
+                        if (saved != null) {
+                            games = listOf(saved) + games.filterNot { it.id == saved.id }
+                        }
+                    } else {
+                        batchFailedCount++
+                    }
+                    uploadNext(index + 1)
+                },
+                platform = item.platform
+            )
+        }
+        uploadNext(0)
     }
 
     LazyColumn(
@@ -979,29 +1107,159 @@ fun AdminPs1GamesTab(
             }
         }
 
+        // Batch Multi-Game Upload Card (ZIP pack / Folder / Multi-file)
+        item {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = panel,
+                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.FolderZip, contentDescription = null, tint = primaryAccent)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "رفع عدة ألعاب دفعة واحدة (فك تلقائي)",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = "اختر ملف ZIP مضغوط أو مجلد كامل وسيتم استخراج كل الألعاب والتعرف على الاسم والمنصة والغلاف تلقائياً.",
+                                fontSize = 10.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+
+                    if (isScanningBatch) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = primaryAccent)
+                            Text("جاري فك الملفات والتعرف على الألعاب...", fontSize = 11.5.sp, fontFamily = TajawalFontFamily, color = primaryAccent)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { batchZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) },
+                            enabled = !isScanningBatch && !isBatchUploading && !isPublishing,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("ملف ZIP", fontSize = 11.sp, fontFamily = TajawalFontFamily, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { batchFolderPicker.launch(null) },
+                            enabled = !isScanningBatch && !isBatchUploading && !isPublishing,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مجلد كامل", fontSize = 11.sp, fontFamily = TajawalFontFamily, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { batchMultiPicker.launch(arrayOf("*/*")) },
+                            enabled = !isScanningBatch && !isBatchUploading && !isPublishing,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("عدة ملفات", fontSize = 11.sp, fontFamily = TajawalFontFamily, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
         // Published list header
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "الألعاب المنشورة (${games.size})",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = TajawalFontFamily,
-                    color = textPrimary
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (isLoading) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = primaryAccent)
+            val adminPlatformLabel: (String) -> String = { raw ->
+                val pid = raw.trim().lowercase().ifBlank { "ps1" }
+                emulators.firstOrNull { it.id.equals(pid, true) }?.shortName
+                    ?: when (pid) {
+                        "ps1" -> "PS1"
+                        "genesis", "sega", "megadrive" -> "سيجا"
+                        "snes" -> "SNES"
+                        "nes" -> "NES"
+                        "gba" -> "GBA"
+                        "gbc" -> "GBC"
+                        "gb" -> "GB"
+                        "n64" -> "N64"
+                        "psp" -> "PSP"
+                        "atari2600" -> "Atari"
+                        "arcade" -> "Arcade"
+                        else -> pid.uppercase()
                     }
-                    IconButton(onClick = { reloadGames() }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.Refresh, contentDescription = "تحديث القائمة", tint = primaryAccent, modifier = Modifier.size(18.dp))
+            }
+            val countsByPlatform = games.groupingBy { it.platform.trim().lowercase().ifBlank { "ps1" } }.eachCount()
+            val filterTabs = listOf(Triple("all", "الكل", games.size)) + countsByPlatform.entries.sortedByDescending { it.value }.map {
+                Triple(it.key, adminPlatformLabel(it.key), it.value)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "الألعاب المنشورة (${games.size})",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = textPrimary
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = primaryAccent)
+                        }
+                        IconButton(onClick = { reloadGames() }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.Refresh, contentDescription = "تحديث القائمة", tint = primaryAccent, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                if (filterTabs.size > 1) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(filterTabs, key = { it.first }) { (pid, label, count) ->
+                            val selected = selectedStoreFilterPlatform == pid
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) primaryAccent else elevated,
+                                border = BorderStroke(1.dp, if (selected) primaryAccent else border),
+                                modifier = Modifier.clickable { selectedStoreFilterPlatform = pid }
+                            ) {
+                                Text(
+                                    text = "$label ($count)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (selected) Color.White else textPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1035,7 +1293,10 @@ fun AdminPs1GamesTab(
             }
         }
 
-        if (games.isEmpty() && !isLoading) {
+        val displayedGames = if (selectedStoreFilterPlatform == "all") games else games.filter {
+            it.platform.trim().lowercase().ifBlank { "ps1" } == selectedStoreFilterPlatform
+        }
+        if (displayedGames.isEmpty() && !isLoading) {
             item {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -1044,7 +1305,7 @@ fun AdminPs1GamesTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "لا توجد ألعاب منشورة بعد. استخدم النموذج أعلاه لإضافة أول لعبة PS1.",
+                        text = "لا توجد ألعاب منشورة بعد. استخدم النموذج أعلاه لإضافة ألعاب منفردة أو رفع عدة ألعاب دفعة واحدة.",
                         fontSize = 12.sp,
                         fontFamily = TajawalFontFamily,
                         color = textMuted,
@@ -1053,7 +1314,7 @@ fun AdminPs1GamesTab(
                 }
             }
         } else {
-            items(games, key = { it.id }) { game ->
+            items(displayedGames, key = { it.id }) { game ->
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = panel,
@@ -1143,6 +1404,165 @@ fun AdminPs1GamesTab(
             },
             dismissButton = {
                 TextButton(onClick = { deletingGame = null }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily)
+                }
+            }
+        )
+    }
+
+    if (isBatchDialogOpen) {
+        val batchPlatformChoices = if (emulators.isNotEmpty()) emulators.map { it.id to it.shortName }
+        else listOf(
+            "ps1" to "PS1",
+            "genesis" to "سيجا",
+            "snes" to "SNES",
+            "nes" to "NES",
+            "gba" to "GBA",
+            "gbc" to "GBC",
+            "gb" to "GB",
+            "n64" to "N64",
+            "psp" to "PSP",
+            "atari2600" to "Atari",
+            "arcade" to "Arcade"
+        )
+        val includedItems = batchQueue.filter { it.included }
+        AlertDialog(
+            onDismissRequest = {
+                if (!isBatchUploading) {
+                    isBatchDialogOpen = false
+                    batchQueue = emptyList()
+                    AdminApiClient.clearBatchTempFiles(context)
+                }
+            },
+            title = {
+                Text(
+                    text = "الألعاب المكتشفة (${batchQueue.size})",
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isBatchUploading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "جاري رفع ($batchUploadedCount / $batchTotalCount): $batchCurrentTitle ($batchCurrentPct%)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = primaryAccent
+                            )
+                            LinearProgressIndicator(
+                                progress = if (batchTotalCount > 0) ((batchUploadedCount + (batchCurrentPct / 100f)) / batchTotalCount).coerceIn(0f, 1f) else 0f,
+                                color = primaryAccent,
+                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                    }
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
+                    ) {
+                        items(batchQueue, key = { it.id }) { item ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = elevated,
+                                border = BorderStroke(1.dp, if (item.included) primaryAccent.copy(alpha = 0.5f) else border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Checkbox(
+                                            checked = item.included,
+                                            enabled = !isBatchUploading,
+                                            onCheckedChange = { checked ->
+                                                batchQueue = batchQueue.map { if (it.id == item.id) it.copy(included = checked) else it }
+                                            },
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        if (item.coverUri != null) {
+                                            AsyncImage(
+                                                model = item.coverUri,
+                                                contentDescription = item.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.size(38.dp).clip(RoundedCornerShape(8.dp))
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            OutlinedTextField(
+                                                value = item.title,
+                                                onValueChange = { next ->
+                                                    batchQueue = batchQueue.map { if (it.id == item.id) it.copy(title = next) else it }
+                                                },
+                                                singleLine = true,
+                                                enabled = !isBatchUploading,
+                                                textStyle = LocalTextStyle.current.copy(fontSize = 11.5.sp, fontFamily = TajawalFontFamily),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                text = "${item.romFileName} • ${formatByteSize(item.romSize)}",
+                                                fontSize = 9.5.sp,
+                                                fontFamily = TajawalFontFamily,
+                                                color = textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        items(batchPlatformChoices) { (pid, label) ->
+                                            val sel = item.platform.equals(pid, true)
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (sel) primaryAccent else panel,
+                                                border = BorderStroke(1.dp, if (sel) primaryAccent else border),
+                                                modifier = Modifier.clickable(enabled = !isBatchUploading) {
+                                                    batchQueue = batchQueue.map { if (it.id == item.id) it.copy(platform = pid) else it }
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = TajawalFontFamily,
+                                                    color = if (sel) Color.White else textPrimary,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { startSequentialBatchUpload(includedItems) },
+                    enabled = !isBatchUploading && includedItems.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = primaryAccent, contentColor = Color.White)
+                ) {
+                    Text(
+                        text = if (isBatchUploading) "جاري الرفع..." else "رفع الكل (${includedItems.size})",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isBatchUploading,
+                    onClick = {
+                        isBatchDialogOpen = false
+                        batchQueue = emptyList()
+                        AdminApiClient.clearBatchTempFiles(context)
+                    }
+                ) {
                     Text("إلغاء", fontFamily = TajawalFontFamily)
                 }
             }

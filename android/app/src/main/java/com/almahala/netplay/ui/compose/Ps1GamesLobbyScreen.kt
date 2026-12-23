@@ -418,55 +418,6 @@ fun Ps1GamesLobbyScreen(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Quick Default Arcade Room Entry Card (Always ready for solo play)
-                Surface(
-                    onClick = {
-                        onEnterRoom("ps1_main_arcade", "غرفة ألعاب المحلة الرئيسية", "#PS1-ARCADE", "ps1", isAppOwner && isStealthModeActive)
-                    },
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color.Transparent,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(
-                                Brush.horizontalGradient(listOf(Color(0xFF1D4ED8), Color(0xFF1E3A8A))),
-                                RoundedCornerShape(16.dp)
-                            )
-                            .border(0.9.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Gamepad, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
-                            Column {
-                                Text(
-                                    text = "دخول سريع لمنصة الألعاب",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "العب فوراً من مكتبة الألعاب المحملة أو متجر الألعاب",
-                                    fontSize = 10.sp,
-                                    fontFamily = TajawalFontFamily,
-                                    color = Color.White.copy(alpha = 0.85f)
-                                )
-                            }
-                        }
-                        Icon(Icons.Default.ArrowBack, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
