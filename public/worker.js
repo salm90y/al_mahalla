@@ -615,6 +615,137 @@ async function safeKvPut(env, key, value, options) {
     return false;
   }
 }
+var isolateR2StateCache = /* @__PURE__ */ new Map();
+var isolateR2GamesDiscovered = { ts: 0, games: [] };
+var isolatePs1GamesCache = null;
+var isolatePs1ConfigCache = null;
+var isolatePs1EmulatorsCache = null;
+async function readR2JsonState(env, key, maxAgeMs = 6e4) {
+  if (!env?.MEDIA_BUCKET || !key) return null;
+  const now = Date.now();
+  const cached = isolateR2StateCache.get(key);
+  if (cached && now - cached.ts < maxAgeMs) {
+    return cached.data;
+  }
+  try {
+    const obj = await env.MEDIA_BUCKET.get(key);
+    if (!obj) {
+      isolateR2StateCache.set(key, { ts: now, data: null });
+      return null;
+    }
+    const parsed = JSON.parse(await obj.text());
+    isolateR2StateCache.set(key, { ts: now, data: parsed });
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+async function writeR2JsonState(env, key, data) {
+  if (!env?.MEDIA_BUCKET || !key) return false;
+  try {
+    await env.MEDIA_BUCKET.put(key, JSON.stringify(data), {
+      httpMetadata: { contentType: "application/json; charset=utf-8" }
+    });
+    isolateR2StateCache.set(key, { ts: Date.now(), data });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+async function upsertUserToR2Directory(env, userSnap) {
+  if (!env?.MEDIA_BUCKET || !userSnap?.id) return false;
+  try {
+    const existing = await readR2JsonState(env, "_state/users_directory.json", 15e3) || [];
+    const uidL = String(userSnap.id).trim().toLowerCase();
+    const list = Array.isArray(existing) ? existing : [];
+    const filtered = list.filter((u) => String(u?.id || "").trim().toLowerCase() !== uidL);
+    const next = [userSnap, ...filtered].slice(0, 5e3);
+    return await writeR2JsonState(env, "_state/users_directory.json", next);
+  } catch (_) {
+    return false;
+  }
+}
+function inferPlatformFromFileName(fileName) {
+  const low = String(fileName || "").toLowerCase();
+  if (low.endsWith(".sfc") || low.endsWith(".smc")) return "snes";
+  if (low.endsWith(".nes") || low.endsWith(".fds")) return "nes";
+  if (low.endsWith(".gba")) return "gba";
+  if (low.endsWith(".gbc")) return "gbc";
+  if (low.endsWith(".gb")) return "gb";
+  if (low.endsWith(".md") || low.endsWith(".gen") || low.endsWith(".smd") || low.endsWith(".sms") || low.endsWith(".gg")) return "genesis";
+  if (low.endsWith(".n64") || low.endsWith(".z64") || low.endsWith(".v64")) return "n64";
+  if (low.endsWith(".cso")) return "psp";
+  if (low.endsWith(".nds")) return "nds";
+  if (low.endsWith(".a26")) return "atari2600";
+  return "ps1";
+}
+function humanTitleFromRomKey(key) {
+  const base = String(key || "").split("/").pop() || "game.bin";
+  const m = /^((?:ps1|[a-z0-9]+)_\d+_[a-z0-9]+)_(.+)$/i.exec(base);
+  const gameId = m ? m[1] : base.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  const fileName = m ? m[2] : base;
+  const noExt = fileName.replace(/\.[a-z0-9]{1,6}$/i, "");
+  const title = noExt.replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim() || fileName;
+  return { gameId, fileName, title };
+}
+async function discoverGamesFromR2(env) {
+  if (!env?.MEDIA_BUCKET) return [];
+  const now = Date.now();
+  if (isolateR2GamesDiscovered.games.length > 0 && now - isolateR2GamesDiscovered.ts < 12e4) {
+    return isolateR2GamesDiscovered.games;
+  }
+  try {
+    const listed = await env.MEDIA_BUCKET.list({ prefix: "ps1_games/roms/", limit: 500 });
+    const games = [];
+    for (const obj of listed?.objects || []) {
+      const key = String(obj?.key || "").trim();
+      if (!key || key.endsWith("/")) continue;
+      const { gameId, fileName, title } = humanTitleFromRomKey(key);
+      const uploadedMs = obj?.uploaded ? new Date(obj.uploaded).getTime() : now;
+      games.push({
+        id: gameId,
+        title,
+        description: "",
+        cover_key: "",
+        cover_url: "",
+        rom_key: key,
+        rom_url: "",
+        file_name: fileName,
+        file_size: Math.max(0, Number(obj?.size || 0)),
+        category: "\u0643\u0644\u0627\u0633\u064A\u0643",
+        platform: inferPlatformFromFileName(fileName),
+        published_by: "r2_recovered",
+        created_at: Number.isFinite(uploadedMs) && uploadedMs > 0 ? uploadedMs : now
+      });
+    }
+    isolateR2GamesDiscovered.ts = now;
+    isolateR2GamesDiscovered.games = games;
+    return games;
+  } catch (_) {
+    return [];
+  }
+}
+async function readR2SocialUser(env, userIdLower) {
+  const clean = String(userIdLower || "").trim().toLowerCase().replace(/[^a-z0-9@._-]/g, "_");
+  if (!clean) return { friends: [], incoming: [], outgoing: [] };
+  const data = await readR2JsonState(env, `_state/social/${clean}.json`, 3e4);
+  return {
+    friends: Array.isArray(data?.friends) ? data.friends : [],
+    incoming: Array.isArray(data?.incoming) ? data.incoming : [],
+    outgoing: Array.isArray(data?.outgoing) ? data.outgoing : []
+  };
+}
+async function writeR2SocialUser(env, userIdLower, updater) {
+  const clean = String(userIdLower || "").trim().toLowerCase().replace(/[^a-z0-9@._-]/g, "_");
+  if (!clean || !env?.MEDIA_BUCKET) return false;
+  try {
+    const cur = await readR2SocialUser(env, clean);
+    const next = updater(cur);
+    return await writeR2JsonState(env, `_state/social/${clean}.json`, next);
+  } catch (_) {
+    return false;
+  }
+}
 async function ensureAppConfigTableGlobal(db) {
   if (!db) return false;
   if (isolateAppConfigTableReady) return true;
@@ -1129,11 +1260,18 @@ async function readUserPermsOverrideKv(env, identity) {
   return best;
 }
 async function cacheUserProfileKv(env, user, provider, sub, passwordHash, writeDirEntry = true) {
-  if (!env?.SESSIONS || !user?.id) return false;
-  if (Date.now() < isolateKvPutQuotaExceededUntil) return false;
+  if (!user?.id) return false;
+  const cleanUser = buildCompactUserSnapshot(user, provider, sub);
+  const fullProfile = passwordHash ? { ...cleanUser, password_hash: passwordHash } : user.password_hash ? { ...cleanUser, password_hash: user.password_hash } : cleanUser;
+  let r2Saved = false;
+  if (env?.MEDIA_BUCKET && (!!cleanUser.needs_d1_sync || writeDirEntry || Date.now() < isolateD1CooldownUntil)) {
+    r2Saved = await upsertUserToR2Directory(env, cleanUser).catch(() => false);
+  }
+  if (!env?.SESSIONS || Date.now() < isolateKvPutQuotaExceededUntil) {
+    if (r2Saved) invalidateUnifiedUsersCache();
+    return r2Saved;
+  }
   try {
-    const cleanUser = buildCompactUserSnapshot(user, provider, sub);
-    const fullProfile = passwordHash ? { ...cleanUser, password_hash: passwordHash } : user.password_hash ? { ...cleanUser, password_hash: user.password_hash } : cleanUser;
     const lowerId = String(cleanUser.id).trim().toLowerCase();
     const lowerUname = String(cleanUser.username || "").trim().toLowerCase();
     const lowerEmail = String(cleanUser.email || "").trim().toLowerCase();
@@ -1190,9 +1328,9 @@ async function cacheUserProfileKv(env, user, provider, sub, passwordHash, writeD
       await upsertDirectoryEntryKv(env, cleanUser, false);
     }
     invalidateUnifiedUsersCache();
-    return coreWriteOk;
+    return coreWriteOk || r2Saved;
   } catch (_) {
-    return false;
+    return r2Saved;
   }
 }
 async function upsertUserRowInD1(db, env, u, passwordHashOverride, forceOverwriteFields = false) {
@@ -1987,6 +2125,14 @@ async function getAllUnifiedUsers(env, options) {
       }
     }
   }
+  if (env.MEDIA_BUCKET && (!d1ReadDone || byKey.size <= 1 || forceFresh || allowBackfill)) {
+    const r2Dir = await readR2JsonState(env, "_state/users_directory.json", forceFresh ? 0 : 6e4);
+    if (Array.isArray(r2Dir) && r2Dir.length > 0) {
+      previousCachedCount = Math.max(previousCachedCount, r2Dir.length);
+      mergeIntoMap(r2Dir, "kv_dir");
+      if (!d1ReadDone) d1Source = "r2_shield";
+    }
+  }
   if (allowBackfill && env.SESSIONS) {
     const missingDir = finalList.filter((u) => u?.id && !kvDirIds.has(String(u.id).toLowerCase())).slice(0, 5);
     if (missingDir.length > 0) {
@@ -2008,15 +2154,17 @@ async function getAllUnifiedUsers(env, options) {
   const recentAdminDelete = Date.now() - isolateRecentDeleteTs < 12e4;
   const isSuspiciousSingleCollapse = finalList.length <= 1 && !d1ReadDone && (previousCachedCount > 1 || !cachedDirRaw && !cachedAdminRaw);
   const canSafelyWriteDirectory = !isSuspiciousSingleCollapse && finalList.length > 0 && (previousCachedCount > 0 && finalList.length >= previousCachedCount || d1Healthy && d1ReadDone && d1RowsCount > 1 && (finalList.length >= previousCachedCount || recentAdminDelete) || previousCachedCount === 0 && !cachedDirRaw && !cachedAdminRaw && finalList.length > 1);
-  if (env.SESSIONS && canSafelyWriteDirectory && (allowBackfill || didNewSync || !cachedDirRaw || d1ReadDone)) {
+  if (canSafelyWriteDirectory && (allowBackfill || didNewSync || !cachedDirRaw || d1ReadDone)) {
     const structSig = finalList.map((u) => `${u.id}|${u.username}|${u.display_name}|${u.email}|${u.role}|${u.is_banned}|${u.hidden_from_search || 0}|${JSON.stringify(u.room_permissions || {})}|${u.auth_provider}`).join(";");
     const nowWrite = Date.now();
     const needsDirWrite = !cachedDirRaw || didNewSync || allowBackfill && isolateLastDirKvWrite.sig !== structSig || isolateLastDirKvWrite.sig !== structSig && nowWrite - isolateLastDirKvWrite.ts > 9e5;
     if (needsDirWrite) {
       isolateLastDirKvWrite.sig = structSig;
       isolateLastDirKvWrite.ts = nowWrite;
-      const dirJson = JSON.stringify(finalList.slice(0, 5e3));
+      const slicedUsers = finalList.slice(0, 5e3);
+      const dirJson = JSON.stringify(slicedUsers);
       await safeKvPut(env, "users_directory_v1", dirJson);
+      await writeR2JsonState(env, "_state/users_directory.json", slicedUsers);
     }
   }
   if (finalList.length > 0 && !isSuspiciousSingleCollapse) {
@@ -6625,78 +6773,123 @@ var index_default = {
         };
       };
       const readPs1GamesList = async () => {
+        const nowG = Date.now();
+        if (isolatePs1GamesCache && nowG - isolatePs1GamesCache.ts < 6e4) {
+          return isolatePs1GamesCache.games;
+        }
         const byId = /* @__PURE__ */ new Map();
-        if (env.DB) {
+        const knownRomKeys = /* @__PURE__ */ new Set();
+        const trackRecord = (row) => {
+          if (!row?.id) return;
+          const id = String(row.id);
+          if (!byId.has(id)) byId.set(id, row);
+          const rk = String(row?.rom_key || row?.romKey || "").trim();
+          if (rk) knownRomKeys.add(rk);
+        };
+        if (env.DB && nowG >= isolateD1CooldownUntil) {
           const queryAll = async () => {
             const rows = await env.DB.prepare(
               `SELECT id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, platform, published_by, created_at
                FROM ps1_games ORDER BY created_at DESC LIMIT 200`
             ).all();
-            for (const row of rows?.results || []) {
-              if (row?.id) byId.set(String(row.id), row);
-            }
+            for (const row of rows?.results || []) trackRecord(row);
           };
           try {
             await queryAll();
-          } catch (_) {
-            await ensurePs1GamesTable();
-            await queryAll().catch(() => {
-            });
+          } catch (e) {
+            if (isD1HardQuotaError(e)) {
+              isolateD1CooldownUntil = Date.now() + 6e5;
+            } else {
+              await ensurePs1GamesTable();
+              await queryAll().catch(() => {
+              });
+            }
           }
         }
-        if (env.SESSIONS) {
+        if (env.MEDIA_BUCKET) {
+          const r2Cat = await readR2JsonState(env, "_state/ps1_games_catalog.json", 6e4);
+          if (Array.isArray(r2Cat)) {
+            for (const row of r2Cat) trackRecord(row);
+          }
+        }
+        if (env.SESSIONS && byId.size === 0) {
           try {
             const kvRaw = await env.SESSIONS.get("ps1_games_catalog_v1");
             const kvList = kvRaw ? JSON.parse(kvRaw) : [];
             if (Array.isArray(kvList)) {
-              for (const row of kvList) {
-                if (row?.id && !byId.has(String(row.id))) {
-                  byId.set(String(row.id), row);
-                }
-              }
+              for (const row of kvList) trackRecord(row);
             }
           } catch (_) {
           }
         }
-        return Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        if (env.MEDIA_BUCKET) {
+          const discovered = await discoverGamesFromR2(env);
+          let recoveredNew = false;
+          for (const g of discovered) {
+            if (g?.rom_key && !knownRomKeys.has(String(g.rom_key)) && !byId.has(String(g.id))) {
+              trackRecord(g);
+              recoveredNew = true;
+            }
+          }
+          if (recoveredNew && byId.size > 0) {
+            const merged = Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 200);
+            ctx.waitUntil(writeR2JsonState(env, "_state/ps1_games_catalog.json", merged));
+          }
+        }
+        const sorted = Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        isolatePs1GamesCache = { ts: nowG, games: sorted };
+        return sorted;
       };
       const savePs1GameRecord = async (record) => {
         const cleanPlatform = String(record.platform || "ps1").trim().toLowerCase() || "ps1";
-        if (env.DB) {
+        const normalizedRecord = { ...record, platform: cleanPlatform };
+        isolatePs1GamesCache = null;
+        isolateR2GamesDiscovered.ts = 0;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const insertToDb = async () => {
             await env.DB.prepare(
               `INSERT OR REPLACE INTO ps1_games (id, title, description, cover_key, cover_url, rom_key, rom_url, file_name, file_size, category, platform, published_by, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             ).bind(
-              record.id,
-              record.title,
-              record.description,
-              record.cover_key,
-              record.cover_url,
-              record.rom_key,
-              record.rom_url,
-              record.file_name,
-              record.file_size,
-              record.category,
+              normalizedRecord.id,
+              normalizedRecord.title,
+              normalizedRecord.description,
+              normalizedRecord.cover_key,
+              normalizedRecord.cover_url,
+              normalizedRecord.rom_key,
+              normalizedRecord.rom_url,
+              normalizedRecord.file_name,
+              normalizedRecord.file_size,
+              normalizedRecord.category,
               cleanPlatform,
-              record.published_by,
-              record.created_at
+              normalizedRecord.published_by,
+              normalizedRecord.created_at
             ).run();
           };
           try {
             await insertToDb();
+          } catch (e) {
+            if (isD1HardQuotaError(e)) {
+              isolateD1CooldownUntil = Date.now() + 6e5;
+            } else {
+              await ensurePs1GamesTable();
+              await insertToDb().catch(() => {
+              });
+            }
+          }
+        }
+        let nextCatalog = [normalizedRecord];
+        if (env.MEDIA_BUCKET) {
+          try {
+            const curR2 = await readR2JsonState(env, "_state/ps1_games_catalog.json", 0) || [];
+            nextCatalog = [normalizedRecord, ...Array.isArray(curR2) ? curR2.filter((x) => String(x?.id) !== normalizedRecord.id) : []].sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 200);
+            await writeR2JsonState(env, "_state/ps1_games_catalog.json", nextCatalog);
           } catch (_) {
-            await ensurePs1GamesTable();
-            await insertToDb().catch(() => {
-            });
           }
         }
         if (env.SESSIONS) {
           try {
-            const raw = await env.SESSIONS.get("ps1_games_catalog_v1");
-            const arr = raw ? JSON.parse(raw) : [];
-            const next = [record, ...Array.isArray(arr) ? arr.filter((x) => x?.id !== record.id) : []].sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 200);
-            await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
+            await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(nextCatalog));
           } catch (_) {
           }
         }
@@ -7068,7 +7261,9 @@ var index_default = {
         const existingList = await readPs1GamesList();
         const existing = existingList.find((g) => String(g?.id) === targetId);
         collectKeysFromRecord(existing);
-        if (env.DB) {
+        isolatePs1GamesCache = null;
+        isolateR2GamesDiscovered.ts = 0;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             await ensurePs1GamesTable();
             const d1Row = await env.DB.prepare(`SELECT * FROM ps1_games WHERE id = ?`).bind(targetId).first().catch(() => null);
@@ -7087,6 +7282,18 @@ var index_default = {
               }
               const next = arr.filter((x) => String(x?.id) !== targetId);
               await safeKvPut(env, "ps1_games_catalog_v1", JSON.stringify(next));
+            }
+          } catch (_) {
+          }
+        }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const curR2 = await readR2JsonState(env, "_state/ps1_games_catalog.json", 0) || [];
+            if (Array.isArray(curR2)) {
+              for (const row of curR2) {
+                if (String(row?.id) === targetId) collectKeysFromRecord(row);
+              }
+              await writeR2JsonState(env, "_state/ps1_games_catalog.json", curR2.filter((x) => String(x?.id) !== targetId));
             }
           } catch (_) {
           }
@@ -7154,8 +7361,12 @@ var index_default = {
         updated_at: 0
       });
       const readPs1Config = async () => {
+        const nowC = Date.now();
+        if (isolatePs1ConfigCache && nowC - isolatePs1ConfigCache.ts < 12e4) {
+          return isolatePs1ConfigCache.cfg;
+        }
         let row = null;
-        if (env.DB) {
+        if (env.DB && nowC >= isolateD1CooldownUntil) {
           const queryCfg = async () => {
             return await env.DB.prepare(
               `SELECT * FROM ps1_emulator_config WHERE config_key = 'default' LIMIT 1`
@@ -7163,10 +7374,17 @@ var index_default = {
           };
           try {
             row = await queryCfg();
-          } catch (_) {
-            await ensurePs1ConfigTable();
-            row = await queryCfg().catch(() => null);
+          } catch (e) {
+            if (isD1HardQuotaError(e)) {
+              isolateD1CooldownUntil = Date.now() + 6e5;
+            } else {
+              await ensurePs1ConfigTable();
+              row = await queryCfg().catch(() => null);
+            }
           }
+        }
+        if (!row && env.MEDIA_BUCKET) {
+          row = await readR2JsonState(env, "_state/ps1_config.json", 12e4);
         }
         if (!row && env.SESSIONS) {
           try {
@@ -7175,7 +7393,9 @@ var index_default = {
           } catch (_) {
           }
         }
-        return { ...defaultPs1ConfigRecord(), ...row || {} };
+        const merged = { ...defaultPs1ConfigRecord(), ...row || {} };
+        isolatePs1ConfigCache = { ts: nowC, cfg: merged };
+        return merged;
       };
       const savePs1Config = async (cfg) => {
         const record = {
@@ -7196,7 +7416,8 @@ var index_default = {
           updated_by: String(cfg?.updated_by || "").trim(),
           updated_at: Number(cfg?.updated_at || Date.now())
         };
-        if (env.DB) {
+        isolatePs1ConfigCache = { ts: Date.now(), cfg: record };
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const writeCfg = async () => {
             await env.DB.prepare(
               `INSERT OR REPLACE INTO ps1_emulator_config (
@@ -7232,6 +7453,7 @@ var index_default = {
             });
           }
         }
+        await writeR2JsonState(env, "_state/ps1_config.json", record);
         if (env.SESSIONS) {
           try {
             await safeKvPut(env, "ps1_emulator_config_v1", JSON.stringify(record));
@@ -7657,9 +7879,13 @@ var index_default = {
         }
       };
       const readPs1Emulators = async () => {
+        const nowE = Date.now();
+        if (isolatePs1EmulatorsCache && nowE - isolatePs1EmulatorsCache.ts < 12e4) {
+          return isolatePs1EmulatorsCache.emulators;
+        }
         const byId = /* @__PURE__ */ new Map();
         for (const def of BUILTIN_EMULATORS) byId.set(def.id, { ...def });
-        if (env.DB) {
+        if (env.DB && nowE >= isolateD1CooldownUntil) {
           const queryAll = async () => {
             const rows = await env.DB.prepare(`SELECT * FROM ps1_emulators ORDER BY sort_order ASC, id ASC`).all();
             for (const row of rows?.results || []) {
@@ -7668,10 +7894,27 @@ var index_default = {
           };
           try {
             await queryAll();
-          } catch (_) {
-            await ensurePs1EmulatorsTable();
-            await queryAll().catch(() => {
-            });
+          } catch (e) {
+            if (isD1HardQuotaError(e)) {
+              isolateD1CooldownUntil = Date.now() + 6e5;
+            } else {
+              await ensurePs1EmulatorsTable();
+              await queryAll().catch(() => {
+              });
+            }
+          }
+        }
+        if (env.MEDIA_BUCKET) {
+          const r2List = await readR2JsonState(env, "_state/ps1_emulators.json", 12e4);
+          if (Array.isArray(r2List)) {
+            for (const row of r2List) {
+              const rid = String(row?.id || "").toLowerCase();
+              if (!rid) continue;
+              const existing = byId.get(rid);
+              if (!existing || Number(row?.updated_at || 0) >= Number(existing?.updated_at || 0)) {
+                byId.set(rid, { ...existing || {}, ...row });
+              }
+            }
           }
         }
         if (env.SESSIONS) {
@@ -7691,7 +7934,9 @@ var index_default = {
           } catch (_) {
           }
         }
-        return Array.from(byId.values()).sort((a, b) => Number(a?.sort_order ?? 100) - Number(b?.sort_order ?? 100));
+        const sorted = Array.from(byId.values()).sort((a, b) => Number(a?.sort_order ?? 100) - Number(b?.sort_order ?? 100));
+        isolatePs1EmulatorsCache = { ts: nowE, emulators: sorted };
+        return sorted;
       };
       const savePs1Emulator = async (emu) => {
         const cleanId = String(emu?.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
@@ -7716,7 +7961,8 @@ var index_default = {
           updated_by: String(emu?.updated_by || "").trim(),
           updated_at: Number(emu?.updated_at || Date.now())
         };
-        if (env.DB) {
+        isolatePs1EmulatorsCache = null;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const writeOne = async () => {
             await env.DB.prepare(
               `INSERT OR REPLACE INTO ps1_emulators (
@@ -7755,12 +8001,18 @@ var index_default = {
             });
           }
         }
+        let nextEmus = [record];
+        if (env.MEDIA_BUCKET) {
+          try {
+            const curR2 = await readR2JsonState(env, "_state/ps1_emulators.json", 0) || [];
+            nextEmus = [record, ...Array.isArray(curR2) ? curR2.filter((x) => String(x?.id || "").toLowerCase() !== cleanId) : []];
+            await writeR2JsonState(env, "_state/ps1_emulators.json", nextEmus);
+          } catch (_) {
+          }
+        }
         if (env.SESSIONS) {
           try {
-            const raw = await env.SESSIONS.get("ps1_emulators_v1");
-            const arr = raw ? JSON.parse(raw) : [];
-            const next = [record, ...Array.isArray(arr) ? arr.filter((x) => String(x?.id || "").toLowerCase() !== cleanId) : []];
-            await safeKvPut(env, "ps1_emulators_v1", JSON.stringify(next));
+            await safeKvPut(env, "ps1_emulators_v1", JSON.stringify(nextEmus));
           } catch (_) {
           }
         }
@@ -7975,10 +8227,20 @@ var index_default = {
           const disabled = await savePs1Emulator({ ...existing, enabled: 0, updated_by: adminCheck.resolvedEmail || "admin", updated_at: Date.now() });
           return json({ success: true, disabled: true, emulator: formatEmulatorPayload(disabled, url.origin) });
         }
-        if (env.DB) {
+        isolatePs1EmulatorsCache = null;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           await ensurePs1EmulatorsTable();
           await env.DB.prepare(`DELETE FROM ps1_emulators WHERE id = ?`).bind(emuId).run().catch(() => {
           });
+        }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const curR2 = await readR2JsonState(env, "_state/ps1_emulators.json", 0) || [];
+            if (Array.isArray(curR2)) {
+              await writeR2JsonState(env, "_state/ps1_emulators.json", curR2.filter((x) => String(x?.id || "").toLowerCase() !== emuId));
+            }
+          } catch (_) {
+          }
         }
         if (env.SESSIONS) {
           try {
@@ -8044,6 +8306,14 @@ var index_default = {
             }
           }
         }
+        if (byId.size === 0 && env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2JsonState(env, "_state/ps1_rooms.json", 3e4);
+          if (Array.isArray(r2Rooms)) {
+            for (const r of r2Rooms) {
+              if (r?.room_id && !byId.has(String(r.room_id))) byId.set(String(r.room_id), r);
+            }
+          }
+        }
         if (byId.size === 0 && env.SESSIONS) {
           try {
             const raw = await env.SESSIONS.get("ps1_rooms_v1");
@@ -8089,6 +8359,14 @@ var index_default = {
             await ensurePs1RoomsTable();
             await writeOne().catch(() => {
             });
+          }
+        }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const cur = await readR2JsonState(env, "_state/ps1_rooms.json", 0) || [];
+            const next = [room, ...Array.isArray(cur) ? cur.filter((x) => x?.room_id !== room.room_id) : []].sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 100);
+            await writeR2JsonState(env, "_state/ps1_rooms.json", next);
+          } catch (_) {
           }
         }
         if (env.SESSIONS) {
@@ -8153,6 +8431,15 @@ var index_default = {
           await ensurePs1RoomsTable();
           await env.DB.prepare(`DELETE FROM ps1_rooms WHERE room_id = ?`).bind(targetRoomId).run().catch(() => {
           });
+        }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const cur = await readR2JsonState(env, "_state/ps1_rooms.json", 0) || [];
+            if (Array.isArray(cur)) {
+              await writeR2JsonState(env, "_state/ps1_rooms.json", cur.filter((x) => String(x?.room_id) !== targetRoomId));
+            }
+          } catch (_) {
+          }
         }
         if (env.SESSIONS) {
           try {
@@ -10978,6 +11265,74 @@ var index_default = {
           } catch (_) {
           }
         }
+        if (enrichedList.length === 0 && env.MEDIA_BUCKET) {
+          try {
+            const listedPrefixes = await env.MEDIA_BUCKET.list({ prefix: "messages/", delimiter: "/", limit: 500 });
+            const matchedPrefixes = (listedPrefixes?.delimitedPrefixes || []).filter((p) => {
+              const cid = p.slice("messages/".length).replace(/\/$/, "").toLowerCase();
+              if (!cid) return false;
+              const parts = cid.split("_");
+              return Array.from(idSet).some((alias) => {
+                const aLow = String(alias).toLowerCase();
+                return aLow && (cid.startsWith(`${aLow}_`) || cid.endsWith(`_${aLow}`) || parts.includes(aLow));
+              });
+            }).slice(0, 20);
+            if (matchedPrefixes.length > 0) {
+              const r2Dir = await readR2JsonState(env, "_state/users_directory.json", 6e4).catch(() => null);
+              if (Array.isArray(r2Dir)) {
+                for (const u of r2Dir) {
+                  if (u?.id && !dirMap.has(String(u.id).toLowerCase())) dirMap.set(String(u.id).toLowerCase(), u);
+                  if (u?.username && !dirMap.has(String(u.username).toLowerCase())) dirMap.set(String(u.username).toLowerCase(), u);
+                }
+              }
+              const recoveredConvs = await Promise.all(matchedPrefixes.map(async (prefix) => {
+                try {
+                  const objs = await env.MEDIA_BUCKET.list({ prefix, limit: 20 });
+                  const jsonObjs = (objs?.objects || []).filter((o) => String(o?.key || "").endsWith(".json")).sort((a, b) => {
+                    const ta = a?.uploaded ? new Date(a.uploaded).getTime() : 0;
+                    const tb = b?.uploaded ? new Date(b.uploaded).getTime() : 0;
+                    return tb - ta;
+                  });
+                  if (jsonObjs.length === 0) return null;
+                  const latestObj = await env.MEDIA_BUCKET.get(jsonObjs[0].key);
+                  if (!latestObj) return null;
+                  const msg = JSON.parse(await latestObj.text());
+                  const sId = String(msg?.sender_id || "").trim();
+                  const rId = String(msg?.receiver_id || "").trim();
+                  const sMine = idSet.has(sId.toLowerCase());
+                  const otherRaw = sMine ? rId : sId;
+                  if (!otherRaw || idSet.has(otherRaw.toLowerCase())) return null;
+                  const prof = dirMap.get(otherRaw.toLowerCase()) || null;
+                  const cid = prefix.slice("messages/".length).replace(/\/$/, "");
+                  const pair = [userIds[0], otherRaw.toLowerCase()].sort();
+                  return {
+                    id: String(msg?.conversation_id || cid || `${pair[0]}_${pair[1]}`),
+                    user1_id: pair[0],
+                    user2_id: pair[1],
+                    other_user_id: String(prof?.id || otherRaw),
+                    other_username: pickHumanName(prof?.username, prof?.display_name, otherRaw),
+                    other_display_name: pickHumanName(prof?.display_name, prof?.username, otherRaw),
+                    other_avatar: String(prof?.avatar_url || "").trim(),
+                    other_status: String(prof?.status || "offline"),
+                    other_last_seen: Number(prof?.last_seen || 0),
+                    other_prevent_chat_screenshot: Number(prof?.prevent_chat_screenshot || 0) === 1 || prof?.prevent_chat_screenshot === true,
+                    other_prevent_room_screenshot: Number(prof?.prevent_room_screenshot || 0) === 1 || prof?.prevent_room_screenshot === true,
+                    last_message_id: String(msg?.id || ""),
+                    last_message_text: String(msg?.content || `[${msg?.type || "text"}]`),
+                    last_message_at: Number(msg?.created_at || (jsonObjs[0].uploaded ? new Date(jsonObjs[0].uploaded).getTime() : 0)),
+                    unread_count: sMine ? 0 : 1
+                  };
+                } catch (_) {
+                  return null;
+                }
+              }));
+              for (const rc of recoveredConvs) {
+                if (rc) enrichedList.push(rc);
+              }
+            }
+          } catch (_) {
+          }
+        }
         await overlayLivePresenceKv(env, enrichedList, "other_user_id", "other_username", "other_status", "other_last_seen");
         enrichedList.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0));
         if (!d1Worked && env.SESSIONS && enrichedList.length > 0 && enrichedList.length >= prevConvCacheCount) {
@@ -11195,6 +11550,42 @@ var index_default = {
             if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const r2SocialList = await Promise.all(myAliases.map((alias) => readR2SocialUser(env, alias)));
+            for (const soc of r2SocialList) {
+              for (const f of soc.friends) {
+                const fid = String(f?.id || "").trim();
+                if (!fid || myAliases.includes(fid.toLowerCase())) continue;
+                const fDate = Number(f.friendship_date || 0);
+                const delTs = Math.max(
+                  deletedFriendsMap[fid.toLowerCase()] || 0,
+                  deletedFriendsMap[String(f?.username || "").toLowerCase()] || 0
+                );
+                if (delTs > 0 && fDate <= delTs) continue;
+                if (mergedByFriendId.has(fid.toLowerCase())) continue;
+                const enriched = dirMap.get(fid.toLowerCase()) || dirMap.get(String(f?.username || "").toLowerCase()) || {};
+                mergedByFriendId.set(fid.toLowerCase(), {
+                  friendship_id: f.friendship_id || `${primaryKey}_${fid}`,
+                  friendship_date: fDate || Date.now(),
+                  is_blocked: Number(f.is_blocked || 0),
+                  blocked_by: f.blocked_by || "",
+                  mute_until: Number(f.mute_until || 0),
+                  mute_type: f.mute_type || "all",
+                  id: enriched.id || fid,
+                  username: enriched.username || f.username || fid,
+                  display_name: enriched.display_name || f.display_name || enriched.username || f.username || fid,
+                  avatar_url: enriched.avatar_url || f.avatar_url || "",
+                  status: enriched.status || f.status || "offline",
+                  last_seen: Number(enriched.last_seen || f.last_seen || 0),
+                  prevent_chat_screenshot: Number(enriched.prevent_chat_screenshot ?? f.prevent_chat_screenshot ?? 0) === 1 || enriched.prevent_chat_screenshot === true,
+                  prevent_room_screenshot: Number(enriched.prevent_room_screenshot ?? f.prevent_room_screenshot ?? 0) === 1 || enriched.prevent_room_screenshot === true
+                });
+              }
+            }
+          } catch (_) {
+          }
+        }
         const finalFriends = Array.from(mergedByFriendId.values());
         await overlayLivePresenceKv(env, finalFriends, "id", "username", "status", "last_seen");
         finalFriends.sort((a, b) => {
@@ -11214,6 +11605,15 @@ var index_default = {
               ])
             );
           }
+        }
+        if (!d1FriendsWorked && env.MEDIA_BUCKET && finalFriends.length > 0) {
+          ctx.waitUntil(
+            writeR2SocialUser(env, primaryKey, (cur) => ({
+              ...cur,
+              friends: finalFriends.slice(0, 500)
+            })).catch(() => {
+            })
+          );
         }
         return json({ friends: finalFriends });
       }
@@ -11304,6 +11704,16 @@ var index_default = {
         if (kvDup) {
           return json({ success: true, request_id: kvDup.id, message: "\u062A\u0645 \u0625\u0631\u0633\u0627\u0644 \u0637\u0644\u0628 \u0627\u0644\u0635\u062F\u0627\u0642\u0629 \u0628\u0627\u0644\u0641\u0639\u0644" });
         }
+        if (env.MEDIA_BUCKET) {
+          const r2MySoc = await readR2SocialUser(env, myPrimaryId.toLowerCase());
+          if (r2MySoc.friends.some((f) => String(f?.id || "").toLowerCase() === targetUserId.toLowerCase())) {
+            return json({ error: "\u0623\u0646\u062A\u0645 \u0623\u0635\u062F\u0642\u0627\u0621 \u0628\u0627\u0644\u0641\u0639\u0644" }, 400);
+          }
+          const r2Dup = r2MySoc.outgoing.find((r) => String(r?.to_user_id || "").toLowerCase() === targetUserId.toLowerCase() && r?.status === "pending");
+          if (r2Dup) {
+            return json({ success: true, request_id: r2Dup.id, message: "\u062A\u0645 \u0625\u0631\u0633\u0627\u0644 \u0637\u0644\u0628 \u0627\u0644\u0635\u062F\u0627\u0642\u0629 \u0628\u0627\u0644\u0641\u0639\u0644" });
+          }
+        }
         const requestId = crypto.randomUUID();
         const now = Date.now();
         if (env.DB) {
@@ -11314,28 +11724,41 @@ var index_default = {
           } catch (_) {
           }
         }
+        const senderProf = await lookupUserProfileAny(myPrimaryId);
+        const inEntry = {
+          id: requestId,
+          from_user_id: myPrimaryId,
+          to_user_id: targetUserId,
+          status: "pending",
+          created_at: now,
+          username: senderProf?.username || auth.username,
+          display_name: senderProf?.display_name || auth.username,
+          avatar_url: senderProf?.avatar_url || ""
+        };
+        const outEntry = {
+          id: requestId,
+          from_user_id: myPrimaryId,
+          to_user_id: targetUserId,
+          status: "pending",
+          created_at: now,
+          username: targetUser.username,
+          display_name: targetUser.display_name || targetUser.username,
+          avatar_url: targetUser.avatar_url || ""
+        };
+        if (env.MEDIA_BUCKET) {
+          await Promise.all([
+            writeR2SocialUser(env, targetUserId.toLowerCase(), (cur) => ({
+              ...cur,
+              incoming: [inEntry, ...cur.incoming.filter((r) => r?.id !== requestId)].slice(0, 100)
+            })),
+            writeR2SocialUser(env, myPrimaryId.toLowerCase(), (cur) => ({
+              ...cur,
+              outgoing: [outEntry, ...cur.outgoing.filter((r) => r?.id !== requestId)].slice(0, 100)
+            }))
+          ]).catch(() => {
+          });
+        }
         if (env.SESSIONS) {
-          const senderProf = await lookupUserProfileAny(myPrimaryId);
-          const inEntry = {
-            id: requestId,
-            from_user_id: myPrimaryId,
-            to_user_id: targetUserId,
-            status: "pending",
-            created_at: now,
-            username: senderProf?.username || auth.username,
-            display_name: senderProf?.display_name || auth.username,
-            avatar_url: senderProf?.avatar_url || ""
-          };
-          const outEntry = {
-            id: requestId,
-            from_user_id: myPrimaryId,
-            to_user_id: targetUserId,
-            status: "pending",
-            created_at: now,
-            username: targetUser.username,
-            display_name: targetUser.display_name || targetUser.username,
-            avatar_url: targetUser.avatar_url || ""
-          };
           const targetIn = await readKvArray(`friend_req_in:${targetUserId.toLowerCase()}`);
           await safeKvPut(env, `friend_req_in:${targetUserId.toLowerCase()}`, JSON.stringify([inEntry, ...targetIn.filter((r) => r.id !== requestId)].slice(0, 100))).catch(() => {
           });
@@ -11390,6 +11813,17 @@ var index_default = {
             if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
+        if (env.MEDIA_BUCKET && myAliases.length > 0) {
+          try {
+            const r2SocialList = await Promise.all(myAliases.map((a) => readR2SocialUser(env, a)));
+            for (const soc of r2SocialList) {
+              for (const r of soc.incoming) {
+                if (r?.id && r.status === "pending" && !byReqId.has(r.id)) byReqId.set(r.id, r);
+              }
+            }
+          } catch (_) {
+          }
+        }
         const list = Array.from(byReqId.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
         return json({ requests: list });
       }
@@ -11437,6 +11871,17 @@ var index_default = {
             if (isD1HardQuotaError(e)) isolateD1CooldownUntil = Date.now() + 6e5;
           }
         }
+        if (env.MEDIA_BUCKET && myAliases.length > 0) {
+          try {
+            const r2SocialList = await Promise.all(myAliases.map((a) => readR2SocialUser(env, a)));
+            for (const soc of r2SocialList) {
+              for (const r of soc.outgoing) {
+                if (r?.id && r.status === "pending" && !byReqId.has(r.id)) byReqId.set(r.id, r);
+              }
+            }
+          } catch (_) {
+          }
+        }
         const list = Array.from(byReqId.values()).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
         return json({ requests: list });
       }
@@ -11469,16 +11914,42 @@ var index_default = {
           } catch (_) {
           }
         }
+        if (!reqItem && env.MEDIA_BUCKET && request_id) {
+          try {
+            for (const alias of getIdentityAliases2(auth)) {
+              const soc = await readR2SocialUser(env, alias);
+              const match = soc.incoming.find((r) => r?.id === request_id);
+              if (match) {
+                reqItem = match;
+                break;
+              }
+            }
+          } catch (_) {
+          }
+        }
         if (!reqItem) return json({ error: "\u0627\u0644\u0637\u0644\u0628 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
         const now = Date.now();
-        if (env.SESSIONS) {
-          const toLow = String(reqItem.to_user_id || "").toLowerCase();
-          const fromLow = String(reqItem.from_user_id || "").toLowerCase();
-          const curIn = await readKvArray(`friend_req_in:${toLow}`);
-          await safeKvPut(env, `friend_req_in:${toLow}`, JSON.stringify(curIn.filter((r) => r.id !== request_id))).catch(() => {
+        const toLowGlobal = String(reqItem.to_user_id || "").toLowerCase();
+        const fromLowGlobal = String(reqItem.from_user_id || "").toLowerCase();
+        if (env.MEDIA_BUCKET) {
+          await Promise.all([
+            writeR2SocialUser(env, toLowGlobal, (cur) => ({
+              ...cur,
+              incoming: cur.incoming.filter((r) => r?.id !== request_id)
+            })),
+            writeR2SocialUser(env, fromLowGlobal, (cur) => ({
+              ...cur,
+              outgoing: cur.outgoing.filter((r) => r?.id !== request_id)
+            }))
+          ]).catch(() => {
           });
-          const curOut = await readKvArray(`friend_req_out:${fromLow}`);
-          await safeKvPut(env, `friend_req_out:${fromLow}`, JSON.stringify(curOut.filter((r) => r.id !== request_id))).catch(() => {
+        }
+        if (env.SESSIONS) {
+          const curIn = await readKvArray(`friend_req_in:${toLowGlobal}`);
+          await safeKvPut(env, `friend_req_in:${toLowGlobal}`, JSON.stringify(curIn.filter((r) => r.id !== request_id))).catch(() => {
+          });
+          const curOut = await readKvArray(`friend_req_out:${fromLowGlobal}`);
+          await safeKvPut(env, `friend_req_out:${fromLowGlobal}`, JSON.stringify(curOut.filter((r) => r.id !== request_id))).catch(() => {
           });
         }
         if (action === "accept") {
@@ -11493,40 +11964,45 @@ var index_default = {
             } catch (_) {
             }
           }
+          const fromProf = await lookupUserProfileAny(reqItem.from_user_id) || { id: reqItem.from_user_id, username: reqItem.from_user_id };
+          const toProf = await lookupUserProfileAny(reqItem.to_user_id) || { id: reqItem.to_user_id, username: reqItem.to_user_id };
+          const addToList = (list, prof) => [
+            {
+              friendship_id: friendshipId,
+              friendship_date: now,
+              is_blocked: 0,
+              blocked_by: "",
+              id: prof.id,
+              username: prof.username,
+              display_name: prof.display_name || prof.username,
+              avatar_url: prof.avatar_url || "",
+              status: prof.status || "offline",
+              last_seen: Number(prof.last_seen || now)
+            },
+            ...list.filter((f) => String(f?.id || "").toLowerCase() !== String(prof.id || "").toLowerCase())
+          ];
+          if (env.MEDIA_BUCKET) {
+            await Promise.all([
+              writeR2SocialUser(env, toLowGlobal, (cur) => ({ ...cur, friends: addToList(cur.friends, fromProf).slice(0, 500) })),
+              writeR2SocialUser(env, fromLowGlobal, (cur) => ({ ...cur, friends: addToList(cur.friends, toProf).slice(0, 500) }))
+            ]).catch(() => {
+            });
+          }
           if (env.SESSIONS) {
-            const fromProf = await lookupUserProfileAny(reqItem.from_user_id) || { id: reqItem.from_user_id, username: reqItem.from_user_id };
-            const toProf = await lookupUserProfileAny(reqItem.to_user_id) || { id: reqItem.to_user_id, username: reqItem.to_user_id };
-            const toLow = String(reqItem.to_user_id).toLowerCase();
-            const fromLow = String(reqItem.from_user_id).toLowerCase();
-            const toList = await readKvArray(`friends_store:${toLow}`);
-            const fromList = await readKvArray(`friends_store:${fromLow}`);
-            const addToList = (list, prof) => [
-              {
-                friendship_id: friendshipId,
-                friendship_date: now,
-                is_blocked: 0,
-                blocked_by: "",
-                id: prof.id,
-                username: prof.username,
-                display_name: prof.display_name || prof.username,
-                avatar_url: prof.avatar_url || "",
-                status: prof.status || "offline",
-                last_seen: Number(prof.last_seen || now)
-              },
-              ...list.filter((f) => String(f?.id || "").toLowerCase() !== String(prof.id || "").toLowerCase())
-            ];
+            const toList = await readKvArray(`friends_store:${toLowGlobal}`);
+            const fromList = await readKvArray(`friends_store:${fromLowGlobal}`);
             const nextToList = addToList(toList, fromProf);
             const nextFromList = addToList(fromList, toProf);
-            isolateLastFriendsCacheSig.delete(toLow);
-            isolateLastFriendsCacheSig.delete(fromLow);
+            isolateLastFriendsCacheSig.delete(toLowGlobal);
+            isolateLastFriendsCacheSig.delete(fromLowGlobal);
             await Promise.all([
-              safeKvPut(env, `friends_store:${toLow}`, JSON.stringify(nextToList)).catch(() => {
+              safeKvPut(env, `friends_store:${toLowGlobal}`, JSON.stringify(nextToList)).catch(() => {
               }),
-              safeKvPut(env, `friends_cache:${toLow}`, JSON.stringify(nextToList)).catch(() => {
+              safeKvPut(env, `friends_cache:${toLowGlobal}`, JSON.stringify(nextToList)).catch(() => {
               }),
-              safeKvPut(env, `friends_store:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {
+              safeKvPut(env, `friends_store:${fromLowGlobal}`, JSON.stringify(nextFromList)).catch(() => {
               }),
-              safeKvPut(env, `friends_cache:${fromLow}`, JSON.stringify(nextFromList)).catch(() => {
+              safeKvPut(env, `friends_cache:${fromLowGlobal}`, JSON.stringify(nextFromList)).catch(() => {
               })
             ]);
           }
@@ -11578,6 +12054,17 @@ var index_default = {
             }));
           }
           await Promise.all(writes);
+        }
+        if (env.MEDIA_BUCKET) {
+          await Promise.all(
+            myAliases.map(
+              (myA) => writeR2SocialUser(env, myA, (cur) => ({
+                ...cur,
+                friends: cur.friends.filter((f) => String(f?.id || "").toLowerCase() !== targetId.toLowerCase())
+              }))
+            )
+          ).catch(() => {
+          });
         }
         return json({ success: true });
       }
@@ -16458,9 +16945,92 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
           headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "strict-origin-when-cross-origin", ...corsHeaders }
         });
       }
+      if (url.pathname === "/api/system/health" && method === "GET") {
+        const d1Bound = !!env.DB;
+        const kvBound = !!env.SESSIONS;
+        const r2Bound = !!env.MEDIA_BUCKET;
+        let d1Ok = false;
+        let d1Error = "";
+        const d1Counts = {};
+        let kvOk = false;
+        let kvError = "";
+        let r2Ok = false;
+        let r2Error = "";
+        const r2Counts = {
+          roms: 0,
+          covers: 0,
+          avatars: 0,
+          messages_convs: 0,
+          state_files: 0
+        };
+        if (env.DB) {
+          try {
+            await env.DB.prepare("SELECT 1 AS ok").first();
+            d1Ok = true;
+            const tableNames = ["users", "ps1_games", "ps1_rooms", "ps1_emulators", "conversations", "friendships", "tv_channels"];
+            for (const tbl of tableNames) {
+              try {
+                const row = await env.DB.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).first();
+                d1Counts[tbl] = Number(row?.c || 0);
+              } catch (te) {
+                d1Counts[tbl] = -1;
+                if (!d1Error) d1Error = String(te?.message || te).slice(0, 180);
+              }
+            }
+          } catch (e) {
+            d1Error = String(e?.message || e).slice(0, 220);
+          }
+        }
+        if (env.SESSIONS) {
+          try {
+            await env.SESSIONS.get("users_directory_v1");
+            kvOk = true;
+          } catch (e) {
+            kvError = String(e?.message || e).slice(0, 220);
+          }
+        }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const [romsL, coversL, avatarsL, msgsL, stateL] = await Promise.all([
+              env.MEDIA_BUCKET.list({ prefix: "ps1_games/roms/", limit: 500 }),
+              env.MEDIA_BUCKET.list({ prefix: "ps1_games/covers/", limit: 500 }),
+              env.MEDIA_BUCKET.list({ prefix: "avatars/", limit: 500 }),
+              env.MEDIA_BUCKET.list({ prefix: "messages/", delimiter: "/", limit: 500 }),
+              env.MEDIA_BUCKET.list({ prefix: "_state/", limit: 100 })
+            ]);
+            r2Ok = true;
+            r2Counts.roms = (romsL?.objects || []).length;
+            r2Counts.covers = (coversL?.objects || []).length;
+            r2Counts.avatars = (avatarsL?.objects || []).length;
+            r2Counts.messages_convs = (msgsL?.delimitedPrefixes || []).length;
+            r2Counts.state_files = (stateL?.objects || []).length;
+          } catch (e) {
+            r2Error = String(e?.message || e).slice(0, 220);
+          }
+        }
+        const storageMode = d1Ok && !d1Error ? "d1_primary_r2_shield" : r2Ok ? "r2_shield_active" : kvOk ? "kv_fallback" : "degraded";
+        return json({
+          status: "ok",
+          version: "2026-12-23-r2-shield-v2",
+          d1_bound: d1Bound,
+          d1_ok: d1Ok,
+          d1_error: d1Error,
+          d1_counts: d1Counts,
+          kv_bound: kvBound,
+          kv_ok: kvOk,
+          kv_error: kvError,
+          r2_bound: r2Bound,
+          r2_ok: r2Ok,
+          r2_error: r2Error,
+          r2_counts: r2Counts,
+          storage_mode: storageMode,
+          timestamp: Date.now()
+        });
+      }
       if (url.pathname === "/" || url.pathname === "/health") {
         return json({
           status: "ok",
+          version: "2026-12-23-r2-shield-v2",
           service: "ps1-combat3-api",
           domain: "api.ahmed1986y.com",
           d1: "ps1_db",
