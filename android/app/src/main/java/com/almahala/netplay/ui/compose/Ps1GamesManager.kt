@@ -783,7 +783,8 @@ object Ps1GamesManager {
 
     private fun roomFromJson(o: JSONObject): Ps1RoomItem {
         val priv = when (o.optString("privacy_mode", "PUBLIC").uppercase()) {
-            "PRIVATE" -> RoomPrivacyMode.PRIVATE
+            "PRIVATE", "INVITE_ONLY" -> RoomPrivacyMode.INVITE_ONLY
+            "ONLY_ME" -> RoomPrivacyMode.ONLY_ME
             "FRIENDS" -> RoomPrivacyMode.FRIENDS
             else -> RoomPrivacyMode.PUBLIC
         }

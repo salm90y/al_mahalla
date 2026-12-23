@@ -685,7 +685,7 @@ fun Ps1GamesLobbyScreen(
                                                         fontFamily = TajawalFontFamily,
                                                         color = Color(0xFF059669)
                                                     )
-                                                } else if (room.privacyMode == RoomPrivacyMode.PRIVATE) {
+                                                } else if (room.privacyMode == RoomPrivacyMode.INVITE_ONLY || room.privacyMode == RoomPrivacyMode.ONLY_ME) {
                                                     Text(
                                                         text = "• خاصة",
                                                         fontSize = 10.sp,
@@ -923,7 +923,7 @@ fun Ps1GamesLobbyScreen(
                                         val options = listOf(
                                             RoomPrivacyMode.PUBLIC to "عامة",
                                             RoomPrivacyMode.FRIENDS to "للأصدقاء",
-                                            RoomPrivacyMode.PRIVATE to "خاصة بالكود"
+                                            RoomPrivacyMode.INVITE_ONLY to "خاصة بالكود"
                                         )
                                         options.forEach { (mode, label) ->
                                             val isSelected = newRoomPrivacy == mode
