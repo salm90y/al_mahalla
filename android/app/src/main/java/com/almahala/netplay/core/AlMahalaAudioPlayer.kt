@@ -10,7 +10,7 @@ import android.util.Log
     private var audioTrack: AudioTrack? = null
     @Volatile private var isPlaying = false
     private var audioThread: Thread? = null
-    private val pcmBuffer = ShortArray(2048)
+    private val pcmBuffer = ShortArray(1024)
 var currentVolume: Float = 1.0f
         private set
     var isMuted: Boolean = false
@@ -19,13 +19,15 @@ var currentVolume: Float = 1.0f
 fun start() {
         if (isPlaying) return
         try {
+            NativeCoreBridge.safeResetAudio()
             val minBufSize = AudioTrack.getMinBufferSize(
                 44100,
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(8192)
-val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                AudioTrack.Builder()
+            ).coerceAtLeast(4096)
+            val targetBufSize = (minBufSize * 2).coerceIn(8192, 24576)
+            val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val builder = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_GAME)
@@ -39,9 +41,12 @@ val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
-                    .setBufferSizeInBytes(minBufSize * 4)
+                    .setBufferSizeInBytes(targetBufSize)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+                builder.build()
             } else {
                 @Suppress("DEPRECATION")
                 AudioTrack(
@@ -49,7 +54,7 @@ val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     44100,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    minBufSize * 4,
+                    targetBufSize,
                     AudioTrack.MODE_STREAM
                 )
             }
@@ -57,17 +62,24 @@ val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             audioTrack = track
             isPlaying = true
             audioThread = Thread({
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Throwable) {}
                 while (isPlaying) {
                     val readCount = NativeCoreBridge.safeReadAudio(pcmBuffer, pcmBuffer.size)
                     if (readCount > 0) {
                         try {
-                            audioTrack?.write(pcmBuffer, 0, readCount)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                audioTrack?.write(pcmBuffer, 0, readCount, AudioTrack.WRITE_BLOCKING)
+                            } else {
+                                audioTrack?.write(pcmBuffer, 0, readCount)
+                            }
                         } catch (e: Throwable) {
                             Log.e(TAG, "Audio write error", e)
                         }
                     } else {
                         try {
-                            Thread.sleep(1)
+                            Thread.sleep(2)
                         } catch (_: InterruptedException) {
                             break
                         }
@@ -77,7 +89,7 @@ val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 priority = Thread.MAX_PRIORITY
                 start()
             }
-            Log.i(TAG, "Al-Mahala Audio engine started successfully (44.1kHz Stereo)")
+            Log.i(TAG, "Al-Mahala low-latency Audio engine started (44.1kHz Stereo, buf=$targetBufSize)")
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize audio engine", t)
         }

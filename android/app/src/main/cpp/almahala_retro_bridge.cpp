@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <atomic>
+#include <cmath>
 #include <sys/stat.h>
 
 #define LOG_TAG "PS1NativeBridge"
@@ -60,6 +62,24 @@ struct retro_log_callback {
     retro_log_printf_t log;
 };
 
+struct retro_game_geometry {
+    unsigned base_width;
+    unsigned base_height;
+    unsigned max_width;
+    unsigned max_height;
+    float aspect_ratio;
+};
+
+struct retro_system_timing {
+    double fps;
+    double sample_rate;
+};
+
+struct retro_system_av_info {
+    struct retro_game_geometry geometry;
+    struct retro_system_timing timing;
+};
+
 static void *g_core_dl_handle = nullptr;
 static ANativeWindow *g_native_window = nullptr;
 static std::mutex g_window_mutex;
@@ -83,7 +103,12 @@ static retro_serialize_size_t g_retro_serialize_size = nullptr;
 static retro_serialize_t g_retro_serialize = nullptr;
 static retro_unserialize_t g_retro_unserialize = nullptr;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
-static uint16_t g_p1_input_mask = 0, g_p2_input_mask = 0;
+static std::atomic<uint16_t> g_p1_input_mask{0};
+static std::atomic<uint16_t> g_p2_input_mask{0};
+static double g_core_sample_rate = 44100.0;
+static double g_resample_phase = 0.0;
+static int16_t g_last_l = 0;
+static int16_t g_last_r = 0;
 
 static void set_error(const std::string &message) {
     g_last_error = message;
@@ -117,8 +142,14 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
     std::lock_guard<std::mutex> lock(g_window_mutex);
     if (!g_native_window) return;
 
+    const int32_t desiredFormat = (g_pixel_format == RETRO_PIXEL_FORMAT_RGB565)
+        ? WINDOW_FORMAT_RGB_565
+        : WINDOW_FORMAT_RGBA_8888;
     if (g_last_window_w != width || g_last_window_h != height) {
-        int32_t res = ANativeWindow_setBuffersGeometry(g_native_window, static_cast<int32_t>(width), static_cast<int32_t>(height), WINDOW_FORMAT_RGBA_8888);
+        int32_t res = ANativeWindow_setBuffersGeometry(g_native_window, static_cast<int32_t>(width), static_cast<int32_t>(height), desiredFormat);
+        if (res != 0 && desiredFormat == WINDOW_FORMAT_RGB_565) {
+            res = ANativeWindow_setBuffersGeometry(g_native_window, static_cast<int32_t>(width), static_cast<int32_t>(height), WINDOW_FORMAT_RGBA_8888);
+        }
         if (res == 0) {
             g_last_window_w = width;
             g_last_window_h = height;
@@ -216,33 +247,74 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
     ANativeWindow_unlockAndPost(g_native_window);
 }
 
-static constexpr size_t AUDIO_RING_CAPACITY = 44100 * 4; // 2 seconds stereo PCM (44.1kHz)
+// Low-latency ring buffer: 44100 Hz stereo = 88200 samples/sec.
+// Hard capacity ~278ms (24576 samples), soft latency trim ~150ms (13230 samples) to eliminate drift/lag.
+static constexpr size_t AUDIO_RING_CAPACITY = 24576;
+static constexpr size_t AUDIO_MAX_BACKLOG = 13230; // ~150ms stereo
 static int16_t g_audio_ring[AUDIO_RING_CAPACITY];
 static size_t g_audio_write_idx = 0;
 static size_t g_audio_read_idx = 0;
 static size_t g_audio_available = 0;
 static std::mutex g_audio_mutex;
-static float g_audio_volume = 1.0f;
-static bool g_audio_muted = false;
+static std::atomic<float> g_audio_volume{1.0f};
+static std::atomic<bool> g_audio_muted{false};
+
+static inline void push_stereo_sample_locked(int16_t l, int16_t r, float vol) {
+    int32_t vl = static_cast<int32_t>(l * vol);
+    int32_t vr = static_cast<int32_t>(r * vol);
+    if (vl > 32767) vl = 32767; else if (vl < -32768) vl = -32768;
+    if (vr > 32767) vr = 32767; else if (vr < -32768) vr = -32768;
+
+    g_audio_ring[g_audio_write_idx] = static_cast<int16_t>(vl);
+    g_audio_write_idx = (g_audio_write_idx + 1) % AUDIO_RING_CAPACITY;
+    g_audio_ring[g_audio_write_idx] = static_cast<int16_t>(vr);
+    g_audio_write_idx = (g_audio_write_idx + 1) % AUDIO_RING_CAPACITY;
+
+    if (g_audio_available + 2 <= AUDIO_RING_CAPACITY) {
+        g_audio_available += 2;
+    } else {
+        g_audio_read_idx = (g_audio_read_idx + 2) % AUDIO_RING_CAPACITY;
+    }
+}
 
 static size_t retro_audio_sample_batch_cb(const int16_t *data, size_t frames) {
     if (!data || frames == 0) return frames;
-    if (g_audio_muted || g_audio_volume <= 0.001f) return frames;
+    const float vol = g_audio_volume.load(std::memory_order_relaxed);
+    if (g_audio_muted.load(std::memory_order_relaxed) || vol <= 0.001f) return frames;
 
     std::lock_guard<std::mutex> lock(g_audio_mutex);
-    const size_t total_samples = frames * 2;
-    for (size_t i = 0; i < total_samples; ++i) {
-        int32_t val = static_cast<int32_t>(data[i] * g_audio_volume);
-        if (val > 32767) val = 32767;
-        else if (val < -32768) val = -32768;
-
-        g_audio_ring[g_audio_write_idx] = static_cast<int16_t>(val);
-        g_audio_write_idx = (g_audio_write_idx + 1) % AUDIO_RING_CAPACITY;
-        if (g_audio_available < AUDIO_RING_CAPACITY) {
-            g_audio_available++;
-        } else {
-            g_audio_read_idx = (g_audio_read_idx + 1) % AUDIO_RING_CAPACITY;
+    const double srcRate = g_core_sample_rate;
+    if (std::abs(srcRate - 44100.0) <= 150.0) {
+        for (size_t i = 0; i < frames; ++i) {
+            push_stereo_sample_locked(data[i * 2], data[i * 2 + 1], vol);
         }
+    } else {
+        // Fast linear resampling to 44100 Hz stereo for SNES/Genesis/GBA/etc.
+        const double step = srcRate / 44100.0;
+        double phase = g_resample_phase;
+        while (phase < static_cast<double>(frames)) {
+            const int idx0 = static_cast<int>(phase);
+            const double frac = phase - static_cast<double>(idx0);
+            int16_t l0 = (idx0 == 0) ? g_last_l : data[(idx0 - 1) * 2];
+            int16_t r0 = (idx0 == 0) ? g_last_r : data[(idx0 - 1) * 2 + 1];
+            int16_t l1 = data[idx0 * 2];
+            int16_t r1 = data[idx0 * 2 + 1];
+            int16_t ol = static_cast<int16_t>(l0 + (l1 - l0) * frac);
+            int16_t or_ = static_cast<int16_t>(r0 + (r1 - r0) * frac);
+            push_stereo_sample_locked(ol, or_, vol);
+            phase += step;
+        }
+        g_resample_phase = phase - static_cast<double>(frames);
+        g_last_l = data[(frames - 1) * 2];
+        g_last_r = data[(frames - 1) * 2 + 1];
+    }
+
+    // Prevent drifting audio delay: trim oldest samples if backlog exceeds ~150ms
+    if (g_audio_available > AUDIO_MAX_BACKLOG) {
+        size_t drop = g_audio_available - (AUDIO_MAX_BACKLOG / 2);
+        drop &= ~static_cast<size_t>(1); // preserve L/R stereo alignment
+        g_audio_read_idx = (g_audio_read_idx + drop) % AUDIO_RING_CAPACITY;
+        g_audio_available -= drop;
     }
     return frames;
 }
@@ -255,7 +327,9 @@ static void retro_input_poll_cb(void) {}
 
 static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned, unsigned id) {
     if (device != RETRO_DEVICE_JOYPAD) return 0;
-    const uint16_t m = port == 0 ? g_p1_input_mask : g_p2_input_mask;
+    const uint16_t m = port == 0
+        ? g_p1_input_mask.load(std::memory_order_relaxed)
+        : g_p2_input_mask.load(std::memory_order_relaxed);
     switch (id) {
         case RETRO_DEVICE_ID_JOYPAD_B: return (m & (1 << 0)) ? 1 : 0; // Cross
         case RETRO_DEVICE_ID_JOYPAD_A: return (m & (1 << 1)) ? 1 : 0; // Circle
@@ -322,6 +396,14 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "simple";
                 return true;
             }
+            if (strcmp(var->key, "pcsx_rearmed_spu_reverb") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "pcsx_rearmed_spu_thread") == 0) {
+                var->value = "enabled";
+                return true;
+            }
             if (strcmp(var->key, "pcsx_rearmed_pad1type") == 0 || strcmp(var->key, "pcsx_rearmed_pad2type") == 0) {
                 var->value = "standard";
                 return true;
@@ -347,11 +429,20 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
             *static_cast<unsigned *>(data) = 0;
             return true;
+        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+            const auto *av = static_cast<const retro_system_av_info *>(data);
+            if (av && av->timing.sample_rate >= 8000.0 && av->timing.sample_rate <= 96000.0) {
+                std::lock_guard<std::mutex> lock(g_audio_mutex);
+                g_core_sample_rate = av->timing.sample_rate;
+                g_resample_phase = 0.0;
+                LOGI("Core AV info updated: sample_rate=%.1f fps=%.2f", av->timing.sample_rate, av->timing.fps);
+            }
+            return true;
+        }
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
-        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
         case RETRO_ENVIRONMENT_SET_GEOMETRY:
         case RETRO_ENVIRONMENT_SET_VARIABLES:
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
@@ -421,6 +512,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_retro_deinit = (retro_deinit_t)dlsym(g_core_dl_handle, "retro_deinit");
     g_retro_get_system_info = (retro_get_system_info_t)dlsym(g_core_dl_handle, "retro_get_system_info");
     g_retro_set_controller_port_device = (retro_set_controller_port_device_t)dlsym(g_core_dl_handle, "retro_set_controller_port_device");
+    auto g_get_av_info = (void (*)(struct retro_system_av_info *))dlsym(g_core_dl_handle, "retro_get_system_av_info");
     g_retro_load_game = (retro_load_game_t)dlsym(g_core_dl_handle, "retro_load_game");
     g_retro_unload_game = (retro_unload_game_t)dlsym(g_core_dl_handle, "retro_unload_game");
     g_retro_run = (retro_run_t)dlsym(g_core_dl_handle, "retro_run");
@@ -450,8 +542,13 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     sp(retro_input_poll_cb);
     g_retro_init();
     g_core_initialized = true;
+    g_core_sample_rate = 44100.0;
+    g_resample_phase = 0.0;
+    g_last_l = 0;
+    g_last_r = 0;
     g_last_error.clear();
     LOGI("Core initialized: %s", cp.c_str());
+    (void)g_get_av_info;
     return JNI_TRUE;
 }
 
@@ -503,9 +600,28 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         set_error("Libretro rejected the game image: " + gp);
         return JNI_FALSE;
     }
+    if (g_core_dl_handle) {
+        auto get_av_info = (void (*)(struct retro_system_av_info *))dlsym(g_core_dl_handle, "retro_get_system_av_info");
+        if (get_av_info) {
+            retro_system_av_info av{};
+            get_av_info(&av);
+            if (av.timing.sample_rate >= 8000.0 && av.timing.sample_rate <= 96000.0) {
+                std::lock_guard<std::mutex> aLock(g_audio_mutex);
+                g_core_sample_rate = av.timing.sample_rate;
+                g_resample_phase = 0.0;
+                LOGI("Loaded game AV info: sample_rate=%.1f fps=%.2f", av.timing.sample_rate, av.timing.fps);
+            }
+        }
+    }
     if (g_retro_set_controller_port_device) {
         g_retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
         g_retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+    }
+    {
+        std::lock_guard<std::mutex> aLock(g_audio_mutex);
+        g_audio_write_idx = 0;
+        g_audio_read_idx = 0;
+        g_audio_available = 0;
     }
     g_last_error.clear();
     LOGI("Game loaded: %s (%lld bytes, need_fullpath=%d)", gp.c_str(), static_cast<long long>(st.st_size), need_fullpath ? 1 : 0);
@@ -519,8 +635,8 @@ JNIEXPORT jstring JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_native
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRunFrame(JNIEnv*, jobject, jint p1, jint p2) {
     std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_run) return;
-    g_p1_input_mask = static_cast<uint16_t>(p1);
-    g_p2_input_mask = static_cast<uint16_t>(p2);
+    g_p1_input_mask.store(static_cast<uint16_t>(p1), std::memory_order_relaxed);
+    g_p2_input_mask.store(static_cast<uint16_t>(p2), std::memory_order_relaxed);
     g_retro_run();
 }
 
@@ -568,8 +684,8 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetInput(JNIEnv*, jobject, jint p1, jint p2) {
-    g_p1_input_mask = static_cast<uint16_t>(p1);
-    g_p2_input_mask = static_cast<uint16_t>(p2);
+    g_p1_input_mask.store(static_cast<uint16_t>(p1), std::memory_order_relaxed);
+    g_p2_input_mask.store(static_cast<uint16_t>(p2), std::memory_order_relaxed);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSaveState(JNIEnv *env, jobject) {
@@ -591,17 +707,24 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     if (size <= 0) return JNI_FALSE;
     std::vector<uint8_t> bytes(static_cast<size_t>(size));
     env->GetByteArrayRegion(state, 0, size, reinterpret_cast<jbyte *>(bytes.data()));
-    return g_retro_unserialize(bytes.data(), static_cast<size_t>(size)) ? JNI_TRUE : JNI_FALSE;
+    const bool ok = g_retro_unserialize(bytes.data(), static_cast<size_t>(size));
+    if (ok) {
+        std::lock_guard<std::mutex> aLock(g_audio_mutex);
+        g_audio_write_idx = 0;
+        g_audio_read_idx = 0;
+        g_audio_available = 0;
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetAudioVolume(JNIEnv *, jobject, jfloat volume) {
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
-    g_audio_volume = volume;
+    g_audio_volume.store(volume, std::memory_order_relaxed);
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetAudioMute(JNIEnv *, jobject, jboolean muted) {
-    g_audio_muted = (muted == JNI_TRUE);
+    g_audio_muted.store(muted == JNI_TRUE, std::memory_order_relaxed);
 }
 
 JNIEXPORT jint JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeReadAudio(JNIEnv *env, jobject, jshortArray out_buffer, jint max_samples) {
@@ -610,7 +733,9 @@ JNIEXPORT jint JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRea
     std::lock_guard<std::mutex> lock(g_audio_mutex);
     if (g_audio_available == 0) return 0;
 
-    const size_t count = std::min(static_cast<size_t>(max_samples), g_audio_available);
+    size_t count = std::min(static_cast<size_t>(max_samples), g_audio_available);
+    count &= ~static_cast<size_t>(1); // always return even stereo sample pairs
+    if (count == 0) return 0;
     jshort *dst = env->GetShortArrayElements(out_buffer, nullptr);
     if (!dst) return 0;
 
@@ -629,6 +754,9 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRes
     g_audio_write_idx = 0;
     g_audio_read_idx = 0;
     g_audio_available = 0;
+    g_resample_phase = 0.0;
+    g_last_l = 0;
+    g_last_r = 0;
 }
 
 } // extern "C"

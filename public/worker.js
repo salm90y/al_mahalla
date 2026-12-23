@@ -5,6 +5,9 @@ var ChatRoomDO = class {
     this.syncSeq = 0;
     this.currentVideo = null;
     this.currentMovie = null;
+    this.currentGame = null;
+    this.playerSlots = null;
+    this.netplaySeq = 0;
     this.state = state;
     this.sessions = /* @__PURE__ */ new Map();
     this.authorizedUserIds = /* @__PURE__ */ new Set();
@@ -92,6 +95,8 @@ var ChatRoomDO = class {
     if (url.pathname === "/room-closed") {
       this.currentVideo = null;
       this.currentMovie = null;
+      this.currentGame = null;
+      this.playerSlots = null;
       this.authorizedUserIds.clear();
       this.persistVideoState(true);
       this.broadcast(JSON.stringify({ type: "yt_room_closed", senderId: "server", reason: "closed_by_admin" }), null);
@@ -151,6 +156,26 @@ var ChatRoomDO = class {
         } catch (_) {
         }
       }
+      if (this.currentGame) {
+        try {
+          server.send(JSON.stringify({
+            type: "netplay_game",
+            ...this.currentGame,
+            senderId: "server"
+          }));
+        } catch (_) {
+        }
+      }
+      if (this.playerSlots) {
+        try {
+          server.send(JSON.stringify({
+            type: "netplay_slots",
+            ...this.playerSlots,
+            senderId: "server"
+          }));
+        } catch (_) {
+        }
+      }
       server.addEventListener("message", async (event) => {
         try {
           const session = this.sessions.get(server);
@@ -185,6 +210,45 @@ var ChatRoomDO = class {
                   senderName: username
                 };
                 this.broadcast(JSON.stringify(forwardedReq), server);
+                return;
+              }
+              if (data.type === "netplay_input") {
+                if (session?.isStealth) return;
+                this.broadcast(JSON.stringify({
+                  ...data,
+                  senderId: userId
+                }), server);
+                return;
+              }
+              if (data.type === "netplay_request_state") {
+                if (this.currentGame) {
+                  try {
+                    server.send(JSON.stringify({
+                      type: "netplay_game",
+                      ...this.currentGame,
+                      senderId: "server"
+                    }));
+                  } catch {
+                  }
+                }
+                if (this.playerSlots) {
+                  try {
+                    server.send(JSON.stringify({
+                      type: "netplay_slots",
+                      ...this.playerSlots,
+                      senderId: "server"
+                    }));
+                  } catch {
+                  }
+                }
+                if (!session?.isStealth) {
+                  this.broadcast(JSON.stringify({
+                    type: "netplay_resync_req",
+                    requesterId: userId,
+                    senderId: userId,
+                    senderName: username
+                  }), server);
+                }
                 return;
               }
               if (session?.isStealth) {
@@ -332,8 +396,44 @@ var ChatRoomDO = class {
                   this.currentMovie.positionSec = Number(data.positionSec || 0);
                   this.currentMovie.updatedAt = nowMs;
                 }
+              } else if (data.type === "netplay_game") {
+                this.netplaySeq++;
+                const isRunning = !!data.isRunning;
+                if (isRunning && data.gameId) {
+                  this.currentGame = {
+                    gameId: String(data.gameId || "").trim(),
+                    title: String(data.title || "\u0644\u0639\u0628\u0629"),
+                    platform: String(data.platform || "ps1").trim().toLowerCase(),
+                    romUrl: String(data.romUrl || ""),
+                    coverUrl: String(data.coverUrl || ""),
+                    fileName: String(data.fileName || ""),
+                    fileSize: Number(data.fileSize || 0),
+                    category: String(data.category || "\u0643\u0644\u0627\u0633\u064A\u0643"),
+                    isRunning: true,
+                    isPaused: !!data.isPaused,
+                    hostId: String(data.hostId || userId),
+                    seq: this.netplaySeq,
+                    startedAt: Number(data.startedAt || nowMs),
+                    updatedAt: nowMs
+                  };
+                } else {
+                  this.currentGame = null;
+                }
+              } else if (data.type === "netplay_slots") {
+                this.playerSlots = {
+                  p1UserId: String(data.p1UserId || ""),
+                  p1UserName: String(data.p1UserName || ""),
+                  p2UserId: String(data.p2UserId || ""),
+                  p2UserName: String(data.p2UserName || ""),
+                  updatedAt: nowMs
+                };
               }
               const outPayload = { ...data, senderId: userId, senderName: username };
+              if (data.type === "netplay_game" && this.currentGame) {
+                outPayload.seq = this.currentGame.seq;
+                outPayload.hostId = this.currentGame.hostId;
+                outPayload.serverTime = nowMs;
+              }
               if (isSyncEvent && this.currentVideo) {
                 outPayload.seq = this.currentVideo.seq;
                 outPayload.action = this.currentVideo.action;
@@ -343,7 +443,7 @@ var ChatRoomDO = class {
                 outPayload.playbackRate = this.currentVideo.isPlaying ? this.currentVideo.playbackRate || 1 : 0;
               }
               const targetUid = typeof data.targetUserId === "string" ? data.targetUserId.trim() : "";
-              if (isSyncEvent && targetUid) {
+              if ((isSyncEvent || data.type === "netplay_state_sync") && targetUid) {
                 const payloadStr = JSON.stringify(outPayload);
                 let matched = 0;
                 for (const [ws, sess] of this.sessions) {

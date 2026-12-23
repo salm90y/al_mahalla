@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Process
+import android.util.Base64
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -80,8 +82,16 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 private enum class Ps1RoomSubTab {
     PLATFORM,
@@ -137,9 +147,47 @@ fun Ps1GamesRoomScreen(
             ?: CloudflareClient.getCachedUserAvatar(context, currentUserId, currentUserName)
     }
     val isAppOwner = remember { TvChannelsRoomManager.isAppOwner(context) }
-    val isHost = remember(isAppOwner, isStealthMode) { !isStealthMode && isAppOwner }
+    var roomHostId by remember(roomId) {
+        mutableStateOf(
+            Ps1GamesManager.loadRoomsLocally(context)
+                .firstOrNull { it.roomId.equals(roomId, ignoreCase = true) }
+                ?.hostId.orEmpty()
+        )
+    }
+    val isRoomCreator = roomHostId.isNotBlank() && roomHostId.equals(currentUserId, ignoreCase = true)
+    val isHost = !isStealthMode && (isAppOwner || isRoomCreator)
     val zegoAudioRoomId = remember(roomId) { roomId.trim().ifBlank { "ps1_main_arcade" } }
     val remoteProtectedRoomUsers = remember(roomId) { mutableStateMapOf<String, Boolean>() }
+
+    // Real-time Netplay P1 / P2 Player Slots & Sync State
+    var p1UserId by remember(roomId) { mutableStateOf("") }
+    var p1UserName by remember(roomId) { mutableStateOf("") }
+    var p2UserId by remember(roomId) { mutableStateOf("") }
+    var p2UserName by remember(roomId) { mutableStateOf("") }
+    var syncedRemoteGame by remember(roomId) { mutableStateOf<Ps1GameItem?>(null) }
+    var syncStatusLabel by remember(roomId) { mutableStateOf("") }
+    var pendingAutoLaunchGameId by remember(roomId) { mutableStateOf<String?>(null) }
+
+    val myPlayerSlot = when {
+        p1UserId.isNotBlank() && p1UserId.equals(currentUserId, ignoreCase = true) -> 1
+        p2UserId.isNotBlank() && p2UserId.equals(currentUserId, ignoreCase = true) -> 2
+        else -> 0
+    }
+
+    // Lock-free atomic state shared with dedicated 60 FPS emulation thread & WS reader thread
+    val isHostRef = remember(roomId) { AtomicBoolean(isHost) }
+    val mySlotRef = remember(roomId) { AtomicInteger(myPlayerSlot) }
+    val remoteP1MaskRef = remember(roomId) { AtomicInteger(0) }
+    val remoteP2MaskRef = remember(roomId) { AtomicInteger(0) }
+    val emuFrameCounter = remember(roomId) { AtomicLong(0L) }
+    val isSyncingStateRef = remember(roomId) { AtomicBoolean(false) }
+    val isEmuLoopAliveRef = remember(roomId) { AtomicBoolean(false) }
+    val syncSocketHolder = remember(roomId) { arrayOfNulls<MoviesSyncWebSocket>(1) }
+
+    SideEffect {
+        isHostRef.set(isHost)
+        mySlotRef.set(myPlayerSlot)
+    }
 
     // UI Tabs & Dialogs
     var activeSubTab by remember(roomId) { mutableStateOf(Ps1RoomSubTab.PLATFORM) }
@@ -196,54 +244,197 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // 60 FPS emulation loop while a game is actively running
-    LaunchedEffect(isGameRunning) {
-        if (!isGameRunning) return@LaunchedEffect
-        withContext(Dispatchers.Default) {
+    // Dedicated real-time 60 FPS emulation thread with LockSupport.parkNanos & dual P1/P2 lock-free input relay
+    DisposableEffect(isGameRunning) {
+        if (!isGameRunning) {
+            isEmuLoopAliveRef.set(false)
+            return@DisposableEffect onDispose { }
+        }
+        isEmuLoopAliveRef.set(true)
+        val emuThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val frameNanos = 16_666_667L
             var nextFrame = System.nanoTime()
-            while (isActive && isGameRunning) {
-                val mask = gamepadManager.getCurrentInputMask()
-                NativeCoreBridge.safeRunFrame(mask, 0)
+            var lastSentMask = -1
+            var heartbeatTick = 0L
+            while (isEmuLoopAliveRef.get() && !Thread.currentThread().isInterrupted) {
+                if (isSyncingStateRef.get()) {
+                    LockSupport.parkNanos(2_000_000L)
+                    nextFrame = System.nanoTime()
+                    continue
+                }
+                val frameIdx = emuFrameCounter.incrementAndGet()
+                val localMask = gamepadManager.getCurrentInputMask()
+                val slot = mySlotRef.get()
+                val hostMode = isHostRef.get()
+                val effectiveSendSlot = when {
+                    slot == 1 || slot == 2 -> slot
+                    hostMode -> 1
+                    else -> 0
+                }
+                val p1Mask: Int
+                val p2Mask: Int
+                when (effectiveSendSlot) {
+                    1 -> {
+                        p1Mask = localMask
+                        p2Mask = remoteP2MaskRef.get()
+                    }
+                    2 -> {
+                        p1Mask = remoteP1MaskRef.get()
+                        p2Mask = localMask
+                    }
+                    else -> {
+                        p1Mask = remoteP1MaskRef.get()
+                        p2Mask = remoteP2MaskRef.get()
+                    }
+                }
+
+                // Instant change-driven relay + low-frequency heartbeat while buttons are held
+                if (effectiveSendSlot == 1 || effectiveSendSlot == 2) {
+                    val shouldSend = (localMask != lastSentMask) || (localMask != 0 && (frameIdx - heartbeatTick) >= 8L)
+                    if (shouldSend) {
+                        lastSentMask = localMask
+                        heartbeatTick = frameIdx
+                        syncSocketHolder[0]?.sendNetplayInput(effectiveSendSlot, localMask, frameIdx)
+                    }
+                }
+
+                NativeCoreBridge.safeRunFrame(p1Mask, p2Mask)
+
                 nextFrame += frameNanos
-                val sleepMs = (nextFrame - System.nanoTime()) / 1_000_000L
-                if (sleepMs > 0L) {
-                    delay(sleepMs)
-                } else if (sleepMs < -100L) {
+                val remaining = nextFrame - System.nanoTime()
+                if (remaining > 500_000L) {
+                    LockSupport.parkNanos(remaining)
+                } else if (remaining < -80_000_000L) {
+                    // Prevent spiral-of-death lag accumulation
                     nextFrame = System.nanoTime()
                 }
+            }
+        }, "AlMahala-EmuLoop")
+        emuThread.isDaemon = true
+        emuThread.start()
+        onDispose {
+            isEmuLoopAliveRef.set(false)
+            runCatching { emuThread.interrupt() }
+        }
+    }
+
+    fun sendHostStateSnapshot(targetUserId: String = "") {
+        val gId = runningGameId ?: return
+        if (!isHostRef.get() || !isGameRunning) return
+        coroutineScope.launch(Dispatchers.IO) {
+            try {
+                val rawState = NativeCoreBridge.safeSaveState()
+                if (rawState == null || rawState.isEmpty()) return@launch
+                val baos = ByteArrayOutputStream()
+                GZIPOutputStream(baos).use { gz -> gz.write(rawState) }
+                val compressed = baos.toByteArray()
+                // Safety cap so we never choke Cloudflare DO / WebSocket frame size
+                if (compressed.isEmpty() || compressed.size > 2_800_000) return@launch
+                val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+                syncSocketHolder[0]?.sendNetplayStateSync(
+                    gameId = gId,
+                    stateBase64 = b64,
+                    isGzipped = true,
+                    frameSeq = emuFrameCounter.get(),
+                    targetUserId = targetUserId
+                )
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun applyIncomingStateSnapshot(gameId: String, stateBase64: String, isGzipped: Boolean) {
+        if (isHostRef.get()) return
+        if (!isGameRunning || runningGameId != gameId) return
+        coroutineScope.launch(Dispatchers.IO) {
+            try {
+                val encoded = Base64.decode(stateBase64, Base64.DEFAULT)
+                val rawBytes = if (isGzipped) {
+                    GZIPInputStream(ByteArrayInputStream(encoded)).use { it.readBytes() }
+                } else {
+                    encoded
+                }
+                if (rawBytes.isEmpty()) return@launch
+                isSyncingStateRef.set(true)
+                try {
+                    val ok = NativeCoreBridge.safeLoadState(rawBytes)
+                    if (ok) {
+                        NativeCoreBridge.safeResetAudio()
+                        withContext(Dispatchers.Main) {
+                            syncStatusLabel = "متزامن مع المضيف الآن"
+                        }
+                    }
+                } finally {
+                    isSyncingStateRef.set(false)
+                }
+            } catch (_: Throwable) {
+                isSyncingStateRef.set(false)
             }
         }
     }
 
-    fun stopEmbeddedGame() {
+    fun broadcastCurrentSlots(newP1Id: String, newP1Name: String, newP2Id: String, newP2Name: String) {
+        p1UserId = newP1Id
+        p1UserName = newP1Name
+        p2UserId = newP2Id
+        p2UserName = newP2Name
+        remoteP1MaskRef.set(0)
+        remoteP2MaskRef.set(0)
+        syncSocketHolder[0]?.broadcastNetplaySlots(newP1Id, newP1Name, newP2Id, newP2Name)
+    }
+
+    fun stopEmbeddedGame(broadcastStop: Boolean = true) {
+        val prevGame = selectedGame
+        isEmuLoopAliveRef.set(false)
         isGameRunning = false
         isFullscreenPlay = false
         runningGameId = null
         panelTouchMask = 0
+        remoteP1MaskRef.set(0)
+        remoteP2MaskRef.set(0)
         gamepadManager.updateTouchMask(0)
+        if (broadcastStop && isHostRef.get() && prevGame != null) {
+            syncSocketHolder[0]?.broadcastNetplayGame(
+                gameId = prevGame.id,
+                title = prevGame.title,
+                platform = prevGame.platform,
+                romUrl = prevGame.romUrl,
+                coverUrl = prevGame.coverUrl,
+                fileName = prevGame.fileName,
+                fileSize = prevGame.fileSize,
+                category = prevGame.category,
+                isRunning = false,
+                isPaused = false,
+                hostId = currentUserId
+            )
+        }
         coroutineScope.launch(Dispatchers.IO) {
             runCatching { audioPlayer.stop() }
             runCatching { coreManager.unload() }
         }
     }
 
-    fun startEmbeddedGame(game: Ps1GameItem) {
+    fun startEmbeddedGame(game: Ps1GameItem, fromRemoteSync: Boolean = false) {
         if (isEmulatorLoading) return
         if (!game.isDownloaded || game.localPath.isBlank() || !File(game.localPath).exists()) {
-            Toast.makeText(context, "يرجى تحميل اللعبة أولاً من متجر الألعاب", Toast.LENGTH_SHORT).show()
+            if (!fromRemoteSync) {
+                Toast.makeText(context, "يرجى تحميل اللعبة أولاً من متجر الألعاب", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         selectedGame = game
         emulatorErrorText = ""
-        loadingStatusText = "جاري تجهيز ملفات اللعبة..."
+        loadingStatusText = if (fromRemoteSync) "جاري مزامنة وتشغيل لعبة المضيف..." else "جاري تجهيز ملفات اللعبة..."
         isEmulatorLoading = true
         val targetPlatformId = game.platform.trim().lowercase().ifBlank { "ps1" }
         val matchedEmu = emulatorsList.firstOrNull { it.id.equals(targetPlatformId, true) }
             ?: Ps1GamesManager.getBuiltinEmulators().firstOrNull { it.id.equals(targetPlatformId, true) }
         val wasRunning = isGameRunning
+        isEmuLoopAliveRef.set(false)
         isGameRunning = false
         runningGameId = null
+        remoteP1MaskRef.set(0)
+        remoteP2MaskRef.set(0)
         coroutineScope.launch {
             val (loaded, errMsg) = withContext(Dispatchers.IO) {
                 if (wasRunning) {
@@ -274,12 +465,45 @@ fun Ps1GamesRoomScreen(
             }
             isEmulatorLoading = false
             if (loaded) {
+                emuFrameCounter.set(0L)
                 runningGameId = game.id
                 isGameRunning = true
                 if (emulatorConfig.audioEnabled) {
                     audioPlayer.setVolume(if (isGameMuted) 0f else gameVolume)
                     audioPlayer.setMuted(isGameMuted)
                     audioPlayer.start()
+                }
+                if (isHostRef.get() && !fromRemoteSync) {
+                    // Auto-assign host to P1 if nobody is P1 yet
+                    if (p1UserId.isBlank()) {
+                        broadcastCurrentSlots(currentUserId, currentUserName, p2UserId, p2UserName)
+                    }
+                    syncSocketHolder[0]?.broadcastNetplayGame(
+                        gameId = game.id,
+                        title = game.title,
+                        platform = game.platform,
+                        romUrl = game.romUrl,
+                        coverUrl = game.coverUrl,
+                        fileName = game.fileName,
+                        fileSize = game.fileSize,
+                        category = game.category,
+                        isRunning = true,
+                        isPaused = false,
+                        hostId = currentUserId
+                    )
+                    syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
+                    coroutineScope.launch {
+                        delay(1200)
+                        if (isGameRunning && runningGameId == game.id) {
+                            sendHostStateSnapshot()
+                        }
+                    }
+                } else if (fromRemoteSync) {
+                    syncStatusLabel = "جاري المزامنة مع المضيف..."
+                    coroutineScope.launch {
+                        delay(600)
+                        syncSocketHolder[0]?.requestNetplayResync()
+                    }
                 }
                 Toast.makeText(context, "تم تشغيل «${game.title}»", Toast.LENGTH_SHORT).show()
             } else {
@@ -451,7 +675,7 @@ fun Ps1GamesRoomScreen(
     fun exitRoomCleanly() {
         if (isRoomDisposed) return
         isRoomDisposed = true
-        stopEmbeddedGame()
+        stopEmbeddedGame(broadcastStop = isHostRef.get())
         remoteProtectedRoomUsers.clear()
         AppSettingsManager.setRemoteRoomProtection(context, false)
         activeDownloadCalls.values.forEach { runCatching { it.cancel() } }
@@ -461,6 +685,82 @@ fun Ps1GamesRoomScreen(
         roomMediaRecorder = null
         if (RoomNavState.activeRoomId == roomId) RoomNavState.clear()
         onBack()
+    }
+
+    val startDownloadRef = remember(roomId) { arrayOfNulls<(Ps1GameItem, Boolean) -> Unit>(1) }
+
+    fun handleRemoteGameBroadcast(
+        gameId: String,
+        title: String,
+        platform: String,
+        romUrl: String,
+        coverUrl: String,
+        fileName: String,
+        fileSize: Long,
+        category: String,
+        isRunning: Boolean,
+        hostId: String
+    ) {
+        if (isHostRef.get()) return
+        if (hostId.isNotBlank()) roomHostId = hostId
+        if (!isRunning || gameId.isBlank()) {
+            syncedRemoteGame = null
+            pendingAutoLaunchGameId = null
+            syncStatusLabel = ""
+            if (isGameRunning) stopEmbeddedGame(broadcastStop = false)
+            return
+        }
+        val catalogMatch = catalogGames.firstOrNull {
+            it.id == gameId ||
+                (fileName.isNotBlank() && it.fileName.equals(fileName, ignoreCase = true)) ||
+                it.title.equals(title, ignoreCase = true)
+        }
+        val remoteGame = Ps1GameItem(
+            id = gameId,
+            title = title.ifBlank { catalogMatch?.title ?: "لعبة" },
+            description = catalogMatch?.description.orEmpty(),
+            coverUrl = coverUrl.ifBlank { catalogMatch?.coverUrl.orEmpty() },
+            romUrl = romUrl.ifBlank { catalogMatch?.romUrl.orEmpty() },
+            fileName = fileName.ifBlank { catalogMatch?.fileName.orEmpty() },
+            fileSize = if (fileSize > 0L) fileSize else (catalogMatch?.fileSize ?: 0L),
+            category = category.ifBlank { catalogMatch?.category ?: "كلاسيك" },
+            platform = platform.ifBlank { catalogMatch?.platform ?: "ps1" }
+        )
+        syncedRemoteGame = remoteGame
+        val localMatch = downloadedGames.firstOrNull {
+            it.id == gameId ||
+                (remoteGame.fileName.isNotBlank() && it.fileName.equals(remoteGame.fileName, ignoreCase = true)) ||
+                it.title.equals(remoteGame.title, ignoreCase = true)
+        }
+        if (localMatch != null && localMatch.isDownloaded && File(localMatch.localPath).exists()) {
+            if (runningGameId == localMatch.id && isGameRunning) return
+            pendingAutoLaunchGameId = null
+            startEmbeddedGame(localMatch, fromRemoteSync = true)
+        } else {
+            selectedGame = remoteGame
+            pendingAutoLaunchGameId = remoteGame.id
+            syncStatusLabel = "المضيف يبث «${remoteGame.title}» — جاري التحميل..."
+            if (remoteGame.romUrl.isNotBlank()) {
+                startDownloadRef[0]?.invoke(remoteGame, true)
+            } else {
+                Ps1GamesManager.fetchCatalog(context) { _, games, _ ->
+                    if (games.isNotEmpty()) {
+                        catalogGames.clear()
+                        catalogGames.addAll(games)
+                    }
+                    val resolved = games.firstOrNull {
+                        it.id == gameId ||
+                            (remoteGame.fileName.isNotBlank() && it.fileName.equals(remoteGame.fileName, ignoreCase = true)) ||
+                            it.title.equals(remoteGame.title, ignoreCase = true)
+                    }
+                    if (resolved != null && resolved.romUrl.isNotBlank() && pendingAutoLaunchGameId == remoteGame.id) {
+                        selectedGame = resolved
+                        syncedRemoteGame = resolved
+                        startDownloadRef[0]?.invoke(resolved, true)
+                    }
+                }
+            }
+        }
     }
 
     val syncSocket = remember(roomId) {
@@ -491,12 +791,29 @@ fun Ps1GamesRoomScreen(
             },
             onStateRequested = { client ->
                 if (!isStealthMode) {
-                    val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHost) "مضيف الغرفة 👑" else "لاعب"
+                    val myRole = roomUsers.find { it.id.equals(currentUserId, ignoreCase = true) }?.role ?: if (isHostRef.get()) "مضيف الغرفة 👑" else "لاعب"
                     val curLevel = if (isIntercomTalking) ((micSensitivity - 0.3f) / 1.2f).coerceIn(0.45f, 1.0f) else 0.15f
                     client.broadcastMemberHello(role = myRole, hasCameraActive = isCameraActive, isFrontCamera = isFrontCamera, isTalking = isIntercomTalking, voiceLevel = curLevel, avatarUrl = currentUserAvatar, canChangeVideo = hasPlaybackPermission)
                     client.broadcastRoomPrivacyState(AppSettingsManager.isRoomScreenshotBlock(context))
-                    if (isHost) {
+                    if (isHostRef.get()) {
                         client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
+                        client.broadcastNetplaySlots(p1UserId, p1UserName, p2UserId, p2UserName)
+                        val activeG = selectedGame
+                        if (isGameRunning && activeG != null) {
+                            client.broadcastNetplayGame(
+                                gameId = activeG.id,
+                                title = activeG.title,
+                                platform = activeG.platform,
+                                romUrl = activeG.romUrl,
+                                coverUrl = activeG.coverUrl,
+                                fileName = activeG.fileName,
+                                fileSize = activeG.fileSize,
+                                category = activeG.category,
+                                isRunning = true,
+                                isPaused = false,
+                                hostId = currentUserId
+                            )
+                        }
                     }
                 }
             },
@@ -581,9 +898,46 @@ fun Ps1GamesRoomScreen(
             onRoomClosed = {
                 Toast.makeText(context, "تم إغلاق الغرفة من قبل المشرف", Toast.LENGTH_LONG).show()
                 exitRoomCleanly()
+            },
+            onNetplayGameReceived = { gId, title, plat, rUrl, cUrl, fName, fSize, cat, running, _, hId, _ ->
+                handleRemoteGameBroadcast(gId, title, plat, rUrl, cUrl, fName, fSize, cat, running, hId)
+            },
+            onNetplaySlotsReceived = { p1Id, p1Name, p2Id, p2Name ->
+                p1UserId = p1Id
+                p1UserName = p1Name
+                p2UserId = p2Id
+                p2UserName = p2Name
+                remoteP1MaskRef.set(0)
+                remoteP2MaskRef.set(0)
+            },
+            onNetplayInputReceived = { senderId, slot, mask, _ ->
+                // Runs directly on OkHttp reader thread for ultra-low latency
+                if (!senderId.equals(currentUserId, ignoreCase = true)) {
+                    if (slot == 1) remoteP1MaskRef.set(mask)
+                    else if (slot == 2) remoteP2MaskRef.set(mask)
+                }
+            },
+            onNetplayStateSyncReceived = { gId, stateB64, isGzip, _, _ ->
+                applyIncomingStateSnapshot(gId, stateB64, isGzip)
+            },
+            onNetplaySlotRequestReceived = { reqId, reqName, slot ->
+                if (isHostRef.get()) {
+                    if (slot == 1) {
+                        broadcastCurrentSlots(reqId, reqName, if (p2UserId.equals(reqId, true)) "" else p2UserId, if (p2UserId.equals(reqId, true)) "" else p2UserName)
+                    } else if (slot == 2) {
+                        broadcastCurrentSlots(if (p1UserId.equals(reqId, true)) "" else p1UserId, if (p1UserId.equals(reqId, true)) "" else p1UserName, reqId, reqName)
+                    }
+                    Toast.makeText(context, "تم تعيين $reqName كلاعب $slot (P$slot)", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onNetplayResyncRequested = { reqId ->
+                if (isHostRef.get() && isGameRunning) {
+                    sendHostStateSnapshot(targetUserId = reqId)
+                }
             }
         )
     }
+    syncSocketHolder[0] = syncSocket
 
     val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -816,6 +1170,11 @@ fun Ps1GamesRoomScreen(
                 emulatorsList.addAll(list)
             }
         }
+        Ps1GamesManager.fetchRooms(context) { rooms ->
+            rooms.firstOrNull { it.roomId.equals(roomId, ignoreCase = true) }?.hostId?.takeIf { it.isNotBlank() }?.let {
+                roomHostId = it
+            }
+        }
 
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -875,7 +1234,7 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    fun startDownloadingGame(game: Ps1GameItem) {
+    fun startDownloadingGame(game: Ps1GameItem, autoLaunchOnFinish: Boolean = false) {
         if (activeDownloadCalls.containsKey(game.id)) return
         downloadProgressMap[game.id] = 0
         downloadBytesMap[game.id] = 0L to game.fileSize
@@ -896,7 +1255,12 @@ fun Ps1GamesRoomScreen(
                     selectedGame = updated
                     val idx = catalogGames.indexOfFirst { it.id == updated.id }
                     if (idx >= 0) catalogGames[idx] = updated
+                    if (autoLaunchOnFinish || pendingAutoLaunchGameId == updated.id || syncedRemoteGame?.id == updated.id) {
+                        pendingAutoLaunchGameId = null
+                        startEmbeddedGame(updated, fromRemoteSync = true)
+                    }
                 } else if (!err.isNullOrBlank()) {
+                    if (pendingAutoLaunchGameId == game.id) pendingAutoLaunchGameId = null
                     Toast.makeText(context, err, Toast.LENGTH_LONG).show()
                 }
             }
@@ -908,6 +1272,7 @@ fun Ps1GamesRoomScreen(
             downloadBytesMap.remove(game.id)
         }
     }
+    startDownloadRef[0] = { g, autoLaunch -> startDownloadingGame(g, autoLaunch) }
 
     BackHandler {
         when {
@@ -958,6 +1323,8 @@ fun Ps1GamesRoomScreen(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 // 2. CLEAN TOP GAME DISPLAY STAGE — ZERO BUTTONS OR TOUCH OVERLAYS ON VIDEO SCREEN
+                val stageDownloadPct = selectedGame?.let { downloadProgressMap[it.id] }
+                val stageDownloadBytes = selectedGame?.let { downloadBytesMap[it.id] }
                 Ps1EmbeddedStageBox(
                     selectedGame = selectedGame,
                     isGameRunning = isGameRunning,
@@ -965,6 +1332,9 @@ fun Ps1GamesRoomScreen(
                     loadingStatusText = loadingStatusText,
                     isFullscreenPlay = isFullscreenPlay,
                     emulatorErrorText = emulatorErrorText,
+                    downloadProgressPct = stageDownloadPct,
+                    downloadBytes = stageDownloadBytes,
+                    isRemoteHostBroadcast = !isHost && syncedRemoteGame?.id == selectedGame?.id,
                     height = playerHeight,
                     isDark = isDark,
                     onPlayClick = {
@@ -1262,46 +1632,93 @@ fun Ps1GamesRoomScreen(
                         }
 
                         Ps1RoomSubTab.USERS -> {
-                            SharedMediaUsersPanel(
-                                roomUsers = roomUsers,
-                                currentUserId = currentUserId,
-                                isHost = isHost,
-                                isAppOwner = isAppOwner,
-                                isStealthMode = isStealthMode,
-                                isDark = isDark,
-                                selectedUserId = selectedUserId,
-                                onSelectUserId = { selectedUserId = it },
-                                onAction = { target, action ->
-                                    val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
-                                    when (action) {
-                                        "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
-                                        "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
-                                        "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "لاعب", canChangeVideo = false)
-                                        "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)
-                                        "RESTRICT_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = false)
-                                        "MUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = true)
-                                        "UNMUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = false)
-                                        "MUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = true)
-                                        "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Ps1PlayerSlotsCard(
+                                    roomUsers = roomUsers,
+                                    currentUserId = currentUserId,
+                                    isHost = isHost,
+                                    isStealthMode = isStealthMode,
+                                    p1UserId = p1UserId,
+                                    p1UserName = p1UserName,
+                                    p2UserId = p2UserId,
+                                    p2UserName = p2UserName,
+                                    isDark = isDark,
+                                    onAssignSlot = { user, slot ->
+                                        if (isHost) {
+                                            when (slot) {
+                                                1 -> {
+                                                    val newP2Id = if (p2UserId.equals(user.id, true)) "" else p2UserId
+                                                    val newP2Name = if (p2UserId.equals(user.id, true)) "" else p2UserName
+                                                    broadcastCurrentSlots(user.id, user.name, newP2Id, newP2Name)
+                                                }
+                                                2 -> {
+                                                    val newP1Id = if (p1UserId.equals(user.id, true)) "" else p1UserId
+                                                    val newP1Name = if (p1UserId.equals(user.id, true)) "" else p1UserName
+                                                    broadcastCurrentSlots(newP1Id, newP1Name, user.id, user.name)
+                                                }
+                                            }
+                                            Toast.makeText(context, "تم تعيين ${user.name} كلاعب $slot (P$slot)", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onClearSlot = { slot ->
+                                        if (isHost) {
+                                            if (slot == 1) broadcastCurrentSlots("", "", p2UserId, p2UserName)
+                                            else broadcastCurrentSlots(p1UserId, p1UserName, "", "")
+                                        }
+                                    },
+                                    onRequestSlot = { slot ->
+                                        if (!isHost && !isStealthMode) {
+                                            syncSocket.requestNetplaySlot(slot)
+                                            Toast.makeText(context, "تم إرسال طلب اختيار اللاعب $slot (P$slot)", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                    syncSocket.broadcastMemberAction(target.id, action)
-                                },
-                                onGreetUser = { u ->
-                                    val msg = "مرحباً يا ${u.name}! 👋"
-                                    chatMessages.add(YouTubeChatMessage("pg_${System.currentTimeMillis()}", currentUserName, msg, "الآن", true))
-                                    syncSocket.broadcastChatMessage(msg)
-                                    selectedUserId = null
-                                },
-                                onLeaveClick = { isExitConfirmDialogOpen = true },
-                                onInviteFriendsClick = {
-                                    isLoadingInviteFriends = true
-                                    isInviteFriendsDialogOpen = true
-                                    CloudflareClient.getFriendsList(context) { loaded ->
-                                        friendsForInvite = loaded.filter { !it.isBlocked }
-                                        isLoadingInviteFriends = false
-                                    }
+                                )
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    SharedMediaUsersPanel(
+                                        roomUsers = roomUsers,
+                                        currentUserId = currentUserId,
+                                        isHost = isHost,
+                                        isAppOwner = isAppOwner,
+                                        isStealthMode = isStealthMode,
+                                        isDark = isDark,
+                                        selectedUserId = selectedUserId,
+                                        onSelectUserId = { selectedUserId = it },
+                                        onAction = { target, action ->
+                                            val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
+                                            when (action) {
+                                                "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
+                                                "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
+                                                "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "لاعب", canChangeVideo = false)
+                                                "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)
+                                                "RESTRICT_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = false)
+                                                "MUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = true)
+                                                "UNMUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = false)
+                                                "MUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = true)
+                                                "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
+                                            }
+                                            syncSocket.broadcastMemberAction(target.id, action)
+                                        },
+                                        onGreetUser = { u ->
+                                            val msg = "مرحباً يا ${u.name}! 👋"
+                                            chatMessages.add(YouTubeChatMessage("pg_${System.currentTimeMillis()}", currentUserName, msg, "الآن", true))
+                                            syncSocket.broadcastChatMessage(msg)
+                                            selectedUserId = null
+                                        },
+                                        onLeaveClick = { isExitConfirmDialogOpen = true },
+                                        onInviteFriendsClick = {
+                                            isLoadingInviteFriends = true
+                                            isInviteFriendsDialogOpen = true
+                                            CloudflareClient.getFriendsList(context) { loaded ->
+                                                friendsForInvite = loaded.filter { !it.isBlocked }
+                                                isLoadingInviteFriends = false
+                                            }
+                                        }
+                                    )
                                 }
-                            )
+                            }
                         }
 
                         Ps1RoomSubTab.GAMEPAD -> {
@@ -1314,6 +1731,11 @@ fun Ps1GamesRoomScreen(
                                 isGameRunning = isGameRunning,
                                 selectedGameTitle = selectedGame?.title,
                                 activePlatformLabel = activePlatformName,
+                                myPlayerSlot = myPlayerSlot,
+                                isHost = isHost,
+                                p1Name = p1UserName,
+                                p2Name = p2UserName,
+                                syncStatusLabel = syncStatusLabel,
                                 showTouchControls = showTouchControls,
                                 dpadScale = dpadScale,
                                 actionScale = actionScale,
@@ -1325,6 +1747,15 @@ fun Ps1GamesRoomScreen(
                                 onActionScaleChange = { actionScale = it },
                                 onControlsAlphaChange = { controlsAlpha = it },
                                 onHapticChange = { hapticEnabled = it },
+                                onResyncNow = {
+                                    if (isHost && isGameRunning) {
+                                        sendHostStateSnapshot()
+                                        Toast.makeText(context, "تم إرسال لقطة مزامنة لجميع الضيوف", Toast.LENGTH_SHORT).show()
+                                    } else if (!isHost && isGameRunning) {
+                                        syncSocket.requestNetplayResync()
+                                        Toast.makeText(context, "تم طلب مزامنة فورية من المضيف", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
                                 onResetDefaults = {
                                     dpadScale = 1.0f
                                     actionScale = 1.0f
@@ -1662,6 +2093,9 @@ private fun Ps1EmbeddedStageBox(
     loadingStatusText: String,
     isFullscreenPlay: Boolean,
     emulatorErrorText: String,
+    downloadProgressPct: Int? = null,
+    downloadBytes: Pair<Long, Long>? = null,
+    isRemoteHostBroadcast: Boolean = false,
     height: androidx.compose.ui.unit.Dp,
     isDark: Boolean,
     onPlayClick: () -> Unit,
@@ -1712,6 +2146,79 @@ private fun Ps1EmbeddedStageBox(
                         fontWeight = FontWeight.Bold,
                         fontFamily = TajawalFontFamily,
                         color = Color.White
+                    )
+                }
+            }
+
+            downloadProgressPct != null && selectedGame != null -> {
+                if (coverModel != null) {
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = selectedGame.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF1D4ED8), Color(0xFF020617))))
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.72f))
+                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 16.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF2563EB).copy(alpha = 0.9f)
+                    ) {
+                        Text(
+                            text = if (isRemoteHostBroadcast) "المضيف يبث هذه اللعبة الآن" else "جاري تحميل اللعبة",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                    }
+                    Text(
+                        text = selectedGame.title,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = TajawalFontFamily,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                    LinearProgressIndicator(
+                        progress = { (downloadProgressPct.coerceIn(0, 100)) / 100f },
+                        color = Color(0xFF38BDF8),
+                        trackColor = Color.White.copy(alpha = 0.22f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                    val doneStr = downloadBytes?.first?.let { Ps1GamesManager.formatFileSize(it) } ?: "0 KB"
+                    val totalStr = downloadBytes?.second?.takeIf { it > 0L }?.let { Ps1GamesManager.formatFileSize(it) }
+                        ?: Ps1GamesManager.formatFileSize(selectedGame.fileSize)
+                    Text(
+                        text = "جاري التحميل للمزامنة: ${downloadProgressPct.coerceIn(0, 100)}% • $doneStr / $totalStr",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = TajawalFontFamily,
+                        color = Color(0xFFBAE6FD),
+                        textAlign = TextAlign.Center
                     )
                 }
             }
@@ -2171,11 +2678,229 @@ private fun Ps1PlatformTabContent(
 }
 
 @Composable
+private fun Ps1PlayerSlotsCard(
+    roomUsers: List<YouTubeRoomUser>,
+    currentUserId: String,
+    isHost: Boolean,
+    isStealthMode: Boolean,
+    p1UserId: String,
+    p1UserName: String,
+    p2UserId: String,
+    p2UserName: String,
+    isDark: Boolean,
+    onAssignSlot: (YouTubeRoomUser, Int) -> Unit,
+    onClearSlot: (Int) -> Unit,
+    onRequestSlot: (Int) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isDark) DarkSurface else Color.White,
+        border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "توزيع اللاعبين (P1 / P2)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+                    )
+                }
+                Text(
+                    text = if (isHost) "اختر من هو P1 و P2" else "مزامنة مباشرة",
+                    fontSize = 9.5.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // P1 Slot Box
+                val p1Assigned = p1UserId.isNotBlank()
+                val isMeP1 = p1Assigned && p1UserId.equals(currentUserId, true)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isMeP1) Color(0xFF2563EB).copy(alpha = 0.16f) else if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC),
+                    border = BorderStroke(1.dp, if (p1Assigned) Color(0xFF2563EB) else if (isDark) DarkBorder else Color(0xFFCBD5E1)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("اللاعب 1 (P1)", fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
+                            Text(
+                                text = if (p1Assigned) p1UserName.ifBlank { "لاعب" } else "غير محدد",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (isHost && p1Assigned) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "إزالة P1",
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(16.dp).clickable { onClearSlot(1) }
+                            )
+                        } else if (!isHost && !isStealthMode && !isMeP1) {
+                            Text(
+                                text = "طلب",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFF2563EB),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF2563EB).copy(alpha = 0.14f))
+                                    .clickable { onRequestSlot(1) }
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                // P2 Slot Box
+                val p2Assigned = p2UserId.isNotBlank()
+                val isMeP2 = p2Assigned && p2UserId.equals(currentUserId, true)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isMeP2) Color(0xFF059669).copy(alpha = 0.16f) else if (isDark) Color(0xFF1E293B) else Color(0xFFF8FAFC),
+                    border = BorderStroke(1.dp, if (p2Assigned) Color(0xFF059669) else if (isDark) DarkBorder else Color(0xFFCBD5E1)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("اللاعب 2 (P2)", fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, fontFamily = TajawalFontFamily, color = Color(0xFF059669))
+                            Text(
+                                text = if (p2Assigned) p2UserName.ifBlank { "لاعب" } else "غير محدد",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (isHost && p2Assigned) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "إزالة P2",
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(16.dp).clickable { onClearSlot(2) }
+                            )
+                        } else if (!isHost && !isStealthMode && !isMeP2) {
+                            Text(
+                                text = "طلب",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = Color(0xFF059669),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF059669).copy(alpha = 0.14f))
+                                    .clickable { onRequestSlot(2) }
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isHost && roomUsers.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(roomUsers, key = { "slot_${it.id}" }) { user ->
+                        val isP1 = p1UserId.equals(user.id, true)
+                        val isP2 = p2UserId.equals(user.id, true)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isDark) Color(0xFF0F172A) else Color(0xFFF1F5F9),
+                            border = BorderStroke(0.8.dp, if (isDark) DarkBorder else Color(0xFFE2E8F0))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = user.name.take(10),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "P1",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = if (isP1) Color.White else Color(0xFF2563EB),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isP1) Color(0xFF2563EB) else Color(0xFF2563EB).copy(alpha = 0.14f))
+                                        .clickable { onAssignSlot(user, 1) }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                                Text(
+                                    text = "P2",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = if (isP2) Color.White else Color(0xFF059669),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isP2) Color(0xFF059669) else Color(0xFF059669).copy(alpha = 0.14f))
+                                        .clickable { onAssignSlot(user, 2) }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun Ps1GamepadSettingsPanel(
     isDark: Boolean,
     isGameRunning: Boolean,
     selectedGameTitle: String?,
     activePlatformLabel: String = "PS1",
+    myPlayerSlot: Int = 0,
+    isHost: Boolean = false,
+    p1Name: String = "",
+    p2Name: String = "",
+    syncStatusLabel: String = "",
     showTouchControls: Boolean,
     dpadScale: Float,
     actionScale: Float,
@@ -2187,6 +2912,7 @@ private fun Ps1GamepadSettingsPanel(
     onActionScaleChange: (Float) -> Unit,
     onControlsAlphaChange: (Float) -> Unit,
     onHapticChange: (Boolean) -> Unit,
+    onResyncNow: () -> Unit = {},
     onResetDefaults: () -> Unit,
     onFullscreenToggle: () -> Unit
 ) {
@@ -2252,18 +2978,54 @@ private fun Ps1GamepadSettingsPanel(
                         )
                     }
                     Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "يد التحكم • $activePlatformLabel",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val slotBadgeText = when {
+                                myPlayerSlot == 1 -> "أنت: P1"
+                                myPlayerSlot == 2 -> "أنت: P2"
+                                isHost -> "مضيف P1"
+                                else -> "مشاهدة"
+                            }
+                            val slotBadgeColor = when {
+                                myPlayerSlot == 1 || (myPlayerSlot == 0 && isHost) -> Color(0xFF2563EB)
+                                myPlayerSlot == 2 -> Color(0xFF059669)
+                                else -> Color(0xFF64748B)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = slotBadgeColor.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = slotBadgeText,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = slotBadgeColor,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        val subInfo = when {
+                            syncStatusLabel.isNotBlank() -> syncStatusLabel
+                            isGameRunning && (p1Name.isNotBlank() || p2Name.isNotBlank()) ->
+                                "P1: ${p1Name.ifBlank { "-" }} • P2: ${p2Name.ifBlank { "-" }}"
+                            isGameRunning -> selectedGameTitle ?: "متصلة بالمحاكي الآن"
+                            else -> "جاهزة — اضغط للتجربة أو شغّل لعبة"
+                        }
                         Text(
-                            text = "يد التحكم الافتراضية • $activePlatformLabel",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = TajawalFontFamily,
-                            color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (isGameRunning) (selectedGameTitle ?: "متصلة بالمحاكي الآن") else "جاهزة — اضغط للتجربة أو شغّل لعبة",
-                            fontSize = 10.sp,
+                            text = subInfo,
+                            fontSize = 9.5.sp,
                             fontFamily = TajawalFontFamily,
                             color = if (isGameRunning) Color(0xFF10B981) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
                             maxLines = 1,
@@ -2276,6 +3038,24 @@ private fun Ps1GamepadSettingsPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (isGameRunning) {
+                        IconButton(
+                            onClick = onResyncNow,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF10B981).copy(alpha = 0.14f))
+                                .border(1.dp, Color(0xFF10B981).copy(alpha = 0.4f), CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Sync,
+                                contentDescription = "مزامنة فورية",
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
                     IconButton(
                         onClick = onFullscreenToggle,
                         modifier = Modifier
