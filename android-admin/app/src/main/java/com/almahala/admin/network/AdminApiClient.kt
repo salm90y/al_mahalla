@@ -2396,9 +2396,17 @@ object AdminApiClient {
                         val n = cursor.getString(nameIdx)
                         if (!n.isNullOrBlank()) name = n
                     }
-                    if (sizeIdx >= 0) {
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
                         size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
                     }
+                }
+            }
+        }
+        if (size <= 0L) {
+            runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    val len = afd.length
+                    if (len > 0L) size = len
                 }
             }
         }
@@ -2434,38 +2442,59 @@ object AdminApiClient {
             callback(false, emptyList(), "انتهت جلسة المدير")
             return
         }
-        val baseUrl = getBaseUrl(context).trimEnd('/')
-        val req = Request.Builder()
-            .url("$baseUrl/api/admin/ps1-games")
-            .addHeader("Authorization", "Bearer $token")
-            .addHeader("X-Admin-App", "true")
-            .get()
-            .build()
+        val appCtx = context.applicationContext ?: context
+        val primaryBase = getBaseUrl(appCtx).trimEnd('/')
 
-        httpClient.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { callback(false, emptyList(), "تعذر الاتصال بالخادم: ${e.message ?: "خطأ"}") }
-            }
+        fun runRequest(baseUrl: String, allowFallback: Boolean) {
+            val req = Request.Builder()
+                .url("$baseUrl/api/admin/ps1-games")
+                .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                .addHeader("Cache-Control", "no-cache")
+                .addHeader("Authorization", "Bearer $token")
+                .addHeader("X-Admin-App", "true")
+                .get()
+                .build()
 
-            override fun onResponse(call: Call, response: Response) {
-                val raw = response.use { it.body?.string() ?: "{}" }
-                if (!response.isSuccessful) {
-                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
-                        .ifBlank { "تعذر جلب الألعاب (${response.code})" }
-                    mainHandler.post { callback(false, emptyList(), err) }
-                    return
+            httpClient.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (allowFallback && !baseUrl.equals(DEFAULT_BASE_URL, ignoreCase = true)) {
+                        runRequest(DEFAULT_BASE_URL, false)
+                        return
+                    }
+                    mainHandler.post { callback(false, emptyList(), "تعذر الاتصال بالخادم: ${e.message ?: "خطأ"}") }
                 }
-                val list = mutableListOf<AdminPs1GameItem>()
-                runCatching {
-                    val arr = JSONObject(raw).optJSONArray("games") ?: JSONArray()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        list.add(parsePs1Game(context, obj))
+
+                override fun onResponse(call: Call, response: Response) {
+                    val raw = response.use { it.body?.string() ?: "{}" }
+                    if (!response.isSuccessful) {
+                        if (allowFallback && (response.code == 404 || response.code >= 500) && !baseUrl.equals(DEFAULT_BASE_URL, ignoreCase = true)) {
+                            runRequest(DEFAULT_BASE_URL, false)
+                            return
+                        }
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "تعذر جلب الألعاب (${response.code})" }
+                        mainHandler.post { callback(false, emptyList(), err) }
+                        return
+                    }
+                    try {
+                        val list = mutableListOf<AdminPs1GameItem>()
+                        val arr = JSONObject(raw).optJSONArray("games") ?: JSONArray()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val item = parsePs1Game(appCtx, obj)
+                            if (item.id.isNotBlank() && item.title.isNotBlank()) {
+                                list.add(item)
+                            }
+                        }
+                        mainHandler.post { callback(true, list, null) }
+                    } catch (t: Throwable) {
+                        mainHandler.post { callback(false, emptyList(), "بيانات الألعاب غير صالحة: ${t.message ?: "خطأ"}") }
                     }
                 }
-                mainHandler.post { callback(true, list, null) }
-            }
-        })
+            })
+        }
+
+        runRequest(primaryBase, true)
     }
 
     fun deletePs1Game(
@@ -2517,7 +2546,8 @@ object AdminApiClient {
         callback: (success: Boolean, game: AdminPs1GameItem?, error: String?) -> Unit,
         platform: String = "ps1"
     ) {
-        val token = getAuthToken(context)
+        val appCtx = context.applicationContext ?: context
+        val token = getAuthToken(appCtx)
         if (token.isNullOrBlank()) {
             callback(false, null, "انتهت جلسة المدير")
             return
@@ -2531,9 +2561,30 @@ object AdminApiClient {
             callback(false, null, "يرجى اختيار ملف اللعبة أو وضع رابط تحميل مباشر")
             return
         }
-        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val baseUrl = getBaseUrl(appCtx).trimEnd('/')
 
         thread(name = "ps1_admin_publish") {
+            var activeUploadId = ""
+            var activeRomKey = ""
+
+            fun abortMultipartBestEffort() {
+                if (activeUploadId.isBlank() || activeRomKey.isBlank()) return
+                runCatching {
+                    val abortBody = JSONObject().apply {
+                        put("rom_key", activeRomKey)
+                        put("upload_id", activeUploadId)
+                    }
+                    val abortReq = Request.Builder()
+                        .url("$baseUrl/api/admin/ps1-games/multipart/abort")
+                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("X-Admin-App", "true")
+                        .post(abortBody.toString().toRequestBody(jsonMediaType))
+                        .build()
+                    httpClient.newCall(abortReq).execute().close()
+                }
+            }
+
             try {
                 var uploadedCoverKey = ""
                 var resolvedCoverUrl = coverUrlInput.trim()
@@ -2541,11 +2592,12 @@ object AdminApiClient {
                 // Step 1: Upload cover image to R2 if picked from gallery
                 if (coverUri != null) {
                     mainHandler.post { onProgress(2, 0L, 0L, "جاري رفع صورة الغلاف...") }
-                    val (coverName, _) = inspectPickedFileNameAndSize(context, coverUri)
-                    val coverBytes = context.contentResolver.openInputStream(coverUri)?.use { it.readBytes() }
+                    val (coverName, _) = inspectPickedFileNameAndSize(appCtx, coverUri)
+                    val coverBytes = appCtx.contentResolver.openInputStream(coverUri)?.use { it.readBytes() }
                         ?: throw IOException("تعذر قراءة صورة الغلاف")
                     val coverReq = Request.Builder()
                         .url("$baseUrl/api/admin/ps1-games/cover")
+                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
                         .addHeader("Authorization", "Bearer $token")
                         .addHeader("X-Admin-App", "true")
                         .addHeader("X-File-Name", URLEncoder.encode(coverName, "UTF-8"))
@@ -2583,6 +2635,7 @@ object AdminApiClient {
                     }
                     val req = Request.Builder()
                         .url("$baseUrl/api/admin/ps1-games")
+                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
                         .addHeader("Authorization", "Bearer $token")
                         .addHeader("X-Admin-App", "true")
                         .post(body.toString().toRequestBody(jsonMediaType))
@@ -2595,7 +2648,7 @@ object AdminApiClient {
                             mainHandler.post { callback(false, null, err) }
                             return@thread
                         }
-                        val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(context, it) }
+                        val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(appCtx, it) }
                         mainHandler.post {
                             onProgress(100, 0L, 0L, "تم النشر بنجاح")
                             callback(true, saved, null)
@@ -2604,8 +2657,8 @@ object AdminApiClient {
                     }
                 }
 
-                // Step 3: Direct ROM file upload to R2 (single for <= 40MB, multipart for > 40MB)
-                val (romFileName, romSize) = inspectPickedFileNameAndSize(context, romUri)
+                // Step 3: Direct ROM file upload to R2 (single for <= 40MB, resilient multipart for > 40MB)
+                val (romFileName, romSize) = inspectPickedFileNameAndSize(appCtx, romUri)
                 val singleLimit = 40L * 1024L * 1024L
 
                 if (romSize in 1L..singleLimit) {
@@ -2614,7 +2667,7 @@ object AdminApiClient {
                         override fun contentType(): MediaType? = "application/octet-stream".toMediaTypeOrNull()
                         override fun contentLength(): Long = romSize
                         override fun writeTo(sink: BufferedSink) {
-                            val stream = context.contentResolver.openInputStream(romUri)
+                            val stream = appCtx.contentResolver.openInputStream(romUri)
                                 ?: throw IOException("تعذر قراءة ملف اللعبة")
                             stream.use { input ->
                                 val buf = ByteArray(64 * 1024)
@@ -2636,6 +2689,7 @@ object AdminApiClient {
                     }
                     val req = Request.Builder()
                         .url("$baseUrl/api/admin/ps1-games/upload")
+                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
                         .addHeader("Authorization", "Bearer $token")
                         .addHeader("X-Admin-App", "true")
                         .addHeader("X-Game-Title", URLEncoder.encode(cleanTitle, "UTF-8"))
@@ -2656,7 +2710,7 @@ object AdminApiClient {
                             mainHandler.post { callback(false, null, err) }
                             return@thread
                         }
-                        val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(context, it) }
+                        val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(appCtx, it) }
                         mainHandler.post {
                             onProgress(100, romSize, romSize, "تم النشر بنجاح")
                             callback(true, saved, null)
@@ -2664,7 +2718,7 @@ object AdminApiClient {
                         return@thread
                     }
                 } else {
-                    // Multipart upload for large PS1 ISOs/BINs/CHDs
+                    // Resilient R2 Multipart upload for large PS1 ISOs/BINs/CHDs/ZIPs (400MB+)
                     mainHandler.post { onProgress(4, 0L, romSize, "جاري تهيئة رفع الملف الكبير...") }
                     val startBody = JSONObject().apply {
                         put("title", cleanTitle)
@@ -2672,13 +2726,12 @@ object AdminApiClient {
                     }
                     val startReq = Request.Builder()
                         .url("$baseUrl/api/admin/ps1-games/multipart/start")
+                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
                         .addHeader("Authorization", "Bearer $token")
                         .addHeader("X-Admin-App", "true")
                         .post(startBody.toString().toRequestBody(jsonMediaType))
                         .build()
 
-                    var uploadId = ""
-                    var romKey = ""
                     var gameId = ""
                     var resolvedFileName = romFileName
                     apkUploadClient.newCall(startReq).execute().use { resp ->
@@ -2690,16 +2743,18 @@ object AdminApiClient {
                             return@thread
                         }
                         val j = JSONObject(raw)
-                        uploadId = j.optString("upload_id")
-                        romKey = j.optString("rom_key")
+                        activeUploadId = j.optString("upload_id")
+                        activeRomKey = j.optString("rom_key")
                         gameId = j.optString("game_id")
                         resolvedFileName = j.optString("file_name", romFileName)
                     }
 
-                    val partSize = 15 * 1024 * 1024
+                    // 8 MB part size (> 5 MB R2 minimum, much safer over mobile networks)
+                    val partSize = 8 * 1024 * 1024
                     val partsArr = JSONArray()
                     var totalSent = 0L
-                    val input = context.contentResolver.openInputStream(romUri)
+                    val estimatedTotalParts = if (romSize > 0L) ((romSize + partSize - 1) / partSize).toInt().coerceAtLeast(1) else 0
+                    val input = appCtx.contentResolver.openInputStream(romUri)
                         ?: throw IOException("تعذر قراءة ملف اللعبة")
                     input.use { stream ->
                         val buf = ByteArray(partSize)
@@ -2712,38 +2767,76 @@ object AdminApiClient {
                                 filled += r
                             }
                             if (filled <= 0) break
-                            val partBody = buf.toRequestBody("application/octet-stream".toMediaTypeOrNull(), 0, filled)
-                            val partUrl = "$baseUrl/api/admin/ps1-games/multipart/part?romKey=${URLEncoder.encode(romKey, "UTF-8")}&uploadId=${URLEncoder.encode(uploadId, "UTF-8")}&partNumber=$partNumber"
-                            val partReq = Request.Builder()
-                                .url(partUrl)
-                                .addHeader("Authorization", "Bearer $token")
-                                .addHeader("X-Admin-App", "true")
-                                .post(partBody)
-                                .build()
-                            apkUploadClient.newCall(partReq).execute().use { pResp ->
-                                val pRaw = pResp.body?.string() ?: "{}"
-                                if (!pResp.isSuccessful) {
-                                    val err = runCatching { JSONObject(pRaw).optString("error") }.getOrNull().orEmpty()
-                                        .ifBlank { "فشل رفع الجزء $partNumber" }
-                                    mainHandler.post { callback(false, null, err) }
-                                    return@thread
+
+                            var partSuccess = false
+                            var lastPartErr = "فشل رفع الجزء $partNumber"
+                            val partUrl = "$baseUrl/api/admin/ps1-games/multipart/part?romKey=${URLEncoder.encode(activeRomKey, "UTF-8")}&uploadId=${URLEncoder.encode(activeUploadId, "UTF-8")}&partNumber=$partNumber"
+
+                            for (attempt in 1..3) {
+                                try {
+                                    val partBody = buf.toRequestBody("application/octet-stream".toMediaTypeOrNull(), 0, filled)
+                                    val partReq = Request.Builder()
+                                        .url(partUrl)
+                                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                                        .addHeader("Authorization", "Bearer $token")
+                                        .addHeader("X-Admin-App", "true")
+                                        .post(partBody)
+                                        .build()
+                                    apkUploadClient.newCall(partReq).execute().use { pResp ->
+                                        val pRaw = pResp.body?.string() ?: "{}"
+                                        if (pResp.isSuccessful) {
+                                            val pj = JSONObject(pRaw)
+                                            partsArr.put(JSONObject().apply {
+                                                put("partNumber", pj.optInt("partNumber", partNumber))
+                                                put("etag", pj.optString("etag"))
+                                            })
+                                            partSuccess = true
+                                        } else {
+                                            val err = runCatching { JSONObject(pRaw).optString("error") }.getOrNull().orEmpty()
+                                                .ifBlank { "فشل رفع الجزء $partNumber (${pResp.code})" }
+                                            lastPartErr = err
+                                            if (pResp.code in 400..499 && pResp.code != 408 && pResp.code != 429) {
+                                                throw IOException(err)
+                                            }
+                                        }
+                                    }
+                                    if (partSuccess) break
+                                } catch (e: IOException) {
+                                    lastPartErr = e.message ?: lastPartErr
+                                    if (attempt >= 3) break
                                 }
-                                val pj = JSONObject(pRaw)
-                                partsArr.put(JSONObject().apply {
-                                    put("partNumber", pj.optInt("partNumber", partNumber))
-                                    put("etag", pj.optString("etag"))
-                                })
+                                runCatching { Thread.sleep((800L * attempt)) }
                             }
+
+                            if (!partSuccess) {
+                                abortMultipartBestEffort()
+                                mainHandler.post { callback(false, null, lastPartErr) }
+                                return@thread
+                            }
+
                             totalSent += filled
-                            val pct = if (romSize > 0L) ((totalSent * 96L) / romSize).toInt().coerceIn(5, 97) else 50
-                            mainHandler.post { onProgress(pct, totalSent, romSize, "جاري رفع أجزاء اللعبة ($partNumber)...") }
+                            val pct = if (romSize > 0L) ((totalSent * 95L) / romSize).toInt().coerceIn(5, 96) else 50
+                            val stageText = if (estimatedTotalParts > 0) {
+                                "جاري رفع الجزء $partNumber من $estimatedTotalParts..."
+                            } else {
+                                "جاري رفع أجزاء اللعبة ($partNumber)..."
+                            }
+                            mainHandler.post { onProgress(pct, totalSent, romSize, stageText) }
                             partNumber++
                         }
                     }
 
+                    if (partsArr.length() == 0 || totalSent < 1024L) {
+                        abortMultipartBestEffort()
+                        mainHandler.post { callback(false, null, "ملف اللعبة فارغ أو تعذر قراءته") }
+                        return@thread
+                    }
+
+                    mainHandler.post { onProgress(98, totalSent, totalSent, "جاري تثبيت وحفظ اللعبة في المتجر...") }
+
                     val completeJson = JSONObject().apply {
-                        put("rom_key", romKey)
-                        put("upload_id", uploadId)
+                        put("rom_key", activeRomKey)
+                        put("upload_id", activeUploadId)
                         put("game_id", gameId)
                         put("title", cleanTitle)
                         put("description", description.trim())
@@ -2755,28 +2848,54 @@ object AdminApiClient {
                         put("file_size", totalSent)
                         put("parts", partsArr)
                     }
-                    val completeReq = Request.Builder()
-                        .url("$baseUrl/api/admin/ps1-games/multipart/complete")
-                        .addHeader("Authorization", "Bearer $token")
-                        .addHeader("X-Admin-App", "true")
-                        .post(completeJson.toString().toRequestBody(jsonMediaType))
-                        .build()
-                    apkUploadClient.newCall(completeReq).execute().use { cResp ->
-                        val raw = cResp.body?.string() ?: "{}"
-                        if (!cResp.isSuccessful) {
-                            val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
-                                .ifBlank { "فشل إتمام رفع اللعبة (${cResp.code})" }
-                            mainHandler.post { callback(false, null, err) }
-                            return@thread
+
+                    var completedSaved: AdminPs1GameItem? = null
+                    var completeSuccess = false
+                    var lastCompleteErr = "فشل إتمام حفظ اللعبة"
+
+                    for (attempt in 1..3) {
+                        try {
+                            val completeReq = Request.Builder()
+                                .url("$baseUrl/api/admin/ps1-games/multipart/complete")
+                                .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                                .addHeader("Authorization", "Bearer $token")
+                                .addHeader("X-Admin-App", "true")
+                                .post(completeJson.toString().toRequestBody(jsonMediaType))
+                                .build()
+                            apkUploadClient.newCall(completeReq).execute().use { cResp ->
+                                val raw = cResp.body?.string() ?: "{}"
+                                if (cResp.isSuccessful) {
+                                    completedSaved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(appCtx, it) }
+                                    completeSuccess = true
+                                } else {
+                                    lastCompleteErr = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                                        .ifBlank { "فشل إتمام رفع اللعبة (${cResp.code})" }
+                                    if (cResp.code in 400..499 && cResp.code != 408 && cResp.code != 429) {
+                                        throw IOException(lastCompleteErr)
+                                    }
+                                }
+                            }
+                            if (completeSuccess) break
+                        } catch (e: IOException) {
+                            lastCompleteErr = e.message ?: lastCompleteErr
+                            if (attempt >= 3) break
                         }
-                        val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(context, it) }
-                        mainHandler.post {
-                            onProgress(100, totalSent, totalSent, "تم النشر بنجاح")
-                            callback(true, saved, null)
-                        }
+                        runCatching { Thread.sleep(1000L * attempt) }
+                    }
+
+                    if (!completeSuccess) {
+                        abortMultipartBestEffort()
+                        mainHandler.post { callback(false, null, lastCompleteErr) }
+                        return@thread
+                    }
+
+                    mainHandler.post {
+                        onProgress(100, totalSent, totalSent, "تم النشر بنجاح")
+                        callback(true, completedSaved, null)
                     }
                 }
             } catch (t: Throwable) {
+                abortMultipartBestEffort()
                 mainHandler.post {
                     callback(false, null, "خطأ أثناء إضافة اللعبة: ${t.message ?: t.javaClass.simpleName}")
                 }

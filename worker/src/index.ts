@@ -7252,12 +7252,22 @@ export default {
         return "application/octet-stream";
       };
 
-      // Public / Main App: GET /api/ps1/games - List all PS1 games published by Admin
-      if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && method === "GET") {
+      // Public / Main App: GET / HEAD /api/ps1/games - List all PS1 games published by Admin
+      if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && (method === "GET" || method === "HEAD")) {
         if (url.pathname === "/api/admin/ps1-games") {
           const auth = await getAuthUser();
           const adminCheck = await checkAdminAuthorized(auth);
           if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        }
+        if (method === "HEAD") {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store, no-cache, must-revalidate",
+              ...corsHeaders
+            }
+          });
         }
         const rows = await readPs1GamesList();
         return json({
@@ -7586,6 +7596,24 @@ export default {
         };
         await savePs1GameRecord(record);
         return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+
+      if (url.pathname === "/api/admin/ps1-games/multipart/abort" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const body = await request.json<any>().catch(() => ({}));
+        const romKey = String(body.rom_key || "").trim();
+        const uploadId = String(body.upload_id || "").trim();
+        if (romKey.startsWith("ps1_games/roms/") && !romKey.includes("..") && uploadId) {
+          try {
+            const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(romKey, uploadId);
+            await mpu.abort();
+          } catch (_) {}
+        }
+        return json({ success: true });
       }
 
       // Admin: DELETE /api/admin/ps1-games/:id - Delete game from catalog and R2

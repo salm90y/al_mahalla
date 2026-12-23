@@ -112,7 +112,7 @@ class CoreManager(private val context: Context) {
         coreFileName: String = "pcsx_rearmed_libretro_android.so"
     ): Boolean {
         val cleanCoreName = if (coreFileName.endsWith(".so", true)) coreFileName else "$coreFileName.so"
-        val r2Ps1UrlStr = "https://api.ahmed1986y.com/r2/ps1-core/pcsx_rearmed_libretro_android.so.zip"
+        val r2Ps1UrlStr = "https://ooki-game.ahmed1986y5.workers.dev/r2/ps1-core/pcsx_rearmed_libretro_android.so.zip"
         val buildbotUrlStr = "https://buildbot.libretro.com/nightly/android/latest/$abi/$cleanCoreName.zip"
         val resolvedCustomUrl = customCoreUrl.trim()
             .replace("{abi}", abi, ignoreCase = true)
@@ -211,6 +211,12 @@ private fun selectSupportedAbi(): String {
         val ext = file.extension.lowercase()
         val actualPath = if (cleanEmuId == "ps1") {
             when (ext) {
+                "zip" -> {
+                    resolvePlayablePs1PathFromZip(file) ?: run {
+                        if (lastUserError.isBlank()) lastUserError = "لم يتم العثور على ملف تشغيل PS1 صالح داخل الأرشيف المضغوط"
+                        return false
+                    }
+                }
                 "img", "bin" -> {
                     val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
                     if (!cue.isFile || cue.length() == 0L) {
@@ -238,7 +244,78 @@ private fun selectSupportedAbi(): String {
         }
         return isGameLoaded
     }
-private fun createCueForRawPs1Image(imageFile: File, cueFile: File): Boolean {
+
+    private fun resolvePlayablePs1PathFromZip(zipFile: File): String? {
+        return try {
+            val safeFolderName = zipFile.nameWithoutExtension
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .take(80)
+                .ifBlank { "ps1_zip" }
+            val extractDir = File(context.filesDir, "roms/extracted/${safeFolderName}_${zipFile.length()}")
+            val doneMarker = File(extractDir, ".extracted_ok")
+
+            if (!doneMarker.isFile || !extractDir.isDirectory) {
+                if (extractDir.exists()) extractDir.deleteRecursively()
+                if (!extractDir.mkdirs()) {
+                    lastUserError = "تعذر إنشاء مجلد فك ضغط اللعبة"
+                    return null
+                }
+                val canonicalRoot = extractDir.canonicalPath + File.separator
+                java.util.zip.ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+                    val buffer = ByteArray(32 * 1024)
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val outFile = File(extractDir, entry.name)
+                            if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
+                                throw SecurityException("Unsafe zip entry: ${entry.name}")
+                            }
+                            outFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                            FileOutputStream(outFile).use { fos ->
+                                while (true) {
+                                    val count = zis.read(buffer)
+                                    if (count == -1) break
+                                    fos.write(buffer, 0, count)
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+                runCatching { doneMarker.writeText("ok") }
+            }
+
+            val allExtracted = extractDir.walkTopDown().filter { it.isFile && it.length() > 0L }.toList()
+            val byPriority = listOf("m3u", "cue", "ccd", "chd", "pbp", "iso")
+            for (targetExt in byPriority) {
+                val hit = allExtracted.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
+                if (hit != null) return hit.absolutePath
+            }
+            val rawDisc = allExtracted
+                .filter {
+                    (it.extension.equals("bin", ignoreCase = true) || it.extension.equals("img", ignoreCase = true)) &&
+                        it.length() >= 2352L
+                }
+                .maxByOrNull { it.length() }
+            if (rawDisc != null) {
+                val cue = File(rawDisc.parentFile, rawDisc.nameWithoutExtension + ".cue")
+                if (!cue.isFile || cue.length() == 0L) {
+                    if (!createCueForRawPs1Image(rawDisc, cue)) {
+                        return rawDisc.absolutePath
+                    }
+                }
+                return cue.absolutePath
+            }
+            null
+        } catch (e: Throwable) {
+            Log.e(tag, "Failed to extract PS1 zip ROM", e)
+            lastUserError = "تعذر فك ضغط ملف اللعبة: ${e.message ?: e.javaClass.simpleName}"
+            null
+        }
+    }
+
+    private fun createCueForRawPs1Image(imageFile: File, cueFile: File): Boolean {
         return try {
             if (imageFile.length() % 2352L != 0L) return false
             val escaped = imageFile.name.replace("\"", "\\\"")

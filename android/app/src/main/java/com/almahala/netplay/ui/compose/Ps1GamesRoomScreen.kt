@@ -383,8 +383,10 @@ fun Ps1GamesRoomScreen(
         catalogError = ""
         Ps1GamesManager.fetchCatalog(context) { ok, games, err ->
             isCatalogLoading = false
-            catalogGames.clear()
-            catalogGames.addAll(games)
+            if (games.isNotEmpty() || ok) {
+                catalogGames.clear()
+                catalogGames.addAll(games)
+            }
             if (!ok && !err.isNullOrBlank()) {
                 catalogError = err
                 if (showErrorToast) Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
@@ -762,7 +764,13 @@ fun Ps1GamesRoomScreen(
         roomPermissionsReady = true
     }
 
-    LaunchedEffect(activeSubTab) { if (activeSubTab == Ps1RoomSubTab.CHAT) unreadChatCount = 0 }
+    LaunchedEffect(activeSubTab) {
+        if (activeSubTab == Ps1RoomSubTab.CHAT) unreadChatCount = 0
+        if (activeSubTab == Ps1RoomSubTab.PLATFORM) refreshCatalog(showErrorToast = false)
+    }
+    LaunchedEffect(isDownloadCatalogOpen) {
+        if (isDownloadCatalogOpen) refreshCatalog(showErrorToast = false)
+    }
     LaunchedEffect(chatMessages.size, activeSubTab) {
         if (activeSubTab == Ps1RoomSubTab.CHAT && chatMessages.isNotEmpty()) {
             try { chatListState.animateScrollToItem(chatMessages.size - 1) } catch (_: Throwable) {}
@@ -1599,7 +1607,7 @@ fun Ps1GamesRoomScreen(
     // NEARLY FULL-SCREEN GAME STORE OVERLAY (opened from "متجر الألعاب" button inside "الألعاب")
     if (isDownloadCatalogOpen) {
         Ps1CatalogOverlayDialog(
-            games = catalogGames,
+            games = catalogGames.toList(),
             isLoading = isCatalogLoading,
             errorText = catalogError,
             downloadProgressMap = downloadProgressMap,
@@ -2944,11 +2952,11 @@ private fun Ps1CatalogOverlayDialog(
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("الكل") }
 
-    val categories = remember(games.toList()) {
+    val categories = remember(games) {
         listOf("الكل") + games.map { it.category }.filter { it.isNotBlank() }.distinct()
     }
 
-    val filtered = remember(games.toList(), searchQuery, selectedCategory) {
+    val filtered = remember(games, searchQuery, selectedCategory) {
         val q = searchQuery.trim()
         games.filter { g ->
             (selectedCategory == "الكل" || g.category == selectedCategory) &&
@@ -3148,6 +3156,16 @@ private fun Ps1CatalogOverlayDialog(
                                         color = if (isDark) DarkTextSecondary else Color(0xFF64748B),
                                         textAlign = TextAlign.Center
                                     )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    OutlinedButton(
+                                        onClick = onRefresh,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, Color(0xFF2563EB))
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("تحديث القائمة الآن", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = Color(0xFF2563EB))
+                                    }
                                 }
                             }
                         }

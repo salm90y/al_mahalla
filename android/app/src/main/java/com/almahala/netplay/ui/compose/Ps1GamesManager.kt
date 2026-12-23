@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.almahala.netplay.network.CloudflareClient
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -154,11 +155,31 @@ object Ps1GamesManager {
         put("is_downloaded", item.isDownloaded)
     }
 
+    private fun normalizeCatalogUrl(raw: String, baseUrl: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        val cleanBase = baseUrl.trimEnd('/')
+        val legacyPrefixes = listOf(
+            "https://al-mahalla.ahmed1986y.com",
+            "http://al-mahalla.ahmed1986y.com",
+            "https://api.ahmed1986y.com",
+            "http://api.ahmed1986y.com",
+            "https://al-mahalla.ahmed1986y5.workers.dev",
+            "http://al-mahalla.ahmed1986y5.workers.dev"
+        )
+        for (prefix in legacyPrefixes) {
+            if (trimmed.startsWith(prefix, ignoreCase = true)) {
+                return cleanBase + trimmed.substring(prefix.length)
+            }
+        }
+        return if (trimmed.startsWith("/")) "$cleanBase$trimmed" else trimmed
+    }
+
     private fun fromJson(o: JSONObject, baseUrl: String): Ps1GameItem {
         val rawCover = o.optString("cover_url").ifBlank { o.optString("coverUrl") }.trim()
         val rawRom = o.optString("rom_url").ifBlank { o.optString("romUrl") }.trim()
-        val coverUrl = if (rawCover.startsWith("/")) "${baseUrl.trimEnd('/')}$rawCover" else rawCover
-        val romUrl = if (rawRom.startsWith("/")) "${baseUrl.trimEnd('/')}$rawRom" else rawRom
+        val coverUrl = normalizeCatalogUrl(rawCover, baseUrl)
+        val romUrl = normalizeCatalogUrl(rawRom, baseUrl)
         val localPath = o.optString("local_path").trim()
         val localFile = if (localPath.isNotBlank()) File(localPath) else null
         val exists = localFile != null && localFile.isFile && localFile.length() > 0L
@@ -257,60 +278,77 @@ object Ps1GamesManager {
         context: Context,
         callback: (success: Boolean, games: List<Ps1GameItem>, error: String?) -> Unit
     ) {
-        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
-        val reqBuilder = Request.Builder()
-            .url("$baseUrl/api/ps1/games")
-            .get()
-        CloudflareClient.getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
-            reqBuilder.addHeader("Authorization", "Bearer $token")
+        val appCtx = context.applicationContext ?: context
+        val primaryBase = CloudflareClient.getBaseUrl(appCtx).trimEnd('/')
+        val defaultBase = CloudflareClient.getDefaultBaseUrl().trimEnd('/')
+
+        fun runRequest(baseUrl: String, allowFallback: Boolean) {
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl/api/ps1/games")
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .addHeader("Cache-Control", "no-cache")
+                .get()
+            CloudflareClient.getAuthToken(appCtx)?.takeIf { it.isNotBlank() }?.let { token ->
+                reqBuilder.addHeader("Authorization", "Bearer $token")
+            }
+
+            httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (allowFallback && !baseUrl.equals(defaultBase, ignoreCase = true)) {
+                        runRequest(defaultBase, false)
+                        return
+                    }
+                    val cached = getCachedCatalog(appCtx)
+                    mainHandler.post {
+                        callback(false, cached, "تعذر الاتصال بخادم الألعاب: ${e.message ?: "خطأ في الشبكة"}")
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val bodyStr = response.use { it.body?.string() ?: "{}" }
+                    if (!response.isSuccessful) {
+                        if (allowFallback && (response.code == 404 || response.code >= 500) && !baseUrl.equals(defaultBase, ignoreCase = true)) {
+                            runRequest(defaultBase, false)
+                            return
+                        }
+                        val cached = getCachedCatalog(appCtx)
+                        mainHandler.post {
+                            callback(false, cached, "تعذر جلب قائمة الألعاب (${response.code})")
+                        }
+                        return
+                    }
+                    try {
+                        val json = JSONObject(bodyStr)
+                        val arr = json.optJSONArray("games") ?: JSONArray()
+                        val downloadedById = getDownloadedGames(appCtx).associateBy { it.id }
+                        val parsed = mutableListOf<Ps1GameItem>()
+                        val cacheArr = JSONArray()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val base = fromJson(obj, baseUrl)
+                            if (base.id.isBlank() || base.title.isBlank()) continue
+                            cacheArr.put(obj)
+                            val dl = downloadedById[base.id]
+                            parsed.add(
+                                if (dl != null) base.copy(
+                                    localPath = dl.localPath,
+                                    localCoverPath = dl.localCoverPath,
+                                    fileSize = if (base.fileSize > 0L) base.fileSize else dl.fileSize,
+                                    isDownloaded = true
+                                ) else base
+                            )
+                        }
+                        prefs(appCtx).edit().putString(KEY_CATALOG_CACHE, cacheArr.toString()).apply()
+                        mainHandler.post { callback(true, parsed, null) }
+                    } catch (_: Throwable) {
+                        val cached = getCachedCatalog(appCtx)
+                        mainHandler.post { callback(false, cached, "بيانات الألعاب غير صالحة") }
+                    }
+                }
+            })
         }
 
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                val cached = getCachedCatalog(context)
-                mainHandler.post {
-                    callback(false, cached, "تعذر الاتصال بخادم الألعاب: ${e.message ?: "خطأ في الشبكة"}")
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                val bodyStr = response.use { it.body?.string() ?: "{}" }
-                if (!response.isSuccessful) {
-                    val cached = getCachedCatalog(context)
-                    mainHandler.post {
-                        callback(false, cached, "تعذر جلب قائمة الألعاب (${response.code})")
-                    }
-                    return
-                }
-                try {
-                    val json = JSONObject(bodyStr)
-                    val arr = json.optJSONArray("games") ?: JSONArray()
-                    val downloadedById = getDownloadedGames(context).associateBy { it.id }
-                    val parsed = mutableListOf<Ps1GameItem>()
-                    val cacheArr = JSONArray()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val base = fromJson(obj, baseUrl)
-                        if (base.id.isBlank() || base.title.isBlank()) continue
-                        cacheArr.put(obj)
-                        val dl = downloadedById[base.id]
-                        parsed.add(
-                            if (dl != null) base.copy(
-                                localPath = dl.localPath,
-                                localCoverPath = dl.localCoverPath,
-                                fileSize = if (base.fileSize > 0L) base.fileSize else dl.fileSize,
-                                isDownloaded = true
-                            ) else base
-                        )
-                    }
-                    prefs(context).edit().putString(KEY_CATALOG_CACHE, cacheArr.toString()).apply()
-                    mainHandler.post { callback(true, parsed, null) }
-                } catch (t: Throwable) {
-                    val cached = getCachedCatalog(context)
-                    mainHandler.post { callback(false, cached, "بيانات الألعاب غير صالحة") }
-                }
-            }
-        })
+        runRequest(primaryBase, true)
     }
 
     fun downloadGame(
@@ -319,7 +357,9 @@ object Ps1GamesManager {
         onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long) -> Unit,
         onFinished: (success: Boolean, updatedGame: Ps1GameItem?, error: String?) -> Unit
     ): Call? {
-        if (game.romUrl.isBlank()) {
+        val activeBase = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val resolvedRomUrl = normalizeCatalogUrl(game.romUrl, activeBase)
+        if (resolvedRomUrl.isBlank()) {
             onFinished(false, null, "رابط تحميل اللعبة غير متوفر")
             return null
         }
@@ -330,9 +370,12 @@ object Ps1GamesManager {
         val finalFile = File(romsDir, "${sanitizeFileName(game.id, "")}_$safeName")
         val partFile = File(romsDir, "${finalFile.name}.part")
 
-        val reqBuilder = Request.Builder().url(game.romUrl).get()
+        val reqBuilder = Request.Builder()
+            .url(resolvedRomUrl)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
         CloudflareClient.getAuthToken(context)?.takeIf {
-            it.isNotBlank() && game.romUrl.startsWith(CloudflareClient.getBaseUrl(context))
+            it.isNotBlank() && resolvedRomUrl.startsWith(activeBase)
         }?.let { token ->
             reqBuilder.addHeader("Authorization", "Bearer $token")
         }
@@ -446,9 +489,16 @@ object Ps1GamesManager {
         return try {
             if (game.localPath.isNotBlank()) {
                 val f = File(game.localPath)
+                val safeExtractedPrefix = f.nameWithoutExtension.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80)
                 if (f.exists()) f.delete()
                 val autoCue = File(f.parentFile, f.nameWithoutExtension + ".cue")
                 if (autoCue.exists()) autoCue.delete()
+                val extractedRoot = File(context.filesDir, "roms/extracted")
+                if (extractedRoot.isDirectory && safeExtractedPrefix.isNotBlank()) {
+                    extractedRoot.listFiles()
+                        ?.filter { it.isDirectory && it.name.startsWith("${safeExtractedPrefix}_") }
+                        ?.forEach { it.deleteRecursively() }
+                }
             }
             if (game.localCoverPath.isNotBlank()) {
                 val cf = File(game.localCoverPath)

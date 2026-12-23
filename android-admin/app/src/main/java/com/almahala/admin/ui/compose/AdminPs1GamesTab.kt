@@ -51,6 +51,8 @@ fun AdminPs1GamesTab(
 
     var games by remember { mutableStateOf<List<AdminPs1GameItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+    var gamesError by remember { mutableStateOf("") }
+    var lastPublishedMessage by remember { mutableStateOf("") }
 
     var titleInput by remember { mutableStateOf("") }
     var descInput by remember { mutableStateOf("") }
@@ -143,12 +145,17 @@ fun AdminPs1GamesTab(
 
     fun reloadGames() {
         isLoading = true
+        gamesError = ""
         AdminApiClient.fetchPs1Games(context) { ok, list, err ->
             isLoading = false
             if (ok) {
                 games = list
-            } else if (!err.isNullOrBlank()) {
-                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                gamesError = ""
+            } else {
+                gamesError = err ?: "تعذر جلب الألعاب المنشورة"
+                if (!err.isNullOrBlank()) {
+                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -757,7 +764,7 @@ fun AdminPs1GamesTab(
                     HorizontalDivider(color = border)
 
                     // ROM file OR direct URL
-                    Text("ملف اللعبة (.bin / .iso / .chd / .pbp / .img)", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                    Text("ملف اللعبة (.bin / .iso / .chd / .pbp / .img / .zip)", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
                             onClick = { romPicker.launch(arrayOf("*/*")) },
@@ -818,6 +825,31 @@ fun AdminPs1GamesTab(
                         }
                     }
 
+                    if (lastPublishedMessage.isNotBlank() && !isPublishing) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = primaryAccent.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = primaryAccent, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = lastPublishedMessage,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
                     Button(
                         onClick = {
                             if (titleInput.isBlank()) {
@@ -829,6 +861,7 @@ fun AdminPs1GamesTab(
                                 return@Button
                             }
                             isPublishing = true
+                            lastPublishedMessage = ""
                             progressPct = 0
                             progressSent = 0L
                             progressTotal = selectedRomSize
@@ -848,9 +881,14 @@ fun AdminPs1GamesTab(
                                     progressTotal = total
                                     progressStage = stage
                                 },
-                                callback = { ok, _, err ->
+                                callback = { ok, saved, err ->
                                     isPublishing = false
                                     if (ok) {
+                                        if (saved != null) {
+                                            games = listOf(saved) + games.filterNot { it.id == saved.id }
+                                        }
+                                        val savedTitle = saved?.title?.ifBlank { titleInput.trim() } ?: titleInput.trim()
+                                        lastPublishedMessage = "تم حفظ ونشر «$savedTitle» بنجاح ويظهر الآن في الأسفل وفي متجر الألعاب"
                                         Toast.makeText(context, "تم نشر اللعبة بنجاح وتظهر الآن في التطبيق الرئيسي", Toast.LENGTH_LONG).show()
                                         titleInput = ""
                                         descInput = ""
@@ -900,8 +938,44 @@ fun AdminPs1GamesTab(
                     fontFamily = TajawalFontFamily,
                     color = textPrimary
                 )
-                if (isLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = primaryAccent)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = primaryAccent)
+                    }
+                    IconButton(onClick = { reloadGames() }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "تحديث القائمة", tint = primaryAccent, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+
+        if (gamesError.isNotBlank()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CommandRose.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, CommandRose.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = gamesError,
+                            fontSize = 11.5.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = CommandRose,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { reloadGames() }) {
+                            Text("إعادة المحاولة", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = primaryAccent)
+                        }
+                    }
                 }
             }
         }

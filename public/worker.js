@@ -6513,11 +6513,21 @@ var index_default = {
         if (low.endsWith(".cue")) return "text/plain; charset=utf-8";
         return "application/octet-stream";
       };
-      if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && method === "GET") {
+      if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && (method === "GET" || method === "HEAD")) {
         if (url.pathname === "/api/admin/ps1-games") {
           const auth = await getAuthUser();
           const adminCheck = await checkAdminAuthorized(auth);
           if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        }
+        if (method === "HEAD") {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store, no-cache, must-revalidate",
+              ...corsHeaders
+            }
+          });
         }
         const rows = await readPs1GamesList();
         return json({
@@ -6814,6 +6824,23 @@ var index_default = {
         };
         await savePs1GameRecord(record);
         return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
+      }
+      if (url.pathname === "/api/admin/ps1-games/multipart/abort" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const body = await request.json().catch(() => ({}));
+        const romKey = String(body.rom_key || "").trim();
+        const uploadId = String(body.upload_id || "").trim();
+        if (romKey.startsWith("ps1_games/roms/") && !romKey.includes("..") && uploadId) {
+          try {
+            const mpu = env.MEDIA_BUCKET.resumeMultipartUpload(romKey, uploadId);
+            await mpu.abort();
+          } catch (_) {
+          }
+        }
+        return json({ success: true });
       }
       if (url.pathname.startsWith("/api/admin/ps1-games/") && method === "DELETE") {
         const auth = await getAuthUser();
