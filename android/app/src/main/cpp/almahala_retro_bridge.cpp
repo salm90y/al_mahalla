@@ -92,7 +92,8 @@ static retro_run_t g_retro_run = nullptr;
 static retro_serialize_size_t g_retro_serialize_size = nullptr;
 static retro_serialize_t g_retro_serialize = nullptr;
 static retro_unserialize_t g_retro_unserialize = nullptr;
-static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
+static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
+static bool g_is_genesis_core = false;
 static std::atomic<uint16_t> g_p1_input_mask{0};
 static std::atomic<uint16_t> g_p2_input_mask{0};
 static double g_core_sample_rate = 44100.0;
@@ -383,7 +384,7 @@ static void retro_audio_sample_cb(int16_t left, int16_t right) {
 static void retro_input_poll_cb(void) {}
 
 static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned, unsigned id) {
-    if (device != RETRO_DEVICE_JOYPAD) return 0;
+    if ((device & 0xFF) != RETRO_DEVICE_JOYPAD) return 0;
     const uint16_t m = port == 0
         ? g_p1_input_mask.load(std::memory_order_relaxed)
         : g_p2_input_mask.load(std::memory_order_relaxed);
@@ -471,6 +472,80 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
             }
             if (strcmp(var->key, "pcsx_rearmed_psxclock") == 0) {
                 var->value = "57";
+                return true;
+            }
+            // Genesis Plus GX options (supports Mega Drive / Genesis / 8MB+ Hacks / SMS / GG / Sega CD)
+            if (strcmp(var->key, "genesis_plus_gx_system_hw") == 0) {
+                var->value = "auto";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_region_detect") == 0) {
+                var->value = "auto";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_bios") == 0) {
+                struct stat bst{};
+                const std::string mdBios = g_system_directory + "/bios_MD.bin";
+                var->value = (!g_system_directory.empty() && stat(mdBios.c_str(), &bst) == 0 && bst.st_size >= 256)
+                    ? "enabled"
+                    : "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_addr_error") == 0) {
+                // Disabled for maximum compatibility with Genesis ROM hacks (e.g. UMK3 + Tracks hacks)
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_no_sprite_limit") == 0) {
+                var->value = "enabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_sound_output") == 0) {
+                var->value = "stereo";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_audio_filter") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_ym2413") == 0) {
+                var->value = "auto";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_overscan") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_frameskip") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_blargg_ntsc_filter") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_lcd_filter") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_render") == 0) {
+                var->value = "single field";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_overclock") == 0) {
+                var->value = "100";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_gun_cursor") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_cd_latency") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "genesis_plus_gx_aspect_ratio") == 0) {
+                var->value = "auto";
                 return true;
             }
             var->value = nullptr;
@@ -599,12 +674,20 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     sp(retro_input_poll_cb);
     g_retro_init();
     g_core_initialized = true;
+    g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
+    g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
     g_core_sample_rate = 44100.0;
     g_resample_phase = 0.0;
     g_last_l = 0;
     g_last_r = 0;
+    {
+        std::lock_guard<std::mutex> mLock(g_mirror_mutex);
+        g_mirror_rgb565.clear();
+        g_mirror_w = 0;
+        g_mirror_h = 0;
+    }
     g_last_error.clear();
-    LOGI("Core initialized: %s", cp.c_str());
+    LOGI("Core initialized: %s (genesis=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0);
     (void)g_get_av_info;
     return JNI_TRUE;
 }
@@ -671,8 +754,10 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         }
     }
     if (g_retro_set_controller_port_device) {
-        g_retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
-        g_retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+        // Use 6-button Mega Drive pad subclass for Genesis Plus GX (needed for UMK3 / fighting games)
+        const unsigned padDevice = g_is_genesis_core ? ((2U << 8) | RETRO_DEVICE_JOYPAD) : RETRO_DEVICE_JOYPAD;
+        g_retro_set_controller_port_device(0, padDevice);
+        g_retro_set_controller_port_device(1, padDevice);
     }
     {
         std::lock_guard<std::mutex> aLock(g_audio_mutex);
@@ -704,6 +789,8 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         if (g_core_initialized && g_retro_deinit) g_retro_deinit();
         g_game_loaded = false;
         g_core_initialized = false;
+        g_is_genesis_core = false;
+        g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
         if (g_core_dl_handle) dlclose(g_core_dl_handle);
         g_core_dl_handle = nullptr;
         g_retro_init = nullptr;
@@ -716,6 +803,13 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_retro_serialize_size = nullptr;
         g_retro_serialize = nullptr;
         g_retro_unserialize = nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> mLock(g_mirror_mutex);
+        g_mirror_rgb565.clear();
+        g_mirror_w = 0;
+        g_mirror_h = 0;
     }
 
     // Do NOT release g_native_window during game unload/switch — the GameSurfaceView stays alive!

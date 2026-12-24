@@ -489,6 +489,8 @@ class MoviesSyncWebSocket(
 ) {
     @Volatile var lastNetplayGameSenderId: String = ""
         private set
+    private val netplayGameSenderQueue = ConcurrentLinkedQueue<String>()
+    fun consumeNextNetplayGameSenderId(): String = netplayGameSenderQueue.poll() ?: lastNetplayGameSenderId
     private var webSocket: WebSocket? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clientToken: String = UUID.randomUUID().toString()
@@ -708,6 +710,7 @@ class MoviesSyncWebSocket(
                             val hostId = obj.optString("hostId", senderId)
                             val seq = obj.optLong("seq", 0L)
                             lastNetplayGameSenderId = senderId
+                            netplayGameSenderQueue.offer(senderId)
                             mainHandler.post {
                                 onNetplayGameReceived?.invoke(
                                     gameId, title, platform, romUrl, coverUrl,

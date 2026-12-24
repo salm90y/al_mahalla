@@ -212,6 +212,7 @@ fun Ps1GamesRoomScreen(
     val lastAppliedCrcRef = remember(roomId) { AtomicLong(-1L) }
     val lastAutoResyncMsRef = remember(roomId) { AtomicLong(0L) }
     val lastHostSnapshotMsRef = remember(roomId) { AtomicLong(0L) }
+    val lastHostSnapshotTargetRef = remember(roomId) { AtomicReference("") }
     val needMirrorFramesUntilMs = remember(roomId) { AtomicLong(0L) }
     val isGameRunningRef = remember(roomId) { AtomicBoolean(false) }
     val runningGameIdRef = remember(roomId) { AtomicReference("") }
@@ -324,6 +325,16 @@ fun Ps1GamesRoomScreen(
                     val estimatedHostFrame = remoteHostFrame + (elapsedSinceHeartbeatMs * 60L) / 1000L
                     val drift = localFrameBefore - estimatedHostFrame
                     when {
+                        drift > 200L -> {
+                            // Host restarted or reset frame counter -> snap counter & request fresh state instead of freezing forever
+                            emuFrameCounter.set(estimatedHostFrame)
+                            val nowMs = System.currentTimeMillis()
+                            val lastReq = lastAutoResyncMsRef.get()
+                            if (nowMs - lastReq >= 2500L && lastAutoResyncMsRef.compareAndSet(lastReq, nowMs)) {
+                                forceNextStateSyncRef.set(true)
+                                syncSocketHolder[0]?.requestNetplayResync()
+                            }
+                        }
                         drift > 36L -> {
                             // Significantly ahead of Host -> brief gentle wait (never 450ms hard freeze)
                             LockSupport.parkNanos(10_000_000L)
@@ -403,9 +414,18 @@ fun Ps1GamesRoomScreen(
         val gId = runningGameId ?: return
         if (!isHostRef.get() || !isGameRunningRef.get()) return
         val nowMs = System.currentTimeMillis()
-        if (!force && (nowMs - lastHostSnapshotMsRef.get() < 4000L)) return
+        val prevMs = lastHostSnapshotMsRef.get()
+        val prevTarget = lastHostSnapshotTargetRef.get()
+        val isNewGuest = targetUserId.isNotBlank() && !targetUserId.equals(prevTarget, ignoreCase = true)
+        val minCooldown = when {
+            force -> 0L
+            isNewGuest -> 900L // Never drop a second late-joining guest!
+            else -> 3200L
+        }
+        if ((nowMs - prevMs) < minCooldown) return
         if (!isSnapshotInFlightRef.compareAndSet(false, true)) return
         lastHostSnapshotMsRef.set(nowMs)
+        lastHostSnapshotTargetRef.set(targetUserId)
         coroutineScope.launch(Dispatchers.IO) {
             try {
                 val rawState = NativeCoreBridge.safeSaveState()
@@ -523,7 +543,7 @@ fun Ps1GamesRoomScreen(
         if (isHost || isStealthMode) return@LaunchedEffect
         while (!isHost && (!isGameRunning || !hasExactStateSync) && syncedRemoteGame != null) {
             syncSocketHolder[0]?.requestNetplayMirror()
-            delay(5000)
+            delay(2000)
         }
     }
 
@@ -801,8 +821,13 @@ fun Ps1GamesRoomScreen(
             }
             isEmulatorLoading = false
             if (loaded) {
+                val actualPlatform = coreManager.getLoadedCoreId().ifBlank { targetPlatformId }
+                val effectiveGame = if (!actualPlatform.equals(game.platform, ignoreCase = true)) {
+                    game.copy(platform = actualPlatform)
+                } else game
+                selectedGame = effectiveGame
                 emuFrameCounter.set(0L)
-                runningGameId = game.id
+                runningGameId = effectiveGame.id
                 isGameRunning = true
                 if (emulatorConfig.audioEnabled) {
                     audioPlayer.setVolume(if (isGameMuted) 0f else gameVolume)
@@ -814,53 +839,73 @@ fun Ps1GamesRoomScreen(
                         broadcastCurrentSlots(currentUserId, currentUserName, p2UserId, p2UserName)
                     }
                     syncSocketHolder[0]?.broadcastNetplayGame(
-                        gameId = game.id,
-                        title = game.title,
-                        platform = game.platform,
-                        romUrl = game.romUrl,
-                        coverUrl = game.coverUrl,
-                        fileName = game.fileName,
-                        fileSize = game.fileSize,
-                        category = game.category,
+                        gameId = effectiveGame.id,
+                        title = effectiveGame.title,
+                        platform = actualPlatform,
+                        romUrl = effectiveGame.romUrl,
+                        coverUrl = effectiveGame.coverUrl,
+                        fileName = effectiveGame.fileName,
+                        fileSize = effectiveGame.fileSize,
+                        category = effectiveGame.category,
                         isRunning = true,
                         isPaused = false,
                         hostId = roomHostId.ifBlank { currentUserId }
                     )
                     if (isHostRef.get()) {
+                        // Brief initial mirror window so guests see the screen instantly while downloading / loading
+                        needMirrorFramesUntilMs.set(System.currentTimeMillis() + 12_000L)
                         syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
                         coroutineScope.launch {
-                            delay(900)
-                            if (isGameRunning && runningGameId == game.id) {
+                            delay(700)
+                            if (isGameRunning && runningGameId == effectiveGame.id) {
                                 sendHostStateSnapshot(force = true)
                             }
                         }
                     } else {
                         // Moderator switched the room's game: stay synced with the single authoritative Host leader
-                        syncedRemoteGame = game
+                        syncedRemoteGame = effectiveGame
                         syncStatusLabel = "تم إرسال اللعبة للمضيف والغرفة — جاري المزامنة..."
                         coroutineScope.launch {
-                            delay(1200)
+                            delay(1000)
                             syncSocketHolder[0]?.requestNetplayResync()
                         }
                     }
                 } else if (fromRemoteSync) {
                     if (isHostRef.get()) {
+                        needMirrorFramesUntilMs.set(System.currentTimeMillis() + 12_000L)
                         syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
+                        // Broadcast confirmed actual platform if core auto-switched (e.g. ps1 -> genesis)
+                        if (!actualPlatform.equals(game.platform, ignoreCase = true)) {
+                            syncSocketHolder[0]?.broadcastNetplayGame(
+                                gameId = effectiveGame.id,
+                                title = effectiveGame.title,
+                                platform = actualPlatform,
+                                romUrl = effectiveGame.romUrl,
+                                coverUrl = effectiveGame.coverUrl,
+                                fileName = effectiveGame.fileName,
+                                fileSize = effectiveGame.fileSize,
+                                category = effectiveGame.category,
+                                isRunning = true,
+                                isPaused = false,
+                                hostId = roomHostId.ifBlank { currentUserId }
+                            )
+                        }
                         coroutineScope.launch {
-                            delay(900)
-                            if (isGameRunning && runningGameId == game.id) {
+                            delay(700)
+                            if (isGameRunning && runningGameId == effectiveGame.id) {
                                 sendHostStateSnapshot(force = true)
                             }
                         }
                     } else {
                         syncStatusLabel = "جاري المزامنة مع المضيف..."
                         coroutineScope.launch {
-                            delay(500)
+                            delay(350)
                             syncSocketHolder[0]?.requestNetplayResync()
+                            syncSocketHolder[0]?.requestNetplayMirror()
                         }
                     }
                 }
-                Toast.makeText(context, "تم تشغيل «${game.title}»", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "تم تشغيل «${effectiveGame.title}»", Toast.LENGTH_SHORT).show()
             } else {
                 emulatorErrorText = errMsg.ifBlank { "تعذر تشغيل اللعبة. تأكد من صيغة الملف وجاهزية المحرك." }
                 Toast.makeText(context, emulatorErrorText, Toast.LENGTH_LONG).show()
@@ -1054,7 +1099,7 @@ fun Ps1GamesRoomScreen(
         isPaused: Boolean,
         hostId: String
     ) {
-        val lastSender = syncSocketHolder[0]?.lastNetplayGameSenderId.orEmpty()
+        val lastSender = syncSocketHolder[0]?.consumeNextNetplayGameSenderId().orEmpty()
         val isRemoteModCommand = lastSender.isNotBlank() && lastSender != "server" && !lastSender.equals(currentUserId, ignoreCase = true)
         if (isHostRef.get() && !isRemoteModCommand) return
         if (hostId.isNotBlank() && roomHostId.isBlank()) roomHostId = hostId
@@ -1086,18 +1131,34 @@ fun Ps1GamesRoomScreen(
                 (fileName.isNotBlank() && it.fileName.equals(fileName, ignoreCase = true)) ||
                 it.title.equals(title, ignoreCase = true)
         }
+        val resolvedFileName = fileName.ifBlank { catalogMatch?.fileName.orEmpty() }
+        val resolvedFileSize = if (fileSize > 0L) fileSize else (catalogMatch?.fileSize ?: 0L)
+        val resolvedTitle = Ps1GamesManager.cleanDisplayTitle(title.ifBlank { catalogMatch?.title ?: "لعبة" })
+        val resolvedPlatform = Ps1GamesManager.detectGamePlatform(
+            fileName = resolvedFileName.ifBlank { resolvedTitle },
+            fileSize = resolvedFileSize,
+            declaredPlatform = platform.ifBlank { catalogMatch?.platform ?: "ps1" }
+        )
         val remoteGame = Ps1GameItem(
             id = gameId,
-            title = title.ifBlank { catalogMatch?.title ?: "لعبة" },
+            title = resolvedTitle.ifBlank { "لعبة" },
             description = catalogMatch?.description.orEmpty(),
             coverUrl = coverUrl.ifBlank { catalogMatch?.coverUrl.orEmpty() },
             romUrl = romUrl.ifBlank { catalogMatch?.romUrl.orEmpty() },
-            fileName = fileName.ifBlank { catalogMatch?.fileName.orEmpty() },
-            fileSize = if (fileSize > 0L) fileSize else (catalogMatch?.fileSize ?: 0L),
+            fileName = resolvedFileName,
+            fileSize = resolvedFileSize,
             category = category.ifBlank { catalogMatch?.category ?: "كلاسيك" },
-            platform = platform.ifBlank { catalogMatch?.platform ?: "ps1" }
+            platform = resolvedPlatform
         )
+        val prevRemoteId = syncedRemoteGame?.id
         syncedRemoteGame = remoteGame
+        // If Host switched to a different game, cancel stale auto-download so old game never overrides the new one
+        if (!prevRemoteId.isNullOrBlank() && prevRemoteId != gameId) {
+            activeDownloadCalls[prevRemoteId]?.cancel()
+            activeDownloadCalls.remove(prevRemoteId)
+            downloadProgressMap.remove(prevRemoteId)
+            downloadBytesMap.remove(prevRemoteId)
+        }
         val localMatch = downloadedGames.firstOrNull {
             it.id == gameId ||
                 (remoteGame.fileName.isNotBlank() && it.fileName.equals(remoteGame.fileName, ignoreCase = true)) ||
@@ -1106,7 +1167,7 @@ fun Ps1GamesRoomScreen(
         if (localMatch != null && localMatch.isDownloaded && File(localMatch.localPath).exists()) {
             if (runningGameId == localMatch.id && isGameRunning) return
             pendingAutoLaunchGameId = null
-            startEmbeddedGame(localMatch, fromRemoteSync = true)
+            startEmbeddedGame(localMatch.copy(platform = Ps1GamesManager.detectGamePlatform(localMatch.fileName, localMatch.fileSize, resolvedPlatform, localMatch.localPath)), fromRemoteSync = true)
         } else {
             selectedGame = remoteGame
             pendingAutoLaunchGameId = remoteGame.id
@@ -1702,7 +1763,8 @@ fun Ps1GamesRoomScreen(
                     selectedGame = updated
                     val idx = catalogGames.indexOfFirst { it.id == updated.id }
                     if (idx >= 0) catalogGames[idx] = updated
-                    if (autoLaunchOnFinish || pendingAutoLaunchGameId == updated.id || syncedRemoteGame?.id == updated.id) {
+                    val isStillCurrentRemoteTarget = syncedRemoteGame == null || syncedRemoteGame?.id == updated.id
+                    if ((autoLaunchOnFinish && isStillCurrentRemoteTarget) || pendingAutoLaunchGameId == updated.id || syncedRemoteGame?.id == updated.id) {
                         pendingAutoLaunchGameId = null
                         startEmbeddedGame(updated, fromRemoteSync = true)
                     }

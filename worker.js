@@ -665,18 +665,23 @@ async function upsertUserToR2Directory(env, userSnap) {
     return false;
   }
 }
-function inferPlatformFromFileName(fileName) {
-  const low = String(fileName || "").toLowerCase();
-  if (low.endsWith(".sfc") || low.endsWith(".smc")) return "snes";
-  if (low.endsWith(".nes") || low.endsWith(".fds")) return "nes";
-  if (low.endsWith(".gba")) return "gba";
-  if (low.endsWith(".gbc")) return "gbc";
-  if (low.endsWith(".gb")) return "gb";
-  if (low.endsWith(".md") || low.endsWith(".gen") || low.endsWith(".smd") || low.endsWith(".sms") || low.endsWith(".gg")) return "genesis";
-  if (low.endsWith(".n64") || low.endsWith(".z64") || low.endsWith(".v64")) return "n64";
-  if (low.endsWith(".cso")) return "psp";
-  if (low.endsWith(".nds")) return "nds";
-  if (low.endsWith(".a26")) return "atari2600";
+function inferPlatformFromFileName(fileName, fileSize = 0) {
+  const rawLow = String(fileName || "").toLowerCase();
+  const decodedLow = rawLow.replace(/\+/g, " ");
+  if (decodedLow.endsWith(".sfc") || decodedLow.endsWith(".smc") || decodedLow.endsWith(".fig")) return "snes";
+  if (decodedLow.endsWith(".nes") || decodedLow.endsWith(".fds")) return "nes";
+  if (decodedLow.endsWith(".gba")) return "gba";
+  if (decodedLow.endsWith(".gbc") || decodedLow.endsWith(".gb")) return "gbc";
+  if (decodedLow.endsWith(".md") || decodedLow.endsWith(".gen") || decodedLow.endsWith(".smd") || decodedLow.endsWith(".sms") || decodedLow.endsWith(".gg") || decodedLow.endsWith(".sg") || decodedLow.endsWith(".32x")) return "genesis";
+  if (decodedLow.endsWith(".n64") || decodedLow.endsWith(".z64") || decodedLow.endsWith(".v64")) return "n64";
+  if (decodedLow.endsWith(".cso")) return "psp";
+  if (decodedLow.endsWith(".nds")) return "nds";
+  if (decodedLow.endsWith(".a26")) return "atari2600";
+  if (decodedLow.endsWith(".bin")) {
+    if (fileSize > 0 && fileSize <= 16 * 1024 * 1024 || /\b(sega|genesis|mega\s*drive|megadrive|umk3|ultimate\s+mortal\s+kombat|mortal\s+kombat|sonic|streets\s+of\s+rage|shinobi|golden\s+axe|comix\s+zone|tracks)\b/.test(decodedLow)) {
+      return "genesis";
+    }
+  }
   return "ps1";
 }
 function humanTitleFromRomKey(key) {
@@ -684,8 +689,13 @@ function humanTitleFromRomKey(key) {
   const m = /^((?:ps1|[a-z0-9]+)_\d+_[a-z0-9]+)_(.+)$/i.exec(base);
   const gameId = m ? m[1] : base.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
   const fileName = m ? m[2] : base;
-  const noExt = fileName.replace(/\.[a-z0-9]{1,6}$/i, "");
-  const title = noExt.replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim() || fileName;
+  let decodedName = fileName;
+  try {
+    decodedName = decodeURIComponent(fileName);
+  } catch (_) {
+  }
+  const noExt = decodedName.replace(/\.[a-z0-9]{1,6}$/i, "");
+  const title = noExt.replace(/\+(?=[A-Za-z0-9(\[])/g, " ").replace(/(?<=[A-Za-z0-9)\]])\+/g, " ").replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim() || fileName;
   return { gameId, fileName, title };
 }
 async function discoverGamesFromR2(env) {
@@ -701,6 +711,7 @@ async function discoverGamesFromR2(env) {
       const key = String(obj?.key || "").trim();
       if (!key || key.endsWith("/")) continue;
       const { gameId, fileName, title } = humanTitleFromRomKey(key);
+      const fileSize = Math.max(0, Number(obj?.size || 0));
       const uploadedMs = obj?.uploaded ? new Date(obj.uploaded).getTime() : now;
       games.push({
         id: gameId,
@@ -711,9 +722,9 @@ async function discoverGamesFromR2(env) {
         rom_key: key,
         rom_url: "",
         file_name: fileName,
-        file_size: Math.max(0, Number(obj?.size || 0)),
+        file_size: fileSize,
         category: "\u0643\u0644\u0627\u0633\u064A\u0643",
-        platform: inferPlatformFromFileName(fileName),
+        platform: inferPlatformFromFileName(fileName, fileSize),
         published_by: "r2_recovered",
         created_at: Number.isFinite(uploadedMs) && uploadedMs > 0 ? uploadedMs : now
       });

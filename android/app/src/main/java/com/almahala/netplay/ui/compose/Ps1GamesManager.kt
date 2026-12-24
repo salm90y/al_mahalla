@@ -175,6 +175,56 @@ object Ps1GamesManager {
         return if (trimmed.startsWith("/")) "$cleanBase$trimmed" else trimmed
     }
 
+    fun cleanDisplayTitle(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        val decoded = runCatching {
+            if (trimmed.contains("%")) java.net.URLDecoder.decode(trimmed, "UTF-8") else trimmed
+        }.getOrDefault(trimmed)
+        return decoded
+            .replace(Regex("\\+(?=[A-Za-z0-9(\\[])"), " ")
+            .replace(Regex("(?<=[A-Za-z0-9)\\]])\\+"), " ")
+            .replace('_', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    fun detectGamePlatform(
+        fileName: String,
+        fileSize: Long,
+        declaredPlatform: String,
+        localPath: String = ""
+    ): String {
+        val cleanDeclared = declaredPlatform.trim().lowercase().let {
+            if (it == "sega" || it == "megadrive") "genesis" else it.ifBlank { "ps1" }
+        }
+        if (localPath.isNotBlank()) {
+            val localFile = File(localPath)
+            val fromHeader = com.almahala.netplay.core.CoreManager.detectRomPlatformFromHeader(localFile)
+            if (!fromHeader.isNullOrBlank()) return fromHeader
+        }
+        val low = cleanDisplayTitle(fileName).lowercase()
+        val ext = low.substringAfterLast('.', "")
+        return when {
+            ext in setOf("md", "gen", "smd", "sms", "gg", "sg", "32x") -> "genesis"
+            ext in setOf("sfc", "smc", "fig") -> "snes"
+            ext in setOf("nes", "fds") -> "nes"
+            ext == "gba" -> "gba"
+            ext in setOf("gb", "gbc") -> "gbc"
+            ext in setOf("n64", "z64", "v64") -> "n64"
+            ext == "a26" -> "atari2600"
+            ext == "cso" -> "psp"
+            cleanDeclared == "ps1" && ext == "bin" && (
+                (fileSize in 1L..(16L * 1024L * 1024L)) ||
+                    low.contains("sega") || low.contains("genesis") || low.contains("mega drive") ||
+                    low.contains("megadrive") || low.contains("umk3") || low.contains("mortal kombat") ||
+                    low.contains("streets of rage") || low.contains("sonic") || low.contains("shinobi") ||
+                    low.contains("golden axe") || low.contains("comix zone") || low.contains("tracks")
+                ) -> "genesis"
+            else -> cleanDeclared
+        }
+    }
+
     private fun fromJson(o: JSONObject, baseUrl: String): Ps1GameItem {
         val rawCover = o.optString("cover_url").ifBlank { o.optString("coverUrl") }.trim()
         val rawRom = o.optString("rom_url").ifBlank { o.optString("romUrl") }.trim()
@@ -183,16 +233,26 @@ object Ps1GamesManager {
         val localPath = o.optString("local_path").trim()
         val localFile = if (localPath.isNotBlank()) File(localPath) else null
         val exists = localFile != null && localFile.isFile && localFile.length() > 0L
+        val rawFileName = o.optString("file_name").ifBlank { o.optString("fileName") }
+        val resolvedSize = o.optLong("file_size", o.optLong("fileSize", localFile?.length() ?: 0L))
+        val rawTitle = o.optString("title").ifBlank { rawFileName.ifBlank { "لعبة" } }
+        val cleanTitle = cleanDisplayTitle(rawTitle).ifBlank { rawTitle }
+        val resolvedPlatform = detectGamePlatform(
+            fileName = rawFileName.ifBlank { rawTitle },
+            fileSize = resolvedSize,
+            declaredPlatform = o.optString("platform", "ps1"),
+            localPath = if (exists) localPath else ""
+        )
         return Ps1GameItem(
             id = o.optString("id"),
-            title = o.optString("title").ifBlank { o.optString("file_name", "لعبة") },
+            title = cleanTitle,
             description = o.optString("description"),
             coverUrl = coverUrl,
             romUrl = romUrl,
-            fileName = o.optString("file_name").ifBlank { o.optString("fileName") },
-            fileSize = o.optLong("file_size", o.optLong("fileSize", localFile?.length() ?: 0L)),
+            fileName = rawFileName,
+            fileSize = resolvedSize,
             category = o.optString("category", "كلاسيك").ifBlank { "كلاسيك" },
-            platform = o.optString("platform", "ps1").trim().lowercase().ifBlank { "ps1" },
+            platform = resolvedPlatform,
             createdAt = o.optLong("created_at", o.optLong("createdAt", 0L)),
             localPath = if (exists) localPath else "",
             localCoverPath = o.optString("local_cover_path"),
@@ -233,13 +293,20 @@ object Ps1GamesManager {
                     !(f.extension.lowercase() == "cue" && File(f.parentFile, f.nameWithoutExtension + ".img").exists())
             }
             ?.map { f ->
+                val detectedPlat = detectGamePlatform(
+                    fileName = f.name,
+                    fileSize = f.length(),
+                    declaredPlatform = "ps1",
+                    localPath = f.absolutePath
+                )
                 Ps1GameItem(
                     id = "local_${f.name.hashCode()}",
-                    title = f.nameWithoutExtension.replace('_', ' ').trim().ifBlank { f.name },
+                    title = cleanDisplayTitle(f.nameWithoutExtension).ifBlank { f.name },
                     description = "لعبة محفوظة محلياً على جهازك",
                     fileName = f.name,
                     fileSize = f.length(),
                     category = "محلي",
+                    platform = detectedPlat,
                     createdAt = f.lastModified(),
                     localPath = f.absolutePath,
                     isDownloaded = true
@@ -660,6 +727,19 @@ object Ps1GamesManager {
             } == true
             if (!hasRetailScph) {
                 File(sysDir, "scph5501.bin").writeBytes(bytes)
+            }
+        }
+        // Genesis Plus GX optional BIOS aliases (Mega Drive/Genesis runs BIOS-free; CD/MD BIOS optional)
+        if ((emulatorId.equals("genesis", true) || emulatorId.equals("sega", true)) && !safeName.endsWith(".zip", true)) {
+            val lowName = safeName.lowercase()
+            if (lowName.contains("bios_md") || lowName.contains("genesis_bios") || lowName.contains("md_bios")) {
+                File(sysDir, "bios_MD.bin").writeBytes(bytes)
+            } else if (lowName.contains("cd_u") || lowName.contains("segacd_u") || lowName.contains("us_scd")) {
+                File(sysDir, "bios_CD_U.bin").writeBytes(bytes)
+            } else if (lowName.contains("cd_e") || lowName.contains("eu_mcd")) {
+                File(sysDir, "bios_CD_E.bin").writeBytes(bytes)
+            } else if (lowName.contains("cd_j") || lowName.contains("jp_mcd")) {
+                File(sysDir, "bios_CD_J.bin").writeBytes(bytes)
             }
         }
     }

@@ -12,6 +12,123 @@ class CoreManager(private val context: Context) {
     private var isGameLoaded = false
     private var loadedCoreId = ""
     private var lastUserError = ""
+
+    fun getLoadedCoreId(): String = loadedCoreId
+
+    companion object {
+        private val GENESIS_EXTS = setOf("md", "gen", "smd", "sms", "gg", "sg", "32x")
+        private val SNES_EXTS = setOf("sfc", "smc", "fig")
+        private val NES_EXTS = setOf("nes", "fds")
+        private val GBA_EXTS = setOf("gba")
+        private val GBC_EXTS = setOf("gb", "gbc")
+        private val N64_EXTS = setOf("n64", "z64", "v64")
+
+        fun defaultCoreFileFor(platformId: String): String = when (platformId.trim().lowercase()) {
+            "ps1" -> "pcsx_rearmed_libretro_android.so"
+            "genesis", "sega", "megadrive" -> "genesis_plus_gx_libretro_android.so"
+            "snes" -> "snes9x_libretro_android.so"
+            "nes" -> "fceumm_libretro_android.so"
+            "gba" -> "mgba_libretro_android.so"
+            "gbc" -> "gambatte_libretro_android.so"
+            "n64" -> "mupen64plus_next_gles3_libretro_android.so"
+            "atari2600" -> "stella_libretro_android.so"
+            "psp" -> "ppsspp_libretro_android.so"
+            "arcade" -> "fbneo_libretro_android.so"
+            else -> "${platformId.trim().lowercase()}_libretro_android.so"
+        }
+
+        fun detectRomPlatformFromHeader(file: File): String? {
+            if (!file.isFile || file.length() < 512L) return null
+            val ext = file.extension.lowercase()
+            when {
+                ext in GENESIS_EXTS -> return "genesis"
+                ext in SNES_EXTS -> return "snes"
+                ext in NES_EXTS -> return "nes"
+                ext in GBA_EXTS -> return "gba"
+                ext in GBC_EXTS -> return "gbc"
+                ext in N64_EXTS -> return "n64"
+                ext == "a26" -> return "atari2600"
+                ext == "cso" -> return "psp"
+            }
+            return try {
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    val len = raf.length()
+                    val head = ByteArray(minOf(576L, len).toInt())
+                    raf.readFully(head)
+
+                    // NES magic: "NES\x1A"
+                    if (head.size >= 4 && head[0] == 'N'.code.toByte() && head[1] == 'E'.code.toByte() &&
+                        head[2] == 'S'.code.toByte() && head[3] == 0x1A.toByte()
+                    ) {
+                        return@use "nes"
+                    }
+
+                    // N64 big/byte-swapped/little endian magic
+                    if (head.size >= 4) {
+                        val b0 = head[0].toInt() and 0xFF
+                        val b1 = head[1].toInt() and 0xFF
+                        val b2 = head[2].toInt() and 0xFF
+                        val b3 = head[3].toInt() and 0xFF
+                        if ((b0 == 0x80 && b1 == 0x37 && b2 == 0x12 && b3 == 0x40) ||
+                            (b0 == 0x37 && b1 == 0x80 && b2 == 0x40 && b3 == 0x12) ||
+                            (b0 == 0x40 && b1 == 0x12 && b2 == 0x37 && b3 == 0x80)
+                        ) {
+                            return@use "n64"
+                        }
+                    }
+
+                    // Sega Genesis / Mega Drive / 32X / SSF / Everdrive header at 0x100..0x120
+                    if (head.size >= 0x120) {
+                        val sig100 = String(head, 0x100, 32, Charsets.ISO_8859_1).uppercase()
+                        if (sig100.contains("SEGA")) {
+                            return@use "genesis"
+                        }
+                    }
+                    // Sega CD disc header at 0x000..0x020
+                    val sig000 = String(head, 0, minOf(48, head.size), Charsets.ISO_8859_1).uppercase()
+                    if (sig000.contains("SEGADISCSYSTEM") || sig000.contains("SEGA CD")) {
+                        return@use "genesis"
+                    }
+                    // Interleaved SMD header
+                    if (len >= 16896L && (len - 512L) % 16384L == 0L && head.size >= 10 &&
+                        (head[8].toInt() and 0xFF) == 0xAA && (head[9].toInt() and 0xFF) == 0xBB
+                    ) {
+                        return@use "genesis"
+                    }
+
+                    // Raw PS1 CD MODE2/2352 sync pattern: 00 FF FF FF FF FF FF FF FF FF FF 00
+                    val isRawCdSync = head.size >= 12 &&
+                        head[0] == 0x00.toByte() &&
+                        (1..10).all { (head[it].toInt() and 0xFF) == 0xFF } &&
+                        head[11] == 0x00.toByte()
+                    if (isRawCdSync) {
+                        return@use "ps1"
+                    }
+
+                    // Check ISO-9660 Primary Volume Descriptor for "PLAYSTATION"
+                    for (off in longArrayOf(0x8008L, 0x9320L)) {
+                        if (len > off + 16L) {
+                            raf.seek(off)
+                            val pvd = ByteArray(16)
+                            raf.readFully(pvd)
+                            val pvdStr = String(pvd, Charsets.ISO_8859_1).uppercase()
+                            if (pvdStr.contains("PLAYSTATION")) {
+                                return@use "ps1"
+                            }
+                        }
+                    }
+
+                    // Ambiguous .bin <= 16 MB without CD sync pattern is almost certainly a cartridge ROM (Sega Genesis)
+                    if (ext == "bin" && len <= 16L * 1024L * 1024L) {
+                        return@use "genesis"
+                    }
+                    null
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
     /**
      * Extracts or downloads the matching official Libretro Android core
      * (PS1, Sega Genesis/Mega Drive, SNES, NES, GBA, or custom) and loads it
@@ -66,7 +183,9 @@ class CoreManager(private val context: Context) {
         val packagedCore = File(coreDir, cleanCoreName)
         if (!packagedCore.isFile || packagedCore.length() < 50_000L) {
             val assetName = "cores/$abi/$cleanCoreName"
+            val assetZipName = "cores/$abi/$cleanCoreName.zip"
             var assetExtracted = false
+            // 1) Try raw .so asset
             try {
                 context.assets.open(assetName).use { input ->
                     val part = File(coreDir, "$cleanCoreName.part")
@@ -76,9 +195,43 @@ class CoreManager(private val context: Context) {
                 }
                 packagedCore.setReadable(true, false)
                 packagedCore.setExecutable(true, false)
-                assetExtracted = true
+                assetExtracted = packagedCore.isFile && packagedCore.length() >= 50_000L
             } catch (_: Exception) {
-                // Not in assets - download on demand
+                // Not stored as raw .so
+            }
+            // 2) Try bundled .so.zip asset (e.g. genesis_plus_gx_libretro_android.so.zip)
+            if (!assetExtracted) {
+                try {
+                    val part = File(coreDir, "$cleanCoreName.part")
+                    context.assets.open(assetZipName).use { input ->
+                        java.util.zip.ZipInputStream(input.buffered()).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                if (!entry.isDirectory && entry.name.endsWith(".so", ignoreCase = true)) {
+                                    FileOutputStream(part).use { output -> zis.copyTo(output, DEFAULT_BUFFER_SIZE) }
+                                    break
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
+                            }
+                        }
+                    }
+                    if (part.isFile && part.length() >= 50_000L) {
+                        if (packagedCore.exists()) packagedCore.delete()
+                        if (!part.renameTo(packagedCore)) {
+                            part.copyTo(packagedCore, overwrite = true)
+                            part.delete()
+                        }
+                        packagedCore.setReadable(true, false)
+                        packagedCore.setExecutable(true, false)
+                        assetExtracted = true
+                        Log.i(tag, "Extracted bundled zip core: $assetZipName (${packagedCore.length()} bytes)")
+                    } else {
+                        runCatching { part.delete() }
+                    }
+                } catch (_: Exception) {
+                    // Not bundled in assets — download on demand
+                }
             }
             if (!assetExtracted) {
                 onStatus?.invoke("جاري تحميل محرك ${cleanEmuId.uppercase()}...")
@@ -240,18 +393,36 @@ private fun selectSupportedAbi(): String {
         onStatus: ((String) -> Unit)? = null
     ): Boolean {
         lastUserError = ""
-        val cleanEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }
-        onStatus?.invoke("جاري تهيئة المحرك...")
-        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(customCoreUrl, cleanEmuId, coreFileName, onStatus)) {
-            return false
+        val requestedEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }.let {
+            if (it == "sega" || it == "megadrive") "genesis" else it
         }
         val file = File(romPath)
+        val ext = file.extension.lowercase()
+        val detectedEmuId = if (file.isFile && file.length() >= 512L) detectRomPlatformFromHeader(file) else null
+        val shouldSwitchCore = detectedEmuId != null && detectedEmuId != requestedEmuId &&
+            (ext == "bin" || ext == "img" || ext in GENESIS_EXTS || ext in SNES_EXTS || ext in NES_EXTS || ext in GBA_EXTS || ext in GBC_EXTS || ext in N64_EXTS)
+        val cleanEmuId = if (shouldSwitchCore) detectedEmuId!! else requestedEmuId
+        val effectiveCoreUrl = if (cleanEmuId == requestedEmuId) customCoreUrl else ""
+        val effectiveCoreFileName = if (cleanEmuId == requestedEmuId && coreFileName.isNotBlank()) coreFileName else defaultCoreFileFor(cleanEmuId)
+
+        if (shouldSwitchCore) {
+            Log.i(tag, "Auto-switched ROM platform: $requestedEmuId -> $cleanEmuId for ${file.name}")
+            onStatus?.invoke(
+                if (cleanEmuId == "genesis") "تم التعرف على لعبة سيجا — جاري تشغيل Genesis Plus GX..."
+                else "تم التعرف على منصة ${cleanEmuId.uppercase()} — جاري التجهيز..."
+            )
+        } else {
+            onStatus?.invoke("جاري تهيئة المحرك...")
+        }
+
+        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(effectiveCoreUrl, cleanEmuId, effectiveCoreFileName, onStatus)) {
+            return false
+        }
         val minBytes = if (cleanEmuId == "ps1") 2048L else 512L
         if (!file.isFile || file.length() < minBytes) {
             lastUserError = "ملف اللعبة غير صالح أو ناقص"
             return false
         }
-        val ext = file.extension.lowercase()
         val actualPath = if (cleanEmuId == "ps1") {
             when (ext) {
                 "zip" -> {
@@ -283,6 +454,32 @@ private fun selectSupportedAbi(): String {
         }
         onStatus?.invoke("جاري تشغيل اللعبة...")
         isGameLoaded = NativeCoreBridge.safeLoadGame(actualPath)
+        if (!isGameLoaded && ext == "bin" && cleanEmuId == "ps1") {
+            // Safe automatic fallback: if PS1 core rejected an ambiguous .bin ROM, try Genesis Plus GX
+            onStatus?.invoke("جاري تجربة محاكي سيجا (Genesis Plus GX)...")
+            if (loadCore("", "genesis", defaultCoreFileFor("genesis"), onStatus)) {
+                isGameLoaded = NativeCoreBridge.safeLoadGame(file.absolutePath)
+                if (isGameLoaded) {
+                    loadedCoreId = "genesis"
+                    lastUserError = ""
+                    return true
+                }
+            }
+        }
+        if (!isGameLoaded && ext == "bin" && cleanEmuId == "genesis") {
+            // Opposite fallback: if Genesis core rejected an ambiguous .bin, try PS1
+            onStatus?.invoke("جاري تجربة محاكي PS1...")
+            if (loadCore("", "ps1", defaultCoreFileFor("ps1"), onStatus)) {
+                val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
+                val ps1Path = if (!cue.isFile && createCueForRawPs1Image(file, cue)) cue.absolutePath else file.absolutePath
+                isGameLoaded = NativeCoreBridge.safeLoadGame(ps1Path)
+                if (isGameLoaded) {
+                    loadedCoreId = "ps1"
+                    lastUserError = ""
+                    return true
+                }
+            }
+        }
         if (!isGameLoaded) {
             val nativeErr = NativeCoreBridge.lastError()
             lastUserError = if (nativeErr.isNotBlank()) nativeErr else "تعذر تشغيل ملف اللعبة على هذا المحاكي"
