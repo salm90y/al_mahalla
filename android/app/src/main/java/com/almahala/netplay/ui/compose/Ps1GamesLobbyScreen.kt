@@ -190,7 +190,7 @@ fun Ps1GamesLobbyScreen(
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(32.dp)
                             .background(surfaceBg, CircleShape)
                             .border(1.dp, borderColor, CircleShape)
                     ) {
@@ -198,21 +198,21 @@ fun Ps1GamesLobbyScreen(
                             imageVector = Icons.Default.ArrowForward,
                             contentDescription = "رجوع",
                             tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             text = "غرف الألعاب والمنصات",
-                            fontSize = 17.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
                             color = textPrimary
                         )
                         Text(
                             text = if (publicRooms.isEmpty()) "بلايستيشن 1 • سيجا • سوبر نينتندو" else "$totalOnlinePlayers لاعب متصل الآن",
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontFamily = TajawalFontFamily,
                             color = textSecondary
                         )
@@ -220,12 +220,12 @@ fun Ps1GamesLobbyScreen(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         IconButton(
                             onClick = { isSearchActive = !isSearchActive },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(31.dp)
                                 .background(surfaceBg, CircleShape)
                                 .border(1.dp, borderColor, CircleShape)
                         ) {
@@ -233,7 +233,7 @@ fun Ps1GamesLobbyScreen(
                                 imageVector = if (isSearchActive) Icons.Default.Close else Icons.Default.Search,
                                 contentDescription = "بحث",
                                 tint = primaryBlue,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
 
@@ -243,7 +243,7 @@ fun Ps1GamesLobbyScreen(
                                 Toast.makeText(context, "تم تحديث غرف الألعاب", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(31.dp)
                                 .background(surfaceBg, CircleShape)
                                 .border(1.dp, borderColor, CircleShape)
                         ) {
@@ -251,7 +251,7 @@ fun Ps1GamesLobbyScreen(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "تحديث",
                                 tint = primaryBlue,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -332,46 +332,46 @@ fun Ps1GamesLobbyScreen(
 
                 // 2. ACTION CARD: Create Game Room + Join by Code
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = surfaceBg,
                     border = BorderStroke(1.dp, borderColor),
-                    shadowElevation = 2.dp,
+                    shadowElevation = 1.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(primarySoft)
-                                    .border(1.dp, primaryBlue.copy(alpha = 0.3f), RoundedCornerShape(11.dp)),
+                                    .border(1.dp, primaryBlue.copy(alpha = 0.3f), RoundedCornerShape(10.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.SportsEsports,
                                     contentDescription = null,
                                     tint = primaryBlue,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "منصة غرف الألعاب الجماعية",
-                                    fontSize = 14.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = textPrimary
                                 )
                                 Text(
                                     text = "أنشئ غرفة خاصة أو عامة للعب مع أصدقائك بدردشة وصوت وكاميرا مباشرة",
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = textSecondary
                                 )
@@ -383,11 +383,12 @@ fun Ps1GamesLobbyScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             BlueGlassPrimaryButton(
-                                text = "إنشاء غرفة ألعاب",
+                                text = "إنشاء غرفة",
                                 icon = Icons.Default.AddCircleOutline,
-                                height = 44.dp,
-                                fontSize = 12.5.sp,
-                                modifier = Modifier.weight(1f),
+                                height = 36.dp,
+                                cornerRadius = 11.dp,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.weight(1.05f),
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     newRoomTitle = ""
@@ -401,10 +402,10 @@ fun Ps1GamesLobbyScreen(
                             BlueGlassSecondaryButton(
                                 text = "دخول بكود",
                                 icon = Icons.Default.VpnKey,
-                                height = 44.dp,
-                                cornerRadius = 15.dp,
-                                fontSize = 12.5.sp,
-                                modifier = Modifier.weight(0.75f),
+                                height = 36.dp,
+                                cornerRadius = 11.dp,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.weight(0.9f),
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     joinRoomCodeInput = ""

@@ -198,7 +198,7 @@ fun YouTubeLobbyScreen(
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(32.dp)
                             .background(lobbyTokens.surface, CircleShape)
                             .border(1.dp, lobbyTokens.border, CircleShape)
                     ) {
@@ -206,7 +206,7 @@ fun YouTubeLobbyScreen(
                             imageVector = Icons.Default.ArrowForward,
                             contentDescription = "رجوع",
                             tint = if (lobbyTokens.isBlueGlass) lobbyTokens.primaryDark else Color(0xFF1E3A8A),
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
 
@@ -214,14 +214,14 @@ fun YouTubeLobbyScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             text = "غرف اليوتيوب",
-                            fontSize = 17.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
                             color = Color(0xFF0F172A)
                         )
                         Text(
                             text = if (publicRooms.isEmpty()) "المشاهدة الجماعية المتزامنة" else "$totalOnlineViewers متصل الآن في الغرف",
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontFamily = TajawalFontFamily,
                             color = Color(0xFF64748B)
                         )
@@ -230,13 +230,13 @@ fun YouTubeLobbyScreen(
                     // Top Action Icons (Search + Refresh)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         // Search icon button
                         IconButton(
                             onClick = { isSearchActive = !isSearchActive },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(31.dp)
                                 .background(Color.White, CircleShape)
                                 .border(1.dp, Color(0xFFE2E8F0), CircleShape)
                         ) {
@@ -244,7 +244,7 @@ fun YouTubeLobbyScreen(
                                 imageVector = if (isSearchActive) Icons.Default.Close else Icons.Default.Search,
                                 contentDescription = "بحث",
                                 tint = Color(0xFFDC2626),
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
 
@@ -255,7 +255,7 @@ fun YouTubeLobbyScreen(
                                 Toast.makeText(context, "تم تحديث الغرف النشطة", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(31.dp)
                                 .background(lobbyTokens.surface, CircleShape)
                                 .border(1.dp, lobbyTokens.border, CircleShape)
                         ) {
@@ -263,7 +263,7 @@ fun YouTubeLobbyScreen(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "تحديث",
                                 tint = lobbyTokens.primary,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -350,46 +350,46 @@ fun YouTubeLobbyScreen(
                 // 2. ORGANIZED MODERN ACTION CARD (Unified App Blue Theme + Small Compact Buttons)
                 // ====================================================
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = Color.White,
                     border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-                    shadowElevation = 2.dp,
+                    shadowElevation = 1.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(Color(0xFFEFF6FF))
-                                    .border(1.dp, Color(0xFFBFDBFE), RoundedCornerShape(11.dp)),
+                                    .border(1.dp, Color(0xFFBFDBFE), RoundedCornerShape(10.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.SmartDisplay,
                                     contentDescription = null,
                                     tint = Color(0xFF2563EB),
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "المشاهدة الجماعية المتزامنة",
-                                    fontSize = 14.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = Color(0xFF0F172A)
                                 )
                                 Text(
                                     text = "أنشئ غرفتك في ثوانٍ أو انضم لأصدقائك بالكود",
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontFamily = TajawalFontFamily,
                                     color = Color(0xFF64748B)
                                 )
@@ -398,16 +398,16 @@ fun YouTubeLobbyScreen(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             BlueGlassPrimaryButton(
                                 text = "إنشاء غرفة",
                                 icon = Icons.Default.AddCircleOutline,
-                                height = 44.dp,
-                                cornerRadius = 15.dp,
-                                fontSize = 12.5.sp,
-                                modifier = Modifier.weight(1.1f),
+                                height = 36.dp,
+                                cornerRadius = 11.dp,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.weight(1.08f),
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onOpenCreateRoom()
@@ -417,10 +417,10 @@ fun YouTubeLobbyScreen(
                             BlueGlassSecondaryButton(
                                 text = "دخول بكود",
                                 icon = Icons.Default.VpnKey,
-                                height = 44.dp,
-                                cornerRadius = 15.dp,
-                                fontSize = 12.5.sp,
-                                modifier = Modifier.weight(0.95f),
+                                height = 36.dp,
+                                cornerRadius = 11.dp,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.weight(0.92f),
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     joinRoomCodeInput = ""
@@ -432,7 +432,7 @@ fun YouTubeLobbyScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // ====================================================
                 // 3. FILTER TABS: ACTIVE ROOMS VS VISITED ROOMS (الغرف التي تمت زيارتها)
@@ -441,32 +441,32 @@ fun YouTubeLobbyScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
                         onClick = { showVisitedRoomsTab = false },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         color = if (!showVisitedRoomsTab) Color(0xFF2563EB) else Color.White,
                         border = BorderStroke(1.dp, if (!showVisitedRoomsTab) Color(0xFF2563EB) else Color(0xFFE2E8F0)),
                         modifier = Modifier
                             .weight(1f)
-                            .height(38.dp)
+                            .height(33.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(6.dp)
                                     .background(if (!showVisitedRoomsTab) Color.White else Color(0xFFDC2626), CircleShape)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = if (isAppOwner) "كل الغرف (${filteredRooms.size})" else "الغرف النشطة (${filteredRooms.size})",
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = if (!showVisitedRoomsTab) Color.White else Color(0xFF0F172A),
@@ -481,15 +481,15 @@ fun YouTubeLobbyScreen(
                             refreshVisitedRooms()
                             showVisitedRoomsTab = true
                         },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         color = if (showVisitedRoomsTab) Color(0xFF2563EB) else Color.White,
                         border = BorderStroke(1.dp, if (showVisitedRoomsTab) Color(0xFF2563EB) else Color(0xFFE2E8F0)),
                         modifier = Modifier
                             .weight(1f)
-                            .height(38.dp)
+                            .height(33.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -497,12 +497,12 @@ fun YouTubeLobbyScreen(
                                 imageVector = Icons.Default.History,
                                 contentDescription = "الغرف التي تمت زيارتها",
                                 tint = if (showVisitedRoomsTab) Color.White else Color(0xFF2563EB),
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = "تمت زيارتها (${filteredVisitedRooms.size})",
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
                                 color = if (showVisitedRoomsTab) Color.White else Color(0xFF0F172A),

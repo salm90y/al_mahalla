@@ -2592,6 +2592,14 @@ val request = Request.Builder().url(url).post(body).apply {
                             }
                         }
                         else -> {
+                            val rawType = json.optString("type", "text").trim().lowercase()
+                            val allowedChatTypes = setOf(
+                                "", "text", "image", "file", "audio", "video",
+                                "call", "audio_call", "video_call", "call_init",
+                                "call_ended", "call_declined", "call_accepted"
+                            )
+                            if (rawType !in allowedChatTypes) return
+
                             val senderId = json.optString("senderId").ifEmpty { json.optString("sender_id", "") }
                             val receiverId = json.optString("receiverId").ifEmpty { json.optString("receiver_id", "") }
                             val msgConvId = json.optString("conversationId").ifEmpty { json.optString("conversation_id", "") }
@@ -2609,6 +2617,10 @@ val request = Request.Builder().url(url).post(body).apply {
                             )
                             val mediaUrl = json.optString("mediaUrl").ifEmpty { json.optString("media_url", "") }
                             val fileName = json.optString("fileName").ifEmpty { json.optString("file_name", "") }
+                            val normalizedType = rawType.ifEmpty { "text" }
+                            if (normalizedType == "text" && decryptedContent.isBlank() && mediaUrl.isBlank()) {
+                                return
+                            }
                             val createdAt = json.optLong("createdAt", json.optLong("created_at", System.currentTimeMillis()))
                             val replyToId = json.optString("replyToId").ifEmpty { json.optString("reply_to_id", "") }
                             val replyToSender = json.optString("replyToSender").ifEmpty { json.optString("reply_to_sender", "") }
@@ -2619,7 +2631,7 @@ val request = Request.Builder().url(url).post(body).apply {
                                 conversationId = conversationId,
                                 senderId = senderId,
                                 receiverId = receiverId,
-                                type = json.optString("type", "text"),
+                                type = normalizedType,
                                 content = decryptedContent,
                                 mediaUrl = mediaUrl,
                                 duration = json.optInt("duration", 0),

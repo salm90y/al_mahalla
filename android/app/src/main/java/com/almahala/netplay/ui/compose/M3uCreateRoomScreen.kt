@@ -98,15 +98,15 @@ fun M3uCreateRoomScreen(
                             shape = CircleShape,
                             color = if (isBlueGlass) Color(0xECFFFFFF) else subtleBg,
                             border = BorderStroke(1.dp, if (isBlueGlass) Color.White else borderColor),
-                            shadowElevation = if (isBlueGlass) 4.dp else 1.dp,
-                            modifier = Modifier.size(40.dp)
+                            shadowElevation = if (isBlueGlass) 2.dp else 1.dp,
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.ArrowForward,
                                     contentDescription = "رجوع",
                                     tint = primaryBlue,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
@@ -114,7 +114,7 @@ fun M3uCreateRoomScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "إنشاء غرفة M3U خاصة",
-                                fontSize = 19.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontFamily = TajawalFontFamily,
                                 color = textPrimary,
@@ -123,7 +123,7 @@ fun M3uCreateRoomScreen(
                             )
                             Text(
                                 text = "بث M3U / M3U8 / MP4 / TS متزامن وخاص",
-                                fontSize = 11.5.sp,
+                                fontSize = 10.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = textSecondary,
                                 maxLines = 1,
@@ -133,7 +133,7 @@ fun M3uCreateRoomScreen(
 
                         BlueGlassHexIconBadge(
                             icon = Icons.Default.PlaylistPlay,
-                            size = 50.dp
+                            size = 38.dp
                         )
                     }
                 },
@@ -154,21 +154,22 @@ fun M3uCreateRoomScreen(
                                 else Brush.verticalGradient(listOf(surfaceBg, surfaceBg))
                             )
                             .border(1.dp, if (isBlueGlass) Color.White.copy(alpha = 0.92f) else borderColor, barShape)
-                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp + bottomInset)
+                            .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 10.dp + bottomInset)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             BlueGlassSecondaryButton(
                                 text = "إلغاء",
                                 onClick = { if (!isCreating) onBack() },
                                 enabled = !isCreating,
-                                height = 48.dp,
-                                cornerRadius = 16.dp,
+                                height = 40.dp,
+                                cornerRadius = 12.dp,
+                                fontSize = 12.sp,
                                 contentColor = textPrimary,
-                                modifier = Modifier.weight(0.42f)
+                                modifier = Modifier.weight(0.4f)
                             )
 
                             BlueGlassPrimaryButton(
@@ -176,8 +177,9 @@ fun M3uCreateRoomScreen(
                                 icon = if (isCreating) null else Icons.Default.PlayArrow,
                                 loading = isCreating,
                                 enabled = !isCreating,
-                                height = 48.dp,
-                                cornerRadius = 16.dp,
+                                height = 40.dp,
+                                cornerRadius = 12.dp,
+                                fontSize = 12.sp,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     if (isCreating) return@BlueGlassPrimaryButton
@@ -231,21 +233,21 @@ fun M3uCreateRoomScreen(
                 ) {
                     // Hero Glass Summary Banner
                     BlueGlassSurfaceCard(
-                        cornerRadius = 22.dp,
-                        elevation = 6.dp,
+                        cornerRadius = 16.dp,
+                        elevation = 3.dp,
                         showCornerWave = true,
                         accentBorder = true,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(11.dp))
                                     .background(
                                         Brush.linearGradient(
                                             listOf(tokens.primaryLight, tokens.primary, tokens.primaryDark)

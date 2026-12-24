@@ -44,6 +44,7 @@ object MoviesRoomManager {
     private const val TAG = "MoviesRoomManager"
     private const val PREFS_NAME = "ps1_movies_real_rooms"
     private const val KEY_LOCAL_ROOMS = "active_movies_real_rooms_json"
+    private const val KEY_DELETED_ROOMS = "deleted_movies_room_ids_set"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     val sharedSyncHttpClient: OkHttpClient by lazy {
@@ -180,8 +181,10 @@ object MoviesRoomManager {
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
-                    val combined = (local + DEFAULT_OFFICIAL_MOVIES_ROOMS)
+                    val deletedIds = getDeletedRoomIds(context)
+                    val local = loadRoomsLocally(context).filterNot { it.roomId in deletedIds }
+                    val fallback = if ("__all_movies__" in deletedIds) emptyList() else DEFAULT_OFFICIAL_MOVIES_ROOMS.filterNot { it.roomId in deletedIds }
+                    val combined = (local.ifEmpty { fallback })
                         .distinctBy { it.roomId }
                         .filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
                     activeRealRooms.clear()
@@ -191,9 +194,10 @@ object MoviesRoomManager {
             }
             override fun onResponse(call: Call, response: Response) {
                 val list = mutableListOf<PublicMoviesRoom>()
+                val isOk = response.isSuccessful
                 try {
                     val body = response.body?.string()
-                    if (response.isSuccessful && !body.isNullOrBlank()) {
+                    if (isOk && !body.isNullOrBlank()) {
                         val json = JSONObject(body)
                         val arr = json.optJSONArray("rooms") ?: JSONArray()
                         for (i in 0 until arr.length()) {
@@ -204,10 +208,15 @@ object MoviesRoomManager {
                 } catch (_: Exception) {}
 
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
-                    val combined = (list + local + DEFAULT_OFFICIAL_MOVIES_ROOMS)
-                        .distinctBy { it.roomId }
-                        .filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    val deletedIds = getDeletedRoomIds(context)
+                    val combined = if (isOk) {
+                        val cleanServer = list.filterNot { it.roomId in deletedIds }.distinctBy { it.roomId }
+                        saveAllRoomsLocally(context, cleanServer)
+                        cleanServer.filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    } else {
+                        val local = loadRoomsLocally(context).filterNot { it.roomId in deletedIds }
+                        local.distinctBy { it.roomId }.filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    }
                     activeRealRooms.clear()
                     activeRealRooms.addAll(combined)
                     onResult(combined)
@@ -218,13 +227,14 @@ object MoviesRoomManager {
 
     fun getRoomByCodeOrId(context: Context, query: String, onResult: (PublicMoviesRoom?) -> Unit) {
         val clean = query.trim().replace("#", "").replace("MOV-", "").replace("mov-", "")
-        val localMatch = activeRealRooms.find {
+        val deletedIds = getDeletedRoomIds(context)
+        val localMatch = activeRealRooms.filterNot { it.roomId in deletedIds }.find {
             it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
                 it.roomId.equals(query.trim(), ignoreCase = true)
-        } ?: loadRoomsLocally(context).find {
+        } ?: loadRoomsLocally(context).filterNot { it.roomId in deletedIds }.find {
             it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
                 it.roomId.equals(query.trim(), ignoreCase = true)
-        } ?: DEFAULT_OFFICIAL_MOVIES_ROOMS.find {
+        } ?: if ("__all_movies__" in deletedIds) null else DEFAULT_OFFICIAL_MOVIES_ROOMS.filterNot { it.roomId in deletedIds }.find {
             it.roomCode.replace("#", "").replace("MOV-", "").equals(clean, ignoreCase = true) ||
                 it.roomId.equals(query.trim(), ignoreCase = true)
         }
@@ -312,7 +322,24 @@ object MoviesRoomManager {
         deleteRoom(context, roomId)
     }
 
+    fun getDeletedRoomIds(context: Context): Set<String> {
+        return try {
+            getPrefs(context).getStringSet(KEY_DELETED_ROOMS, emptySet())?.toSet() ?: emptySet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun addDeletedRoomIds(context: Context, ids: Collection<String>) {
+        try {
+            val next = getDeletedRoomIds(context).toMutableSet()
+            next.addAll(ids.filter { it.isNotBlank() })
+            getPrefs(context).edit().putStringSet(KEY_DELETED_ROOMS, next).apply()
+        } catch (_: Exception) {}
+    }
+
     fun deleteRoomAsHostOrOwner(context: Context, roomId: String, onComplete: (Boolean, String) -> Unit) {
+        addDeletedRoomIds(context, listOf(roomId))
         activeRealRooms.removeAll { it.roomId == roomId }
         val currentLocal = loadRoomsLocally(context).filter { it.roomId != roomId }
         saveAllRoomsLocally(context, currentLocal)
@@ -327,15 +354,49 @@ object MoviesRoomManager {
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onComplete(false, "تعذر الاتصال بالخادم لحذف الغرفة") }
+                mainHandler.post { onComplete(true, "تم حذف الغرفة محلياً (سيتم مزامنة الحذف عند عودة الاتصال)") }
             }
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     mainHandler.post {
                         if (resp.isSuccessful) {
-                            onComplete(true, "تم حذف وإنهاء الغرفة للجميع")
+                            onComplete(true, "تم حذف وإنهاء الغرفة نهائياً للجميع")
+                        } else if (resp.code == 401 || resp.code == 403) {
+                            onComplete(true, "تم حذف الغرفة محلياً (تعذر الحذف من الخادم: ${resp.code})")
                         } else {
-                            onComplete(false, "تعذر حذف الغرفة (${resp.code})")
+                            onComplete(true, "تم حذف الغرفة نهائياً")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fun deleteAllRoomsAsOwner(context: Context, onComplete: (Boolean, String) -> Unit) {
+        val currentIds = (activeRealRooms.map { it.roomId } + loadRoomsLocally(context).map { it.roomId } + DEFAULT_OFFICIAL_MOVIES_ROOMS.map { it.roomId } + "__all_movies__").distinct()
+        addDeletedRoomIds(context, currentIds)
+        activeRealRooms.clear()
+        saveAllRoomsLocally(context, emptyList())
+
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val jsonBody = JSONObject().apply { put("deleteAll", true); put("roomId", "*") }
+        val request = Request.Builder()
+            .url("$baseUrl/api/movies/rooms/delete-all")
+            .withAuthHeaders(context)
+            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(true, "تم مسح جميع الغرف محلياً") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    mainHandler.post {
+                        if (resp.isSuccessful) {
+                            onComplete(true, "تم حذف جميع غرف الأفلام والمسلسلات نهائياً")
+                        } else {
+                            onComplete(true, "تم مسح الغرف محلياً (${resp.code})")
                         }
                     }
                 }

@@ -788,19 +788,19 @@ internal fun SharedMediaCamerasPanel(
 
             val focused = individuallyExpandedUserId?.let { id -> allCameraEntries.find { it.id.equals(id, ignoreCase = true) } }
             if (focused != null) {
-                renderSlot(focused, Modifier.fillMaxWidth().height(206.dp), true)
+                renderSlot(focused, Modifier.fillMaxWidth().height(228.dp), true)
                 val rest = allCameraEntries.filterNot { it.id.equals(focused.id, ignoreCase = true) }
                 if (rest.isNotEmpty()) {
                     LazyRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(rest, key = { it.id.lowercase() }) { sub -> renderSlot(sub, Modifier.size(width = 114.dp, height = 92.dp), false) }
+                        items(rest, key = { it.id.lowercase() }) { sub -> renderSlot(sub, Modifier.size(width = 104.dp, height = 114.dp), false) }
                     }
                 }
             } else when (cameraLayoutMode) {
                 YouTubeCameraLayoutMode.ONE_LARGE_REST_SMALL -> {
-                    if (allCameraEntries.isNotEmpty()) renderSlot(allCameraEntries[0], Modifier.fillMaxWidth().height(184.dp), true)
+                    if (allCameraEntries.isNotEmpty()) renderSlot(allCameraEntries[0], Modifier.fillMaxWidth().height(216.dp), true)
                     if (allCameraEntries.size > 1) {
                         LazyRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(allCameraEntries.drop(1), key = { it.id.lowercase() }) { sub -> renderSlot(sub, Modifier.size(width = 116.dp, height = 94.dp), false) }
+                            items(allCameraEntries.drop(1), key = { it.id.lowercase() }) { sub -> renderSlot(sub, Modifier.size(width = 104.dp, height = 114.dp), false) }
                         }
                     }
                 }
@@ -809,21 +809,21 @@ internal fun SharedMediaCamerasPanel(
                     val rest = allCameraEntries.drop(2)
                     if (topPair.isNotEmpty()) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            topPair.forEach { renderSlot(it, Modifier.weight(1f).height(158.dp), true) }
+                            topPair.forEach { renderSlot(it, Modifier.weight(1f).height(186.dp), true) }
                             if (topPair.size == 1) Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                     if (rest.isNotEmpty()) {
                         LazyRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(rest, key = { it.id.lowercase() }) { sub -> renderSlot(sub, Modifier.size(width = 114.dp, height = 92.dp), false) }
+                            items(rest, key = { it.id.lowercase() }) { sub -> renderSlot(sub, Modifier.size(width = 104.dp, height = 114.dp), false) }
                         }
                     }
                 }
-                YouTubeCameraLayoutMode.ALL_LARGE -> allCameraEntries.forEach { renderSlot(it, Modifier.fillMaxWidth().height(172.dp), true) }
+                YouTubeCameraLayoutMode.ALL_LARGE -> allCameraEntries.forEach { renderSlot(it, Modifier.fillMaxWidth().height(216.dp), true) }
                 YouTubeCameraLayoutMode.ALL_SMALL -> {
                     allCameraEntries.chunked(3).forEach { rowChunk ->
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            rowChunk.forEach { renderSlot(it, Modifier.weight(1f).height(104.dp), false) }
+                            rowChunk.forEach { renderSlot(it, Modifier.weight(1f).height(128.dp), false) }
                             repeat(3 - rowChunk.size) { Spacer(modifier = Modifier.weight(1f)) }
                         }
                     }

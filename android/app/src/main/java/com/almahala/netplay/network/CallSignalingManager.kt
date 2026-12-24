@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -35,6 +37,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.sin
 
 enum class CallState {
     IDLE,
@@ -92,6 +96,7 @@ object CallSignalingManager {
     @Volatile private var lastIncomingDetectedAtMs: Long = 0L
 
     private var toneGenerator: ToneGenerator? = null
+    private var ringbackTrack: AudioTrack? = null
     private val toneLock = Any()
     private val ringLock = Any()
     private val isEndingCall = AtomicBoolean(false)
@@ -397,7 +402,7 @@ object CallSignalingManager {
         }
 
         // Start Caller Ringback Tone (نغمة انتظار / رنين للمتصل)
-        startCallerRingbackTone()
+        startCallerRingbackTone(appCtx)
 
         val myUser = UserManager.getCurrentUser(appCtx)
         val myId = CloudflareClient.getCurrentUserId(appCtx)
@@ -867,44 +872,133 @@ object CallSignalingManager {
     }
 
     /**
-     * Caller Ringback Tone (نغمة رنين وانتظار المتصل)
+     * Caller Ringback Tone (نغمة رنين وانتظار المتصل المتقطعة)
+     * Uses synthesized 440Hz + 480Hz PCM via AudioTrack for guaranteed audibility
+     * across all Android devices (earpiece for voice, speaker for video/speakerphone),
+     * with a high-volume ToneGenerator fallback.
      */
-    private fun startCallerRingbackTone() {
+    private fun startCallerRingbackTone(context: Context) {
         ringbackJob?.cancel()
         ringbackJob = scope.launch(Dispatchers.IO) {
+            val sampleRate = 16000
+            val toneDurationMs = 1200
+            val pauseDurationMs = 2600
+            val totalToneSamples = (sampleRate * toneDurationMs) / 1000
+            val fadeSamples = (sampleRate * 25) / 1000
+            val pcm = ShortArray(totalToneSamples)
+            for (i in 0 until totalToneSamples) {
+                val t = i.toDouble() / sampleRate.toDouble()
+                val env = when {
+                    i < fadeSamples -> i.toDouble() / fadeSamples.toDouble()
+                    i > totalToneSamples - fadeSamples -> (totalToneSamples - i).toDouble() / fadeSamples.toDouble()
+                    else -> 1.0
+                }
+                val sample = 0.5 * (sin(2.0 * PI * 440.0 * t) + sin(2.0 * PI * 480.0 * t))
+                pcm[i] = (sample * env * 22000.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+
+            // Slightly wait so VoIP AudioManager mode stabilizes before first burst
+            delay(180)
+            var currentSpeakerMode: Boolean? = null
+            var localTrack: AudioTrack? = null
             var localTone: ToneGenerator? = null
-            try {
-                localTone = synchronized(toneLock) {
-                    try {
-                        toneGenerator?.stopTone()
-                        toneGenerator?.release()
-                    } catch (_: Exception) {}
-                    ToneGenerator(AudioManager.STREAM_VOICE_CALL, 42).also {
-                        toneGenerator = it
-                    }
-                }
-                while (isActive && !isEndingCall.get() && (callState == CallState.OUTGOING || callState == CallState.CONNECTING || callState == CallState.RINGING)) {
-                    synchronized(toneLock) {
-                        if (toneGenerator === localTone) {
-                            try {
-                                localTone?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1500)
-                            } catch (_: Throwable) {}
-                        }
-                    }
-                    delay(4500)
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "[ZEGO-ERROR] Tone generator error: ${e.message}")
-            } finally {
+
+            fun releaseLocalAudio() {
                 synchronized(toneLock) {
+                    try {
+                        localTrack?.pause()
+                        localTrack?.flush()
+                        localTrack?.release()
+                    } catch (_: Throwable) {}
+                    if (ringbackTrack === localTrack) ringbackTrack = null
+                    localTrack = null
+
                     try {
                         localTone?.stopTone()
                         localTone?.release()
-                    } catch (_: Exception) {}
-                    if (toneGenerator === localTone) {
-                        toneGenerator = null
-                    }
+                    } catch (_: Throwable) {}
+                    if (toneGenerator === localTone) toneGenerator = null
+                    localTone = null
                 }
+            }
+
+            fun ensureRingbackTrack(useSpeaker: Boolean): AudioTrack? {
+                if (currentSpeakerMode == useSpeaker && localTrack != null) return localTrack
+                releaseLocalAudio()
+                currentSpeakerMode = useSpeaker
+                return try {
+                    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    val streamVolume = if (useSpeaker) {
+                        am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 1
+                    } else {
+                        am?.getStreamVolume(AudioManager.STREAM_VOICE_CALL) ?: 1
+                    }
+                    // Route via MEDIA when speaker is on (or voice volume is muted to 0), otherwise VOICE_COMMUNICATION
+                    val usage = if (useSpeaker || streamVolume == 0) {
+                        AudioAttributes.USAGE_MEDIA
+                    } else {
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    }
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    val format = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                    val byteLen = pcm.size * 2
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(byteLen.coerceAtLeast(AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)))
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build()
+                    track.write(pcm, 0, pcm.size)
+                    track.setVolume(if (useSpeaker) 0.72f else 0.90f)
+                    synchronized(toneLock) {
+                        ringbackTrack = track
+                        localTrack = track
+                    }
+                    track
+                } catch (e: Throwable) {
+                    Log.w(TAG, "AudioTrack ringback init failed, falling back to ToneGenerator: ${e.message}")
+                    null
+                }
+            }
+
+            try {
+                while (isActive && !isEndingCall.get() && (callState == CallState.OUTGOING || callState == CallState.CONNECTING || callState == CallState.RINGING)) {
+                    val useSpeaker = isSpeakerOn
+                    val track = ensureRingbackTrack(useSpeaker)
+                    if (track != null) {
+                        try {
+                            track.stop()
+                            track.reloadStaticData()
+                            track.play()
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "AudioTrack playback failed: ${e.message}")
+                            releaseLocalAudio()
+                        }
+                    } else {
+                        try {
+                            val streamType = if (useSpeaker) AudioManager.STREAM_MUSIC else AudioManager.STREAM_VOICE_CALL
+                            val fallbackTone = synchronized(toneLock) {
+                                localTone ?: ToneGenerator(streamType, 90).also {
+                                    toneGenerator = it
+                                    localTone = it
+                                }
+                            }
+                            fallbackTone.startTone(ToneGenerator.TONE_SUP_RINGTONE, toneDurationMs)
+                        } catch (_: Throwable) {}
+                    }
+                    delay((toneDurationMs + pauseDurationMs).toLong())
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "[ZEGO-ERROR] Ringback tone error: ${e.message}")
+            } finally {
+                releaseLocalAudio()
             }
         }
     }
@@ -916,6 +1010,13 @@ object CallSignalingManager {
         ringbackJob?.cancel()
         ringbackJob = null
         synchronized(toneLock) {
+            try {
+                ringbackTrack?.pause()
+                ringbackTrack?.flush()
+                ringbackTrack?.stop()
+                ringbackTrack?.release()
+            } catch (_: Exception) {}
+            ringbackTrack = null
             try {
                 toneGenerator?.stopTone()
                 toneGenerator?.release()

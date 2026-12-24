@@ -479,10 +479,10 @@ object ZegoCallManager {
     private fun applyNaturalCameraFraming(engine: RtcEngine) {
         try {
             val cfg = VideoEncoderConfiguration(
-                VideoEncoderConfiguration.VideoDimensions(640, 480),
+                VideoEncoderConfiguration.VideoDimensions(480, 640),
                 VideoEncoderConfiguration.FRAME_RATE.FRAME_RATE_FPS_24,
                 VideoEncoderConfiguration.STANDARD_BITRATE,
-                VideoEncoderConfiguration.ORIENTATION_MODE.ORIENTATION_MODE_ADAPTIVE
+                VideoEncoderConfiguration.ORIENTATION_MODE.ORIENTATION_MODE_FIXED_PORTRAIT
             )
             engine.setVideoEncoderConfiguration(cfg)
         } catch (e: Throwable) {
@@ -697,7 +697,7 @@ object ZegoCallManager {
                 engine.enableVideo()
                 engine.enableLocalVideo(true)
                 engine.muteLocalVideoStream(false)
-                engine.setupLocalVideo(VideoCanvas(readyView, VideoCanvas.RENDER_MODE_FIT, 0))
+                engine.setupLocalVideo(VideoCanvas(readyView, VideoCanvas.RENDER_MODE_HIDDEN, 0))
                 engine.startPreview()
                 applyNaturalCameraFraming(engine)
                 attachedLocalSurface = readyView
@@ -753,7 +753,7 @@ object ZegoCallManager {
                 if (!forceRebind && prevViewHash == viewHash && (isWatchPartyMode || attachedRemoteSurface === view)) {
                     return
                 }
-                engine.setupRemoteVideo(VideoCanvas(view, VideoCanvas.RENDER_MODE_FIT, uid))
+                engine.setupRemoteVideo(VideoCanvas(view, VideoCanvas.RENDER_MODE_HIDDEN, uid))
                 watchPartyBoundViews[uid] = viewHash
                 if (!isWatchPartyMode) {
                     attachedRemoteSurface = view

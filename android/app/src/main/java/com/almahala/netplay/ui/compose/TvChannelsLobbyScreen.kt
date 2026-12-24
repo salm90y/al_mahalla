@@ -80,6 +80,8 @@ fun TvChannelsLobbyScreen(
     val publicRooms = remember { mutableStateListOf<PublicTvRoom>() }
     var roomToDeleteConfirm by remember { mutableStateOf<PublicTvRoom?>(null) }
     var isDeletingRoom by remember { mutableStateOf(false) }
+    var showDeleteAllConfirm by remember { mutableStateOf(false) }
+    var isDeletingAll by remember { mutableStateOf(false) }
     var isLoadingRooms by remember { mutableStateOf(true) }
 
     var isJoinRoomDialogOpen by remember { mutableStateOf(false) }
@@ -102,8 +104,7 @@ fun TvChannelsLobbyScreen(
         try {
             TvChannelsRoomManager.fetchRealPublicRooms(context) { rooms ->
                 try {
-                    val myRooms = TvChannelsRoomManager.loadRoomsLocally(context).filter { isVisible(it) }
-                    val combined = (rooms + myRooms).mapIndexed { index, r ->
+                    val combined = rooms.mapIndexed { index, r ->
                         if (r.roomId.isBlank()) r.copy(roomId = "tv_room_${index}_${r.roomCode}") else r
                     }.distinctBy { it.roomId }.filter { isVisible(it) }
                     publicRooms.clear()
@@ -165,14 +166,14 @@ fun TvChannelsLobbyScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 6.dp),
+                        .padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(32.dp)
                             .background(surfaceBg, CircleShape)
                             .border(1.dp, borderColor, CircleShape)
                     ) {
@@ -180,21 +181,21 @@ fun TvChannelsLobbyScreen(
                             imageVector = Icons.Default.ArrowForward,
                             contentDescription = "رجوع",
                             tint = if (isDark) DarkTextPrimary else Color(0xFF1E3A8A),
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             text = "غرف القنوات التلفزيونية",
-                            fontSize = 17.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
                             color = textPrimary
                         )
                         Text(
                             text = if (publicRooms.isEmpty()) "بث فضائي متزامن ومباشر" else "$totalOnlineViewers متصل الآن في القنوات",
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontFamily = TajawalFontFamily,
                             color = textSecondary
                         )
@@ -202,12 +203,32 @@ fun TvChannelsLobbyScreen(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
+                        if (isAppOwner && publicRooms.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showDeleteAllConfirm = true
+                                },
+                                modifier = Modifier
+                                    .size(31.dp)
+                                    .background(if (isDark) Color(0xFF7F1D1D).copy(alpha = 0.35f) else Color(0xFFFEF2F2), CircleShape)
+                                    .border(1.dp, if (isDark) Color(0xFF991B1B) else Color(0xFFFECACA), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteSweep,
+                                    contentDescription = "حذف الكل",
+                                    tint = Color(0xFFDC2626),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+
                         IconButton(
                             onClick = { isSearchActive = !isSearchActive },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(31.dp)
                                 .background(surfaceBg, CircleShape)
                                 .border(1.dp, borderColor, CircleShape)
                         ) {
@@ -215,7 +236,7 @@ fun TvChannelsLobbyScreen(
                                 imageVector = if (isSearchActive) Icons.Default.Close else Icons.Default.Search,
                                 contentDescription = "بحث",
                                 tint = primaryBlue,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
 
@@ -225,7 +246,7 @@ fun TvChannelsLobbyScreen(
                                 Toast.makeText(context, "تم تحديث الغرف النشطة", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(31.dp)
                                 .background(surfaceBg, CircleShape)
                                 .border(1.dp, borderColor, CircleShape)
                         ) {
@@ -233,7 +254,7 @@ fun TvChannelsLobbyScreen(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "تحديث",
                                 tint = primaryBlue,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -314,48 +335,49 @@ fun TvChannelsLobbyScreen(
 
                 // 2. ORGANIZED ACTION CARD (Join by Code — NO room creation)
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = surfaceBg,
                     border = BorderStroke(1.dp, borderColor),
                     shadowElevation = 2.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(9.dp))
                                     .background(primarySoft)
-                                    .border(1.dp, primaryBlue.copy(alpha = 0.3f), RoundedCornerShape(11.dp)),
+                                    .border(1.dp, primaryBlue.copy(alpha = 0.3f), RoundedCornerShape(9.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Tv,
                                     contentDescription = null,
                                     tint = primaryBlue,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "البث الفضائي والرياضي المتزامن",
-                                    fontSize = 14.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = TajawalFontFamily,
                                     color = textPrimary
                                 )
                                 Text(
                                     text = "شاهد القنوات المضافة من الإدارة مع أصدقائك أو ادخل مباشرة بكود الغرفة",
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontFamily = TajawalFontFamily,
-                                    color = textSecondary
+                                    color = textSecondary,
+                                    lineHeight = 13.sp
                                 )
                             }
                         }
@@ -363,9 +385,9 @@ fun TvChannelsLobbyScreen(
                         BlueGlassSecondaryButton(
                             text = "دخول بكود الغرفة (#TV-)",
                             icon = Icons.Default.VpnKey,
-                            height = 44.dp,
-                            cornerRadius = 15.dp,
-                            fontSize = 12.5.sp,
+                            height = 36.dp,
+                            cornerRadius = 11.dp,
+                            fontSize = 11.5.sp,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -498,16 +520,16 @@ fun TvChannelsLobbyScreen(
                                 shadowElevation = 1.dp,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
+                                Column(modifier = Modifier.padding(10.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(width = 112.dp, height = 76.dp)
-                                                .clip(RoundedCornerShape(14.dp))
+                                                .size(width = 102.dp, height = 68.dp)
+                                                .clip(RoundedCornerShape(12.dp))
                                                 .background(Color(0xFF0F172A))
                                         ) {
                                             if (room.logoUrl.isNotBlank()) {
@@ -692,7 +714,7 @@ fun TvChannelsLobbyScreen(
                                                         roomToDeleteConfirm = room
                                                     },
                                                     modifier = Modifier
-                                                        .size(34.dp)
+                                                        .size(30.dp)
                                                         .background(if (isDark) Color(0xFF7F1D1D).copy(alpha = 0.3f) else Color(0xFFFEF2F2), CircleShape)
                                                         .border(1.dp, if (isDark) Color(0xFF991B1B) else Color(0xFFFECACA), CircleShape)
                                                 ) {
@@ -700,7 +722,7 @@ fun TvChannelsLobbyScreen(
                                                         imageVector = Icons.Default.DeleteForever,
                                                         contentDescription = "حذف وإنهاء الغرفة",
                                                         tint = Color(0xFFDC2626),
-                                                        modifier = Modifier.size(17.dp)
+                                                        modifier = Modifier.size(15.dp)
                                                     )
                                                 }
                                             }
@@ -710,14 +732,14 @@ fun TvChannelsLobbyScreen(
                                                     onEnterRoom(room.roomId, room.streamUrl, room.title, room.roomCode, isAppOwner && isStealthModeActive)
                                                 },
                                                 modifier = Modifier
-                                                    .size(34.dp)
+                                                    .size(30.dp)
                                                     .background(primaryBlue, CircleShape)
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.ArrowBack,
                                                     contentDescription = "دخول الغرفة",
                                                     tint = Color.White,
-                                                    modifier = Modifier.size(16.dp)
+                                                    modifier = Modifier.size(15.dp)
                                                 )
                                             }
                                         }
@@ -948,14 +970,13 @@ fun TvChannelsLobbyScreen(
                                 Button(
                                     onClick = {
                                         isDeletingRoom = true
-                                        TvChannelsRoomManager.deleteRoom(context, targetRoom.roomId) { ok, msg ->
+                                        publicRooms.removeAll { it.roomId == targetRoom.roomId }
+                                        TvChannelsRoomManager.deleteRoom(context, targetRoom.roomId) { _, msg ->
                                             isDeletingRoom = false
                                             roomToDeleteConfirm = null
-                                            if (ok) {
-                                                publicRooms.removeAll { it.roomId == targetRoom.roomId }
-                                            }
+                                            publicRooms.removeAll { it.roomId == targetRoom.roomId }
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                            if (ok) refreshRooms()
+                                            refreshRooms()
                                         }
                                     },
                                     enabled = !isDeletingRoom,
@@ -963,14 +984,124 @@ fun TvChannelsLobbyScreen(
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(44.dp)
+                                        .height(40.dp)
                                 ) {
                                     if (isDeletingRoom) {
                                         CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                                     } else {
                                         Text(
                                             text = "حذف وإنهاء",
-                                            fontSize = 13.sp,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // CONFIRM DELETE ALL ROOMS DIALOG (App Owner)
+            if (showDeleteAllConfirm) {
+                Dialog(
+                    onDismissRequest = { if (!isDeletingAll) showDeleteAllConfirm = false },
+                    properties = DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        securePolicy = AppSettingsManager.composeSecurePolicy()
+                    )
+                ) {
+                    AppSettingsManager.EnforceSecureDialogWindow()
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = surfaceBg,
+                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                        modifier = Modifier
+                            .fillMaxWidth(0.88f)
+                            .padding(16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .background(Color(0xFFFEF2F2), CircleShape)
+                                    .border(1.dp, Color(0xFFFECACA), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteSweep,
+                                    contentDescription = null,
+                                    tint = Color(0xFFDC2626),
+                                    modifier = Modifier.size(23.dp)
+                                )
+                            }
+                            Text(
+                                text = "حذف جميع غرف القنوات نهائياً",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "سيتم حذف وإغلاق جميع غرف القنوات التلفزيونية المنشأة مسبقاً من الخادم ومن جميع الأجهزة.",
+                                fontSize = 11.5.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { showDeleteAllConfirm = false },
+                                    enabled = !isDeletingAll,
+                                    shape = RoundedCornerShape(11.dp),
+                                    border = BorderStroke(1.dp, borderColor),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp)
+                                ) {
+                                    Text(
+                                        text = "إلغاء",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textPrimary
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        isDeletingAll = true
+                                        publicRooms.clear()
+                                        TvChannelsRoomManager.deleteAllRoomsAsOwner(context) { _, msg ->
+                                            isDeletingAll = false
+                                            showDeleteAllConfirm = false
+                                            publicRooms.clear()
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            refreshRooms()
+                                        }
+                                    },
+                                    enabled = !isDeletingAll,
+                                    shape = RoundedCornerShape(11.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp)
+                                ) {
+                                    if (isDeletingAll) {
+                                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                    } else {
+                                        Text(
+                                            text = "حذف الكل",
+                                            fontSize = 12.5.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
                                             color = Color.White

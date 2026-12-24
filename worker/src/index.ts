@@ -817,6 +817,63 @@ async function writeR2JsonState(env: Env | undefined, key: string, data: any): P
   }
 }
 
+const DELETED_MEDIA_ROOMS_KEY = "_state/deleted_media_rooms.json";
+const DELETED_MEDIA_ROOMS_KV_KEY = "deleted_media_rooms_v1";
+
+async function getDeletedMediaRoomIds(env: Env | undefined): Promise<Set<string>> {
+  const out = new Set<string>();
+  const r2Data = await readR2JsonState<string[]>(env, DELETED_MEDIA_ROOMS_KEY, 5_000);
+  if (Array.isArray(r2Data)) {
+    for (const id of r2Data) {
+      const s = String(id || "").trim();
+      if (s) out.add(s);
+    }
+  }
+  if (out.size === 0 && env?.SESSIONS) {
+    try {
+      const kvRaw = await env.SESSIONS.get(DELETED_MEDIA_ROOMS_KV_KEY);
+      if (kvRaw) {
+        const parsed = JSON.parse(kvRaw);
+        if (Array.isArray(parsed)) {
+          for (const id of parsed) {
+            const s = String(id || "").trim();
+            if (s) out.add(s);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  return out;
+}
+
+async function markMediaRoomsDeleted(env: Env | undefined, roomIds: string[]): Promise<void> {
+  const cleanIds = roomIds.map((r) => String(r || "").trim()).filter(Boolean);
+  if (cleanIds.length === 0) return;
+  const current = await getDeletedMediaRoomIds(env);
+  for (const id of cleanIds) current.add(id);
+  const arr = Array.from(current).slice(-500);
+  await writeR2JsonState(env, DELETED_MEDIA_ROOMS_KEY, arr);
+  if (env?.SESSIONS) {
+    await safeKvPut(env, DELETED_MEDIA_ROOMS_KV_KEY, JSON.stringify(arr)).catch(() => {});
+  }
+}
+
+async function unmarkMediaRoomsDeleted(env: Env | undefined, roomIds: string[]): Promise<void> {
+  const toRemove = new Set(roomIds.map((r) => String(r || "").trim()).filter(Boolean));
+  if (toRemove.size === 0) return;
+  const current = await getDeletedMediaRoomIds(env);
+  let changed = false;
+  for (const id of toRemove) {
+    if (current.delete(id)) changed = true;
+  }
+  if (!changed) return;
+  const arr = Array.from(current);
+  await writeR2JsonState(env, DELETED_MEDIA_ROOMS_KEY, arr);
+  if (env?.SESSIONS) {
+    await safeKvPut(env, DELETED_MEDIA_ROOMS_KV_KEY, JSON.stringify(arr)).catch(() => {});
+  }
+}
+
 async function upsertUserToR2Directory(env: Env | undefined, userSnap: any): Promise<boolean> {
   if (!env?.MEDIA_BUCKET || !userSnap?.id) return false;
   try {
@@ -10031,6 +10088,7 @@ export default {
           await doStub.fetch("https://room-internal/room-closed", { method: "POST" });
         } catch (_) {}
 
+        await markMediaRoomsDeleted(env, [roomId]);
         return json({ success: true, closed_room_id: roomId });
       }
 
@@ -14801,8 +14859,10 @@ export default {
             }
           } catch (e) {}
         }
-        // Guarantee official cinema room is always available even if DB has no recent rooms
-        if (rooms.length === 0) {
+        const deletedMovIds = await getDeletedMediaRoomIds(env);
+        const filteredMovRooms = rooms.filter((r) => r?.roomId && !deletedMovIds.has(String(r.roomId)));
+        // Only supply default official cinema room if neither deleted nor cleared
+        if (filteredMovRooms.length === 0 && !deletedMovIds.has("__all_movies__")) {
           const adminMovieMedia = await listAdminRoomMedia(env, "movies").catch(() => []);
           const firstAdminRec = adminMovieMedia[0];
           const firstItem = Array.isArray(firstAdminRec?.items) && firstAdminRec.items.length > 0 ? firstAdminRec.items[0] : null;
@@ -14812,13 +14872,13 @@ export default {
               : (firstAdminRec?.stream_url ? { streamUrl: firstAdminRec.stream_url, title: firstAdminRec.title } : undefined)
           );
           for (const oRoom of officialRooms) {
-            if (!seenIds.has(oRoom.roomId)) {
+            if (!seenIds.has(oRoom.roomId) && !deletedMovIds.has(oRoom.roomId)) {
               seenIds.add(oRoom.roomId);
-              rooms.push(oRoom);
+              filteredMovRooms.push(oRoom);
             }
           }
         }
-        return json({ success: true, rooms });
+        return json({ success: true, rooms: filteredMovRooms });
       }
 
       // 4b. Get ALL Active Movies Rooms (private + public for App Owner / Admin)
@@ -14859,15 +14919,17 @@ export default {
             }
           } catch (e) {}
         }
-        if (rooms.length === 0) {
+        const deletedMovAllIds = await getDeletedMediaRoomIds(env);
+        const filteredMovAll = rooms.filter((r) => r?.roomId && !deletedMovAllIds.has(String(r.roomId)));
+        if (filteredMovAll.length === 0 && !deletedMovAllIds.has("__all_movies__")) {
           for (const oRoom of getOfficialMoviesRooms()) {
-            if (!seenIds.has(oRoom.roomId)) {
+            if (!seenIds.has(oRoom.roomId) && !deletedMovAllIds.has(oRoom.roomId)) {
               seenIds.add(oRoom.roomId);
-              rooms.push(oRoom);
+              filteredMovAll.push(oRoom);
             }
           }
         }
-        return json({ success: true, rooms });
+        return json({ success: true, rooms: filteredMovAll });
       }
 
       // 5. Get Movie Room by Code or ID
@@ -14929,8 +14991,12 @@ export default {
           }
         }
 
-        if (foundMovieRoom) {
+        const deletedMovGetIds = await getDeletedMediaRoomIds(env);
+        if (foundMovieRoom && !deletedMovGetIds.has(String(foundMovieRoom.roomId))) {
           return json({ success: true, room: foundMovieRoom });
+        }
+        if (deletedMovGetIds.has("__all_movies__") || (resolvedAliasRoomId && deletedMovGetIds.has(resolvedAliasRoomId))) {
+          return json({ success: false, error: "الغرفة محذوفة" }, 404);
         }
 
         const adminMovieMedia = await listAdminRoomMedia(env, "movies").catch(() => []);
@@ -14942,9 +15008,11 @@ export default {
             : (firstRec?.stream_url ? { streamUrl: firstRec.stream_url, title: firstRec.title } : undefined)
         );
         const matchedOfficial = officialRooms.find((r) =>
-          (resolvedAliasRoomId && r.roomId === resolvedAliasRoomId) ||
-          (rawCodeDigits && r.roomCode.replace(/[^0-9]/g, "") === rawCodeDigits) ||
-          (rawCodeAlpha && r.roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() === rawCodeAlpha)
+          !deletedMovGetIds.has(r.roomId) && (
+            (resolvedAliasRoomId && r.roomId === resolvedAliasRoomId) ||
+            (rawCodeDigits && r.roomCode.replace(/[^0-9]/g, "") === rawCodeDigits) ||
+            (rawCodeAlpha && r.roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() === rawCodeAlpha)
+          )
         );
         if (matchedOfficial) {
           return json({ success: true, room: matchedOfficial });
@@ -15014,18 +15082,60 @@ export default {
         return json({ success: true });
       }
 
-      // 7. Delete Movie Room (Authorized for Room Host OR Admin/Owner; terminates active WS session)
-      if ((url.pathname === "/api/movies/rooms/delete" || url.pathname === "/movies/rooms/delete") && method === "POST") {
+      // 7. Delete Movie Room (or deleteAll for admin; persists R2/KV tombstones so rooms never resurrect)
+      if ((url.pathname === "/api/movies/rooms/delete" || url.pathname === "/movies/rooms/delete" || url.pathname === "/api/movies/rooms/delete-all") && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) return json({ success: false, error: "Unauthorized" }, 401);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = String(body.roomId || "").trim();
-        if (!roomId) return json({ success: false, error: "roomId is required" }, 400);
-
+        const isDeleteAll = url.pathname.endsWith("/delete-all") || body.deleteAll === true || String(body.roomId || "").trim() === "*";
         const isAdminCaller =
           normalizeUserRole(auth.role, auth.email, auth.username) === "admin" ||
           (await checkAdminAuthorized(auth)).allowed;
+
+        if (isDeleteAll) {
+          if (!isAdminCaller) {
+            return json({ success: false, error: "Forbidden: Only admin can delete all rooms" }, 403);
+          }
+          const idsToTombstone = new Set<string>(["__all_movies__", ...getOfficialMoviesRooms().map((r) => r.roomId)]);
+          if (env.DB) {
+            try {
+              const rows = await env.DB.prepare(`SELECT room_id FROM media_rooms WHERE room_type = 'movies'`).all();
+              for (const r of (rows?.results || []) as any[]) {
+                if (r?.room_id) idsToTombstone.add(String(r.room_id));
+              }
+              await env.DB.prepare(`DELETE FROM room_invites WHERE room_id IN (SELECT room_id FROM media_rooms WHERE room_type = 'movies')`).run().catch(() => {});
+              await env.DB.prepare(`DELETE FROM media_rooms WHERE room_type = 'movies'`).run();
+            } catch (_) {}
+          }
+          if (env.SESSIONS) {
+            try {
+              for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
+                const raw = await env.SESSIONS.get(key);
+                if (raw) {
+                  for (const id of JSON.parse(raw)) {
+                    if (id) {
+                      idsToTombstone.add(String(id));
+                      await env.SESSIONS.delete(`mov_room:${id}`).catch(() => {});
+                    }
+                  }
+                }
+                await safeKvPut(env, key, "[]", { expirationTtl: 86400 });
+              }
+            } catch (_) {}
+          }
+          await markMediaRoomsDeleted(env, Array.from(idsToTombstone));
+          for (const rid of idsToTombstone) {
+            if (rid === "__all_movies__") continue;
+            try {
+              await env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(rid)).fetch("https://room-internal/room-closed", { method: "POST" });
+            } catch (_) {}
+          }
+          return json({ success: true, deletedAll: true, count: idsToTombstone.size - 1 });
+        }
+
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "roomId is required" }, 400);
 
         let roomHostId = "";
         let roomHostName = "";
@@ -15102,6 +15212,7 @@ export default {
             }
           } catch (e) {}
         }
+        await markMediaRoomsDeleted(env, [roomId]);
         try {
           const doId = env.CHAT_ROOM.idFromName(roomId);
           const doStub = env.CHAT_ROOM.get(doId);
@@ -15500,7 +15611,9 @@ export default {
             }
           } catch (e) {}
         }
-        if (rooms.length === 0) {
+        const deletedTvIds = await getDeletedMediaRoomIds(env);
+        const filteredTvRooms = rooms.filter((r) => r?.roomId && !deletedTvIds.has(String(r.roomId)));
+        if (filteredTvRooms.length === 0 && !deletedTvIds.has("__all_tv__")) {
           const adminTvMedia = await listAdminRoomMedia(env, "tv").catch(() => []);
           const firstRec = adminTvMedia[0];
           const firstItem = Array.isArray(firstRec?.items) && firstRec.items.length > 0 ? firstRec.items[0] : null;
@@ -15510,13 +15623,13 @@ export default {
               : (firstRec?.stream_url ? { streamUrl: firstRec.stream_url, title: firstRec.title } : undefined)
           );
           for (const oRoom of officialRooms) {
-            if (!seenIds.has(oRoom.roomId)) {
+            if (!seenIds.has(oRoom.roomId) && !deletedTvIds.has(oRoom.roomId)) {
               seenIds.add(oRoom.roomId);
-              rooms.push(oRoom);
+              filteredTvRooms.push(oRoom);
             }
           }
         }
-        return json(rooms);
+        return json(filteredTvRooms);
       }
 
       if ((url.pathname === "/api/tv/rooms/get" || url.pathname === "/tv/rooms/get") && method === "GET") {
@@ -15575,8 +15688,12 @@ export default {
           }
         }
 
-        if (foundTvRoom) {
+        const deletedTvGetIds = await getDeletedMediaRoomIds(env);
+        if (foundTvRoom && !deletedTvGetIds.has(String(foundTvRoom.roomId))) {
           return json({ success: true, room: foundTvRoom });
+        }
+        if (deletedTvGetIds.has("__all_tv__") || (resolvedTvId && deletedTvGetIds.has(resolvedTvId))) {
+          return json({ success: false, error: "الغرفة محذوفة" }, 404);
         }
 
         const adminTvMedia = await listAdminRoomMedia(env, "tv").catch(() => []);
@@ -15588,8 +15705,10 @@ export default {
             : (firstRec?.stream_url ? { streamUrl: firstRec.stream_url, title: firstRec.title } : undefined)
         );
         const matched = officialRooms.find((r) =>
-          (resolvedTvId && r.roomId === resolvedTvId) ||
-          (rawCode && r.roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() === rawCode)
+          !deletedTvGetIds.has(r.roomId) && (
+            (resolvedTvId && r.roomId === resolvedTvId) ||
+            (rawCode && r.roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() === rawCode)
+          )
         );
         if (matched) {
           return json({ success: true, room: matched });
@@ -15634,15 +15753,17 @@ export default {
             }
           } catch (e) {}
         }
-        if (rooms.length === 0) {
+        const deletedTvAllIds = await getDeletedMediaRoomIds(env);
+        const filteredTvAll = rooms.filter((r) => r?.roomId && !deletedTvAllIds.has(String(r.roomId)));
+        if (filteredTvAll.length === 0 && !deletedTvAllIds.has("__all_tv__")) {
           for (const oRoom of getOfficialTvRooms()) {
-            if (!seenIds.has(oRoom.roomId)) {
+            if (!seenIds.has(oRoom.roomId) && !deletedTvAllIds.has(oRoom.roomId)) {
               seenIds.add(oRoom.roomId);
-              rooms.push(oRoom);
+              filteredTvAll.push(oRoom);
             }
           }
         }
-        return json(rooms);
+        return json(filteredTvAll);
       }
 
       if ((url.pathname === "/api/tv/rooms/verify" || url.pathname === "/tv/rooms/verify") && method === "GET") {
@@ -15685,9 +15806,12 @@ export default {
             try { return json({ success: true, ...JSON.parse(rRaw) }); } catch (_) {}
           }
         }
+        const deletedTvVerifyIds = await getDeletedMediaRoomIds(env);
         const matchedOfficial = getOfficialTvRooms().find((r) =>
-          (resolvedTvId && r.roomId === resolvedTvId) ||
-          (rawCode && r.roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() === rawCode)
+          !deletedTvVerifyIds.has("__all_tv__") && !deletedTvVerifyIds.has(r.roomId) && (
+            (resolvedTvId && r.roomId === resolvedTvId) ||
+            (rawCode && r.roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() === rawCode)
+          )
         );
         if (matchedOfficial) {
           return json({ success: true, ...matchedOfficial });
@@ -15755,18 +15879,60 @@ export default {
         return json({ success: true });
       }
 
-      // Delete TV Room (Authorized for Room Host OR Admin/Owner; terminates active WS session)
-      if ((url.pathname === "/api/tv/rooms/delete" || url.pathname === "/tv/rooms/delete") && method === "POST") {
+      // Delete TV Room (or deleteAll for admin; persists R2/KV tombstones so rooms never resurrect)
+      if ((url.pathname === "/api/tv/rooms/delete" || url.pathname === "/tv/rooms/delete" || url.pathname === "/api/tv/rooms/delete-all") && method === "POST") {
         if (env.DB) await ensureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) return json({ success: false, error: "Unauthorized" }, 401);
         const body: any = await request.json().catch(() => ({}));
-        const roomId = String(body.roomId || "").trim();
-        if (!roomId) return json({ success: false, error: "roomId is required" }, 400);
-
+        const isDeleteAll = url.pathname.endsWith("/delete-all") || body.deleteAll === true || String(body.roomId || "").trim() === "*";
         const isAdminCaller =
           normalizeUserRole(auth.role, auth.email, auth.username) === "admin" ||
           (await checkAdminAuthorized(auth)).allowed;
+
+        if (isDeleteAll) {
+          if (!isAdminCaller) {
+            return json({ success: false, error: "Forbidden: Only admin can delete all rooms" }, 403);
+          }
+          const idsToTombstone = new Set<string>(["__all_tv__", ...getOfficialTvRooms().map((r) => r.roomId)]);
+          if (env.DB) {
+            try {
+              const rows = await env.DB.prepare(`SELECT room_id FROM media_rooms WHERE room_type = 'tv'`).all();
+              for (const r of (rows?.results || []) as any[]) {
+                if (r?.room_id) idsToTombstone.add(String(r.room_id));
+              }
+              await env.DB.prepare(`DELETE FROM room_invites WHERE room_id IN (SELECT room_id FROM media_rooms WHERE room_type = 'tv')`).run().catch(() => {});
+              await env.DB.prepare(`DELETE FROM media_rooms WHERE room_type = 'tv'`).run();
+            } catch (_) {}
+          }
+          if (env.SESSIONS) {
+            try {
+              for (const key of ["tv_public_rooms", "tv_all_rooms"]) {
+                const raw = await env.SESSIONS.get(key);
+                if (raw) {
+                  for (const id of JSON.parse(raw)) {
+                    if (id) {
+                      idsToTombstone.add(String(id));
+                      await env.SESSIONS.delete(`tv_room:${id}`).catch(() => {});
+                    }
+                  }
+                }
+                await safeKvPut(env, key, "[]", { expirationTtl: 86400 });
+              }
+            } catch (_) {}
+          }
+          await markMediaRoomsDeleted(env, Array.from(idsToTombstone));
+          for (const rid of idsToTombstone) {
+            if (rid === "__all_tv__") continue;
+            try {
+              await env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName(rid)).fetch("https://room-internal/room-closed", { method: "POST" });
+            } catch (_) {}
+          }
+          return json({ success: true, deletedAll: true, count: idsToTombstone.size - 1 });
+        }
+
+        const roomId = String(body.roomId || "").trim();
+        if (!roomId) return json({ success: false, error: "roomId is required" }, 400);
 
         let roomHostId = "";
         let roomHostName = "";
@@ -15840,6 +16006,7 @@ export default {
             }
           } catch (_) {}
         }
+        await markMediaRoomsDeleted(env, [roomId]);
         try {
           const doId = env.CHAT_ROOM.idFromName(roomId);
           const doStub = env.CHAT_ROOM.get(doId);
@@ -16562,6 +16729,7 @@ export default {
               logo: String(first.logo || first.poster || "")
             })[0];
             if (officialTv) {
+              await unmarkMediaRoomsDeleted(env, ["__all_tv__", officialTv.roomId]);
               if (env.DB) {
                 await env.DB.prepare(
                   `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
@@ -16583,6 +16751,7 @@ export default {
           if (sUrl) {
             const officialMov = getOfficialMoviesRooms({ streamUrl: sUrl, title: mTitle, poster })[0];
             if (officialMov) {
+              await unmarkMediaRoomsDeleted(env, ["__all_movies__", officialMov.roomId]);
               if (env.DB) {
                 await env.DB.prepare(
                   `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)

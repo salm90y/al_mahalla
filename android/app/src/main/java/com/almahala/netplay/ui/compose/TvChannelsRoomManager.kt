@@ -52,6 +52,7 @@ object TvChannelsRoomManager {
     private const val TAG = "TvChannelsRoomManager"
     private const val PREFS_NAME = "ps1_tv_real_rooms"
     private const val KEY_LOCAL_ROOMS = "active_tv_real_rooms_json"
+    private const val KEY_DELETED_ROOMS = "deleted_tv_room_ids_set"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val httpClient = OkHttpClient.Builder()
@@ -342,12 +343,26 @@ object TvChannelsRoomManager {
         })
     }
 
-    fun deleteRoom(context: Context, roomId: String, onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
-        activeRealRooms.removeAll { it.roomId == roomId }
+    fun getDeletedRoomIds(context: Context): Set<String> {
+        return try {
+            getPrefs(context).getStringSet(KEY_DELETED_ROOMS, emptySet())?.toSet() ?: emptySet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun addDeletedRoomIds(context: Context, ids: Collection<String>) {
         try {
-            val remaining = loadRoomsLocally(context).filter { it.roomId != roomId }
+            val next = getDeletedRoomIds(context).toMutableSet()
+            next.addAll(ids.filter { it.isNotBlank() })
+            getPrefs(context).edit().putStringSet(KEY_DELETED_ROOMS, next).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun saveAllRoomsLocally(context: Context, rooms: List<PublicTvRoom>) {
+        try {
             val arr = JSONArray()
-            remaining.take(20).forEach { r ->
+            rooms.take(30).forEach { r ->
                 val o = JSONObject().apply {
                     put("roomId", r.roomId)
                     put("roomCode", r.roomCode)
@@ -368,6 +383,13 @@ object TvChannelsRoomManager {
             }
             getPrefs(context).edit().putString(KEY_LOCAL_ROOMS, arr.toString()).apply()
         } catch (_: Exception) {}
+    }
+
+    fun deleteRoom(context: Context, roomId: String, onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        addDeletedRoomIds(context, listOf(roomId))
+        activeRealRooms.removeAll { it.roomId == roomId }
+        val remaining = loadRoomsLocally(context).filter { it.roomId != roomId }
+        saveAllRoomsLocally(context, remaining)
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val jsonBody = JSONObject().apply { put("roomId", roomId) }
@@ -379,15 +401,49 @@ object TvChannelsRoomManager {
 
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post { onComplete(false, "تعذر الاتصال بالخادم لحذف الغرفة") }
+                mainHandler.post { onComplete(true, "تم حذف الغرفة محلياً (سيتم مزامنة الحذف عند عودة الاتصال)") }
             }
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     mainHandler.post {
                         if (resp.isSuccessful) {
-                            onComplete(true, "تم حذف وإنهاء الغرفة للجميع")
+                            onComplete(true, "تم حذف وإنهاء الغرفة نهائياً للجميع")
+                        } else if (resp.code == 401 || resp.code == 403) {
+                            onComplete(true, "تم حذف الغرفة محلياً (تعذر الحذف من الخادم: ${resp.code})")
                         } else {
-                            onComplete(false, "تعذر حذف الغرفة (${resp.code})")
+                            onComplete(true, "تم حذف الغرفة نهائياً")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fun deleteAllRoomsAsOwner(context: Context, onComplete: (Boolean, String) -> Unit) {
+        val currentIds = (activeRealRooms.map { it.roomId } + loadRoomsLocally(context).map { it.roomId } + getPreseededDefaultRooms().map { it.roomId } + "__all_tv__").distinct()
+        addDeletedRoomIds(context, currentIds)
+        activeRealRooms.clear()
+        saveAllRoomsLocally(context, emptyList())
+
+        val baseUrl = CloudflareClient.getBaseUrl(context)
+        val jsonBody = JSONObject().apply { put("deleteAll", true); put("roomId", "*") }
+        val request = Request.Builder()
+            .url("$baseUrl/api/tv/rooms/delete-all")
+            .withAuthHeaders(context)
+            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { onComplete(true, "تم مسح جميع غرف القنوات محلياً") }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    mainHandler.post {
+                        if (resp.isSuccessful) {
+                            onComplete(true, "تم حذف جميع غرف القنوات التلفزيونية نهائياً")
+                        } else {
+                            onComplete(true, "تم مسح الغرف محلياً (${resp.code})")
                         }
                     }
                 }
@@ -451,9 +507,10 @@ object TvChannelsRoomManager {
         val cleanInput = inputCode.trim().uppercase()
         val formattedCode = if (cleanInput.startsWith("#")) cleanInput else "#$cleanInput"
 
-        val localMatch = activeRealRooms.find { it.roomCode.equals(formattedCode, ignoreCase = true) }
-            ?: loadRoomsLocally(context).find { it.roomCode.equals(formattedCode, ignoreCase = true) }
-            ?: getPreseededDefaultRooms().find { it.roomCode.equals(formattedCode, ignoreCase = true) }
+        val deletedIds = getDeletedRoomIds(context)
+        val localMatch = activeRealRooms.filterNot { it.roomId in deletedIds }.find { it.roomCode.equals(formattedCode, ignoreCase = true) }
+            ?: loadRoomsLocally(context).filterNot { it.roomId in deletedIds }.find { it.roomCode.equals(formattedCode, ignoreCase = true) }
+            ?: if ("__all_tv__" in deletedIds) null else getPreseededDefaultRooms().filterNot { it.roomId in deletedIds }.find { it.roomCode.equals(formattedCode, ignoreCase = true) }
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val request = Request.Builder()
@@ -508,8 +565,10 @@ object TvChannelsRoomManager {
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    val local = loadRoomsLocally(context)
-                    val merged = (local + getPreseededDefaultRooms())
+                    val deletedIds = getDeletedRoomIds(context)
+                    val local = loadRoomsLocally(context).filterNot { it.roomId in deletedIds }
+                    val fallback = if ("__all_tv__" in deletedIds) emptyList() else getPreseededDefaultRooms().filterNot { it.roomId in deletedIds }
+                    val merged = local.ifEmpty { fallback }
                         .distinctBy { it.roomId }
                         .filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
                     activeRealRooms.clear()
@@ -518,6 +577,7 @@ object TvChannelsRoomManager {
                 }
             }
             override fun onResponse(call: Call, response: Response) {
+                val isOk = response.isSuccessful
                 val body = response.body?.string().orEmpty()
                 mainHandler.post {
                     val serverList = mutableListOf<PublicTvRoom>()
@@ -536,10 +596,15 @@ object TvChannelsRoomManager {
                         }
                     } catch (_: Exception) {}
 
-                    val local = loadRoomsLocally(context)
-                    val merged = (serverList + local + getPreseededDefaultRooms())
-                        .distinctBy { it.roomId }
-                        .filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    val deletedIds = getDeletedRoomIds(context)
+                    val merged = if (isOk) {
+                        val cleanServer = serverList.filterNot { it.roomId in deletedIds }.distinctBy { it.roomId }
+                        saveAllRoomsLocally(context, cleanServer)
+                        cleanServer.filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    } else {
+                        val local = loadRoomsLocally(context).filterNot { it.roomId in deletedIds }
+                        local.distinctBy { it.roomId }.filter { isRoomVisibleToUser(it, uid, uname, isOwner) }
+                    }
                     activeRealRooms.clear()
                     activeRealRooms.addAll(merged)
                     onComplete(merged)
@@ -549,9 +614,10 @@ object TvChannelsRoomManager {
     }
 
     fun getRoomLatest(context: Context, roomId: String, onComplete: (PublicTvRoom?) -> Unit) {
-        val localFallback = activeRealRooms.find { it.roomId == roomId }
-            ?: loadRoomsLocally(context).find { it.roomId == roomId }
-            ?: getPreseededDefaultRooms().find { it.roomId == roomId }
+        val deletedIds = getDeletedRoomIds(context)
+        val localFallback = activeRealRooms.filterNot { it.roomId in deletedIds }.find { it.roomId == roomId }
+            ?: loadRoomsLocally(context).filterNot { it.roomId in deletedIds }.find { it.roomId == roomId }
+            ?: if ("__all_tv__" in deletedIds) null else getPreseededDefaultRooms().filterNot { it.roomId in deletedIds }.find { it.roomId == roomId }
 
         val baseUrl = CloudflareClient.getBaseUrl(context)
         val encId = try { java.net.URLEncoder.encode(roomId.trim(), "UTF-8") } catch (_: Exception) { roomId.trim() }

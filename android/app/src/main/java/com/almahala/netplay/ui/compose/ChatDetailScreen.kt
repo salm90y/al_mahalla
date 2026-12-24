@@ -571,20 +571,23 @@ fun ChatDetailScreen(
         val cached = CloudflareClient.getLocalChatMessages(context, convId)
         if (cached.isNotEmpty()) {
             val fmt = SimpleDateFormat("h:mm a", Locale.getDefault())
-            cached.map { m ->
+            cached.mapNotNull { m ->
                 val rawMedia = m.mediaUrl.ifEmpty { m.content }
-                val content = when (m.type) {
+                val mType = m.type.trim().lowercase()
+                if (mType in setOf("call_ended", "call_declined", "call_accepted", "typing", "presence", "ping", "pong", "system")) return@mapNotNull null
+                if ((mType.isEmpty() || mType == "text") && m.content.isBlank()) return@mapNotNull null
+                val content = when (mType) {
                     "image" -> MessageContent.Photo(listOf(rawMedia))
                     "call", "audio_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = false, statusText = m.content.ifBlank { "مكالمة صوتية" })
                     "video_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = true, statusText = m.content.ifBlank { "مكالمة فيديو" })
                     "file", "audio", "video" -> MessageContent.Document(
-                        name = m.fileName.ifEmpty { m.content.ifBlank { if (m.type == "audio") "رسالة صوتية" else "ملف" } },
-                        size = if (m.type == "audio") (if (m.duration > 0) "${m.duration} ثانية" else "رسالة صوتية") else "ملف",
-                        type = m.type,
+                        name = m.fileName.ifEmpty { m.content.ifBlank { if (mType == "audio") "رسالة صوتية" else "ملف" } },
+                        size = if (mType == "audio") (if (m.duration > 0) "${m.duration} ثانية" else "رسالة صوتية") else "ملف",
+                        type = mType,
                         mediaUrl = m.mediaUrl.ifBlank { rawMedia },
                         durationSec = m.duration
                     )
-                    else -> MessageContent.Text(m.content)
+                    else -> MessageContent.Text(m.content.trim())
                 }
                 val time = fmt.format(Date(m.createdAt))
                 val msgStatus = when (m.msgStatus) {
@@ -723,15 +726,21 @@ fun ChatDetailScreen(
                             if (message.mediaUrl.isNotBlank()) {
                                 CallSignalingManager.markIncomingHandledFromRemote(context, message.mediaUrl)
                             }
+                            return
                         } else if (message.type == "call_accepted") {
                             if (message.mediaUrl.isNotBlank() && CallSignalingManager.globalIncomingCall?.callRoomId == message.mediaUrl) {
                                 CallSignalingManager.globalIncomingCall = null
                                 CallSignalingManager.stopAllSounds(context)
                                 CallSignalingManager.dismissCallNotification(context)
                             }
+                            return
                         }
 
-                        val content = when (message.type) {
+                        val normalizedMsgType = message.type.trim().lowercase()
+                        if (normalizedMsgType in setOf("typing", "presence", "ping", "pong", "system", "read_receipt", "delivered_receipt")) return
+                        if ((normalizedMsgType.isEmpty() || normalizedMsgType == "text") && message.content.isBlank()) return
+
+                        val content = when (normalizedMsgType) {
                             "image" -> MessageContent.Photo(listOf(message.mediaUrl.ifBlank { message.content }))
                             "call", "audio_call" -> MessageContent.Call(
                                 message.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" },
@@ -752,13 +761,13 @@ fun ChatDetailScreen(
                                 )
                             }
                             "file", "audio", "video" -> MessageContent.Document(
-                                name = message.fileName.ifEmpty { message.content.ifBlank { if (message.type == "audio") "رسالة صوتية" else "ملف" } },
-                                size = if (message.type == "audio") (if (message.duration > 0) "${message.duration} ثانية" else "رسالة صوتية") else "ملف",
-                                type = message.type,
+                                name = message.fileName.ifEmpty { message.content.ifBlank { if (normalizedMsgType == "audio") "رسالة صوتية" else "ملف" } },
+                                size = if (normalizedMsgType == "audio") (if (message.duration > 0) "${message.duration} ثانية" else "رسالة صوتية") else "ملف",
+                                type = normalizedMsgType,
                                 mediaUrl = message.mediaUrl,
                                 durationSec = message.duration
                             )
-                            else -> MessageContent.Text(message.content)
+                            else -> MessageContent.Text(message.content.trim())
                         }
                         if (message.type == "image" && message.mediaUrl.isNotBlank()) {
                             ensureMediaCachedLocally(context, message.mediaUrl, message.id)
@@ -1024,7 +1033,10 @@ fun ChatDetailScreen(
                                 val currentPhotoMap = snapshotMessages.associate { curr ->
                                     curr.id to (curr.content as? MessageContent.Photo)?.urls?.firstOrNull()
                                 }
-                                val mapped = loaded.map { m ->
+                                val mapped = loaded.mapNotNull { m ->
+                                    val mType = m.type.trim().lowercase()
+                                    if (mType in setOf("call_ended", "call_declined", "call_accepted", "typing", "presence", "ping", "pong", "system")) return@mapNotNull null
+                                    if ((mType.isEmpty() || mType == "text") && m.content.isBlank()) return@mapNotNull null
                                     val existingLocal = currentPhotoMap[m.id]
                                     val cachedLocalPath = ChatMediaCache.get(context, m.id)
                                         ?: ChatMediaCache.get(context, m.mediaUrl)
@@ -1042,7 +1054,7 @@ fun ChatDetailScreen(
                                         localFileCandidate3 != null && localFileCandidate3.exists() && localFileCandidate3.length() > 0 -> localFileCandidate3.absolutePath
                                         else -> m.mediaUrl.ifEmpty { m.content }
                                     }
-                                    val content = when (m.type) {
+                                    val content = when (mType) {
                                         "image" -> MessageContent.Photo(listOf(localPath))
                                         "call", "audio_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = false, statusText = m.content.ifBlank { "مكالمة صوتية" })
                                         "video_call" -> MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = true, statusText = m.content.ifBlank { "مكالمة فيديو" })
@@ -1051,13 +1063,13 @@ fun ChatDetailScreen(
                                             MessageContent.Call(m.mediaUrl.ifBlank { "call_${listOf(myId, effectiveTargetId).sorted().joinToString("_")}" }, isVideo = isVid, statusText = m.content.ifBlank { if (isVid) "مكالمة فيديو" else "مكالمة صوتية" })
                                         }
                                         "file", "audio", "video" -> MessageContent.Document(
-                                            name = m.fileName.ifEmpty { m.content.ifBlank { if (m.type == "audio") "رسالة صوتية" else "ملف" } },
-                                            size = if (m.type == "audio") (if (m.duration > 0) "${m.duration} ثانية" else "رسالة صوتية") else "ملف",
-                                            type = m.type,
+                                            name = m.fileName.ifEmpty { m.content.ifBlank { if (mType == "audio") "رسالة صوتية" else "ملف" } },
+                                            size = if (mType == "audio") (if (m.duration > 0) "${m.duration} ثانية" else "رسالة صوتية") else "ملف",
+                                            type = mType,
                                             mediaUrl = localPath.ifBlank { m.mediaUrl },
                                             durationSec = m.duration
                                         )
-                                        else -> MessageContent.Text(m.content)
+                                        else -> MessageContent.Text(m.content.trim())
                                     }
                                     val time = timeFormatter.format(Date(m.createdAt))
                                     val msgStatus = when (m.msgStatus) {
@@ -1712,7 +1724,7 @@ fun ChatDetailScreen(
                         .padding(vertical = if (isSelected) 2.dp else 0.dp)
                 ) {
                     when (message.content) {
-                        is MessageContent.Text -> TextBubble(
+                        is MessageContent.Text -> if (message.content.text.isNotBlank()) TextBubble(
                             text = message.content.text,
                             timestamp = message.timestamp,
                             isOutgoing = message.isOutgoing,

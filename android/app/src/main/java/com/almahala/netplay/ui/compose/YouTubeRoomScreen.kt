@@ -3968,7 +3968,7 @@ window.__almahalaEmbedLoaded=true;
                                             locallyFocusedEntry,
                                             Modifier
                                                 .fillMaxWidth()
-                                                .height(206.dp),
+                                                .height(228.dp),
                                             true
                                         )
                                         val restLocalEntries = allCameraEntries.filterNot {
@@ -3982,7 +3982,7 @@ window.__almahalaEmbedLoaded=true;
                                                 items(restLocalEntries, key = { it.id.lowercase() }) { subEntry ->
                                                     renderCameraSlot(
                                                         subEntry,
-                                                        Modifier.size(width = 114.dp, height = 92.dp),
+                                                        Modifier.size(width = 104.dp, height = 114.dp),
                                                         false
                                                     )
                                                 }
@@ -3995,7 +3995,7 @@ window.__almahalaEmbedLoaded=true;
                                                     allCameraEntries[0],
                                                     Modifier
                                                         .fillMaxWidth()
-                                                        .height(184.dp),
+                                                        .height(216.dp),
                                                     true
                                                 )
                                             }
@@ -4007,7 +4007,7 @@ window.__almahalaEmbedLoaded=true;
                                                     items(allCameraEntries.drop(1), key = { it.id.lowercase() }) { subEntry ->
                                                         renderCameraSlot(
                                                             subEntry,
-                                                            Modifier.size(width = 116.dp, height = 94.dp),
+                                                            Modifier.size(width = 104.dp, height = 114.dp),
                                                             false
                                                         )
                                                     }
@@ -4027,7 +4027,7 @@ window.__almahalaEmbedLoaded=true;
                                                             topEntry,
                                                             Modifier
                                                                 .weight(1f)
-                                                                .height(158.dp),
+                                                                .height(186.dp),
                                                             true
                                                         )
                                                     }
@@ -4044,7 +4044,7 @@ window.__almahalaEmbedLoaded=true;
                                                     items(restEntries, key = { it.id.lowercase() }) { subEntry ->
                                                         renderCameraSlot(
                                                             subEntry,
-                                                            Modifier.size(width = 114.dp, height = 92.dp),
+                                                            Modifier.size(width = 104.dp, height = 114.dp),
                                                             false
                                                         )
                                                     }
@@ -4057,7 +4057,7 @@ window.__almahalaEmbedLoaded=true;
                                                     entry,
                                                     Modifier
                                                         .fillMaxWidth()
-                                                        .height(172.dp),
+                                                        .height(216.dp),
                                                     true
                                                 )
                                             }
@@ -4073,7 +4073,7 @@ window.__almahalaEmbedLoaded=true;
                                                             smallEntry,
                                                             Modifier
                                                                 .weight(1f)
-                                                                .height(104.dp),
+                                                                .height(128.dp),
                                                             false
                                                         )
                                                     }
@@ -6170,23 +6170,28 @@ internal fun YouTubeCameraTileWithVoiceBar(
     }
     val hasProfilePhoto = resolvedAvatarModel.toString().isNotBlank()
 
+    val cameraAspectRatio = if (boxShape == CircleShape) 1f else 0.75f
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Main Camera Frame
+        // Main Camera Frame — tightly hugs the phone portrait feed with zero gap and a thin border
         Box(
             modifier = Modifier
-                .weight(1f)
+                .weight(1f, fill = false)
                 .fillMaxHeight()
-                .shadow(if (isCamActive) 4.dp else 1.dp, boxShape)
+                .aspectRatio(cameraAspectRatio, matchHeightConstraintsFirst = true)
                 .clip(boxShape)
                 .background(
                     if (isCamActive) Color(0xFF090E1A)
                     else if (isDark) DarkSurface else Color(0xFFF1F5F9)
                 )
-                .border(if (isActiveSpeaking || isCamActive) 2.dp else 1.dp, borderColor, boxShape)
+                .border(
+                    width = if (isActiveSpeaking) 1.5.dp else if (isCamActive) 1.dp else 0.8.dp,
+                    color = borderColor,
+                    shape = boxShape
+                )
                 .clickable(enabled = isMe && isLocalCameraOn) {
                     onFlipLocalCamera()
                 },
@@ -6391,10 +6396,10 @@ internal fun YouTubeCameraTileWithVoiceBar(
         // Side Vertical Voice Meter + Mute Button directly beneath it
         Column(
             modifier = Modifier
-                .width(if (isLarge) 24.dp else 20.dp)
+                .width(if (isLarge) 20.dp else 16.dp)
                 .fillMaxHeight(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             YouTubeVerticalVoiceMeter(
                 isSpeaking = isActiveSpeaking,
