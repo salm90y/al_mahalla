@@ -110,6 +110,7 @@ static std::vector<uint32_t> g_src_rgba_scratch;
 static std::atomic<uint16_t> g_p1_input_mask{0};
 static std::atomic<uint16_t> g_p2_input_mask{0};
 static double g_core_sample_rate = 44100.0;
+static std::atomic<double> g_core_fps{60.0};
 static double g_resample_phase = 0.0;
 static int16_t g_last_l = 0;
 static int16_t g_last_r = 0;
@@ -1488,7 +1489,7 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "TV (RGB)";
                 return true;
             }
-            // PPSSPP (PSP) options
+            // PPSSPP (PSP) options — keep exact 1.0x real-time pacing (prevent football/sports games running fast!)
             if (strcmp(var->key, "ppsspp_rendering_mode") == 0) {
                 var->value = "buffered";
                 return true;
@@ -1498,8 +1499,20 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = (qm >= 2) ? "1440x816" : ((qm == 1) ? "960x544" : "480x272");
                 return true;
             }
-            if (strcmp(var->key, "ppsspp_auto_frameskip") == 0 || strcmp(var->key, "ppsspp_fast_memory") == 0 || strcmp(var->key, "ppsspp_separate_io_thread") == 0) {
+            if (strcmp(var->key, "ppsspp_fast_memory") == 0 ||
+                strcmp(var->key, "ppsspp_separate_io_thread") == 0 ||
+                strcmp(var->key, "ppsspp_ignore_bad_memory_access") == 0) {
                 var->value = "enabled";
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_auto_frameskip") == 0 ||
+                strcmp(var->key, "ppsspp_force_max_fps") == 0 ||
+                strcmp(var->key, "ppsspp_frame_duplication") == 0) {
+                var->value = "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_locked_cpu_speed") == 0) {
+                var->value = "off";
                 return true;
             }
             if (strcmp(var->key, "ppsspp_cpu_core") == 0) {
@@ -1529,6 +1542,9 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
             const auto *av = static_cast<const retro_system_av_info *>(data);
             if (av) {
                 update_core_geometry(&av->geometry);
+                if (av->timing.fps >= 20.0 && av->timing.fps <= 65.0) {
+                    g_core_fps.store(av->timing.fps, std::memory_order_relaxed);
+                }
                 if (av->timing.sample_rate >= 8000.0 && av->timing.sample_rate <= 96000.0) {
                     std::lock_guard<std::mutex> lock(g_audio_mutex);
                     g_core_sample_rate = av->timing.sample_rate;
@@ -1745,6 +1761,9 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
             retro_system_av_info av{};
             get_av_info(&av);
             update_core_geometry(&av.geometry);
+            if (av.timing.fps >= 20.0 && av.timing.fps <= 65.0) {
+                g_core_fps.store(av.timing.fps, std::memory_order_relaxed);
+            }
             if (av.timing.sample_rate >= 8000.0 && av.timing.sample_rate <= 96000.0) {
                 std::lock_guard<std::mutex> aLock(g_audio_mutex);
                 g_core_sample_rate = av.timing.sample_rate;
@@ -1795,6 +1814,7 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_core_initialized = false;
         g_is_genesis_core = false;
         g_is_psp_core = false;
+        g_core_fps.store(60.0, std::memory_order_relaxed);
         g_core_aspect_ratio = 0.0f;
         g_hw_expected_w = 0;
         g_hw_expected_h = 0;
@@ -1975,6 +1995,12 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
         g_last_window_format = -1;
         LOGI("Video quality updated: %d (0=Standard, 1=HD Sharp 2x, 2=Ultra Scale2x/High-Res)", qm);
     }
+}
+
+JNIEXPORT jdouble JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeGetCoreFps(JNIEnv *, jobject) {
+    const double fps = g_core_fps.load(std::memory_order_relaxed);
+    if (fps >= 20.0 && fps <= 65.0) return fps;
+    return g_is_psp_core ? 59.94 : 60.0;
 }
 
 } // extern "C"

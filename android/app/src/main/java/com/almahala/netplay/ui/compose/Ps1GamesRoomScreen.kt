@@ -1,6 +1,10 @@
 package com.almahala.netplay.ui.compose
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.media.MediaRecorder
 import android.net.Uri
@@ -12,6 +16,7 @@ import android.os.HandlerThread
 import android.os.Process
 import android.util.Base64
 import android.view.PixelCopy
+import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -21,6 +26,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -72,7 +79,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.UserManager
@@ -232,6 +243,7 @@ fun Ps1GamesRoomScreen(
     }
     var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
     var isFullscreenPlay by remember(roomId) { mutableStateOf(false) }
+    var showFullscreenSocialHud by remember(roomId) { mutableStateOf(true) }
     var isRoomDisposed by remember(roomId) { mutableStateOf(false) }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
     var isDownloadCatalogOpen by remember { mutableStateOf(false) }
@@ -312,7 +324,37 @@ fun Ps1GamesRoomScreen(
         runningGameIdRef.set(runningGameId.orEmpty())
     }
 
-    // Dedicated real-time 60 FPS emulation thread with Host clock lock, Pause lock & dual P1/P2 input relay
+    // Auto-rotate to landscape when fullscreen play is active, and cleanly restore portrait on exit/dispose
+    DisposableEffect(isFullscreenPlay, isGameRunning) {
+        val activity = findActivityForOrientation(context)
+        val shouldRotate = isFullscreenPlay && isGameRunning
+        if (shouldRotate && activity != null) {
+            runCatching {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                val win = activity.window
+                if (win != null) {
+                    WindowCompat.getInsetsController(win, win.decorView).apply {
+                        systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        hide(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            }
+            onDispose {
+                runCatching {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    val win = activity.window
+                    if (win != null) {
+                        WindowCompat.getInsetsController(win, win.decorView)
+                            .show(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            }
+        } else {
+            onDispose { }
+        }
+    }
+
+    // Dedicated real-time core-FPS-locked emulation thread (fixes PAL/NTSC 50/60 Hz & eliminates catch-up bursts)
     DisposableEffect(isGameRunning) {
         if (!isGameRunning) {
             isEmuLoopAliveRef.set(false)
@@ -321,7 +363,9 @@ fun Ps1GamesRoomScreen(
         isEmuLoopAliveRef.set(true)
         val emuThread = Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-            val frameNanos = 16_666_667L
+            var coreFps = NativeCoreBridge.safeGetCoreFps().coerceIn(24.0, 60.1)
+            var frameNanos = (1_000_000_000.0 / coreFps).toLong()
+            var fpsRefreshCounter = 0
             var nextFrame = System.nanoTime()
             var lastSentMask = -1
             var heartbeatTick = 0L
@@ -338,6 +382,17 @@ fun Ps1GamesRoomScreen(
                     continue
                 }
 
+                // Periodically refresh core FPS (handles cores that finalize PAL 50Hz / NTSC 59.94Hz after boot)
+                if (++fpsRefreshCounter >= 30) {
+                    fpsRefreshCounter = 0
+                    val freshFps = NativeCoreBridge.safeGetCoreFps().coerceIn(24.0, 60.1)
+                    if (kotlin.math.abs(freshFps - coreFps) > 0.25) {
+                        coreFps = freshFps
+                        frameNanos = (1_000_000_000.0 / coreFps).toLong()
+                        nextFrame = System.nanoTime()
+                    }
+                }
+
                 val isAuthoritativeHost = isHostRef.get()
                 val localFrameBefore = emuFrameCounter.get()
                 val remoteHostFrame = hostFrameRef.get()
@@ -346,7 +401,7 @@ fun Ps1GamesRoomScreen(
                 if (!isAuthoritativeHost && remoteHostFrame > 0L && remoteHostAtMs > 0L) {
                     // Smooth time-extrapolated Host clock (eliminates stop-and-go freezing between heartbeats!)
                     val elapsedSinceHeartbeatMs = (System.currentTimeMillis() - remoteHostAtMs).coerceIn(0L, 1200L)
-                    val estimatedHostFrame = remoteHostFrame + (elapsedSinceHeartbeatMs * 60L) / 1000L
+                    val estimatedHostFrame = remoteHostFrame + ((elapsedSinceHeartbeatMs * coreFps) / 1000.0).toLong()
                     val drift = localFrameBefore - estimatedHostFrame
                     when {
                         drift > 200L -> {
@@ -421,7 +476,8 @@ fun Ps1GamesRoomScreen(
                 val remaining = nextFrame - System.nanoTime()
                 if (remaining > 500_000L) {
                     LockSupport.parkNanos(remaining)
-                } else if (remaining < -80_000_000L) {
+                } else if (remaining < -frameNanos) {
+                    // Reset clock immediately on lag so the emulator never fires fast-forward catch-up bursts
                     nextFrame = System.nanoTime()
                 }
             }
@@ -2636,7 +2692,7 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Fullscreen Game Display with Multi-Console Touch Controller Overlay (toggleable via showTouchControls)
+    // Fullscreen Game Display with Multi-Console Touch Controller Overlay & Hideable Social HUD
     if (isFullscreenPlay && isGameRunning) {
         Dialog(
             onDismissRequest = {
@@ -2647,9 +2703,25 @@ fun Ps1GamesRoomScreen(
             },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
                 securePolicy = AppSettingsManager.composeRoomSecurePolicy()
             )
         ) {
+            // Also keep the Dialog window itself fully immersive in landscape
+            val dialogView = LocalView.current
+            DisposableEffect(dialogView) {
+                runCatching {
+                    val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                    if (dialogWindow != null) {
+                        WindowCompat.getInsetsController(dialogWindow, dialogWindow.decorView).apply {
+                            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                            hide(WindowInsetsCompat.Type.systemBars())
+                        }
+                    }
+                }
+                onDispose { }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2730,6 +2802,26 @@ fun Ps1GamesRoomScreen(
                         Spacer(modifier = Modifier.weight(1f))
                     }
 
+                    // Toggle fullscreen social HUD (speakers, mini cameras, soft chat)
+                    Surface(
+                        shape = CircleShape,
+                        color = if (showFullscreenSocialHud) Color(0xFF2563EB).copy(alpha = 0.80f) else Color(0xFF0F172A).copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable { showFullscreenSocialHud = !showFullscreenSocialHud }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (showFullscreenSocialHud) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                contentDescription = if (showFullscreenSocialHud) "إخفاء المتواجدين والدردشة" else "إظهار المتواجدين والدردشة",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
                     // Toggle overlay visibility quickly
                     Surface(
                         shape = CircleShape,
@@ -2753,6 +2845,24 @@ fun Ps1GamesRoomScreen(
                             Icon(Icons.Default.Gamepad, contentDescription = "أزرار التحكم", tint = Color.White, modifier = Modifier.size(17.dp))
                         }
                     }
+                }
+
+                // Hideable Social HUD on the opposite top corner: voice pills (blue speaking / yellow silent), mini cameras, soft chat
+                AnimatedVisibility(
+                    visible = showFullscreenSocialHud,
+                    enter = fadeIn(animationSpec = tween(220)),
+                    exit = fadeOut(animationSpec = tween(180)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 46.dp, end = 10.dp)
+                ) {
+                    FullscreenSocialHudOverlay(
+                        roomUsers = roomUsers,
+                        chatMessages = chatMessages,
+                        currentUserId = currentUserId,
+                        isLocalTalking = isIntercomTalking,
+                        isLocalCameraActive = isCameraActive
+                    )
                 }
 
                 if (showTouchControls) {
@@ -4760,3 +4870,317 @@ private fun Ps1CatalogOverlayDialog(
         }
     }
 }
+
+private fun findActivityForOrientation(context: Context): Activity? {
+    var current: Context? = context
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
+}
+
+private data class HudChatEntry(
+    val msg: YouTubeChatMessage,
+    val expiresAtMs: Long,
+    val fadingOut: Boolean = false
+)
+
+@Composable
+private fun FullscreenSocialHudOverlay(
+    roomUsers: List<YouTubeRoomUser>,
+    chatMessages: List<YouTubeChatMessage>,
+    currentUserId: String,
+    isLocalTalking: Boolean,
+    isLocalCameraActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
+
+    // Track recent non-system chat messages and softly fade them out after 10 seconds
+    val recentHudChats = remember { mutableStateListOf<HudChatEntry>() }
+    val seenMessageIds = remember { mutableSetOf<String>() }
+    val latestMsgId = chatMessages.lastOrNull()?.id
+    LaunchedEffect(chatMessages.size, latestMsgId) {
+        val now = System.currentTimeMillis()
+        // On first mount, seed seen IDs so old history doesn't spam fullscreen on entry
+        if (seenMessageIds.isEmpty()) {
+            chatMessages.forEach { seenMessageIds.add(it.id) }
+            return@LaunchedEffect
+        }
+        var addedAny = false
+        for (m in chatMessages.takeLast(6)) {
+            if (seenMessageIds.add(m.id)) {
+                if (!m.id.startsWith("sys_") && m.text.isNotBlank()) {
+                    recentHudChats.add(HudChatEntry(msg = m, expiresAtMs = now + 10_000L))
+                    addedAny = true
+                }
+            }
+        }
+        if (addedAny) {
+            while (recentHudChats.size > 3) {
+                recentHudChats.removeAt(0)
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(400L)
+            if (recentHudChats.isEmpty()) continue
+            val now = System.currentTimeMillis()
+            for (i in recentHudChats.indices) {
+                val item = recentHudChats[i]
+                if (!item.fadingOut && item.expiresAtMs - now <= 450L) {
+                    recentHudChats[i] = item.copy(fadingOut = true)
+                }
+            }
+            recentHudChats.removeAll { it.expiresAtMs <= now }
+        }
+    }
+
+    val speakingBlue = Color(0xFF3B82F6)
+    val speakingBlueBg = Color(0xCC1E3A8A)
+    val silentYellow = Color(0xFFFACC15)
+    val silentYellowBg = Color(0xB3422006)
+
+    val sortedUsers = remember(roomUsers.toList(), isLocalTalking, currentUserId) {
+        roomUsers.sortedByDescending { u ->
+            val isMe = u.id.equals(currentUserId, ignoreCase = true)
+            if (isMe) (isLocalTalking && !u.isMutedVoice) else (u.isSpeaking && !u.isMutedVoice)
+        }
+    }
+    val activeCameraUsers = remember(roomUsers.toList(), isLocalCameraActive, currentUserId, zegoStreamRev) {
+        roomUsers.filter { u ->
+            val isMe = u.id.equals(currentUserId, ignoreCase = true)
+            if (isMe) isLocalCameraActive
+            else (u.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(u.id))
+        }
+    }
+
+    Column(
+        modifier = modifier.widthIn(max = 186.dp),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        // 1. Voice participants: small avatar + name; BLUE when speaking, YELLOW when silent
+        sortedUsers.take(5).forEach { user ->
+            val isMe = user.id.equals(currentUserId, ignoreCase = true)
+            val isSpeakingNow = if (isMe) (isLocalTalking && !user.isMutedVoice) else (user.isSpeaking && !user.isMutedVoice)
+            val borderCol = if (isSpeakingNow) speakingBlue else silentYellow
+            val bgCol = if (isSpeakingNow) speakingBlueBg else silentYellowBg
+            val avatarModel = remember(user.id, user.name, user.avatarUrl) {
+                CloudflareClient.resolveAvatarModel(context, user.avatarUrl, user.id, user.name)
+            }
+            val hasAvatar = avatarModel.toString().isNotBlank()
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = bgCol,
+                border = BorderStroke(1.2.dp, borderCol)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(user.avatarBg.copy(alpha = 0.85f))
+                            .border(1.dp, borderCol, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = user.name.take(1).ifBlank { "ل" },
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            fontFamily = TajawalFontFamily
+                        )
+                        if (hasAvatar) {
+                            AsyncImage(
+                                model = avatarModel,
+                                contentDescription = user.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = user.name.substringBefore(" ").take(10),
+                        fontSize = 9.5.sp,
+                        fontWeight = if (isSpeakingNow) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSpeakingNow) Color.White else Color(0xFFFEF08A),
+                        fontFamily = TajawalFontFamily,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 76.dp)
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(borderCol, CircleShape)
+                    )
+                }
+            }
+        }
+
+        // 2. Small live camera squares in the same side column
+        if (activeCameraUsers.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(1.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                activeCameraUsers.take(2).forEach { camUser ->
+                    val isMe = camUser.id.equals(currentUserId, ignoreCase = true)
+                    val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice)
+                    val borderCol = if (isSpeakingNow) speakingBlue else silentYellow
+
+                    key(camUser.id) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 62.dp, height = 78.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF090E1A))
+                                .border(1.5.dp, borderCol, RoundedCornerShape(10.dp))
+                        ) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    TextureView(ctx).also { tv ->
+                                        if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                        else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                                    }
+                                },
+                                update = { tv ->
+                                    if (zegoStreamRev >= 0) {
+                                        if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                        else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                                    }
+                                },
+                                onRelease = {
+                                    if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
+                                    else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(Color(0x99000000))
+                                    .padding(horizontal = 3.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = camUser.name.substringBefore(" ").take(8),
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color(0xFFFEF08A),
+                                    fontFamily = TajawalFontFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Soft translucent live chat notifications in the same side column
+        if (recentHudChats.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            recentHudChats.forEach { entry ->
+                val msg = entry.msg
+                val senderRecord = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
+                val senderAvatarModel = remember(senderRecord?.id, msg.sender, senderRecord?.avatarUrl) {
+                    if (senderRecord != null) {
+                        CloudflareClient.resolveAvatarModel(context, senderRecord.avatarUrl, senderRecord.id, senderRecord.name)
+                    } else {
+                        CloudflareClient.resolveAvatarModel(context, "", msg.sender, msg.sender)
+                    }
+                }
+                val hasSenderAvatar = senderAvatarModel.toString().isNotBlank()
+
+                key(msg.id) {
+                    val visState = remember {
+                        androidx.compose.animation.core.MutableTransitionState(false)
+                    }
+                    LaunchedEffect(entry.fadingOut) {
+                        visState.targetState = !entry.fadingOut
+                    }
+                    AnimatedVisibility(
+                        visibleState = visState,
+                        enter = fadeIn(animationSpec = tween(250)),
+                        exit = fadeOut(animationSpec = tween(350))
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0x940F172A),
+                            border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)),
+                            modifier = Modifier.widthIn(max = 182.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(msg.avatarColor.copy(alpha = 0.85f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = msg.sender.take(1).ifBlank { "ع" },
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                    if (hasSenderAvatar) {
+                                        AsyncImage(
+                                            model = senderAvatarModel,
+                                            contentDescription = msg.sender,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = msg.sender.substringBefore(" ").take(12),
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF93C5FD),
+                                        fontFamily = TajawalFontFamily,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = msg.text,
+                                        fontSize = 9.5.sp,
+                                        lineHeight = 12.sp,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        fontFamily = TajawalFontFamily,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

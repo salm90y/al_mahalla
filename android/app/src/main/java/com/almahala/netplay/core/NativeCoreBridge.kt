@@ -46,6 +46,7 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeSetMirrorCaptureEnabled(enabled: Boolean)
     external fun nativeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray?
     external fun nativeSetVideoQuality(qualityMode: Int)
+    external fun nativeGetCoreFps(): Double
 fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
         if (ensureLoaded()) runCatching { nativeSetDirectories(systemPath, savePath) }.getOrElse {
             Log.e(TAG, "nativeSetDirectories failed", it); false
@@ -128,4 +129,9 @@ fun safeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int =
         if (ensureLoaded()) runCatching { nativeSetVideoQuality(qualityMode.coerceIn(0, 2)) }
             .onFailure { Log.e(TAG, "nativeSetVideoQuality failed", it) }
     }
+    fun safeGetCoreFps(): Double =
+        if (libraryLoaded) runCatching {
+            val fps = nativeGetCoreFps()
+            if (fps in 20.0..65.0) fps else 60.0
+        }.getOrDefault(60.0) else 60.0
 }
