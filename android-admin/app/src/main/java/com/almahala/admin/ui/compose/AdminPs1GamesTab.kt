@@ -1,6 +1,9 @@
 package com.almahala.admin.ui.compose
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,16 +29,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.almahala.admin.model.AdminEmulatorItem
 import com.almahala.admin.model.AdminPs1EmulatorConfig
 import com.almahala.admin.model.AdminPs1GameItem
+import com.almahala.admin.model.AdminR2StorageStats
 import com.almahala.admin.model.formatByteSize
 import com.almahala.admin.model.formatTimestampArabic
 import com.almahala.admin.network.AdminApiClient
+import com.almahala.admin.service.AdminUploadForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @Composable
 fun AdminPs1GamesTab(
@@ -93,11 +100,16 @@ fun AdminPs1GamesTab(
     var selectedRomSize by remember { mutableStateOf(0L) }
     var romUrlInput by remember { mutableStateOf("") }
 
-    var isPublishing by remember { mutableStateOf(false) }
-    var progressPct by remember { mutableStateOf(0) }
-    var progressSent by remember { mutableStateOf(0L) }
-    var progressTotal by remember { mutableStateOf(0L) }
-    var progressStage by remember { mutableStateOf("") }
+    val fgUpload by AdminUploadForegroundService.uploadState.collectAsState()
+    val isPublishing = fgUpload.isUploading
+    val progressPct = fgUpload.progressPercent
+    val progressSent = fgUpload.sentBytes
+    val progressTotal = fgUpload.totalBytes
+    val progressStage = fgUpload.stageLabel
+
+    var r2Stats by remember { mutableStateOf<AdminR2StorageStats?>(null) }
+    var isR2Loading by remember { mutableStateOf(false) }
+    var r2Error by remember { mutableStateOf("") }
 
     var deletingGame by remember { mutableStateOf<AdminPs1GameItem?>(null) }
     var selectedStoreFilterPlatform by remember { mutableStateOf("all") }
@@ -106,12 +118,11 @@ fun AdminPs1GamesTab(
     var isScanningBatch by remember { mutableStateOf(false) }
     var batchQueue by remember { mutableStateOf<List<AdminApiClient.BatchDetectedGame>>(emptyList()) }
     var isBatchDialogOpen by remember { mutableStateOf(false) }
-    var isBatchUploading by remember { mutableStateOf(false) }
-    var batchUploadedCount by remember { mutableStateOf(0) }
-    var batchTotalCount by remember { mutableStateOf(0) }
-    var batchCurrentTitle by remember { mutableStateOf("") }
-    var batchCurrentPct by remember { mutableStateOf(0) }
-    var batchFailedCount by remember { mutableStateOf(0) }
+    val isBatchUploading = fgUpload.isUploading && fgUpload.isBatch
+    val batchUploadedCount = fgUpload.queueCompleted
+    val batchTotalCount = fgUpload.queueTotal
+    val batchCurrentTitle = fgUpload.currentTitle
+    val batchCurrentPct = fgUpload.progressPercent
 
     // 0 = Games Catalog, 1 = Emulator & BIOS Settings, 2 = Multi-Emulators Manager
     var activeSubTab by remember { mutableStateOf(0) }
@@ -162,6 +173,20 @@ fun AdminPs1GamesTab(
         }
     }
 
+    fun reloadR2Storage(forceRefresh: Boolean = false) {
+        isR2Loading = true
+        r2Error = ""
+        AdminApiClient.fetchR2StorageStats(context, forceRefresh = forceRefresh) { ok, stats, err ->
+            isR2Loading = false
+            if (ok && stats != null) {
+                r2Stats = stats
+                r2Error = ""
+            } else {
+                r2Error = err ?: "تعذر قراءة مساحة Cloudflare R2"
+            }
+        }
+    }
+
     fun reloadGames() {
         isLoading = true
         gamesError = ""
@@ -176,6 +201,55 @@ fun AdminPs1GamesTab(
                     Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+    }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Upload continues regardless of notification grant */ }
+
+    fun ensureNotificationPermissionForUploads() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+            }
+        }
+    }
+
+    LaunchedEffect(fgUpload.eventSeq) {
+        if (fgUpload.eventSeq <= 0L) return@LaunchedEffect
+        val saved = fgUpload.lastSavedGame
+        if (saved != null) {
+            games = listOf(saved) + games.filterNot { it.id == saved.id }
+        }
+        if (!fgUpload.isUploading && fgUpload.lastFinishedSuccess != null) {
+            val msg = fgUpload.lastFinishedMessage
+            if (fgUpload.lastFinishedSuccess == true) {
+                if (msg.isNotBlank()) lastPublishedMessage = msg
+                if (!fgUpload.isBatch) {
+                    titleInput = ""
+                    autoSuggestedTitle = ""
+                    descInput = ""
+                    selectedCoverUri = null
+                    selectedCoverName = ""
+                    userPickedCoverManually = false
+                    coverUrlInput = ""
+                    selectedRomUri = null
+                    selectedRomName = ""
+                    selectedRomSize = 0L
+                    romUrlInput = ""
+                }
+            }
+            if (msg.isNotBlank()) {
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+            reloadGames()
+            reloadR2Storage(forceRefresh = true)
+            AdminUploadForegroundService.clearLastFinishedNotice()
         }
     }
 
@@ -210,6 +284,7 @@ fun AdminPs1GamesTab(
         reloadGames()
         reloadConfig()
         reloadEmulators()
+        reloadR2Storage(forceRefresh = false)
     }
 
     val biosPicker = rememberLauncherForActivityResult(
@@ -357,59 +432,30 @@ fun AdminPs1GamesTab(
     }
 
     fun startSequentialBatchUpload(itemsToUpload: List<AdminApiClient.BatchDetectedGame>) {
-        if (itemsToUpload.isEmpty() || isBatchUploading) return
-        isBatchUploading = true
-        batchUploadedCount = 0
-        batchFailedCount = 0
-        batchTotalCount = itemsToUpload.size
-        batchCurrentPct = 0
-
-        fun uploadNext(index: Int) {
-            if (index >= itemsToUpload.size) {
-                isBatchUploading = false
-                batchCurrentPct = 100
-                val okCount = batchUploadedCount
-                val failCount = batchFailedCount
-                lastPublishedMessage = if (failCount == 0) {
-                    "تم رفع ونشر $okCount لعبة بنجاح دفعة واحدة وتظهر الآن في المتجر مقسمة حسب كل محاكي!"
-                } else {
-                    "تم رفع $okCount لعبة بنجاح (تعذر رفع $failCount)"
-                }
-                Toast.makeText(context, lastPublishedMessage, Toast.LENGTH_LONG).show()
-                isBatchDialogOpen = false
-                batchQueue = emptyList()
-                AdminApiClient.clearBatchTempFiles(context)
-                reloadGames()
-                return
-            }
-            val item = itemsToUpload[index]
-            batchCurrentTitle = item.title
-            batchCurrentPct = 0
-            AdminApiClient.publishPs1Game(
-                context = context,
+        if (itemsToUpload.isEmpty() || fgUpload.isUploading) return
+        ensureNotificationPermissionForUploads()
+        lastPublishedMessage = ""
+        val jobs = itemsToUpload.map { item ->
+            AdminUploadForegroundService.GameUploadJob(
                 title = item.title,
                 description = "",
                 category = selectedCategory,
+                platform = item.platform,
                 coverUri = item.coverUri,
                 coverUrlInput = "",
                 romUri = item.romUri,
                 romUrlInput = "",
-                onProgress = { pct, _, _, _ -> batchCurrentPct = pct },
-                callback = { ok, saved, _ ->
-                    if (ok) {
-                        batchUploadedCount++
-                        if (saved != null) {
-                            games = listOf(saved) + games.filterNot { it.id == saved.id }
-                        }
-                    } else {
-                        batchFailedCount++
-                    }
-                    uploadNext(index + 1)
-                },
-                platform = item.platform
+                isBatchItem = true
             )
         }
-        uploadNext(0)
+        AdminUploadForegroundService.enqueueBatchGames(context, jobs)
+        Toast.makeText(
+            context,
+            "بدأ رفع ${jobs.size} لعبة في الخلفية بسرعة مضاعفة — يمكنك مغادرة التطبيق بأمان",
+            Toast.LENGTH_LONG
+        ).show()
+        isBatchDialogOpen = false
+        batchQueue = emptyList()
     }
 
     LazyColumn(
@@ -445,6 +491,7 @@ fun AdminPs1GamesTab(
                     }
                 }
                 IconButton(onClick = {
+                    reloadR2Storage(forceRefresh = true)
                     when (activeSubTab) {
                         0 -> reloadGames()
                         1 -> reloadConfig()
@@ -548,6 +595,40 @@ fun AdminPs1GamesTab(
                         )
                     }
                 }
+            }
+        }
+
+        // Cloudflare R2 Storage Quota Card (free 10 GB plan usage & remaining)
+        item {
+            R2StorageQuotaCard(
+                stats = r2Stats,
+                isLoading = isR2Loading,
+                error = r2Error,
+                isDark = isDark,
+                panel = panel,
+                elevated = elevated,
+                border = border,
+                textPrimary = textPrimary,
+                textMuted = textMuted,
+                primaryAccent = primaryAccent,
+                onRefresh = { reloadR2Storage(forceRefresh = true) }
+            )
+        }
+
+        // Active Background Upload Card (persists across app switches, tab changes, and screen lock)
+        if (fgUpload.isUploading) {
+            item {
+                BackgroundUploadStatusCard(
+                    state = fgUpload,
+                    isDark = isDark,
+                    panel = panel,
+                    elevated = elevated,
+                    border = border,
+                    textPrimary = textPrimary,
+                    textMuted = textMuted,
+                    primaryAccent = primaryAccent,
+                    onCancel = { AdminUploadForegroundService.requestCancel(context) }
+                )
             }
         }
 
@@ -993,9 +1074,17 @@ fun AdminPs1GamesTab(
                     }
 
                     if (isPublishing) {
+                        val speedEta = AdminUploadForegroundService.formatSpeedAndEta(
+                            fgUpload.speedBytesPerSec,
+                            fgUpload.etaSeconds
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = if (progressTotal > 0L) "$progressStage $progressPct% (${formatByteSize(progressSent)} / ${formatByteSize(progressTotal)})" else "$progressStage $progressPct%",
+                                text = buildString {
+                                    append("$progressStage $progressPct%")
+                                    if (progressTotal > 0L) append(" (${formatByteSize(progressSent)} / ${formatByteSize(progressTotal)})")
+                                    if (speedEta.isNotEmpty()) append(" • $speedEta")
+                                },
                                 fontSize = 11.5.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = primaryAccent,
@@ -1044,54 +1133,27 @@ fun AdminPs1GamesTab(
                                 Toast.makeText(context, "يرجى اختيار ملف اللعبة أو إدخال رابط مباشر", Toast.LENGTH_SHORT).show()
                                 return@Button
                             }
-                            isPublishing = true
+                            ensureNotificationPermissionForUploads()
                             lastPublishedMessage = ""
-                            progressPct = 0
-                            progressSent = 0L
-                            progressTotal = selectedRomSize
-                            progressStage = "جاري تجهيز النشر..."
-                            AdminApiClient.publishPs1Game(
+                            AdminUploadForegroundService.enqueueSingleGame(
                                 context = context,
-                                title = titleInput,
-                                description = descInput,
-                                category = selectedCategory,
-                                coverUri = selectedCoverUri,
-                                coverUrlInput = coverUrlInput,
-                                romUri = selectedRomUri,
-                                romUrlInput = romUrlInput,
-                                onProgress = { pct, sent, total, stage ->
-                                    progressPct = pct
-                                    progressSent = sent
-                                    progressTotal = total
-                                    progressStage = stage
-                                },
-                                callback = { ok, saved, err ->
-                                    isPublishing = false
-                                    if (ok) {
-                                        if (saved != null) {
-                                            games = listOf(saved) + games.filterNot { it.id == saved.id }
-                                        }
-                                        val savedTitle = saved?.title?.ifBlank { titleInput.trim() } ?: titleInput.trim()
-                                        lastPublishedMessage = "تم حفظ ونشر «$savedTitle» بنجاح ويظهر الآن في الأسفل وفي متجر الألعاب"
-                                        Toast.makeText(context, "تم نشر اللعبة بنجاح وتظهر الآن في التطبيق الرئيسي", Toast.LENGTH_LONG).show()
-                                        titleInput = ""
-                                        autoSuggestedTitle = ""
-                                        descInput = ""
-                                        selectedCoverUri = null
-                                        selectedCoverName = ""
-                                        userPickedCoverManually = false
-                                        coverUrlInput = ""
-                                        selectedRomUri = null
-                                        selectedRomName = ""
-                                        selectedRomSize = 0L
-                                        romUrlInput = ""
-                                        reloadGames()
-                                    } else {
-                                        Toast.makeText(context, err ?: "فشل نشر اللعبة", Toast.LENGTH_LONG).show()
-                                    }
-                                },
-                                platform = selectedPlatform
+                                job = AdminUploadForegroundService.GameUploadJob(
+                                    title = titleInput.trim(),
+                                    description = descInput.trim(),
+                                    category = selectedCategory,
+                                    platform = selectedPlatform,
+                                    coverUri = selectedCoverUri,
+                                    coverUrlInput = coverUrlInput.trim(),
+                                    romUri = selectedRomUri,
+                                    romUrlInput = romUrlInput.trim(),
+                                    isBatchItem = false
+                                )
                             )
+                            Toast.makeText(
+                                context,
+                                "بدأ الرفع السريع في الخلفية — يمكنك مغادرة التطبيق دون إلغاء التحميل",
+                                Toast.LENGTH_LONG
+                            ).show()
                         },
                         enabled = !isPublishing,
                         colors = ButtonDefaults.buttonColors(containerColor = primaryAccent, contentColor = Color.White),
@@ -1399,6 +1461,7 @@ fun AdminPs1GamesTab(
                             games = games.filterNot { it.id == target.id }
                             Toast.makeText(context, "تم حذف اللعبة نهائياً من قاعدة البيانات والتخزين", Toast.LENGTH_SHORT).show()
                             reloadGames()
+                            reloadR2Storage(forceRefresh = true)
                         } else {
                             Toast.makeText(context, err ?: "تعذر حذف اللعبة", Toast.LENGTH_SHORT).show()
                         }
@@ -1576,6 +1639,394 @@ fun AdminPs1GamesTab(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun R2StorageQuotaCard(
+    stats: AdminR2StorageStats?,
+    isLoading: Boolean,
+    error: String,
+    isDark: Boolean,
+    panel: Color,
+    elevated: Color,
+    border: Color,
+    textPrimary: Color,
+    textMuted: Color,
+    primaryAccent: Color,
+    onRefresh: () -> Unit
+) {
+    val percent = (stats?.usedPercent ?: 0f).coerceIn(0f, 100f)
+    val barColor = when {
+        percent >= 88f -> CommandRose
+        percent >= 70f -> Color(0xFFF59E0B)
+        else -> if (isDark) CommandEmerald else CommandEmeraldDark
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = panel,
+        border = BorderStroke(1.dp, if (stats != null) barColor.copy(alpha = 0.45f) else border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Cloud,
+                        contentDescription = null,
+                        tint = barColor,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "ذاكرة الحفظ في Cloudflare R2",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                        Text(
+                            text = "المساحة المجانية الدائمة: ${formatByteSize(stats?.freeLimitBytes ?: (10L * 1024L * 1024L * 1024L))}",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textMuted
+                        )
+                    }
+                }
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = primaryAccent
+                    )
+                } else {
+                    IconButton(onClick = onRefresh, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "تحديث المساحة",
+                            tint = primaryAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            if (stats != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    Column {
+                        Text(
+                            text = "المتبقي",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textMuted
+                        )
+                        Text(
+                            text = formatByteSize(stats.remainingBytes),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = TajawalFontFamily,
+                            color = barColor
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            text = "المستخدم (${String.format(Locale.US, "%.1f", percent)}%)",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textMuted
+                        )
+                        Text(
+                            text = formatByteSize(stats.usedBytes),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                    }
+                }
+
+                LinearProgressIndicator(
+                    progress = (percent / 100f).coerceIn(0f, 1f),
+                    color = barColor,
+                    trackColor = elevated,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StorageMiniStat(
+                        label = "الألعاب (${stats.gamesCount})",
+                        value = formatByteSize(stats.gamesBytes),
+                        elevated = elevated,
+                        border = border,
+                        textPrimary = textPrimary,
+                        textMuted = textMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StorageMiniStat(
+                        label = "أغلفة وموارد (${stats.assetsCount})",
+                        value = formatByteSize(stats.assetsBytes),
+                        elevated = elevated,
+                        border = border,
+                        textPrimary = textPrimary,
+                        textMuted = textMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StorageMiniStat(
+                        label = "أخرى (${stats.otherCount})",
+                        value = formatByteSize(stats.otherBytes),
+                        elevated = elevated,
+                        border = border,
+                        textPrimary = textPrimary,
+                        textMuted = textMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "إجمالي الملفات: ${stats.objectCount}",
+                        fontSize = 10.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = textMuted
+                    )
+                    if (stats.truncated) {
+                        Text(
+                            text = "تم حساب أول 30,000 ملف",
+                            fontSize = 10.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFFF59E0B)
+                        )
+                    }
+                }
+            } else if (error.isNotBlank()) {
+                Text(
+                    text = error,
+                    fontSize = 11.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = CommandRose
+                )
+            } else {
+                Text(
+                    text = "جاري فحص مساحة التخزين المستخدمة والمتبقية...",
+                    fontSize = 11.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = textMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StorageMiniStat(
+    label: String,
+    value: String,
+    elevated: Color,
+    border: Color,
+    textPrimary: Color,
+    textMuted: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = elevated,
+        border = BorderStroke(1.dp, border),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 9.sp,
+                fontFamily = TajawalFontFamily,
+                color = textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun BackgroundUploadStatusCard(
+    state: AdminUploadForegroundService.UploadUiState,
+    isDark: Boolean,
+    panel: Color,
+    elevated: Color,
+    border: Color,
+    textPrimary: Color,
+    textMuted: Color,
+    primaryAccent: Color,
+    onCancel: () -> Unit
+) {
+    val speedEta = AdminUploadForegroundService.formatSpeedAndEta(
+        state.speedBytesPerSec,
+        state.etaSeconds
+    )
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = primaryAccent.copy(alpha = if (isDark) 0.14f else 0.08f),
+        border = BorderStroke(1.2.dp, primaryAccent.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.2.dp,
+                        color = primaryAccent
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (state.isBatch && state.queueTotal > 1) {
+                                "رفع بالخلفية (${state.queueCompleted + state.queueFailed + 1}/${state.queueTotal}): ${state.currentTitle}"
+                            } else {
+                                "رفع بالخلفية: ${state.currentTitle.ifBlank { "لعبة" }}"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = state.stageLabel.ifBlank { "جاري الرفع..." },
+                            fontSize = 10.5.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = primaryAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "إلغاء الرفع",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = CommandRose
+                    )
+                }
+            }
+
+            LinearProgressIndicator(
+                progress = (state.progressPercent / 100f).coerceIn(0f, 1f),
+                color = primaryAccent,
+                trackColor = elevated,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = buildString {
+                        append("${state.progressPercent}%")
+                        if (state.totalBytes > 0L) {
+                            append(" • ${formatByteSize(state.sentBytes)} / ${formatByteSize(state.totalBytes)}")
+                        }
+                    },
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = textPrimary
+                )
+                if (speedEta.isNotEmpty()) {
+                    Text(
+                        text = speedEta,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = primaryAccent
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = panel,
+                border = BorderStroke(0.5.dp, border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Speed,
+                        contentDescription = null,
+                        tint = primaryAccent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "يستمر الرفع بالخلفية حتى عند إغلاق الشاشة • تسريع 3 أجزاء متوازية × 10 MB",
+                        fontSize = 9.5.sp,
+                        fontFamily = TajawalFontFamily,
+                        color = textMuted
+                    )
+                }
+            }
+        }
     }
 }
 

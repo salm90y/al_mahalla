@@ -617,6 +617,7 @@ async function safeKvPut(env, key, value, options) {
 }
 var isolateR2StateCache = /* @__PURE__ */ new Map();
 var isolateR2GamesDiscovered = { ts: 0, games: [] };
+var isolateR2StorageStatsCache = { ts: 0, data: null };
 var isolatePs1GamesCache = null;
 var isolatePs1ConfigCache = null;
 var isolatePs1EmulatorsCache = null;
@@ -6973,6 +6974,80 @@ var index_default = {
         if (low.endsWith(".cue")) return "text/plain; charset=utf-8";
         return "application/octet-stream";
       };
+      if (url.pathname === "/api/admin/r2-storage" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "\u063A\u064A\u0631 \u0645\u0635\u0631\u062D: \u0647\u0630\u0647 \u0627\u0644\u0645\u064A\u0632\u0629 \u0645\u062E\u0635\u0635\u0629 \u0644\u0644\u0645\u062F\u064A\u0631 \u0641\u0642\u0637" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "\u062A\u062E\u0632\u064A\u0646 R2 \u063A\u064A\u0631 \u0645\u062A\u0635\u0644" }, 500);
+        const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+        const now = Date.now();
+        if (!forceRefresh && isolateR2StorageStatsCache.data && now - isolateR2StorageStatsCache.ts < 45e3) {
+          return json(isolateR2StorageStatsCache.data);
+        }
+        const FREE_TIER_LIMIT_BYTES = 10 * 1024 * 1024 * 1024;
+        let usedBytes = 0;
+        let objectCount = 0;
+        let gamesBytes = 0;
+        let gamesCount = 0;
+        let assetsBytes = 0;
+        let assetsCount = 0;
+        let otherBytes = 0;
+        let otherCount = 0;
+        let cursor = void 0;
+        let truncated = false;
+        try {
+          for (let page = 0; page < 30; page++) {
+            const listed = await env.MEDIA_BUCKET.list(cursor ? { limit: 1e3, cursor } : { limit: 1e3 });
+            const objects = Array.isArray(listed?.objects) ? listed.objects : [];
+            for (const obj of objects) {
+              const sz = Math.max(0, Number(obj?.size || 0));
+              const k = String(obj?.key || "");
+              usedBytes += sz;
+              objectCount++;
+              if (k.startsWith("ps1_games/roms/")) {
+                gamesBytes += sz;
+                gamesCount++;
+              } else if (k.startsWith("ps1_games/") || k.startsWith("emulators/") || k.startsWith("bios/")) {
+                assetsBytes += sz;
+                assetsCount++;
+              } else {
+                otherBytes += sz;
+                otherCount++;
+              }
+            }
+            if (listed?.truncated && listed?.cursor) {
+              cursor = String(listed.cursor);
+              if (page === 29) truncated = true;
+            } else {
+              truncated = false;
+              break;
+            }
+          }
+        } catch (err) {
+          return json({ error: `\u062A\u0639\u0630\u0631 \u0642\u0631\u0627\u0621\u0629 \u0645\u0633\u0627\u062D\u0629 R2: ${String(err?.message || err)}` }, 500);
+        }
+        const remainingBytes = Math.max(0, FREE_TIER_LIMIT_BYTES - usedBytes);
+        const usedPercent = Math.min(100, Number((usedBytes / FREE_TIER_LIMIT_BYTES * 100).toFixed(2)));
+        const payload = {
+          success: true,
+          used_bytes: usedBytes,
+          free_limit_bytes: FREE_TIER_LIMIT_BYTES,
+          remaining_bytes: remainingBytes,
+          used_percent: usedPercent,
+          object_count: objectCount,
+          games_bytes: gamesBytes,
+          games_count: gamesCount,
+          assets_bytes: assetsBytes,
+          assets_count: assetsCount,
+          other_bytes: otherBytes,
+          other_count: otherCount,
+          truncated,
+          updated_at: now
+        };
+        isolateR2StorageStatsCache.ts = now;
+        isolateR2StorageStatsCache.data = payload;
+        return json(payload);
+      }
       if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && (method === "GET" || method === "HEAD")) {
         if (url.pathname === "/api/admin/ps1-games") {
           const auth = await getAuthUser();
@@ -7200,6 +7275,8 @@ var index_default = {
           created_at: now
         };
         await savePs1GameRecord(record);
+        isolateR2StorageStatsCache.ts = 0;
+        isolateR2StorageStatsCache.data = null;
         return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
       }
       if (url.pathname === "/api/admin/ps1-games/multipart/start" && method === "POST") {
@@ -7283,6 +7360,8 @@ var index_default = {
           created_at: now
         };
         await savePs1GameRecord(record);
+        isolateR2StorageStatsCache.ts = 0;
+        isolateR2StorageStatsCache.data = null;
         return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
       }
       if (url.pathname === "/api/admin/ps1-games/multipart/abort" && method === "POST") {
@@ -7333,6 +7412,8 @@ var index_default = {
         collectKeysFromRecord(existing);
         isolatePs1GamesCache = null;
         isolateR2GamesDiscovered.ts = 0;
+        isolateR2StorageStatsCache.ts = 0;
+        isolateR2StorageStatsCache.data = null;
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             await ensurePs1GamesTable();

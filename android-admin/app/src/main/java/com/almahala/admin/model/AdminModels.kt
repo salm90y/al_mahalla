@@ -336,6 +336,22 @@ data class AdminPs1EmulatorConfig(
     val updatedAt: Long = 0L
 )
 
+data class AdminR2StorageStats(
+    val usedBytes: Long = 0L,
+    val freeLimitBytes: Long = 10L * 1024L * 1024L * 1024L,
+    val remainingBytes: Long = 10L * 1024L * 1024L * 1024L,
+    val usedPercent: Float = 0f,
+    val objectCount: Int = 0,
+    val gamesBytes: Long = 0L,
+    val gamesCount: Int = 0,
+    val assetsBytes: Long = 0L,
+    val assetsCount: Int = 0,
+    val otherBytes: Long = 0L,
+    val otherCount: Int = 0,
+    val truncated: Boolean = false,
+    val updatedAt: Long = 0L
+)
+
 fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 بايت"
     val kb = bytes / 1024.0

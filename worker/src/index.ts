@@ -775,6 +775,7 @@ async function safeKvPut(
 // ============================================================================
 const isolateR2StateCache = new Map<string, { ts: number; data: any }>();
 const isolateR2GamesDiscovered = { ts: 0, games: [] as any[] };
+const isolateR2StorageStatsCache = { ts: 0, data: null as any };
 let isolatePs1GamesCache: { ts: number; games: any[] } | null = null;
 let isolatePs1ConfigCache: { ts: number; cfg: any } | null = null;
 let isolatePs1EmulatorsCache: { ts: number; emulators: any[] } | null = null;
@@ -7821,6 +7822,86 @@ export default {
         return "application/octet-stream";
       };
 
+      // Admin: GET /api/admin/r2-storage - Real Cloudflare R2 storage usage & remaining space (10 GB free tier)
+      if (url.pathname === "/api/admin/r2-storage" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح: هذه الميزة مخصصة للمدير فقط" }, 403);
+        if (!env.MEDIA_BUCKET) return json({ error: "تخزين R2 غير متصل" }, 500);
+
+        const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+        const now = Date.now();
+        if (!forceRefresh && isolateR2StorageStatsCache.data && (now - isolateR2StorageStatsCache.ts) < 45_000) {
+          return json(isolateR2StorageStatsCache.data);
+        }
+
+        const FREE_TIER_LIMIT_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB Cloudflare R2 permanent free tier
+        let usedBytes = 0;
+        let objectCount = 0;
+        let gamesBytes = 0;
+        let gamesCount = 0;
+        let assetsBytes = 0;
+        let assetsCount = 0;
+        let otherBytes = 0;
+        let otherCount = 0;
+        let cursor: string | undefined = undefined;
+        let truncated = false;
+
+        try {
+          for (let page = 0; page < 30; page++) {
+            const listed = await env.MEDIA_BUCKET.list(cursor ? { limit: 1000, cursor } : { limit: 1000 });
+            const objects = Array.isArray(listed?.objects) ? listed.objects : [];
+            for (const obj of objects) {
+              const sz = Math.max(0, Number(obj?.size || 0));
+              const k = String(obj?.key || "");
+              usedBytes += sz;
+              objectCount++;
+              if (k.startsWith("ps1_games/roms/")) {
+                gamesBytes += sz;
+                gamesCount++;
+              } else if (k.startsWith("ps1_games/") || k.startsWith("emulators/") || k.startsWith("bios/")) {
+                assetsBytes += sz;
+                assetsCount++;
+              } else {
+                otherBytes += sz;
+                otherCount++;
+              }
+            }
+            if (listed?.truncated && listed?.cursor) {
+              cursor = String(listed.cursor);
+              if (page === 29) truncated = true;
+            } else {
+              truncated = false;
+              break;
+            }
+          }
+        } catch (err: any) {
+          return json({ error: `تعذر قراءة مساحة R2: ${String(err?.message || err)}` }, 500);
+        }
+
+        const remainingBytes = Math.max(0, FREE_TIER_LIMIT_BYTES - usedBytes);
+        const usedPercent = Math.min(100, Number(((usedBytes / FREE_TIER_LIMIT_BYTES) * 100).toFixed(2)));
+        const payload = {
+          success: true,
+          used_bytes: usedBytes,
+          free_limit_bytes: FREE_TIER_LIMIT_BYTES,
+          remaining_bytes: remainingBytes,
+          used_percent: usedPercent,
+          object_count: objectCount,
+          games_bytes: gamesBytes,
+          games_count: gamesCount,
+          assets_bytes: assetsBytes,
+          assets_count: assetsCount,
+          other_bytes: otherBytes,
+          other_count: otherCount,
+          truncated,
+          updated_at: now
+        };
+        isolateR2StorageStatsCache.ts = now;
+        isolateR2StorageStatsCache.data = payload;
+        return json(payload);
+      }
+
       // Public / Main App: GET / HEAD /api/ps1/games - List all PS1 games published by Admin
       if ((url.pathname === "/api/ps1/games" || url.pathname === "/api/admin/ps1-games") && (method === "GET" || method === "HEAD")) {
         if (url.pathname === "/api/admin/ps1-games") {
@@ -8068,6 +8149,8 @@ export default {
           created_at: now
         };
         await savePs1GameRecord(record);
+        isolateR2StorageStatsCache.ts = 0;
+        isolateR2StorageStatsCache.data = null;
         return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
       }
 
@@ -8164,6 +8247,8 @@ export default {
           created_at: now
         };
         await savePs1GameRecord(record);
+        isolateR2StorageStatsCache.ts = 0;
+        isolateR2StorageStatsCache.data = null;
         return json({ success: true, game: formatPs1GamePayload(record, url.origin) });
       }
 
@@ -8219,6 +8304,8 @@ export default {
 
         isolatePs1GamesCache = null;
         isolateR2GamesDiscovered.ts = 0;
+        isolateR2StorageStatsCache.ts = 0;
+        isolateR2StorageStatsCache.data = null;
 
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {

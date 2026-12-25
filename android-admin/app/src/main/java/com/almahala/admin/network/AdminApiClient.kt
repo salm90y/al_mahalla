@@ -24,6 +24,7 @@ import com.almahala.admin.model.AdminRoomPermissions
 import com.almahala.admin.model.AdminStats
 import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.AdminPs1GameItem
+import com.almahala.admin.model.AdminR2StorageStats
 import com.almahala.admin.model.AppUpdateRelease
 import com.almahala.admin.model.LiveRoomItem
 import com.almahala.admin.model.R2MediaFile
@@ -45,9 +46,19 @@ import okhttp3.Response
 import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import okhttp3.ConnectionPool
+import java.io.FileInputStream
 import java.io.IOException
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 object AdminApiClient {
@@ -87,6 +98,17 @@ object AdminApiClient {
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(10, TimeUnit.MINUTES)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    // High-throughput parallel client for large game multipart uploads (3x10MB concurrent chunks)
+    private val fastMultipartUploadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.MINUTES)
+        .writeTimeout(12, TimeUnit.MINUTES)
+        .callTimeout(15, TimeUnit.MINUTES)
+        .retryOnConnectionFailure(true)
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .build()
 
     private fun getPrefs(context: Context): SharedPreferences =
@@ -3561,6 +3583,588 @@ object AdminApiClient {
                 }
             }
         }
+    }
+
+    data class FastPublishResult(
+        val success: Boolean,
+        val game: AdminPs1GameItem? = null,
+        val error: String? = null,
+        val cancelled: Boolean = false
+    )
+
+    private fun isNetworkAvailableNow(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun waitForNetworkBriefly(context: Context, cancelFlag: AtomicBoolean, maxWaitMs: Long = 45_000L): Boolean {
+        val start = System.currentTimeMillis()
+        while (!cancelFlag.get() && (System.currentTimeMillis() - start) < maxWaitMs) {
+            if (isNetworkAvailableNow(context)) return true
+            runCatching { Thread.sleep(1500L) }
+        }
+        return isNetworkAvailableNow(context)
+    }
+
+    /**
+     * High-speed, background-resilient game uploader called from AdminUploadForegroundService.
+     * - For files > 30 MB: uses 10 MB R2 multipart chunks with 3 concurrent worker threads (~3x faster, <=30MB peak RAM).
+     * - Random-access FileChannel reads when URI is seekable (zero temp copy); safe sequential fallback otherwise.
+     * - Retries each chunk up to 6 times with exponential backoff and brief network-recovery wait.
+     * - Only aborts the R2 multipart session on explicit user cancellation or permanent non-retryable failure.
+     */
+    fun publishPs1GameFastBlocking(
+        context: Context,
+        title: String,
+        description: String,
+        category: String,
+        platform: String,
+        coverUri: Uri?,
+        coverUrlInput: String,
+        romUri: Uri?,
+        romUrlInput: String,
+        cancelFlag: AtomicBoolean,
+        onProgress: (percent: Int, sentBytes: Long, totalBytes: Long, stageLabel: String, speedBps: Long, etaSec: Long) -> Unit
+    ): FastPublishResult {
+        val appCtx = context.applicationContext ?: context
+        val token = getAuthToken(appCtx) ?: return FastPublishResult(false, error = "انتهت جلسة المدير")
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return FastPublishResult(false, error = "يرجى إدخال اسم اللعبة")
+        if (romUri == null && romUrlInput.trim().isEmpty()) {
+            return FastPublishResult(false, error = "يرجى اختيار ملف اللعبة أو وضع رابط تحميل مباشر")
+        }
+        val baseUrl = getBaseUrl(appCtx).trimEnd('/')
+
+        var activeUploadId = ""
+        var activeRomKey = ""
+
+        fun abortMultipartBestEffort() {
+            if (activeUploadId.isBlank() || activeRomKey.isBlank()) return
+            runCatching {
+                val abortBody = JSONObject().apply {
+                    put("rom_key", activeRomKey)
+                    put("upload_id", activeUploadId)
+                }
+                val abortReq = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-games/multipart/abort")
+                    .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .post(abortBody.toString().toRequestBody(jsonMediaType))
+                    .build()
+                httpClient.newCall(abortReq).execute().close()
+            }
+        }
+
+        val uploadStartedMs = System.currentTimeMillis()
+        fun emitProgress(pct: Int, sent: Long, total: Long, stage: String) {
+            val elapsedMs = (System.currentTimeMillis() - uploadStartedMs).coerceAtLeast(1L)
+            val speedBps = if (sent > 0L) (sent * 1000L) / elapsedMs else 0L
+            val etaSec = if (speedBps > 0L && total > sent) (total - sent) / speedBps else -1L
+            mainHandler.post { onProgress(pct, sent, total, stage, speedBps, etaSec) }
+        }
+
+        try {
+            if (cancelFlag.get()) return FastPublishResult(false, cancelled = true, error = "تم إلغاء الرفع")
+
+            var uploadedCoverKey = ""
+            var resolvedCoverUrl = coverUrlInput.trim()
+
+            // Step 1: Cover upload
+            if (coverUri != null) {
+                emitProgress(2, 0L, 0L, "جاري رفع صورة الغلاف...")
+                val (coverName, _) = inspectPickedFileNameAndSize(appCtx, coverUri)
+                val coverBytes = appCtx.contentResolver.openInputStream(coverUri)?.use { it.readBytes() }
+                    ?: return FastPublishResult(false, error = "تعذر قراءة صورة الغلاف")
+                val coverReq = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-games/cover")
+                    .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-File-Name", URLEncoder.encode(coverName, "UTF-8"))
+                    .post(coverBytes.toRequestBody("application/octet-stream".toMediaTypeOrNull()))
+                    .build()
+                apkUploadClient.newCall(coverReq).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع صورة الغلاف (${resp.code})" }
+                        return FastPublishResult(false, error = err)
+                    }
+                    val j = JSONObject(raw)
+                    uploadedCoverKey = j.optString("cover_key")
+                    resolvedCoverUrl = j.optString("cover_url", resolvedCoverUrl)
+                }
+            }
+
+            if (cancelFlag.get()) return FastPublishResult(false, cancelled = true, error = "تم إلغاء الرفع")
+
+            // Step 2: External URL (instant save)
+            if (romUri == null) {
+                emitProgress(75, 0L, 0L, "جاري حفظ بيانات اللعبة...")
+                val cleanRomUrl = romUrlInput.trim()
+                val guessedFileName = cleanRomUrl.substringAfterLast('/').substringBefore('?').ifBlank { "ps1_game.bin" }
+                val body = JSONObject().apply {
+                    put("title", cleanTitle)
+                    put("description", description.trim())
+                    put("category", category.trim().ifBlank { "كلاسيك" })
+                    put("platform", platform.trim().lowercase().ifBlank { "ps1" })
+                    put("cover_key", uploadedCoverKey)
+                    put("cover_url", resolvedCoverUrl)
+                    put("rom_url", cleanRomUrl)
+                    put("file_name", guessedFileName)
+                    put("file_size", 0L)
+                }
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-games")
+                    .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .post(body.toString().toRequestBody(jsonMediaType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل حفظ اللعبة (${resp.code})" }
+                        return FastPublishResult(false, error = err)
+                    }
+                    val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(appCtx, it) }
+                    emitProgress(100, 0L, 0L, "تم النشر بنجاح")
+                    return FastPublishResult(true, game = saved)
+                }
+            }
+
+            // Step 3: ROM upload (single request for <= 30 MB, fast parallel multipart for > 30 MB)
+            val (romFileName, inspectedSize) = inspectPickedFileNameAndSize(appCtx, romUri)
+            val singleLimit = 30L * 1024L * 1024L
+            val progressStartMs = System.currentTimeMillis()
+            fun emitRomProgress(pct: Int, sent: Long, total: Long, stage: String) {
+                val elapsedMs = (System.currentTimeMillis() - progressStartMs).coerceAtLeast(1L)
+                val speedBps = if (sent > 0L) (sent * 1000L) / elapsedMs else 0L
+                val etaSec = if (speedBps > 0L && total > sent) (total - sent) / speedBps else -1L
+                mainHandler.post { onProgress(pct, sent, total, stage, speedBps, etaSec) }
+            }
+
+            if (inspectedSize in 1L..singleLimit) {
+                emitRomProgress(5, 0L, inspectedSize, "جاري رفع ملف اللعبة...")
+                val reqBody = object : RequestBody() {
+                    override fun contentType(): MediaType? = "application/octet-stream".toMediaTypeOrNull()
+                    override fun contentLength(): Long = inspectedSize
+                    override fun writeTo(sink: BufferedSink) {
+                        val stream = appCtx.contentResolver.openInputStream(romUri)
+                            ?: throw IOException("تعذر قراءة ملف اللعبة")
+                        stream.use { input ->
+                            val buf = ByteArray(128 * 1024)
+                            var sent = 0L
+                            var lastPostMs = 0L
+                            while (true) {
+                                if (cancelFlag.get()) throw IOException("تم إلغاء الرفع")
+                                val r = input.read(buf)
+                                if (r == -1) break
+                                sink.write(buf, 0, r)
+                                sent += r
+                                val now = System.currentTimeMillis()
+                                if (now - lastPostMs >= 300L || sent == inspectedSize) {
+                                    lastPostMs = now
+                                    val pct = ((sent * 96L) / inspectedSize).toInt().coerceIn(5, 98)
+                                    emitRomProgress(pct, sent, inspectedSize, "جاري رفع ملف اللعبة...")
+                                }
+                            }
+                        }
+                    }
+                }
+                val req = Request.Builder()
+                    .url("$baseUrl/api/admin/ps1-games/upload")
+                    .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                    .addHeader("Authorization", "Bearer $token")
+                    .addHeader("X-Admin-App", "true")
+                    .addHeader("X-Game-Title", URLEncoder.encode(cleanTitle, "UTF-8"))
+                    .addHeader("X-Game-Description", URLEncoder.encode(description.trim(), "UTF-8"))
+                    .addHeader("X-Game-Category", URLEncoder.encode(category.trim().ifBlank { "كلاسيك" }, "UTF-8"))
+                    .addHeader("X-Game-Platform", URLEncoder.encode(platform.trim().lowercase().ifBlank { "ps1" }, "UTF-8"))
+                    .addHeader("X-Cover-Key", URLEncoder.encode(uploadedCoverKey, "UTF-8"))
+                    .addHeader("X-Cover-Url", URLEncoder.encode(resolvedCoverUrl, "UTF-8"))
+                    .addHeader("X-File-Name", URLEncoder.encode(romFileName, "UTF-8"))
+                    .post(reqBody)
+                    .build()
+
+                fastMultipartUploadClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "فشل رفع ملف اللعبة (${resp.code})" }
+                        return FastPublishResult(false, error = err, cancelled = cancelFlag.get())
+                    }
+                    val saved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(appCtx, it) }
+                    emitRomProgress(100, inspectedSize, inspectedSize, "تم النشر بنجاح")
+                    return FastPublishResult(true, game = saved)
+                }
+            }
+
+            // Large file path: High-Speed Parallel R2 Multipart Upload (3 workers × 10 MB = 30 MB peak RAM)
+            emitRomProgress(3, 0L, inspectedSize, "جاري تهيئة الرفع السريع...")
+            val startBody = JSONObject().apply {
+                put("title", cleanTitle)
+                put("file_name", romFileName)
+            }
+            val startReq = Request.Builder()
+                .url("$baseUrl/api/admin/ps1-games/multipart/start")
+                .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                .addHeader("Authorization", "Bearer $token")
+                .addHeader("X-Admin-App", "true")
+                .post(startBody.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            var gameId = ""
+            var resolvedFileName = romFileName
+            fastMultipartUploadClient.newCall(startReq).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                        .ifBlank { "فشل بدء رفع اللعبة (${resp.code})" }
+                    return FastPublishResult(false, error = err)
+                }
+                val j = JSONObject(raw)
+                activeUploadId = j.optString("upload_id")
+                activeRomKey = j.optString("rom_key")
+                gameId = j.optString("game_id")
+                resolvedFileName = j.optString("file_name", romFileName)
+            }
+
+            val partSize = 10 * 1024 * 1024 // 10 MB per chunk (> 5 MB R2 minimum)
+            val concurrency = 3
+            val totalUploadedBytes = AtomicLong(0L)
+            val completedParts = AtomicInteger(0)
+            val fatalError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val partsSyncList = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+
+            // Helper: upload one chunk with up to 6 retries + backoff + brief network-recovery wait
+            fun uploadSinglePart(partNumber: Int, data: ByteArray, length: Int, totalPartsEstimate: Int): Boolean {
+                val partUrl = "$baseUrl/api/admin/ps1-games/multipart/part?romKey=${URLEncoder.encode(activeRomKey, "UTF-8")}&uploadId=${URLEncoder.encode(activeUploadId, "UTF-8")}&partNumber=$partNumber"
+                var lastErr = "فشل رفع الجزء $partNumber"
+                val maxAttempts = 6
+                val backoffs = longArrayOf(1000L, 2000L, 4000L, 7000L, 10000L, 15000L)
+
+                for (attempt in 1..maxAttempts) {
+                    if (cancelFlag.get() || fatalError.get() != null) return false
+                    if (!isNetworkAvailableNow(appCtx)) {
+                        emitRomProgress(
+                            if (inspectedSize > 0L) ((totalUploadedBytes.get() * 95L) / inspectedSize).toInt().coerceIn(3, 96) else 50,
+                            totalUploadedBytes.get(),
+                            inspectedSize,
+                            "بانتظار عودة الشبكة لإكمال الجزء $partNumber..."
+                        )
+                        if (!waitForNetworkBriefly(appCtx, cancelFlag, 60_000L)) {
+                            lastErr = "انقطع الاتصال بالإنترنت أثناء رفع الجزء $partNumber"
+                            break
+                        }
+                    }
+                    try {
+                        val partBody = data.toRequestBody("application/octet-stream".toMediaTypeOrNull(), 0, length)
+                        val partReq = Request.Builder()
+                            .url(partUrl)
+                            .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                            .addHeader("Authorization", "Bearer $token")
+                            .addHeader("X-Admin-App", "true")
+                            .post(partBody)
+                            .build()
+                        fastMultipartUploadClient.newCall(partReq).execute().use { pResp ->
+                            val pRaw = pResp.body?.string() ?: "{}"
+                            if (pResp.isSuccessful) {
+                                val pj = JSONObject(pRaw)
+                                val etag = pj.optString("etag")
+                                if (etag.isNotBlank()) {
+                                    partsSyncList.add(pj.optInt("partNumber", partNumber) to etag)
+                                    val sentNow = totalUploadedBytes.addAndGet(length.toLong())
+                                    val doneParts = completedParts.incrementAndGet()
+                                    val pct = if (inspectedSize > 0L) ((sentNow * 95L) / inspectedSize).toInt().coerceIn(4, 96) else 50
+                                    val stage = if (totalPartsEstimate > 0) {
+                                        "رفع سريع متوازٍ ($doneParts/$totalPartsEstimate)"
+                                    } else {
+                                        "رفع سريع متوازٍ ($doneParts جزء)"
+                                    }
+                                    emitRomProgress(pct, sentNow, inspectedSize, stage)
+                                    return true
+                                } else {
+                                    lastErr = "استجابة غير مكتملة للجزء $partNumber"
+                                }
+                            } else {
+                                val err = runCatching { JSONObject(pRaw).optString("error") }.getOrNull().orEmpty()
+                                    .ifBlank { "فشل رفع الجزء $partNumber (${pResp.code})" }
+                                lastErr = err
+                                if (pResp.code in 400..499 && pResp.code != 408 && pResp.code != 429) {
+                                    fatalError.compareAndSet(null, err)
+                                    return false
+                                }
+                            }
+                        }
+                    } catch (e: IOException) {
+                        lastErr = e.message ?: lastErr
+                    } catch (t: Throwable) {
+                        lastErr = t.message ?: t.javaClass.simpleName
+                    }
+                    if (attempt < maxAttempts && !cancelFlag.get() && fatalError.get() == null) {
+                        runCatching { Thread.sleep(backoffs[(attempt - 1).coerceIn(0, backoffs.lastIndex)]) }
+                    }
+                }
+                fatalError.compareAndSet(null, lastErr)
+                return false
+            }
+
+            // Detect if ROM URI supports fast random-access FileChannel reads for parallel uploading
+            var usedRandomAccess = false
+            val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(romUri, "r") }.getOrNull()
+            val fdSize = pfd?.statSize ?: -1L
+            val actualSize = if (fdSize > 0L) fdSize else inspectedSize
+
+            if (pfd != null && actualSize > 0L) {
+                val canSeek = runCatching {
+                    FileInputStream(pfd.fileDescriptor).use { fis ->
+                        val ch = fis.channel
+                        ch.position(0)
+                        ch.size() > 0L
+                    }
+                }.getOrDefault(false)
+                pfd.close()
+
+                if (canSeek) {
+                    usedRandomAccess = true
+                    val totalParts = ((actualSize + partSize - 1L) / partSize).toInt().coerceAtLeast(1)
+                    val nextPartIdx = AtomicInteger(0)
+                    val executor = Executors.newFixedThreadPool(concurrency)
+                    val futures = mutableListOf<Future<*>>()
+                    try {
+                        repeat(concurrency) {
+                            futures.add(executor.submit {
+                                val workerPfd = appCtx.contentResolver.openFileDescriptor(romUri, "r")
+                                    ?: run {
+                                        fatalError.compareAndSet(null, "تعذر قراءة ملف اللعبة بالتوازي")
+                                        return@submit
+                                    }
+                                workerPfd.use { wp ->
+                                    FileInputStream(wp.fileDescriptor).use { fis ->
+                                        val ch = fis.channel
+                                        val chunkBuf = ByteArray(partSize)
+                                        while (!cancelFlag.get() && fatalError.get() == null) {
+                                            val idx = nextPartIdx.getAndIncrement()
+                                            if (idx >= totalParts) break
+                                            val partNumber = idx + 1
+                                            val offset = idx.toLong() * partSize.toLong()
+                                            val expectedLen = minOf(partSize.toLong(), actualSize - offset).toInt()
+                                            if (expectedLen <= 0) break
+
+                                            var filled = 0
+                                            val bb = ByteBuffer.wrap(chunkBuf, 0, expectedLen)
+                                            while (filled < expectedLen) {
+                                                val read = ch.read(bb, offset + filled)
+                                                if (read <= 0) break
+                                                filled += read
+                                            }
+                                            if (filled <= 0) {
+                                                fatalError.compareAndSet(null, "تعذر قراءة الجزء $partNumber")
+                                                break
+                                            }
+                                            if (!uploadSinglePart(partNumber, chunkBuf, filled, totalParts)) break
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                        futures.forEach { f -> runCatching { f.get() } }
+                    } finally {
+                        executor.shutdownNow()
+                    }
+                }
+            } else {
+                runCatching { pfd?.close() }
+            }
+
+            // Fallback sequential streaming reader (100% compatible with non-seekable SAF providers)
+            if (!usedRandomAccess && fatalError.get() == null && !cancelFlag.get()) {
+                val estimatedParts = if (inspectedSize > 0L) ((inspectedSize + partSize - 1L) / partSize).toInt().coerceAtLeast(1) else 0
+                val stream = appCtx.contentResolver.openInputStream(romUri)
+                    ?: return run {
+                        abortMultipartBestEffort()
+                        FastPublishResult(false, error = "تعذر قراءة ملف اللعبة")
+                    }
+                stream.use { input ->
+                    val buf = ByteArray(partSize)
+                    var partNumber = 1
+                    while (!cancelFlag.get() && fatalError.get() == null) {
+                        var filled = 0
+                        while (filled < partSize) {
+                            val r = input.read(buf, filled, partSize - filled)
+                            if (r == -1) break
+                            filled += r
+                        }
+                        if (filled <= 0) break
+                        if (!uploadSinglePart(partNumber, buf, filled, estimatedParts)) break
+                        partNumber++
+                    }
+                }
+            }
+
+            if (cancelFlag.get()) {
+                abortMultipartBestEffort()
+                return FastPublishResult(false, cancelled = true, error = "تم إلغاء الرفع")
+            }
+            val errFound = fatalError.get()
+            if (errFound != null) {
+                abortMultipartBestEffort()
+                return FastPublishResult(false, error = errFound)
+            }
+
+            val totalSent = totalUploadedBytes.get()
+            if (partsSyncList.isEmpty() || totalSent < 1024L) {
+                abortMultipartBestEffort()
+                return FastPublishResult(false, error = "ملف اللعبة فارغ أو تعذر قراءته")
+            }
+
+            // Sort parts ascending by partNumber (required by Cloudflare R2 CompleteMultipartUpload)
+            val sortedParts = partsSyncList.sortedBy { it.first }
+            val partsArr = JSONArray()
+            for ((pn, etag) in sortedParts) {
+                partsArr.put(JSONObject().apply {
+                    put("partNumber", pn)
+                    put("etag", etag)
+                })
+            }
+
+            emitRomProgress(98, totalSent, totalSent, "جاري تثبيت وحفظ اللعبة في المتجر...")
+            val completeJson = JSONObject().apply {
+                put("rom_key", activeRomKey)
+                put("upload_id", activeUploadId)
+                put("game_id", gameId)
+                put("title", cleanTitle)
+                put("description", description.trim())
+                put("category", category.trim().ifBlank { "كلاسيك" })
+                put("platform", platform.trim().lowercase().ifBlank { "ps1" })
+                put("cover_key", uploadedCoverKey)
+                put("cover_url", resolvedCoverUrl)
+                put("file_name", resolvedFileName)
+                put("file_size", totalSent)
+                put("parts", partsArr)
+            }
+
+            var completedSaved: AdminPs1GameItem? = null
+            var completeOk = false
+            var lastCompleteErr = "فشل إتمام حفظ اللعبة"
+            for (attempt in 1..4) {
+                if (cancelFlag.get()) {
+                    abortMultipartBestEffort()
+                    return FastPublishResult(false, cancelled = true, error = "تم إلغاء الرفع")
+                }
+                try {
+                    val completeReq = Request.Builder()
+                        .url("$baseUrl/api/admin/ps1-games/multipart/complete")
+                        .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                        .addHeader("Authorization", "Bearer $token")
+                        .addHeader("X-Admin-App", "true")
+                        .post(completeJson.toString().toRequestBody(jsonMediaType))
+                        .build()
+                    fastMultipartUploadClient.newCall(completeReq).execute().use { cResp ->
+                        val raw = cResp.body?.string() ?: "{}"
+                        if (cResp.isSuccessful) {
+                            completedSaved = JSONObject(raw).optJSONObject("game")?.let { parsePs1Game(appCtx, it) }
+                            completeOk = true
+                        } else {
+                            lastCompleteErr = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                                .ifBlank { "فشل إتمام رفع اللعبة (${cResp.code})" }
+                            if (cResp.code in 400..499 && cResp.code != 408 && cResp.code != 429) {
+                                abortMultipartBestEffort()
+                                return FastPublishResult(false, error = lastCompleteErr)
+                            }
+                        }
+                    }
+                    if (completeOk) break
+                } catch (e: IOException) {
+                    lastCompleteErr = e.message ?: lastCompleteErr
+                }
+                runCatching { Thread.sleep(1500L * attempt) }
+            }
+
+            if (!completeOk) {
+                abortMultipartBestEffort()
+                return FastPublishResult(false, error = lastCompleteErr)
+            }
+
+            emitRomProgress(100, totalSent, totalSent, "تم النشر بنجاح")
+            return FastPublishResult(true, game = completedSaved)
+        } catch (t: Throwable) {
+            if (cancelFlag.get()) {
+                abortMultipartBestEffort()
+                return FastPublishResult(false, cancelled = true, error = "تم إلغاء الرفع")
+            }
+            abortMultipartBestEffort()
+            return FastPublishResult(false, error = "خطأ أثناء إضافة اللعبة: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    fun fetchR2StorageStats(
+        context: Context,
+        forceRefresh: Boolean = false,
+        callback: (success: Boolean, stats: AdminR2StorageStats?, error: String?) -> Unit
+    ) {
+        val token = getAuthToken(context)
+        if (token.isNullOrBlank()) {
+            callback(false, null, "انتهت جلسة المدير")
+            return
+        }
+        val baseUrl = getBaseUrl(context).trimEnd('/')
+        val suffix = if (forceRefresh) "?refresh=1" else ""
+        val req = Request.Builder()
+            .url("$baseUrl/api/admin/r2-storage$suffix")
+            .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Admin-App", "true")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, null, "تعذر قراءة مساحة Cloudflare R2: ${e.message}") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                            .ifBlank { "تعذر قراءة مساحة Cloudflare R2 (${resp.code})" }
+                        mainHandler.post { callback(false, null, err) }
+                        return
+                    }
+                    val parsed = runCatching {
+                        val j = JSONObject(raw)
+                        AdminR2StorageStats(
+                            usedBytes = j.optLong("used_bytes", 0L),
+                            freeLimitBytes = j.optLong("free_limit_bytes", 10L * 1024L * 1024L * 1024L),
+                            remainingBytes = j.optLong("remaining_bytes", 10L * 1024L * 1024L * 1024L),
+                            usedPercent = j.optDouble("used_percent", 0.0).toFloat().coerceIn(0f, 100f),
+                            objectCount = j.optInt("object_count", 0),
+                            gamesBytes = j.optLong("games_bytes", 0L),
+                            gamesCount = j.optInt("games_count", 0),
+                            assetsBytes = j.optLong("assets_bytes", 0L),
+                            assetsCount = j.optInt("assets_count", 0),
+                            otherBytes = j.optLong("other_bytes", 0L),
+                            otherCount = j.optInt("other_count", 0),
+                            truncated = j.optBoolean("truncated", false),
+                            updatedAt = j.optLong("updated_at", 0L)
+                        )
+                    }.getOrNull()
+                    mainHandler.post {
+                        if (parsed != null) callback(true, parsed, null)
+                        else callback(false, null, "استجابة غير صالحة لمساحة R2")
+                    }
+                }
+            }
+        })
     }
 
     private fun parsePs1Config(context: Context, o: JSONObject): com.almahala.admin.model.AdminPs1EmulatorConfig {
