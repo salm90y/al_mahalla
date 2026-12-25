@@ -133,6 +133,10 @@ static GLuint g_hw_depth_rb = 0;
 static GLuint g_hw_stencil_rb = 0;
 static unsigned g_hw_fbo_w = 0;
 static unsigned g_hw_fbo_h = 0;
+static GLuint g_blit_prog = 0;
+static GLuint g_blit_vbo = 0;
+static GLuint g_blit_vao = 0;
+static GLint g_blit_tex_loc = -1;
 static std::vector<uint8_t> g_hw_readback_rgba;
 
 static void update_core_geometry(const retro_game_geometry *geom) {
@@ -167,6 +171,121 @@ static void hw_destroy_fbo() {
     }
     g_hw_fbo_w = 0;
     g_hw_fbo_h = 0;
+}
+
+static void hw_destroy_blit_resources() {
+    if (g_blit_vao != 0 && g_egl_context_version >= 3) {
+        glDeleteVertexArrays(1, &g_blit_vao);
+    }
+    g_blit_vao = 0;
+    if (g_blit_vbo != 0) {
+        glDeleteBuffers(1, &g_blit_vbo);
+        g_blit_vbo = 0;
+    }
+    if (g_blit_prog != 0) {
+        glDeleteProgram(g_blit_prog);
+        g_blit_prog = 0;
+    }
+    g_blit_tex_loc = -1;
+}
+
+static GLuint hw_compile_shader(GLenum type, const char *src) {
+    GLuint sh = glCreateShader(type);
+    if (sh == 0) return 0;
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char logBuf[512] = {};
+        glGetShaderInfoLog(sh, sizeof(logBuf), nullptr, logBuf);
+        LOGE("HW blit shader compile error: %s", logBuf);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+static bool hw_ensure_blit_resources() {
+    if (g_blit_prog != 0 && g_blit_vbo != 0) {
+        return true;
+    }
+    hw_destroy_blit_resources();
+
+    static const char *kVertSrc =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aUv;\n"
+        "varying vec2 vUv;\n"
+        "void main() {\n"
+        "  vUv = aUv;\n"
+        "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+        "}\n";
+    static const char *kFragSrc =
+        "precision mediump float;\n"
+        "varying vec2 vUv;\n"
+        "uniform sampler2D uTex;\n"
+        "void main() {\n"
+        "  vec4 c = texture2D(uTex, vUv);\n"
+        "  gl_FragColor = vec4(c.rgb, 1.0);\n"
+        "}\n";
+
+    GLuint vs = hw_compile_shader(GL_VERTEX_SHADER, kVertSrc);
+    GLuint fs = hw_compile_shader(GL_FRAGMENT_SHADER, kFragSrc);
+    if (vs == 0 || fs == 0) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return false;
+    }
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "aPos");
+    glBindAttribLocation(prog, 1, "aUv");
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    GLint linked = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char logBuf[512] = {};
+        glGetProgramInfoLog(prog, sizeof(logBuf), nullptr, logBuf);
+        LOGE("HW blit program link error: %s", logBuf);
+        glDeleteProgram(prog);
+        return false;
+    }
+
+    g_blit_prog = prog;
+    g_blit_tex_loc = glGetUniformLocation(g_blit_prog, "uTex");
+
+    GLint prevArrBuf = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrBuf);
+    glGenBuffers(1, &g_blit_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
+    const float initVerts[16] = {
+        -1.f, -1.f, 0.f, 0.f,
+         1.f, -1.f, 1.f, 0.f,
+        -1.f,  1.f, 0.f, 1.f,
+         1.f,  1.f, 1.f, 1.f
+    };
+    glBufferData(GL_ARRAY_BUFFER, sizeof(initVerts), initVerts, GL_DYNAMIC_DRAW);
+
+    if (g_egl_context_version >= 3) {
+        GLint prevVao = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGenVertexArrays(1, &g_blit_vao);
+        glBindVertexArray(g_blit_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void *>(0));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void *>(2 * sizeof(float)));
+        glBindVertexArray(static_cast<GLuint>(prevVao));
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrBuf));
+    LOGI("HW universal blit shader ready (GLES %d.0)", g_egl_context_version);
+    return true;
 }
 
 static void hw_compute_desired_fbo_size(unsigned reqW, unsigned reqH, unsigned &outW, unsigned &outH) {
@@ -208,11 +327,8 @@ static bool hw_ensure_fbo(unsigned reqW, unsigned reqH) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (g_egl_context_version >= 3) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    } else {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    }
+    // Use unsized GL_RGBA for maximum compatibility across both GLES 2.0 and GLES 3.0 drivers
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
     glGenFramebuffers(1, &g_hw_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
@@ -276,7 +392,7 @@ static bool hw_ensure_fbo(unsigned reqW, unsigned reqH) {
 }
 
 static uintptr_t hw_get_current_framebuffer_cb(void) {
-    return static_cast<uintptr_t>(g_hw_fbo);
+    return (g_blit_prog != 0 && g_blit_vbo != 0) ? static_cast<uintptr_t>(g_hw_fbo) : 0;
 }
 
 static retro_proc_address_t hw_get_proc_address_cb(const char *sym) {
@@ -314,6 +430,7 @@ static void hw_destroy_egl() {
         EGLSurface tmp = (g_egl_surface != EGL_NO_SURFACE) ? g_egl_surface : g_egl_pbuffer;
         if (tmp != EGL_NO_SURFACE) {
             eglMakeCurrent(g_egl_display, tmp, tmp, g_egl_context);
+            hw_destroy_blit_resources();
             hw_destroy_fbo();
         }
     }
@@ -348,6 +465,10 @@ static void hw_destroy_egl() {
     g_hw_stencil_rb = 0;
     g_hw_fbo_w = 0;
     g_hw_fbo_h = 0;
+    g_blit_prog = 0;
+    g_blit_vbo = 0;
+    g_blit_vao = 0;
+    g_blit_tex_loc = -1;
     g_hw_context_needs_reset = false;
     g_hw_readback_rgba.clear();
 }
@@ -463,19 +584,18 @@ static bool hw_ensure_egl_context() {
         eglQuerySurface(g_egl_display, g_egl_surface, EGL_HEIGHT, &g_egl_surface_h);
     }
 
-    // Ensure offscreen FBO is allocated & large enough before core draws (especially on resolution change)
-    hw_ensure_fbo(g_hw_expected_w, g_hw_expected_h);
+    // Ensure universal blit shader & offscreen FBO are ready (falls back cleanly to FB 0 if either fails)
+    const bool blitReady = hw_ensure_blit_resources();
+    const bool fboReady = blitReady && hw_ensure_fbo(g_hw_expected_w, g_hw_expected_h);
 
     if (g_hw_context_needs_reset) {
         g_hw_context_needs_reset = false;
         if (g_hw_render_cb.context_reset) {
-            LOGI("Invoking HW core context_reset()");
+            LOGI("Invoking HW core context_reset() (GLES %d.0, fbo=%u)", g_egl_context_version, fboReady ? g_hw_fbo : 0u);
             g_hw_render_cb.context_reset();
         }
     }
-    if (g_hw_fbo != 0) {
-        glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
-    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fboReady ? g_hw_fbo : 0);
     return true;
 }
 
@@ -496,12 +616,12 @@ static void capture_hw_mirror_frame_if_needed(unsigned frameW, unsigned frameH) 
     if (needed > 16 * 1024 * 1024) return;
     g_hw_readback_rgba.resize(needed);
 
-    GLint prevReadFbo = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_hw_fbo);
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, srcW, srcH, GL_RGBA, GL_UNSIGNED_BYTE, g_hw_readback_rgba.data());
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
 
     const unsigned dstW = std::min(static_cast<unsigned>(srcW), 320u);
     const unsigned dstH = std::max(1u, std::min(240u, static_cast<unsigned>((static_cast<uint64_t>(srcH) * dstW) / std::max(1, srcW))));
@@ -527,7 +647,13 @@ static void capture_hw_mirror_frame_if_needed(unsigned frameW, unsigned frameH) 
 }
 
 static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
-    if (g_egl_display == EGL_NO_DISPLAY || g_egl_surface == EGL_NO_SURFACE || g_hw_fbo == 0) return;
+    if (g_egl_display == EGL_NO_DISPLAY || g_egl_surface == EGL_NO_SURFACE) return;
+
+    // Fallback: if offscreen FBO / shader isn't active, core drew straight to FB 0 — just present it
+    if (g_hw_fbo == 0 || g_hw_fbo_tex == 0 || g_blit_prog == 0 || g_blit_vbo == 0) {
+        eglSwapBuffers(g_egl_display, g_egl_surface);
+        return;
+    }
 
     int surfW = 0, surfH = 0;
     eglQuerySurface(g_egl_display, g_egl_surface, EGL_WIDTH, &surfW);
@@ -566,37 +692,96 @@ static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
     const int dstX = (surfW - dstW) / 2;
     const int dstY = (surfH - dstH) / 2;
 
+    // Save core GL state completely (works identically on both GLES 2.0 and GLES 3.0)
+    GLint prevFbo = 0, prevProg = 0, prevActiveTex = GL_TEXTURE0, prevTex0 = 0, prevArrBuf = 0, prevVao = 0;
+    GLint prevViewport[4] = { 0, 0, surfW, surfH };
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrBuf);
     if (g_egl_context_version >= 3) {
-        GLint prevReadFbo = 0, prevDrawFbo = 0;
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
-        const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
-        GLboolean prevMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
-        glGetBooleanv(GL_COLOR_WRITEMASK, prevMask);
-        GLfloat prevClear[4] = { 0.f, 0.f, 0.f, 1.f };
-        glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
-
-        glDisable(GL_SCISSOR_TEST);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_hw_fbo);
-        const int srcY0 = g_hw_render_cb.bottom_left_origin ? 0 : srcH;
-        const int srcY1 = g_hw_render_cb.bottom_left_origin ? srcH : 0;
-        glBlitFramebuffer(
-            0, srcY0, srcW, srcY1,
-            dstX, dstY, dstX + dstW, dstY + dstH,
-            GL_COLOR_BUFFER_BIT, GL_LINEAR
-        );
-
-        glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
-        glColorMask(prevMask[0], prevMask[1], prevMask[2], prevMask[3]);
-        if (prevScissor) glEnable(GL_SCISSOR_TEST);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
     }
+    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean prevStencil = glIsEnabled(GL_STENCIL_TEST);
+    const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    const GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+    const GLboolean prevDither = glIsEnabled(GL_DITHER);
+    GLboolean prevMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+    glGetBooleanv(GL_COLOR_WRITEMASK, prevMask);
+    GLfloat prevClear[4] = { 0.f, 0.f, 0.f, 1.f };
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+
+    // Draw universal textured quad from g_hw_fbo_tex -> screen framebuffer 0
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DITHER);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    glViewport(0, 0, surfW, surfH);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glViewport(dstX, dstY, dstW, dstH);
+    glUseProgram(g_blit_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+    glBindTexture(GL_TEXTURE_2D, g_hw_fbo_tex);
+    if (g_blit_tex_loc >= 0) glUniform1i(g_blit_tex_loc, 0);
+
+    const float uMax = std::clamp(static_cast<float>(srcW) / static_cast<float>(g_hw_fbo_w), 0.0f, 1.0f);
+    const float vMax = std::clamp(static_cast<float>(srcH) / static_cast<float>(g_hw_fbo_h), 0.0f, 1.0f);
+    const float vBottom = g_hw_render_cb.bottom_left_origin ? 0.0f : vMax;
+    const float vTop = g_hw_render_cb.bottom_left_origin ? vMax : 0.0f;
+    const float verts[16] = {
+        -1.f, -1.f, 0.0f, vBottom,
+         1.f, -1.f, uMax, vBottom,
+        -1.f,  1.f, 0.0f, vTop,
+         1.f,  1.f, uMax, vTop
+    };
+
+    if (g_egl_context_version >= 3 && g_blit_vao != 0) {
+        glBindVertexArray(g_blit_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(static_cast<GLuint>(prevVao));
+    } else {
+        GLint prevEn0 = 0, prevEn1 = 0;
+        glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prevEn0);
+        glGetVertexAttribiv(1, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prevEn1);
+        glBindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void *>(0));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void *>(2 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (!prevEn0) glDisableVertexAttribArray(0);
+        if (!prevEn1) glDisableVertexAttribArray(1);
+    }
+
+    // Restore core GL state completely
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+    glActiveTexture(static_cast<GLenum>(prevActiveTex));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrBuf));
+    glUseProgram(static_cast<GLuint>(prevProg));
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+    glColorMask(prevMask[0], prevMask[1], prevMask[2], prevMask[3]);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST);
+    if (prevDepth) glEnable(GL_DEPTH_TEST);
+    if (prevStencil) glEnable(GL_STENCIL_TEST);
+    if (prevBlend) glEnable(GL_BLEND);
+    if (prevCull) glEnable(GL_CULL_FACE);
+    if (prevDither) glEnable(GL_DITHER);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
 
     eglSwapBuffers(g_egl_display, g_egl_surface);
 }
