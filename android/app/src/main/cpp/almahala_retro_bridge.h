@@ -29,6 +29,9 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRes
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetMirrorCaptureEnabled(JNIEnv *env, jobject thiz, jboolean enabled);
 JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeGrabMirrorFrameRgb565(JNIEnv *env, jobject thiz, jintArray out_dims);
 
+// Video Quality / Upscaling (0 = Standard, 1 = HD Sharp 2x, 2 = Ultra Scale2x / High-Res)
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetVideoQuality(JNIEnv *env, jobject thiz, jint quality_mode);
+
 #ifdef __cplusplus
 }
 #endif

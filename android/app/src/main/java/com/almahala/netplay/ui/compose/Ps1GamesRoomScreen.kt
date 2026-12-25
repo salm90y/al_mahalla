@@ -264,13 +264,37 @@ fun Ps1GamesRoomScreen(
     var isGameMuted by remember { mutableStateOf(false) }
     var gameVolume by remember { mutableFloatStateOf(emulatorConfig.defaultVolume.coerceIn(0f, 1f)) }
 
-    // Gamepad Customization State (Clean display: physical controllers + dedicated التحكم tab, no screen clutter)
-    var showTouchControls by remember { mutableStateOf(true) }
-    var dpadScale by remember { mutableFloatStateOf(1.0f) }
-    var actionScale by remember { mutableFloatStateOf(1.0f) }
-    var controlsAlpha by remember { mutableFloatStateOf(0.75f) }
-    var hapticEnabled by remember { mutableStateOf(emulatorConfig.hapticsDefault) }
+    // Gamepad & Video Quality Customization State (persisted across sessions)
+    var showTouchControls by remember { mutableStateOf(GameControlPrefs.getShowTouch(context)) }
+    var dpadScale by remember { mutableFloatStateOf(GameControlPrefs.getDpadScale(context)) }
+    var actionScale by remember { mutableFloatStateOf(GameControlPrefs.getActionScale(context)) }
+    var controlsAlpha by remember { mutableFloatStateOf(GameControlPrefs.getControlsAlpha(context)) }
+    var hapticEnabled by remember { mutableStateOf(GameControlPrefs.getHaptic(context)) }
+    var controllerStyle by remember {
+        mutableStateOf(
+            GameControlPrefs.getControllerStyle(context)
+                ?: EmulatorControllerStyle.defaultForPlatform(selectedGame?.platform)
+        )
+    }
+    var movementMode by remember { mutableStateOf(GameControlPrefs.getMovementMode(context)) }
+    var videoQualityMode by remember { mutableIntStateOf(GameControlPrefs.getVideoQuality(context)) }
     var panelTouchMask by remember { mutableIntStateOf(0) }
+    val fullscreenTouchButtons = remember { mutableStateMapOf<Int, Boolean>() }
+    var fullscreenDirectionMask by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(videoQualityMode) {
+        GameControlPrefs.setVideoQuality(context, videoQualityMode)
+        NativeCoreBridge.safeSetVideoQuality(videoQualityMode)
+    }
+
+    LaunchedEffect(selectedGame?.platform) {
+        val plat = selectedGame?.platform
+        if (!plat.isNullOrBlank()) {
+            val matched = EmulatorControllerStyle.defaultForPlatform(plat)
+            controllerStyle = matched
+            GameControlPrefs.setControllerStyle(context, matched)
+        }
+    }
 
     LaunchedEffect(panelTouchMask) {
         gamepadManager.updateTouchMask(panelTouchMask)
@@ -2310,7 +2334,7 @@ fun Ps1GamesRoomScreen(
                             val activePlatformName = selectedGame?.let { g ->
                                 emulatorsList.firstOrNull { it.id.equals(g.platform, true) }?.shortName
                                     ?: g.platform.uppercase()
-                            } ?: "PS1"
+                            } ?: controllerStyle.shortAr
                             Ps1GamepadSettingsPanel(
                                 isDark = isDark,
                                 isGameRunning = isGameRunning,
@@ -2321,17 +2345,48 @@ fun Ps1GamesRoomScreen(
                                 p1Name = p1UserName,
                                 p2Name = p2UserName,
                                 syncStatusLabel = syncStatusLabel,
+                                controllerStyle = controllerStyle,
+                                movementMode = movementMode,
+                                videoQualityMode = videoQualityMode,
                                 showTouchControls = showTouchControls,
                                 dpadScale = dpadScale,
                                 actionScale = actionScale,
                                 controlsAlpha = controlsAlpha,
                                 hapticEnabled = hapticEnabled,
+                                onControllerStyleChange = {
+                                    controllerStyle = it
+                                    GameControlPrefs.setControllerStyle(context, it)
+                                },
+                                onMovementModeChange = {
+                                    movementMode = it
+                                    GameControlPrefs.setMovementMode(context, it)
+                                },
+                                onVideoQualityChange = {
+                                    videoQualityMode = it
+                                    GameControlPrefs.setVideoQuality(context, it)
+                                    NativeCoreBridge.safeSetVideoQuality(it)
+                                },
                                 onVirtualPadMaskChange = { panelTouchMask = it },
-                                onToggleTouchControls = { showTouchControls = it },
-                                onDpadScaleChange = { dpadScale = it },
-                                onActionScaleChange = { actionScale = it },
-                                onControlsAlphaChange = { controlsAlpha = it },
-                                onHapticChange = { hapticEnabled = it },
+                                onToggleTouchControls = {
+                                    showTouchControls = it
+                                    GameControlPrefs.setShowTouch(context, it)
+                                },
+                                onDpadScaleChange = {
+                                    dpadScale = it
+                                    GameControlPrefs.setDpadScale(context, it)
+                                },
+                                onActionScaleChange = {
+                                    actionScale = it
+                                    GameControlPrefs.setActionScale(context, it)
+                                },
+                                onControlsAlphaChange = {
+                                    controlsAlpha = it
+                                    GameControlPrefs.setControlsAlpha(context, it)
+                                },
+                                onHapticChange = {
+                                    hapticEnabled = it
+                                    GameControlPrefs.setHaptic(context, it)
+                                },
                                 onResyncNow = {
                                     if (canControlGameRoom && isGameRunning) {
                                         sendHostStateSnapshot(force = true)
@@ -2344,9 +2399,17 @@ fun Ps1GamesRoomScreen(
                                 onResetDefaults = {
                                     dpadScale = 1.0f
                                     actionScale = 1.0f
-                                    controlsAlpha = 0.75f
+                                    controlsAlpha = 0.78f
                                     hapticEnabled = true
                                     showTouchControls = true
+                                    videoQualityMode = VideoQualityMode.HD_SHARP.code
+                                    GameControlPrefs.setDpadScale(context, 1.0f)
+                                    GameControlPrefs.setActionScale(context, 1.0f)
+                                    GameControlPrefs.setControlsAlpha(context, 0.78f)
+                                    GameControlPrefs.setHaptic(context, true)
+                                    GameControlPrefs.setShowTouch(context, true)
+                                    GameControlPrefs.setVideoQuality(context, VideoQualityMode.HD_SHARP.code)
+                                    NativeCoreBridge.safeSetVideoQuality(VideoQualityMode.HD_SHARP.code)
                                 },
                                 onFullscreenToggle = {
                                     if (isGameRunning) {
@@ -2512,6 +2575,18 @@ fun Ps1GamesRoomScreen(
                                             )
                                         }
 
+                                        HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
+
+                                        VideoQualitySelectorSection(
+                                            selectedQualityCode = videoQualityMode,
+                                            isDark = isDark,
+                                            onSelectQuality = {
+                                                videoQualityMode = it
+                                                GameControlPrefs.setVideoQuality(context, it)
+                                                NativeCoreBridge.safeSetVideoQuality(it)
+                                            }
+                                        )
+
                                         Surface(
                                             shape = RoundedCornerShape(10.dp),
                                             color = if (isDark) Color(0xFF052E16) else Color(0xFFF0FDF4),
@@ -2561,10 +2636,15 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Fullscreen Pure Clean Game Display (Zero overlay buttons or controls — press Back to exit)
+    // Fullscreen Game Display with Multi-Console Touch Controller Overlay (toggleable via showTouchControls)
     if (isFullscreenPlay && isGameRunning) {
         Dialog(
-            onDismissRequest = { isFullscreenPlay = false },
+            onDismissRequest = {
+                fullscreenTouchButtons.clear()
+                fullscreenDirectionMask = 0
+                panelTouchMask = 0
+                isFullscreenPlay = false
+            },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 securePolicy = AppSettingsManager.composeRoomSecurePolicy()
@@ -2599,6 +2679,114 @@ fun Ps1GamesRoomScreen(
                             }
                         },
                         modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                // Compact translucent top switcher bar (exit + controller switcher + D-pad/Joystick toggle)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0xFF0F172A).copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                fullscreenTouchButtons.clear()
+                                fullscreenDirectionMask = 0
+                                panelTouchMask = 0
+                                isFullscreenPlay = false
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.FullscreenExit, contentDescription = "تصغير", tint = Color.White, modifier = Modifier.size(17.dp))
+                        }
+                    }
+
+                    if (showTouchControls) {
+                        ControllerQuickSwitcherBar(
+                            selectedStyle = controllerStyle,
+                            movementMode = movementMode,
+                            isDark = true,
+                            compact = true,
+                            onSelectStyle = {
+                                controllerStyle = it
+                                GameControlPrefs.setControllerStyle(context, it)
+                            },
+                            onMovementModeChange = {
+                                movementMode = it
+                                GameControlPrefs.setMovementMode(context, it)
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+
+                    // Toggle overlay visibility quickly
+                    Surface(
+                        shape = CircleShape,
+                        color = if (showTouchControls) controllerStyle.accentColor.copy(alpha = 0.78f) else Color(0xFF0F172A).copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                val next = !showTouchControls
+                                showTouchControls = next
+                                GameControlPrefs.setShowTouch(context, next)
+                                if (!next) {
+                                    fullscreenTouchButtons.clear()
+                                    fullscreenDirectionMask = 0
+                                    panelTouchMask = 0
+                                }
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Gamepad, contentDescription = "أزرار التحكم", tint = Color.White, modifier = Modifier.size(17.dp))
+                        }
+                    }
+                }
+
+                if (showTouchControls) {
+                    MultiConsoleControllerDeck(
+                        style = controllerStyle,
+                        movementMode = movementMode,
+                        pressedBits = fullscreenTouchButtons,
+                        directionMask = fullscreenDirectionMask,
+                        isGameRunning = true,
+                        dpadScale = dpadScale,
+                        actionScale = actionScale,
+                        controlsAlpha = controlsAlpha,
+                        transparentOverlay = true,
+                        onSetBit = { bit, pressed ->
+                            if (fullscreenTouchButtons[bit] != pressed) {
+                                fullscreenTouchButtons[bit] = pressed
+                                panelTouchMask = mergePadMask(fullscreenTouchButtons, fullscreenDirectionMask)
+                                if (pressed && hapticEnabled) {
+                                    runCatching { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                                }
+                            }
+                        },
+                        onDirectionMaskChange = { newDir ->
+                            if (fullscreenDirectionMask != newDir) {
+                                fullscreenDirectionMask = newDir
+                                panelTouchMask = mergePadMask(fullscreenTouchButtons, newDir)
+                                if (newDir != 0 && hapticEnabled) {
+                                    runCatching { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
                     )
                 }
             }
@@ -3624,11 +3812,17 @@ private fun Ps1GamepadSettingsPanel(
     p1Name: String = "",
     p2Name: String = "",
     syncStatusLabel: String = "",
+    controllerStyle: EmulatorControllerStyle,
+    movementMode: MovementPadMode,
+    videoQualityMode: Int,
     showTouchControls: Boolean,
     dpadScale: Float,
     actionScale: Float,
     controlsAlpha: Float,
     hapticEnabled: Boolean,
+    onControllerStyleChange: (EmulatorControllerStyle) -> Unit,
+    onMovementModeChange: (MovementPadMode) -> Unit,
+    onVideoQualityChange: (Int) -> Unit,
     onVirtualPadMaskChange: (Int) -> Unit,
     onToggleTouchControls: (Boolean) -> Unit,
     onDpadScaleChange: (Float) -> Unit,
@@ -3642,14 +3836,22 @@ private fun Ps1GamepadSettingsPanel(
     val haptics = LocalHapticFeedback.current
     var showPadSettings by remember { mutableStateOf(false) }
     val pressedBits = remember { mutableStateMapOf<Int, Boolean>() }
+    var directionMask by remember { mutableIntStateOf(0) }
 
     fun setBit(bit: Int, pressed: Boolean) {
         if (pressedBits[bit] == pressed) return
         pressedBits[bit] = pressed
-        var mask = 0
-        pressedBits.forEach { (b, isDown) -> if (isDown) mask = mask or b }
-        onVirtualPadMaskChange(mask)
+        onVirtualPadMaskChange(mergePadMask(pressedBits, directionMask))
         if (pressed && hapticEnabled) {
+            runCatching { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+        }
+    }
+
+    fun updateDirection(newDir: Int) {
+        if (directionMask == newDir) return
+        directionMask = newDir
+        onVirtualPadMaskChange(mergePadMask(pressedBits, newDir))
+        if (newDir != 0 && hapticEnabled) {
             runCatching { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
         }
     }
@@ -3657,6 +3859,7 @@ private fun Ps1GamepadSettingsPanel(
     DisposableEffect(Unit) {
         onDispose {
             pressedBits.clear()
+            directionMask = 0
             onVirtualPadMaskChange(0)
         }
     }
@@ -3823,203 +4026,30 @@ private fun Ps1GamepadSettingsPanel(
             }
         }
 
-        // AUTHENTIC FULL DUALSHOCK PS1 VIRTUAL CONTROLLER (FORCED LTR SO D-PAD IS LEFT, SYMBOLS RIGHT)
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = Color(0xFF111827),
-                border = BorderStroke(1.2.dp, Color(0xFF334155)),
-                shadowElevation = 6.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color(0xFF1E293B), Color(0xFF0F172A))
-                            )
-                        )
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    // 1. TOP SHOULDER TRIGGERS ROW (L2, L1 on Left — R1, R2 on Right)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Ps1ShoulderKey("L2", pressedBits[PS1InputFrame.BTN_L2] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_L2, it) }
-                            Ps1ShoulderKey("L1", pressedBits[PS1InputFrame.BTN_L1] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_L1, it) }
-                        }
+        // ELEGANT CONTROLLER LAYOUT & D-PAD/CIRCULAR JOYSTICK SWITCHER BAR
+        ControllerQuickSwitcherBar(
+            selectedStyle = controllerStyle,
+            movementMode = movementMode,
+            isDark = isDark,
+            compact = false,
+            onSelectStyle = onControllerStyleChange,
+            onMovementModeChange = onMovementModeChange
+        )
 
-                        // Analog / Power LED indicator
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "DUALSHOCK",
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color(0xFF94A3B8),
-                                letterSpacing = 1.sp
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isGameRunning) Color(0xFFEF4444) else Color(0xFF475569))
-                            )
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Ps1ShoulderKey("R1", pressedBits[PS1InputFrame.BTN_R1] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_R1, it) }
-                            Ps1ShoulderKey("R2", pressedBits[PS1InputFrame.BTN_R2] == true, width = 56.dp) { setBit(PS1InputFrame.BTN_R2, it) }
-                        }
-                    }
-
-                    // 2. MAIN FACE: D-PAD (LEFT) | SELECT & START (CENTER) | △ ○ × □ (RIGHT)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // LEFT: AUTHENTIC UNIFIED D-PAD CROSS
-                        Box(
-                            modifier = Modifier.size(126.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(120.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF0B1120).copy(alpha = 0.7f))
-                                    .border(1.dp, Color(0xFF334155).copy(alpha = 0.7f), CircleShape)
-                            )
-                            // Cross backing arms
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 36.dp, height = 104.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0xFF1F2937))
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 104.dp, height = 36.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0xFF1F2937))
-                            )
-                            // Directional pressable buttons
-                            Ps1DpadKey(
-                                symbol = "▲",
-                                isPressed = pressedBits[PS1InputFrame.BTN_UP] == true,
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_UP, it) }
-                            )
-                            Ps1DpadKey(
-                                symbol = "▼",
-                                isPressed = pressedBits[PS1InputFrame.BTN_DOWN] == true,
-                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_DOWN, it) }
-                            )
-                            Ps1DpadKey(
-                                symbol = "◀",
-                                isPressed = pressedBits[PS1InputFrame.BTN_LEFT] == true,
-                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_LEFT, it) }
-                            )
-                            Ps1DpadKey(
-                                symbol = "▶",
-                                isPressed = pressedBits[PS1InputFrame.BTN_RIGHT] == true,
-                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_RIGHT, it) }
-                            )
-                            // Center pivot dimple
-                            Box(
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF111827))
-                                    .border(0.8.dp, Color(0xFF374151), CircleShape)
-                            )
-                        }
-
-                        // CENTER: SELECT & START PILLS
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        ) {
-                            Ps1MenuKey(
-                                label = "SELECT",
-                                isPressed = pressedBits[PS1InputFrame.BTN_SELECT] == true,
-                                onPressedChange = { setBit(PS1InputFrame.BTN_SELECT, it) }
-                            )
-                            Ps1MenuKey(
-                                label = "START",
-                                isPressed = pressedBits[PS1InputFrame.BTN_START] == true,
-                                isStart = true,
-                                onPressedChange = { setBit(PS1InputFrame.BTN_START, it) }
-                            )
-                        }
-
-                        // RIGHT: CLASSIC PS1 ACTION DIAMOND (△ Green, ○ Red, × Blue, □ Pink)
-                        Box(
-                            modifier = Modifier.size(126.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(120.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF0B1120).copy(alpha = 0.7f))
-                                    .border(1.dp, Color(0xFF334155).copy(alpha = 0.7f), CircleShape)
-                            )
-                            Ps1FaceButton(
-                                symbol = "△",
-                                accentColor = Color(0xFF22C55E),
-                                isPressed = pressedBits[PS1InputFrame.BTN_TRIANGLE] == true,
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 5.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_TRIANGLE, it) }
-                            )
-                            Ps1FaceButton(
-                                symbol = "×",
-                                accentColor = Color(0xFF3B82F6),
-                                isPressed = pressedBits[PS1InputFrame.BTN_CROSS] == true,
-                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 5.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_CROSS, it) }
-                            )
-                            Ps1FaceButton(
-                                symbol = "□",
-                                accentColor = Color(0xFFEC4899),
-                                isPressed = pressedBits[PS1InputFrame.BTN_SQUARE] == true,
-                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 5.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_SQUARE, it) }
-                            )
-                            Ps1FaceButton(
-                                symbol = "○",
-                                accentColor = Color(0xFFEF4444),
-                                isPressed = pressedBits[PS1InputFrame.BTN_CIRCLE] == true,
-                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 5.dp),
-                                onPressedChange = { setBit(PS1InputFrame.BTN_CIRCLE, it) }
-                            )
-                        }
-                    }
-
-                    // Bottom grip hint
-                    Text(
-                        text = "يدعم اللمس المتعدد • اضغط أيقونة الترس بالأعلى لتخصيص الحجم والشفافية",
-                        fontSize = 9.5.sp,
-                        fontFamily = TajawalFontFamily,
-                        color = Color(0xFF64748B),
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        }
+        // MULTI-CONSOLE VIRTUAL CONTROLLER (PS / SEGA 6-BTN / NINTENDO / ARCADE + 8-WAY DIAGONAL D-PAD OR CIRCULAR STICK)
+        MultiConsoleControllerDeck(
+            style = controllerStyle,
+            movementMode = movementMode,
+            pressedBits = pressedBits,
+            directionMask = directionMask,
+            isGameRunning = isGameRunning,
+            dpadScale = dpadScale,
+            actionScale = actionScale,
+            controlsAlpha = 1f,
+            transparentOverlay = false,
+            onSetBit = { bit, pressed -> setBit(bit, pressed) },
+            onDirectionMaskChange = { updateDirection(it) }
+        )
 
         // COLLAPSIBLE CONTROLLER SETTINGS (OPENED VIA SMALL GEAR ICON)
         AnimatedVisibility(visible = showPadSettings) {
@@ -4055,6 +4085,14 @@ private fun Ps1GamepadSettingsPanel(
                             Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color(0xFF64748B), modifier = Modifier.size(16.dp))
                         }
                     }
+
+                    HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
+
+                    VideoQualitySelectorSection(
+                        selectedQualityCode = videoQualityMode,
+                        isDark = isDark,
+                        onSelectQuality = onVideoQualityChange
+                    )
 
                     HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
 

@@ -1,0 +1,1135 @@
+package com.almahala.netplay.ui.compose
+
+import android.content.Context
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.almahala.netplay.input.PS1InputFrame
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+enum class EmulatorControllerStyle(
+    val id: String,
+    val labelAr: String,
+    val shortAr: String,
+    val badgeEn: String,
+    val accentColor: Color,
+    val shellTop: Color,
+    val shellBottom: Color
+) {
+    PLAYSTATION(
+        id = "playstation",
+        labelAr = "بلايستيشن (PS1 / PS2 / PSP)",
+        shortAr = "بلايستيشن",
+        badgeEn = "DUALSHOCK",
+        accentColor = Color(0xFF3B82F6),
+        shellTop = Color(0xFF1E293B),
+        shellBottom = Color(0xFF0F172A)
+    ),
+    SEGA(
+        id = "sega",
+        labelAr = "سيجا 6 أزرار (Genesis / MD)",
+        shortAr = "سيجا",
+        badgeEn = "SEGA 6-BTN",
+        accentColor = Color(0xFF06B6D4),
+        shellTop = Color(0xFF0F2537),
+        shellBottom = Color(0xFF09131F)
+    ),
+    NINTENDO(
+        id = "nintendo",
+        labelAr = "نينتندو (SNES / GBA / NDS)",
+        shortAr = "نينتندو",
+        badgeEn = "NINTENDO",
+        accentColor = Color(0xFFEF4444),
+        shellTop = Color(0xFF2B2D38),
+        shellBottom = Color(0xFF181A22)
+    ),
+    ARCADE(
+        id = "arcade",
+        labelAr = "أركيد قتالي 6 أزرار",
+        shortAr = "أركيد",
+        badgeEn = "ARCADE FIGHT",
+        accentColor = Color(0xFFF59E0B),
+        shellTop = Color(0xFF271E12),
+        shellBottom = Color(0xFF140F09)
+    );
+
+    fun next(): EmulatorControllerStyle {
+        val list = entries
+        return list[(ordinal + 1) % list.size]
+    }
+
+    companion object {
+        fun fromId(id: String?): EmulatorControllerStyle {
+            return entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: PLAYSTATION
+        }
+
+        fun defaultForPlatform(platform: String?): EmulatorControllerStyle {
+            val p = platform?.trim()?.lowercase().orEmpty()
+            return when {
+                p.contains("genesis") || p.contains("megadrive") || p.contains("sega") || p == "sms" || p == "gg" || p == "32x" -> SEGA
+                p.contains("snes") || p.contains("nes") || p.contains("gba") || p.contains("gbc") || p == "gb" || p.contains("n64") || p.contains("nds") || p == "ds" -> NINTENDO
+                p.contains("arcade") || p.contains("fbneo") || p.contains("mame") || p.contains("neogeo") -> ARCADE
+                else -> PLAYSTATION
+            }
+        }
+    }
+}
+
+enum class MovementPadMode(
+    val id: String,
+    val shortAr: String
+) {
+    DPAD("dpad", "أسهم"),
+    JOYSTICK("joystick", "دائري");
+
+    fun toggle(): MovementPadMode = if (this == DPAD) JOYSTICK else DPAD
+
+    companion object {
+        fun fromId(id: String?): MovementPadMode {
+            return entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: DPAD
+        }
+    }
+}
+
+enum class VideoQualityMode(
+    val code: Int,
+    val shortAr: String,
+    val titleAr: String,
+    val descAr: String
+) {
+    STANDARD(0, "قياسي", "قياسي (سريع)", "الدقة الأصلية للمحاكي بأعلى سرعة وأقل استهلاك."),
+    HD_SHARP(1, "HD حاد", "HD محسّن حاد (2x)", "رفع دقة العرض 2x مع تنقية الحواف لألعاب Sega وPS1 وPSP وPS2."),
+    ULTRA(2, "فائق 2x", "فائق الوضوح (Scale2x / 3x)", "تنعيم وتكبير Scale2x للألعاب الكلاسيكية ورفع الدقة الداخلية للمشغلات الحديثة.");
+
+    companion object {
+        fun fromCode(code: Int): VideoQualityMode = entries.firstOrNull { it.code == code } ?: STANDARD
+    }
+}
+
+object GameControlPrefs {
+    private const val PREFS_NAME = "almahala_game_controls_v1"
+    private const val KEY_CONTROLLER_STYLE = "controller_style"
+    private const val KEY_MOVEMENT_MODE = "movement_mode"
+    private const val KEY_VIDEO_QUALITY = "video_quality"
+    private const val KEY_DPAD_SCALE = "dpad_scale"
+    private const val KEY_ACTION_SCALE = "action_scale"
+    private const val KEY_CONTROLS_ALPHA = "controls_alpha"
+    private const val KEY_HAPTIC = "haptic_enabled"
+    private const val KEY_SHOW_TOUCH = "show_touch_controls"
+
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getControllerStyle(context: Context): EmulatorControllerStyle? {
+        val raw = prefs(context).getString(KEY_CONTROLLER_STYLE, null) ?: return null
+        return EmulatorControllerStyle.fromId(raw)
+    }
+
+    fun setControllerStyle(context: Context, style: EmulatorControllerStyle) {
+        prefs(context).edit().putString(KEY_CONTROLLER_STYLE, style.id).apply()
+    }
+
+    fun getMovementMode(context: Context): MovementPadMode {
+        return MovementPadMode.fromId(prefs(context).getString(KEY_MOVEMENT_MODE, MovementPadMode.DPAD.id))
+    }
+
+    fun setMovementMode(context: Context, mode: MovementPadMode) {
+        prefs(context).edit().putString(KEY_MOVEMENT_MODE, mode.id).apply()
+    }
+
+    fun getVideoQuality(context: Context): Int {
+        return prefs(context).getInt(KEY_VIDEO_QUALITY, VideoQualityMode.HD_SHARP.code).coerceIn(0, 2)
+    }
+
+    fun setVideoQuality(context: Context, code: Int) {
+        prefs(context).edit().putInt(KEY_VIDEO_QUALITY, code.coerceIn(0, 2)).apply()
+    }
+
+    fun getDpadScale(context: Context): Float = prefs(context).getFloat(KEY_DPAD_SCALE, 1.0f).coerceIn(0.75f, 1.4f)
+    fun setDpadScale(context: Context, value: Float) {
+        prefs(context).edit().putFloat(KEY_DPAD_SCALE, value.coerceIn(0.75f, 1.4f)).apply()
+    }
+
+    fun getActionScale(context: Context): Float = prefs(context).getFloat(KEY_ACTION_SCALE, 1.0f).coerceIn(0.75f, 1.4f)
+    fun setActionScale(context: Context, value: Float) {
+        prefs(context).edit().putFloat(KEY_ACTION_SCALE, value.coerceIn(0.75f, 1.4f)).apply()
+    }
+
+    fun getControlsAlpha(context: Context): Float = prefs(context).getFloat(KEY_CONTROLS_ALPHA, 0.78f).coerceIn(0.25f, 1.0f)
+    fun setControlsAlpha(context: Context, value: Float) {
+        prefs(context).edit().putFloat(KEY_CONTROLS_ALPHA, value.coerceIn(0.25f, 1.0f)).apply()
+    }
+
+    fun getHaptic(context: Context): Boolean = prefs(context).getBoolean(KEY_HAPTIC, true)
+    fun setHaptic(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_HAPTIC, enabled).apply()
+    }
+
+    fun getShowTouch(context: Context): Boolean = prefs(context).getBoolean(KEY_SHOW_TOUCH, true)
+    fun setShowTouch(context: Context, show: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_TOUCH, show).apply()
+    }
+}
+
+private const val DIR_MASK_ALL =
+    PS1InputFrame.BTN_UP or PS1InputFrame.BTN_DOWN or PS1InputFrame.BTN_LEFT or PS1InputFrame.BTN_RIGHT
+
+/**
+ * Computes exact 8-way direction bitmask from a touch offset relative to pad center.
+ * Supports true diagonal combos (Forward+Up, Forward+Down, Back+Up, Back+Down)
+ * with slightly generous diagonal zones for fighting games like Mortal Kombat.
+ */
+private fun computeEightWayMask(dx: Float, dy: Float, radius: Float, deadZoneRatio: Float): Int {
+    if (radius <= 1f) return 0
+    val dist = hypot(dx, dy)
+    if (dist < radius * deadZoneRatio) return 0
+
+    // Angle in degrees: 0° = Right, 90° = Down, -90° = Up, ±180° = Left
+    val deg = atan2(dy.toDouble(), dx.toDouble()) * (180.0 / PI)
+    return when {
+        deg in -20.0..20.0 -> PS1InputFrame.BTN_RIGHT
+        deg > 20.0 && deg < 70.0 -> PS1InputFrame.BTN_RIGHT or PS1InputFrame.BTN_DOWN
+        deg in 70.0..110.0 -> PS1InputFrame.BTN_DOWN
+        deg > 110.0 && deg < 160.0 -> PS1InputFrame.BTN_LEFT or PS1InputFrame.BTN_DOWN
+        deg >= 160.0 || deg <= -160.0 -> PS1InputFrame.BTN_LEFT
+        deg > -160.0 && deg < -110.0 -> PS1InputFrame.BTN_LEFT or PS1InputFrame.BTN_UP
+        deg in -110.0..-70.0 -> PS1InputFrame.BTN_UP
+        else -> PS1InputFrame.BTN_RIGHT or PS1InputFrame.BTN_UP
+    }
+}
+
+/**
+ * Elegant bar to switch between PlayStation / Sega 6-Btn / Nintendo / Arcade controllers
+ * and toggle between D-Pad (8-way diagonal) and Circular Analog Joystick.
+ */
+@Composable
+fun ControllerQuickSwitcherBar(
+    selectedStyle: EmulatorControllerStyle,
+    movementMode: MovementPadMode,
+    isDark: Boolean,
+    compact: Boolean = false,
+    onSelectStyle: (EmulatorControllerStyle) -> Unit,
+    onMovementModeChange: (MovementPadMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bgCard = if (isDark) Color(0xFF0F172A).copy(alpha = if (compact) 0.72f else 0.96f) else Color.White.copy(alpha = if (compact) 0.85f else 1f)
+    val borderCol = if (isDark) Color(0xFF334155) else Color(0xFFCBD5E1)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Left: Scrollable Controller Layout Switcher Pills
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                EmulatorControllerStyle.entries.forEach { style ->
+                    val active = style == selectedStyle
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) style.accentColor else bgCard,
+                        border = BorderStroke(
+                            width = if (active) 1.2.dp else 1.dp,
+                            color = if (active) Color.White.copy(alpha = 0.65f) else borderCol
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectStyle(style) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (active) Color.White else style.accentColor)
+                            )
+                            Text(
+                                text = style.shortAr,
+                                fontSize = if (compact) 9.5.sp else 10.5.sp,
+                                fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontFamily = TajawalFontFamily,
+                                color = if (active) Color.White else (if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B)),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            // Right: Sleek Segmented D-Pad vs Circular Joystick Toggle
+            Surface(
+                shape = RoundedCornerShape(11.dp),
+                color = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9),
+                border = BorderStroke(1.dp, selectedStyle.accentColor.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MovementPadMode.entries.forEach { mode ->
+                        val active = mode == movementMode
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) selectedStyle.accentColor else Color.Transparent)
+                                .clickable { onMovementModeChange(mode) }
+                                .padding(horizontal = if (compact) 7.dp else 9.dp, vertical = if (compact) 3.dp else 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (mode == MovementPadMode.DPAD) Icons.Default.ControlCamera else Icons.Default.RadioButtonChecked,
+                                    contentDescription = mode.shortAr,
+                                    tint = if (active) Color.White else (if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)),
+                                    modifier = Modifier.size(if (compact) 11.dp else 13.dp)
+                                )
+                                Text(
+                                    text = mode.shortAr,
+                                    fontSize = if (compact) 9.sp else 10.sp,
+                                    fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Medium,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (active) Color.White else (if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155))
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Video Quality / Upscaling selector card (Standard / HD Sharp 2x / Ultra Scale2x & 3x).
+ */
+@Composable
+fun VideoQualitySelectorSection(
+    selectedQualityCode: Int,
+    isDark: Boolean,
+    onSelectQuality: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(Icons.Default.Hd, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(18.dp))
+            Text(
+                text = "دقة ووضوح الصورة (جميع المشغلات)",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            VideoQualityMode.entries.forEach { mode ->
+                val active = mode.code == selectedQualityCode
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (active) Color(0xFF2563EB) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)),
+                    border = BorderStroke(
+                        width = if (active) 1.4.dp else 1.dp,
+                        color = if (active) Color(0xFF93C5FD) else (if (isDark) DarkBorder else Color(0xFFCBD5E1))
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectQuality(mode.code) }
+                ) {
+                    Text(
+                        text = mode.shortAr,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                        fontFamily = TajawalFontFamily,
+                        color = if (active) Color.White else (if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                    )
+                }
+            }
+        }
+
+        val currentMode = VideoQualityMode.fromCode(selectedQualityCode)
+        Text(
+            text = currentMode.descAr,
+            fontSize = 9.5.sp,
+            fontFamily = TajawalFontFamily,
+            color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+        )
+    }
+}
+
+/**
+ * Enlarged 8-way Multi-Touch D-Pad with seamless sliding and corner diagonal combo support
+ * (Forward+Up, Forward+Down, Back+Up, Back+Down for Mortal Kombat & fighting games).
+ */
+@Composable
+fun EightWayDiagonalDpad(
+    directionMask: Int,
+    accentColor: Color,
+    sizeDp: Dp = 152.dp,
+    alpha: Float = 1f,
+    onDirectionMaskChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    val up = (directionMask and PS1InputFrame.BTN_UP) != 0
+    val down = (directionMask and PS1InputFrame.BTN_DOWN) != 0
+    val left = (directionMask and PS1InputFrame.BTN_LEFT) != 0
+    val right = (directionMask and PS1InputFrame.BTN_RIGHT) != 0
+    val upLeft = up && left
+    val upRight = up && right
+    val downLeft = down && left
+    val downRight = down && right
+
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .alpha(alpha)
+            .onSizeChanged { boxSize = it }
+            .pointerInput(sizeDp) {
+                awaitEachGesture {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val w = boxSize.width.toFloat()
+                        val h = boxSize.height.toFloat()
+                        val cx = w / 2f
+                        val cy = h / 2f
+                        val radius = minOf(cx, cy)
+                        var combinedMask = 0
+                        event.changes.forEach { ch ->
+                            if (ch.pressed) {
+                                combinedMask = combinedMask or computeEightWayMask(
+                                    dx = ch.position.x - cx,
+                                    dy = ch.position.y - cy,
+                                    radius = radius,
+                                    deadZoneRatio = 0.14f
+                                )
+                                ch.consume()
+                            }
+                        }
+                        onDirectionMaskChange(combinedMask)
+                        if (event.changes.none { it.pressed }) {
+                            onDirectionMaskChange(0)
+                            break
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        // Outer tactile circular base
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape)
+                .background(Color(0xFF090F1D).copy(alpha = 0.78f))
+                .border(1.4.dp, if (directionMask != 0) accentColor.copy(alpha = 0.7f) else Color(0xFF334155), CircleShape)
+        )
+
+        // Subtle diagonal guide dots (↖ ↗ ↙ ↘) that glow brightly during fighting-game diagonal combos
+        val diagPad = sizeDp * 0.145f
+        DiagonalIndicatorDot(upLeft, "↖", accentColor, Modifier.align(Alignment.TopStart).padding(diagPad))
+        DiagonalIndicatorDot(upRight, "↗", accentColor, Modifier.align(Alignment.TopEnd).padding(diagPad))
+        DiagonalIndicatorDot(downLeft, "↙", accentColor, Modifier.align(Alignment.BottomStart).padding(diagPad))
+        DiagonalIndicatorDot(downRight, "↘", accentColor, Modifier.align(Alignment.BottomEnd).padding(diagPad))
+
+        // Unified enlarged cross arms
+        val armThickness = sizeDp * 0.34f
+        val armLength = sizeDp * 0.88f
+        Box(
+            modifier = Modifier
+                .size(width = armThickness, height = armLength)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF1F2937))
+                .border(0.9.dp, Color(0xFF475569), RoundedCornerShape(10.dp))
+        )
+        Box(
+            modifier = Modifier
+                .size(width = armLength, height = armThickness)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF1F2937))
+                .border(0.9.dp, Color(0xFF475569), RoundedCornerShape(10.dp))
+        )
+
+        // Direction caps (larger hit feel & visual clarity)
+        val keySize = sizeDp * 0.30f
+        val edgePad = sizeDp * 0.055f
+        DpadVisualCap("▲", up, accentColor, keySize, Modifier.align(Alignment.TopCenter).padding(top = edgePad))
+        DpadVisualCap("▼", down, accentColor, keySize, Modifier.align(Alignment.BottomCenter).padding(bottom = edgePad))
+        DpadVisualCap("◀", left, accentColor, keySize, Modifier.align(Alignment.CenterStart).padding(start = edgePad))
+        DpadVisualCap("▶", right, accentColor, keySize, Modifier.align(Alignment.CenterEnd).padding(end = edgePad))
+
+        // Center pivot dimple
+        Box(
+            modifier = Modifier
+                .size(sizeDp * 0.16f)
+                .clip(CircleShape)
+                .background(if (directionMask != 0) accentColor.copy(alpha = 0.28f) else Color(0xFF111827))
+                .border(1.dp, if (directionMask != 0) accentColor else Color(0xFF374151), CircleShape)
+        )
+    }
+}
+
+@Composable
+private fun DpadVisualCap(
+    symbol: String,
+    isPressed: Boolean,
+    accentColor: Color,
+    sizeDp: Dp,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (isPressed) accentColor else Color(0xFF334155))
+            .border(
+                width = if (isPressed) 1.5.dp else 0.9.dp,
+                color = if (isPressed) Color.White.copy(alpha = 0.9f) else Color(0xFF4B5563),
+                shape = RoundedCornerShape(9.dp)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = symbol,
+            fontSize = (sizeDp.value * 0.38f).roundToInt().coerceIn(13, 22).sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isPressed) Color.White else Color(0xFFE5E7EB)
+        )
+    }
+}
+
+@Composable
+private fun DiagonalIndicatorDot(
+    isActive: Boolean,
+    arrow: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(20.dp)
+            .clip(CircleShape)
+            .background(if (isActive) accentColor else Color(0xFF1E293B).copy(alpha = 0.6f))
+            .border(
+                width = if (isActive) 1.2.dp else 0.6.dp,
+                color = if (isActive) Color.White else Color(0xFF475569).copy(alpha = 0.7f),
+                shape = CircleShape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = arrow,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isActive) Color.White else Color(0xFF64748B)
+        )
+    }
+}
+
+/**
+ * Circular Analog-style Movement Joystick outputting accurate 8-way directions
+ * including seamless diagonal transitions for fighting games and 3D titles.
+ */
+@Composable
+fun CircularAnalogJoystick(
+    directionMask: Int,
+    accentColor: Color,
+    sizeDp: Dp = 152.dp,
+    alpha: Float = 1f,
+    onDirectionMaskChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var knobOffset by remember { mutableStateOf(Offset.Zero) }
+
+    val up = (directionMask and PS1InputFrame.BTN_UP) != 0
+    val down = (directionMask and PS1InputFrame.BTN_DOWN) != 0
+    val left = (directionMask and PS1InputFrame.BTN_LEFT) != 0
+    val right = (directionMask and PS1InputFrame.BTN_RIGHT) != 0
+
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .alpha(alpha)
+            .onSizeChanged { boxSize = it }
+            .pointerInput(sizeDp) {
+                awaitEachGesture {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val w = boxSize.width.toFloat()
+                        val h = boxSize.height.toFloat()
+                        val cx = w / 2f
+                        val cy = h / 2f
+                        val outerR = minOf(cx, cy)
+                        val maxTravel = outerR * 0.56f
+
+                        val activePointer = event.changes.firstOrNull { it.pressed }
+                        if (activePointer != null) {
+                            val dx = activePointer.position.x - cx
+                            val dy = activePointer.position.y - cy
+                            val dist = hypot(dx, dy)
+                            val scale = if (dist > maxTravel && dist > 0f) maxTravel / dist else 1f
+                            knobOffset = Offset(dx * scale, dy * scale)
+                            val mask = computeEightWayMask(dx, dy, outerR, deadZoneRatio = 0.16f)
+                            onDirectionMaskChange(mask)
+                            activePointer.consume()
+                        } else {
+                            knobOffset = Offset.Zero
+                            onDirectionMaskChange(0)
+                            break
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val r = size.minDimension / 2f
+
+            // Outer recessed well
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFF1E293B), Color(0xFF070C18)),
+                    center = center,
+                    radius = r
+                ),
+                radius = r
+            )
+            // Outer rim ring
+            drawCircle(
+                color = if (directionMask != 0) accentColor.copy(alpha = 0.85f) else Color(0xFF475569),
+                radius = r - 2.dp.toPx(),
+                style = Stroke(width = 2.dp.toPx())
+            )
+            // Inner gate guide ring (8-way visual cue)
+            drawCircle(
+                color = Color(0xFF334155).copy(alpha = 0.75f),
+                radius = r * 0.62f,
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+
+            // Crosshair ticks
+            val tickColor = Color(0xFF64748B).copy(alpha = 0.5f)
+            drawLine(tickColor, Offset(center.x, 6.dp.toPx()), Offset(center.x, 16.dp.toPx()), 1.5.dp.toPx())
+            drawLine(tickColor, Offset(center.x, size.height - 6.dp.toPx()), Offset(center.x, size.height - 16.dp.toPx()), 1.5.dp.toPx())
+            drawLine(tickColor, Offset(6.dp.toPx(), center.y), Offset(16.dp.toPx(), center.y), 1.5.dp.toPx())
+            drawLine(tickColor, Offset(size.width - 6.dp.toPx(), center.y), Offset(size.width - 16.dp.toPx(), center.y), 1.5.dp.toPx())
+
+            // Glowing floating analog thumbstick knob
+            val knobCenter = Offset(center.x + knobOffset.x, center.y + knobOffset.y)
+            val knobR = r * 0.40f
+            drawCircle(
+                color = Color.Black.copy(alpha = 0.45f),
+                radius = knobR + 2.dp.toPx(),
+                center = Offset(knobCenter.x, knobCenter.y + 3.dp.toPx())
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = if (directionMask != 0) {
+                        listOf(accentColor.copy(alpha = 0.95f), Color(0xFF1E293B))
+                    } else {
+                        listOf(Color(0xFF475569), Color(0xFF0F172A))
+                    },
+                    center = Offset(knobCenter.x - knobR * 0.25f, knobCenter.y - knobR * 0.25f),
+                    radius = knobR * 1.3f
+                ),
+                radius = knobR,
+                center = knobCenter
+            )
+            drawCircle(
+                color = if (directionMask != 0) Color.White.copy(alpha = 0.9f) else Color(0xFF94A3B8),
+                radius = knobR - 1.dp.toPx(),
+                center = knobCenter,
+                style = Stroke(width = 1.6.dp.toPx())
+            )
+            // Inner thumb grip circle
+            drawCircle(
+                color = Color(0xFF0B1120).copy(alpha = 0.45f),
+                radius = knobR * 0.52f,
+                center = knobCenter,
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+        }
+
+        // Tiny glowing directional dots on outer edge
+        val edgeOff = sizeDp * 0.04f
+        if (up) Box(Modifier.align(Alignment.TopCenter).padding(top = edgeOff).size(7.dp).clip(CircleShape).background(accentColor))
+        if (down) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = edgeOff).size(7.dp).clip(CircleShape).background(accentColor))
+        if (left) Box(Modifier.align(Alignment.CenterStart).padding(start = edgeOff).size(7.dp).clip(CircleShape).background(accentColor))
+        if (right) Box(Modifier.align(Alignment.CenterEnd).padding(end = edgeOff).size(7.dp).clip(CircleShape).background(accentColor))
+    }
+}
+
+/**
+ * Unified Multi-Console Virtual Controller Deck supporting:
+ * - PlayStation (PS1 / PS2 / PSP / Dreamcast)
+ * - Sega Genesis 6-Button (A B C / X Y Z / Mode / Start)
+ * - Nintendo (SNES / GBA / NES / NDS — Y X B A / L R / Select / Start)
+ * - Arcade Fight 6-Button (A B C / D E F / Coin / Start)
+ * plus enlarged 8-way diagonal D-Pad & Circular Analog Joystick switcher.
+ */
+@Composable
+fun MultiConsoleControllerDeck(
+    style: EmulatorControllerStyle,
+    movementMode: MovementPadMode,
+    pressedBits: Map<Int, Boolean>,
+    directionMask: Int,
+    isGameRunning: Boolean,
+    dpadScale: Float,
+    actionScale: Float,
+    controlsAlpha: Float = 1f,
+    transparentOverlay: Boolean = false,
+    onSetBit: (Int, Boolean) -> Unit,
+    onDirectionMaskChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val dpadSize = (150f * dpadScale.coerceIn(0.75f, 1.35f)).dp
+    val actionPadScale = actionScale.coerceIn(0.75f, 1.35f)
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        val containerModifier = if (transparentOverlay) {
+            modifier.fillMaxWidth()
+        } else {
+            modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(26.dp))
+                .background(Brush.verticalGradient(listOf(style.shellTop, style.shellBottom)))
+                .border(1.3.dp, style.accentColor.copy(alpha = 0.45f), RoundedCornerShape(26.dp))
+                .padding(horizontal = 10.dp, vertical = 12.dp)
+        }
+
+        Column(
+            modifier = containerModifier,
+            verticalArrangement = Arrangement.spacedBy(if (transparentOverlay) 8.dp else 10.dp)
+        ) {
+            // 1. TOP SHOULDER ROW (style-accurate)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                when (style) {
+                    EmulatorControllerStyle.PLAYSTATION -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DeckShoulderKey("L2", pressedBits[PS1InputFrame.BTN_L2] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L2, it) }
+                            DeckShoulderKey("L1", pressedBits[PS1InputFrame.BTN_L1] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                        }
+                    }
+                    EmulatorControllerStyle.NINTENDO -> {
+                        DeckShoulderKey("L", pressedBits[PS1InputFrame.BTN_L1] == true, style.accentColor, width = 70.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                    }
+                    EmulatorControllerStyle.SEGA -> {
+                        // Optional Mode / Pause quick strip on left
+                        DeckShoulderKey("MODE", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor, width = 62.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                    }
+                    EmulatorControllerStyle.ARCADE -> {
+                        DeckShoulderKey("COIN", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor, width = 62.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                    }
+                }
+
+                // Center brand & power LED
+                if (!transparentOverlay) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = style.badgeEn,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = style.accentColor.copy(alpha = 0.9f),
+                            letterSpacing = 1.1.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (isGameRunning) Color(0xFF22C55E) else Color(0xFF475569))
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+
+                when (style) {
+                    EmulatorControllerStyle.PLAYSTATION -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DeckShoulderKey("R1", pressedBits[PS1InputFrame.BTN_R1] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                            DeckShoulderKey("R2", pressedBits[PS1InputFrame.BTN_R2] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R2, it) }
+                        }
+                    }
+                    EmulatorControllerStyle.NINTENDO -> {
+                        DeckShoulderKey("R", pressedBits[PS1InputFrame.BTN_R1] == true, style.accentColor, width = 70.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                    }
+                    EmulatorControllerStyle.SEGA, EmulatorControllerStyle.ARCADE -> {
+                        DeckShoulderKey("START", pressedBits[PS1InputFrame.BTN_START] == true, Color(0xFF22C55E), width = 68.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_START, it) }
+                    }
+                }
+            }
+
+            // 2. MAIN CONTROLS ROW: LEFT (8-Way D-Pad OR Circular Joystick) | CENTER | RIGHT (Action Buttons)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // LEFT: Enlarged 8-way D-Pad or Circular Analog Joystick
+                if (movementMode == MovementPadMode.DPAD) {
+                    EightWayDiagonalDpad(
+                        directionMask = directionMask,
+                        accentColor = style.accentColor,
+                        sizeDp = dpadSize,
+                        alpha = controlsAlpha,
+                        onDirectionMaskChange = onDirectionMaskChange
+                    )
+                } else {
+                    CircularAnalogJoystick(
+                        directionMask = directionMask,
+                        accentColor = style.accentColor,
+                        sizeDp = dpadSize,
+                        alpha = controlsAlpha,
+                        onDirectionMaskChange = onDirectionMaskChange
+                    )
+                }
+
+                // CENTER: SELECT/START (for PlayStation & Nintendo)
+                if (style == EmulatorControllerStyle.PLAYSTATION || style == EmulatorControllerStyle.NINTENDO) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .alpha(controlsAlpha)
+                    ) {
+                        DeckMenuKey("SELECT", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                        DeckMenuKey("START", pressedBits[PS1InputFrame.BTN_START] == true, Color(0xFF22C55E), isStart = true) { onSetBit(PS1InputFrame.BTN_START, it) }
+                    }
+                }
+
+                // RIGHT: Style-accurate action cluster
+                when (style) {
+                    EmulatorControllerStyle.PLAYSTATION -> {
+                        val diamondSize = (132f * actionPadScale).dp
+                        val btnSize = (42f * actionPadScale).dp
+                        Box(
+                            modifier = Modifier.size(diamondSize).alpha(controlsAlpha),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (!transparentOverlay) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(diamondSize - 4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF090F1D).copy(alpha = 0.72f))
+                                        .border(1.dp, Color(0xFF334155), CircleShape)
+                                )
+                            }
+                            DeckFaceButton("△", Color(0xFF22C55E), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize, Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                            DeckFaceButton("×", Color(0xFF3B82F6), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                            DeckFaceButton("□", Color(0xFFEC4899), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                            DeckFaceButton("○", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                        }
+                    }
+
+                    EmulatorControllerStyle.NINTENDO -> {
+                        val diamondSize = (132f * actionPadScale).dp
+                        val btnSize = (42f * actionPadScale).dp
+                        Box(
+                            modifier = Modifier.size(diamondSize).alpha(controlsAlpha),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (!transparentOverlay) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(diamondSize - 4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF14161F).copy(alpha = 0.78f))
+                                        .border(1.dp, Color(0xFF4B5563), CircleShape)
+                                )
+                            }
+                            // Authentic SNES / Nintendo colors & positions
+                            DeckFaceButton("X", Color(0xFF3B82F6), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize, Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                            DeckFaceButton("B", Color(0xFFEAB308), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                            DeckFaceButton("Y", Color(0xFF22C55E), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                            DeckFaceButton("A", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                        }
+                    }
+
+                    EmulatorControllerStyle.SEGA -> {
+                        // Authentic Sega Genesis 6-Button curved arcade-style layout (X Y Z above A B C)
+                        val smallBtn = (40f * actionPadScale).dp
+                        val bigBtn = (45f * actionPadScale).dp
+                        Column(
+                            modifier = Modifier.alpha(controlsAlpha),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DeckFaceButton("X", Color(0xFF94A3B8), pressedBits[PS1InputFrame.BTN_L1] == true, smallBtn, modifier = Modifier.offset(y = 6.dp)) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                                DeckFaceButton("Y", Color(0xFF38BDF8), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, smallBtn) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                                DeckFaceButton("Z", Color(0xFF818CF8), pressedBits[PS1InputFrame.BTN_R1] == true, smallBtn, modifier = Modifier.offset(y = (-4).dp)) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DeckFaceButton("A", Color(0xFF06B6D4), pressedBits[PS1InputFrame.BTN_SQUARE] == true, bigBtn, modifier = Modifier.offset(y = 6.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                                DeckFaceButton("B", Color(0xFF0EA5E9), pressedBits[PS1InputFrame.BTN_CROSS] == true, bigBtn) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                                DeckFaceButton("C", Color(0xFF22D3EE), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, bigBtn, modifier = Modifier.offset(y = (-4).dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                            }
+                        }
+                    }
+
+                    EmulatorControllerStyle.ARCADE -> {
+                        // Classic 6-Button Fight Deck (D E F above A B C)
+                        val btnSize = (43f * actionPadScale).dp
+                        Column(
+                            modifier = Modifier.alpha(controlsAlpha),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                DeckFaceButton("D", Color(0xFF38BDF8), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                                DeckFaceButton("E", Color(0xFFA855F7), pressedBits[PS1InputFrame.BTN_L1] == true, btnSize) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                                DeckFaceButton("F", Color(0xFFF43F5E), pressedBits[PS1InputFrame.BTN_R1] == true, btnSize) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                DeckFaceButton("A", Color(0xFFF59E0B), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                                DeckFaceButton("B", Color(0xFF10B981), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                                DeckFaceButton("C", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!transparentOverlay) {
+                val hint = if (movementMode == MovementPadMode.DPAD) {
+                    "يدعم اللمس المتعدد والدمج المائل (↖ ↗ ↙ ↘) لحركات القتال مثل مورتال كومبات"
+                } else {
+                    "عصا حركة دائرية 8 اتجاهات سلسة • بدّل إلى الأسهم بأي وقت من الأعلى"
+                }
+                Text(
+                    text = hint,
+                    fontSize = 9.5.sp,
+                    fontFamily = TajawalFontFamily,
+                    color = Color(0xFF94A3B8),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeckShoulderKey(
+    label: String,
+    isPressed: Boolean,
+    accentColor: Color,
+    width: Dp = 56.dp,
+    alpha: Float = 1f,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .width(width)
+            .height(31.dp)
+            .alpha(alpha)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isPressed) accentColor else Color(0xFF1F2937).copy(alpha = 0.88f))
+            .border(
+                width = 1.dp,
+                color = if (isPressed) Color.White.copy(alpha = 0.85f) else Color(0xFF475569),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .pointerInput(label) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressedChange(true)
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            onPressedChange(false)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isPressed) Color.White else Color(0xFFE2E8F0),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun DeckMenuKey(
+    label: String,
+    isPressed: Boolean,
+    accentColor: Color,
+    isStart: Boolean = false,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .width(50.dp)
+            .height(23.dp)
+            .clip(RoundedCornerShape(if (isStart) 7.dp else 11.dp))
+            .background(if (isPressed) accentColor else Color(0xFF334155).copy(alpha = 0.9f))
+            .border(
+                width = 1.dp,
+                color = if (isPressed) Color.White.copy(alpha = 0.9f) else Color(0xFF64748B),
+                shape = RoundedCornerShape(if (isStart) 7.dp else 11.dp)
+            )
+            .pointerInput(label) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressedChange(true)
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            onPressedChange(false)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isPressed) Color.White else Color(0xFFE2E8F0)
+        )
+    }
+}
+
+@Composable
+private fun DeckFaceButton(
+    symbol: String,
+    accentColor: Color,
+    isPressed: Boolean,
+    sizeDp: Dp,
+    modifier: Modifier = Modifier,
+    onPressedChange: (Boolean) -> Unit
+) {
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .clip(CircleShape)
+            .background(if (isPressed) accentColor else Color(0xFF1A2234).copy(alpha = 0.9f))
+            .border(
+                width = if (isPressed) 2.2.dp else 1.6.dp,
+                color = if (isPressed) Color.White else accentColor.copy(alpha = 0.9f),
+                shape = CircleShape
+            )
+            .pointerInput(symbol) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressedChange(true)
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            onPressedChange(false)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = symbol,
+            fontSize = (sizeDp.value * 0.42f).roundToInt().coerceIn(14, 21).sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (isPressed) Color.White else accentColor
+        )
+    }
+}
+
+/**
+ * Helper to merge non-directional button bits with 8-way directional mask cleanly.
+ */
+fun mergePadMask(buttonsMap: Map<Int, Boolean>, directionMask: Int): Int {
+    var mask = directionMask and DIR_MASK_ALL
+    buttonsMap.forEach { (bit, isDown) ->
+        if (isDown && (bit and DIR_MASK_ALL) == 0) {
+            mask = mask or bit
+        }
+    }
+    return mask
+}

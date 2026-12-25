@@ -45,6 +45,7 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeResetAudio()
     external fun nativeSetMirrorCaptureEnabled(enabled: Boolean)
     external fun nativeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray?
+    external fun nativeSetVideoQuality(qualityMode: Int)
 fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
         if (ensureLoaded()) runCatching { nativeSetDirectories(systemPath, savePath) }.getOrElse {
             Log.e(TAG, "nativeSetDirectories failed", it); false
@@ -123,4 +124,8 @@ fun safeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int =
     }
     fun safeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray? =
         if (libraryLoaded) runCatching { nativeGrabMirrorFrameRgb565(outDims) }.getOrNull() else null
+    fun safeSetVideoQuality(qualityMode: Int) {
+        if (ensureLoaded()) runCatching { nativeSetVideoQuality(qualityMode.coerceIn(0, 2)) }
+            .onFailure { Log.e(TAG, "nativeSetVideoQuality failed", it) }
+    }
 }
