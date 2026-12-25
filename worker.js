@@ -731,8 +731,11 @@ function inferPlatformFromFileName(fileName, fileSize = 0) {
   if (decodedLow.endsWith(".md") || decodedLow.endsWith(".gen") || decodedLow.endsWith(".smd") || decodedLow.endsWith(".sms") || decodedLow.endsWith(".gg") || decodedLow.endsWith(".sg") || decodedLow.endsWith(".32x")) return "genesis";
   if (decodedLow.endsWith(".n64") || decodedLow.endsWith(".z64") || decodedLow.endsWith(".v64")) return "n64";
   if (decodedLow.endsWith(".cso")) return "psp";
-  if (decodedLow.endsWith(".nds")) return "nds";
+  if (decodedLow.endsWith(".nds") || decodedLow.endsWith(".dsi") || decodedLow.endsWith(".ids")) return "nds";
+  if (decodedLow.endsWith(".cdi") || decodedLow.endsWith(".gdi")) return "dreamcast";
+  if (decodedLow.endsWith(".elf") || decodedLow.endsWith(".isz") || decodedLow.endsWith(".zso")) return "ps2";
   if (decodedLow.endsWith(".a26")) return "atari2600";
+  if (decodedLow.endsWith(".iso") && fileSize > 800 * 1024 * 1024) return "ps2";
   if (decodedLow.endsWith(".bin")) {
     if (fileSize > 0 && fileSize <= 16 * 1024 * 1024 || /\b(sega|genesis|mega\s*drive|megadrive|umk3|ultimate\s+mortal\s+kombat|mortal\s+kombat|sonic|streets\s+of\s+rage|shinobi|golden\s+axe|comix\s+zone|tracks)\b/.test(decodedLow)) {
       return "genesis";
@@ -7875,7 +7878,7 @@ var index_default = {
         },
         {
           id: "psp",
-          name: "\u0628\u0644\u0627\u064A\u0633\u062A\u064A\u0634\u0646 \u0628\u0648\u0631\u062A\u0627\u0628\u0644 (PSP)",
+          name: "\u0628\u0644\u0627\u064A\u0633\u062A\u064A\u0634\u0646 \u0628\u0648\u0631\u062A\u0627\u0628\u0644 (PSP - \u062D\u062A\u0649 1GB)",
           short_name: "PSP",
           core_file_name: "ppsspp_libretro_android.so",
           core_key: "",
@@ -7885,7 +7888,7 @@ var index_default = {
           bios_url: "",
           bios_file_name: "",
           bios_file_size: 0,
-          extensions: "iso,cso,pbp",
+          extensions: "iso,cso,chd,pbp",
           accent_color: "#4F46E5",
           requires_bios: 0,
           enabled: 1,
@@ -7906,12 +7909,75 @@ var index_default = {
           bios_url: "",
           bios_file_name: "",
           bios_file_size: 0,
-          extensions: "zip,7z",
+          extensions: "zip,7z,chd,cue,bin",
           accent_color: "#DB2777",
           requires_bios: 0,
           enabled: 1,
           is_builtin: 1,
           sort_order: 10,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "ps2",
+          name: "\u0628\u0644\u0627\u064A\u0633\u062A\u064A\u0634\u0646 2 (PS2 - Play!)",
+          short_name: "PS2",
+          core_file_name: "play_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/play_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "iso,chd,cso,zso,bin,elf,isz,zip",
+          accent_color: "#1D4ED8",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 11,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "nds",
+          name: "\u0646\u064A\u0646\u062A\u0646\u062F\u0648 DS \u0627\u0644\u062D\u062F\u064A\u062B (\u0623\u0644\u0639\u0627\u0628 \u2264 512MB)",
+          short_name: "NDS",
+          core_file_name: "melonds_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/melonds_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "nds,dsi,ids,zip",
+          accent_color: "#0284C7",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 12,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "dreamcast",
+          name: "\u0633\u064A\u062C\u0627 \u062F\u0631\u064A\u0645 \u0643\u0627\u0633\u062A (\u0623\u0644\u0639\u0627\u0628 \u2264 1GB)",
+          short_name: "Dreamcast",
+          core_file_name: "flycast_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/flycast_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "chd,cdi,gdi,cue,m3u,zip",
+          accent_color: "#0891B2",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 13,
           updated_by: "system",
           updated_at: 0
         }

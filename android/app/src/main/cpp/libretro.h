@@ -98,6 +98,43 @@ typedef size_t (*retro_serialize_size_t)(void);
 typedef bool (*retro_serialize_t)(void *data, size_t size);
 typedef bool (*retro_unserialize_t)(const void *data, size_t size);
 
+#define RETRO_HW_FRAME_BUFFER_VALID ((void*)-1)
+
+enum retro_hw_context_type {
+    RETRO_HW_CONTEXT_NONE             = 0,
+    RETRO_HW_CONTEXT_OPENGL           = 1,
+    RETRO_HW_CONTEXT_OPENGLES2        = 2,
+    RETRO_HW_CONTEXT_OPENGL_CORE      = 3,
+    RETRO_HW_CONTEXT_OPENGLES3        = 4,
+    RETRO_HW_CONTEXT_OPENGLES_VERSION = 5,
+    RETRO_HW_CONTEXT_VULKAN           = 6,
+    RETRO_HW_CONTEXT_D3D11            = 7,
+    RETRO_HW_CONTEXT_D3D10            = 8,
+    RETRO_HW_CONTEXT_D3D12            = 9,
+    RETRO_HW_CONTEXT_D3D9             = 10,
+    RETRO_HW_CONTEXT_DUMMY            = 0x7fffffff
+};
+
+typedef uintptr_t (*retro_hw_get_current_framebuffer_t)(void);
+typedef void (*retro_proc_address_t)(void);
+typedef retro_proc_address_t (*retro_hw_get_proc_address_t)(const char *sym);
+typedef void (*retro_hw_context_reset_t)(void);
+
+struct retro_hw_render_callback {
+    enum retro_hw_context_type context_type;
+    retro_hw_context_reset_t context_reset;
+    retro_hw_get_current_framebuffer_t get_current_framebuffer;
+    retro_hw_get_proc_address_t get_proc_address;
+    bool depth;
+    bool stencil;
+    bool bottom_left_origin;
+    unsigned version_major;
+    unsigned version_minor;
+    bool cache_context;
+    retro_hw_context_reset_t context_destroy;
+    bool debug_context;
+};
+
 #ifdef __cplusplus
 }
 #endif

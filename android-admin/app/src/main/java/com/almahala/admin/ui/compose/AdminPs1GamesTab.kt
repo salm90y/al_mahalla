@@ -828,6 +828,7 @@ fun AdminPs1GamesTab(
                     val platformChoices = if (emulators.isNotEmpty()) emulators.map { it.id to it.shortName }
                     else listOf(
                         "ps1" to "PS1",
+                        "ps2" to "PS2",
                         "genesis" to "Sega",
                         "snes" to "SNES",
                         "nes" to "NES",
@@ -836,6 +837,8 @@ fun AdminPs1GamesTab(
                         "n64" to "N64",
                         "atari2600" to "Atari",
                         "psp" to "PSP",
+                        "nds" to "NDS",
+                        "dreamcast" to "Dreamcast",
                         "arcade" to "Arcade"
                     )
                     Text("منصة / محاكي اللعبة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
@@ -1198,6 +1201,7 @@ fun AdminPs1GamesTab(
                 emulators.firstOrNull { it.id.equals(pid, true) }?.shortName
                     ?: when (pid) {
                         "ps1" -> "PS1"
+                        "ps2" -> "PS2"
                         "genesis", "sega", "megadrive" -> "سيجا"
                         "snes" -> "SNES"
                         "nes" -> "NES"
@@ -1206,6 +1210,8 @@ fun AdminPs1GamesTab(
                         "gb" -> "GB"
                         "n64" -> "N64"
                         "psp" -> "PSP"
+                        "nds", "ds" -> "NDS"
+                        "dreamcast", "dc" -> "Dreamcast"
                         "atari2600" -> "Atari"
                         "arcade" -> "Arcade"
                         else -> pid.uppercase()
@@ -1414,6 +1420,7 @@ fun AdminPs1GamesTab(
         val batchPlatformChoices = if (emulators.isNotEmpty()) emulators.map { it.id to it.shortName }
         else listOf(
             "ps1" to "PS1",
+            "ps2" to "PS2",
             "genesis" to "سيجا",
             "snes" to "SNES",
             "nes" to "NES",
@@ -1422,6 +1429,8 @@ fun AdminPs1GamesTab(
             "gb" to "GB",
             "n64" to "N64",
             "psp" to "PSP",
+            "nds" to "NDS",
+            "dreamcast" to "Dreamcast",
             "atari2600" to "Atari",
             "arcade" to "Arcade"
         )

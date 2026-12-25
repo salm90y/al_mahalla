@@ -22,18 +22,27 @@ class CoreManager(private val context: Context) {
         private val GBA_EXTS = setOf("gba")
         private val GBC_EXTS = setOf("gb", "gbc")
         private val N64_EXTS = setOf("n64", "z64", "v64")
+        private val NDS_EXTS = setOf("nds", "dsi", "ids")
+        private val DREAMCAST_EXTS = setOf("cdi", "gdi")
+        private val PS2_EXTS = setOf("elf", "isz", "zso")
 
         fun defaultCoreFileFor(platformId: String): String = when (platformId.trim().lowercase()) {
             "ps1" -> "pcsx_rearmed_libretro_android.so"
+            "ps2", "play" -> "play_libretro_android.so"
+            "ps2_lrps2", "pcsx2", "lrps2" -> "pcsx2_libretro_android.so"
             "genesis", "sega", "megadrive" -> "genesis_plus_gx_libretro_android.so"
             "snes" -> "snes9x_libretro_android.so"
             "nes" -> "fceumm_libretro_android.so"
             "gba" -> "mgba_libretro_android.so"
             "gbc" -> "gambatte_libretro_android.so"
             "n64" -> "mupen64plus_next_gles3_libretro_android.so"
+            "nds", "ds" -> "melonds_libretro_android.so"
+            "nds_desmume" -> "desmume_libretro_android.so"
+            "dreamcast", "dc", "naomi" -> "flycast_libretro_android.so"
             "atari2600" -> "stella_libretro_android.so"
             "psp" -> "ppsspp_libretro_android.so"
-            "arcade" -> "fbneo_libretro_android.so"
+            "arcade", "fbneo" -> "fbneo_libretro_android.so"
+            "arcade_mame", "mame" -> "mame2003_plus_libretro_android.so"
             else -> "${platformId.trim().lowercase()}_libretro_android.so"
         }
 
@@ -47,6 +56,9 @@ class CoreManager(private val context: Context) {
                 ext in GBA_EXTS -> return "gba"
                 ext in GBC_EXTS -> return "gbc"
                 ext in N64_EXTS -> return "n64"
+                ext in NDS_EXTS -> return "nds"
+                ext in DREAMCAST_EXTS -> return "dreamcast"
+                ext in PS2_EXTS -> return "ps2"
                 ext == "a26" -> return "atari2600"
                 ext == "cso" -> return "psp"
             }
@@ -105,17 +117,38 @@ class CoreManager(private val context: Context) {
                         return@use "ps1"
                     }
 
-                    // Check ISO-9660 Primary Volume Descriptor for "PLAYSTATION"
+                    // Check ISO-9660 Primary Volume Descriptor for PS1 / PS2 / PSP / Dreamcast
                     for (off in longArrayOf(0x8008L, 0x9320L)) {
-                        if (len > off + 16L) {
+                        if (len > off + 32L) {
                             raf.seek(off)
-                            val pvd = ByteArray(16)
+                            val pvd = ByteArray(32)
                             raf.readFully(pvd)
                             val pvdStr = String(pvd, Charsets.ISO_8859_1).uppercase()
+                            if (pvdStr.contains("PLAYSTATION 2") || pvdStr.contains("BOOT2")) {
+                                return@use "ps2"
+                            }
+                            if (pvdStr.contains("PSP GAME")) {
+                                return@use "psp"
+                            }
+                            if (pvdStr.contains("SEGA SEGAKATANA") || pvdStr.contains("DREAMCAST")) {
+                                return@use "dreamcast"
+                            }
                             if (pvdStr.contains("PLAYSTATION")) {
                                 return@use "ps1"
                             }
                         }
+                    }
+
+                    // ELF executable magic (\x7FELF) is commonly a PS2 homebrew/game image
+                    if (ext == "elf" || (head.size >= 4 && head[0] == 0x7F.toByte() &&
+                            head[1] == 'E'.code.toByte() && head[2] == 'L'.code.toByte() && head[3] == 'F'.code.toByte())
+                    ) {
+                        return@use "ps2"
+                    }
+
+                    // Large PS2 DVD ISO (> 800 MB) without PS1/PSP header
+                    if (ext == "iso" && len > 800L * 1024L * 1024L) {
+                        return@use "ps2"
                     }
 
                     // Ambiguous .bin <= 16 MB without CD sync pattern is almost certainly a cartridge ROM (Sega Genesis)
@@ -174,6 +207,7 @@ class CoreManager(private val context: Context) {
             lastUserError = NativeCoreBridge.lastError().ifBlank { "تعذر إعداد مجلدات المحاكي" }
             return false
         }
+        prepareEmulatorAccessories(cleanEmuId, systemDir, saveDir, onStatus)
         val abi = selectSupportedAbi()
         val coreDir = File(context.filesDir, "cores")
         if (!coreDir.exists() && !coreDir.mkdirs()) {
@@ -394,13 +428,23 @@ private fun selectSupportedAbi(): String {
     ): Boolean {
         lastUserError = ""
         val requestedEmuId = emulatorId.trim().lowercase().ifBlank { "ps1" }.let {
-            if (it == "sega" || it == "megadrive") "genesis" else it
+            when (it) {
+                "sega", "megadrive" -> "genesis"
+                "ds" -> "nds"
+                "dc", "naomi" -> "dreamcast"
+                "play", "pcsx2", "lrps2" -> "ps2"
+                "fbneo" -> "arcade"
+                else -> it
+            }
         }
         val file = File(romPath)
         val ext = file.extension.lowercase()
         val detectedEmuId = if (file.isFile && file.length() >= 512L) detectRomPlatformFromHeader(file) else null
         val shouldSwitchCore = detectedEmuId != null && detectedEmuId != requestedEmuId &&
-            (ext == "bin" || ext == "img" || ext in GENESIS_EXTS || ext in SNES_EXTS || ext in NES_EXTS || ext in GBA_EXTS || ext in GBC_EXTS || ext in N64_EXTS)
+            (ext == "bin" || ext == "img" || ext == "iso" || ext == "elf" ||
+                ext in GENESIS_EXTS || ext in SNES_EXTS || ext in NES_EXTS ||
+                ext in GBA_EXTS || ext in GBC_EXTS || ext in N64_EXTS ||
+                ext in NDS_EXTS || ext in DREAMCAST_EXTS || ext in PS2_EXTS)
         val cleanEmuId = if (shouldSwitchCore) detectedEmuId!! else requestedEmuId
         val effectiveCoreUrl = if (cleanEmuId == requestedEmuId) customCoreUrl else ""
         val effectiveCoreFileName = if (cleanEmuId == requestedEmuId && coreFileName.isNotBlank()) coreFileName else defaultCoreFileFor(cleanEmuId)
@@ -480,12 +524,143 @@ private fun selectSupportedAbi(): String {
                 }
             }
         }
+        if (!isGameLoaded && (cleanEmuId == "arcade" || cleanEmuId == "fbneo")) {
+            // Safe automatic fallback: if FBNeo rejected an Arcade ROM set, try MAME 2003-Plus
+            onStatus?.invoke("جاري تجربة محاكي MAME 2003-Plus الاحتياطي للآركيد...")
+            if (loadCore("", "arcade_mame", defaultCoreFileFor("arcade_mame"), onStatus)) {
+                isGameLoaded = NativeCoreBridge.safeLoadGame(file.absolutePath)
+                if (isGameLoaded) {
+                    loadedCoreId = "arcade_mame"
+                    lastUserError = ""
+                    return true
+                }
+            }
+        }
+        if (!isGameLoaded && cleanEmuId == "nds") {
+            // Safe automatic fallback: if melonDS rejected an NDS ROM, try DeSmuME
+            onStatus?.invoke("جاري تجربة محاكي DeSmuME الاحتياطي...")
+            if (loadCore("", "nds_desmume", defaultCoreFileFor("nds_desmume"), onStatus)) {
+                isGameLoaded = NativeCoreBridge.safeLoadGame(file.absolutePath)
+                if (isGameLoaded) {
+                    loadedCoreId = "nds_desmume"
+                    lastUserError = ""
+                    return true
+                }
+            }
+        }
         if (!isGameLoaded) {
             val nativeErr = NativeCoreBridge.lastError()
             lastUserError = if (nativeErr.isNotBlank()) nativeErr else "تعذر تشغيل ملف اللعبة على هذا المحاكي"
             Log.e(tag, "Native loadGame failed for $actualPath: $lastUserError")
         }
         return isGameLoaded
+    }
+
+    private fun extractBundledSystemPack(assetZipPath: String, targetRoot: File, markerName: String, stripPrefix: String = "") {
+        val marker = File(targetRoot, markerName)
+        if (marker.isFile) return
+        try {
+            if (!targetRoot.exists()) targetRoot.mkdirs()
+            val canonicalRoot = targetRoot.canonicalPath + File.separator
+            context.assets.open(assetZipPath).use { input ->
+                java.util.zip.ZipInputStream(input.buffered()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        var name = entry.name.replace('\\', '/')
+                        if (stripPrefix.isNotBlank() && name.startsWith(stripPrefix)) {
+                            name = name.removePrefix(stripPrefix)
+                        }
+                        if (name.isNotBlank() && !entry.isDirectory) {
+                            val outFile = File(targetRoot, name)
+                            if (outFile.canonicalPath.startsWith(canonicalRoot)) {
+                                outFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                                FileOutputStream(outFile).use { out -> zis.copyTo(out, DEFAULT_BUFFER_SIZE) }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+            runCatching { marker.writeText("ok") }
+            Log.i(tag, "Extracted support pack: $assetZipPath -> ${targetRoot.absolutePath}")
+        } catch (e: Exception) {
+            Log.w(tag, "Support pack unavailable ($assetZipPath): ${e.message}")
+        }
+    }
+
+    private fun ensurePpssppAssets(systemDir: File, onStatus: ((String) -> Unit)?) {
+        val ppssppDir = File(systemDir, "PPSSPP")
+        val atlasCheck = File(ppssppDir, "ppge_atlas.zim")
+        if (atlasCheck.isFile && atlasCheck.length() > 10_000L) return
+        val marker = File(ppssppDir, ".assets_ok")
+        if (marker.isFile) return
+        onStatus?.invoke("جاري تحميل ملحقات PPSSPP الرسمية...")
+        try {
+            if (!ppssppDir.exists()) ppssppDir.mkdirs()
+            val canonicalRoot = systemDir.canonicalPath + File.separator
+            openStreamWithRedirects("https://buildbot.libretro.com/assets/system/PPSSPP.zip").use { input ->
+                java.util.zip.ZipInputStream(input.buffered()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory && entry.name.isNotBlank()) {
+                            val cleanName = entry.name.replace('\\', '/')
+                            val outFile = File(systemDir, cleanName)
+                            if (outFile.canonicalPath.startsWith(canonicalRoot)) {
+                                outFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                                FileOutputStream(outFile).use { out -> zis.copyTo(out, DEFAULT_BUFFER_SIZE) }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+            runCatching { marker.writeText("ok") }
+            Log.i(tag, "Downloaded PPSSPP official assets to ${ppssppDir.absolutePath}")
+        } catch (e: Exception) {
+            Log.w(tag, "Could not download PPSSPP assets: ${e.message}")
+        }
+    }
+
+    private fun prepareEmulatorAccessories(
+        emuId: String,
+        systemDir: File,
+        saveDir: File,
+        onStatus: ((String) -> Unit)?
+    ) {
+        when (emuId) {
+            "arcade", "fbneo", "arcade_mame" -> {
+                File(systemDir, "fbneo").mkdirs()
+                File(systemDir, "mame2003-plus").mkdirs()
+                extractBundledSystemPack(
+                    assetZipPath = "system_packs/fbneo_hiscore.zip",
+                    targetRoot = systemDir,
+                    markerName = ".fbneo_hiscore_ok",
+                    stripPrefix = "fbneo/"
+                )
+            }
+            "ps2", "play", "ps2_lrps2", "pcsx2" -> {
+                File(systemDir, "pcsx2/bios").mkdirs()
+                File(systemDir, "pcsx2/resources").mkdirs()
+                File(saveDir, "Play Data Files").mkdirs()
+                extractBundledSystemPack(
+                    assetZipPath = "system_packs/lrps2_resources.zip",
+                    targetRoot = systemDir,
+                    markerName = ".lrps2_resources_ok",
+                    stripPrefix = "pcsx2/"
+                )
+            }
+            "dreamcast", "dc", "naomi" -> {
+                File(systemDir, "dc").mkdirs()
+            }
+            "nds", "ds", "nds_desmume" -> {
+                File(systemDir, "melonDS").mkdirs()
+            }
+            "psp" -> {
+                ensurePpssppAssets(systemDir, onStatus)
+            }
+        }
     }
 
     private fun resolvePlayablePs1PathFromZip(

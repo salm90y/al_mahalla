@@ -201,13 +201,13 @@
     },
     {
       "id": "psp",
-      "name": "بلايستيشن بورتابل (PSP)",
+      "name": "بلايستيشن بورتابل (PSP - حتى 1GB)",
       "short_name": "PSP",
       "core_file_name": "ppsspp_libretro_android.so",
       "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/ppsspp_libretro_android.so.zip",
       "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/ppsspp_libretro_android.so.zip",
       "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/ppsspp_libretro_android.so.zip",
-      "extensions": "iso,cso,pbp",
+      "extensions": "iso,cso,chd,pbp",
       "accent_color": "#4F46E5",
       "requires_bios": false,
       "sort_order": 9,
@@ -221,10 +221,72 @@
       "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/fbneo_libretro_android.so.zip",
       "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/fbneo_libretro_android.so.zip",
       "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/fbneo_libretro_android.so.zip",
-      "extensions": "zip,7z",
+      "extensions": "zip,7z,chd,cue,bin",
       "accent_color": "#DB2777",
       "requires_bios": false,
       "sort_order": 10,
+      "bundled_assets": {}
+    },
+    {
+      "id": "ps2",
+      "name": "بلايستيشن 2 (PS2 - Play!)",
+      "short_name": "PS2",
+      "core_file_name": "play_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/play_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/play_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/play_libretro_android.so.zip",
+      "extensions": "iso,chd,cso,zso,bin,elf,isz,zip",
+      "accent_color": "#1D4ED8",
+      "requires_bios": false,
+      "sort_order": 11,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/play_libretro_android.so.zip",
+          "size": 1750416,
+          "sha256": "627a06a1c80b8b34703acc19718b358526ca74ad2f838b43b8aa7cf4bc83a43e",
+          "so_entry": "play_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "nds",
+      "name": "نينتندو DS الحديث (ألعاب ≤ 512MB)",
+      "short_name": "NDS",
+      "core_file_name": "melonds_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/melonds_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/melonds_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/melonds_libretro_android.so.zip",
+      "extensions": "nds,dsi,ids,zip",
+      "accent_color": "#0284C7",
+      "requires_bios": false,
+      "sort_order": 12,
+      "bundled_assets": {
+        "arm64-v8a": {
+          "asset_path": "cores/arm64-v8a/melonds_libretro_android.so.zip",
+          "size": 691290,
+          "sha256": "4daebdc3ea35ff9ad1e88797e0c776b76b753b4264624c1472ee3daa1a3b0939",
+          "so_entry": "melonds_libretro_android.so"
+        },
+        "armeabi-v7a": {
+          "asset_path": "cores/armeabi-v7a/melonds_libretro_android.so.zip",
+          "size": 520884,
+          "sha256": "b1197de1b5c84f7df9d6c4042f8c83da090c65f0b6217cfe37154cd506fab9f5",
+          "so_entry": "melonds_libretro_android.so"
+        }
+      }
+    },
+    {
+      "id": "dreamcast",
+      "name": "سيجا دريم كاست (ألعاب ≤ 1GB)",
+      "short_name": "Dreamcast",
+      "core_file_name": "flycast_libretro_android.so",
+      "core_url_template": "https://buildbot.libretro.com/nightly/android/latest/{abi}/flycast_libretro_android.so.zip",
+      "arm64_url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/flycast_libretro_android.so.zip",
+      "armv7_url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/flycast_libretro_android.so.zip",
+      "extensions": "chd,cdi,gdi,cue,m3u,zip",
+      "accent_color": "#0891B2",
+      "requires_bios": false,
+      "sort_order": 13,
       "bundled_assets": {}
     }
   ]

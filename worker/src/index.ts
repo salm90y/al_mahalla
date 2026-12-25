@@ -901,8 +901,11 @@ function inferPlatformFromFileName(fileName: string, fileSize = 0): string {
   ) return "genesis";
   if (decodedLow.endsWith(".n64") || decodedLow.endsWith(".z64") || decodedLow.endsWith(".v64")) return "n64";
   if (decodedLow.endsWith(".cso")) return "psp";
-  if (decodedLow.endsWith(".nds")) return "nds";
+  if (decodedLow.endsWith(".nds") || decodedLow.endsWith(".dsi") || decodedLow.endsWith(".ids")) return "nds";
+  if (decodedLow.endsWith(".cdi") || decodedLow.endsWith(".gdi")) return "dreamcast";
+  if (decodedLow.endsWith(".elf") || decodedLow.endsWith(".isz") || decodedLow.endsWith(".zso")) return "ps2";
   if (decodedLow.endsWith(".a26")) return "atari2600";
+  if (decodedLow.endsWith(".iso") && fileSize > 800 * 1024 * 1024) return "ps2";
   if (decodedLow.endsWith(".bin")) {
     // Sega Genesis / Mega Drive cartridge ROMs & hacks (e.g. UMK3 + Tracks 8MB) are <= 16 MB; PS1 discs are > 20 MB
     if (
@@ -8783,7 +8786,7 @@ export default {
         },
         {
           id: "psp",
-          name: "بلايستيشن بورتابل (PSP)",
+          name: "بلايستيشن بورتابل (PSP - حتى 1GB)",
           short_name: "PSP",
           core_file_name: "ppsspp_libretro_android.so",
           core_key: "",
@@ -8793,7 +8796,7 @@ export default {
           bios_url: "",
           bios_file_name: "",
           bios_file_size: 0,
-          extensions: "iso,cso,pbp",
+          extensions: "iso,cso,chd,pbp",
           accent_color: "#4F46E5",
           requires_bios: 0,
           enabled: 1,
@@ -8814,12 +8817,75 @@ export default {
           bios_url: "",
           bios_file_name: "",
           bios_file_size: 0,
-          extensions: "zip,7z",
+          extensions: "zip,7z,chd,cue,bin",
           accent_color: "#DB2777",
           requires_bios: 0,
           enabled: 1,
           is_builtin: 1,
           sort_order: 10,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "ps2",
+          name: "بلايستيشن 2 (PS2 - Play!)",
+          short_name: "PS2",
+          core_file_name: "play_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/play_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "iso,chd,cso,zso,bin,elf,isz,zip",
+          accent_color: "#1D4ED8",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 11,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "nds",
+          name: "نينتندو DS الحديث (ألعاب ≤ 512MB)",
+          short_name: "NDS",
+          core_file_name: "melonds_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/melonds_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "nds,dsi,ids,zip",
+          accent_color: "#0284C7",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 12,
+          updated_by: "system",
+          updated_at: 0
+        },
+        {
+          id: "dreamcast",
+          name: "سيجا دريم كاست (ألعاب ≤ 1GB)",
+          short_name: "Dreamcast",
+          core_file_name: "flycast_libretro_android.so",
+          core_key: "",
+          core_url: "https://buildbot.libretro.com/nightly/android/latest/{abi}/flycast_libretro_android.so.zip",
+          core_file_size: 0,
+          bios_key: "",
+          bios_url: "",
+          bios_file_name: "",
+          bios_file_size: 0,
+          extensions: "chd,cdi,gdi,cue,m3u,zip",
+          accent_color: "#0891B2",
+          requires_bios: 0,
+          enabled: 1,
+          is_builtin: 1,
+          sort_order: 13,
           updated_by: "system",
           updated_at: 0
         }

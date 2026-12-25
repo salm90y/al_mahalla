@@ -4355,6 +4355,7 @@ private fun Ps1CatalogOverlayDialog(
     val platformLabelMap = remember(emulators) {
         val base = linkedMapOf(
             "ps1" to "PS1",
+            "ps2" to "PS2",
             "genesis" to "سيجا",
             "sega" to "سيجا",
             "megadrive" to "سيجا",
@@ -4365,6 +4366,10 @@ private fun Ps1CatalogOverlayDialog(
             "gb" to "GB",
             "n64" to "N64",
             "psp" to "PSP",
+            "nds" to "NDS",
+            "ds" to "NDS",
+            "dreamcast" to "Dreamcast",
+            "dc" to "Dreamcast",
             "atari2600" to "Atari",
             "arcade" to "Arcade"
         )

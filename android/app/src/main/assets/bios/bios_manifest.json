@@ -117,9 +117,9 @@
       "id": "psp",
       "short_name": "PSP",
       "status": "not_required",
-      "license": "Built-in HLE",
-      "description": "لا يتطلب أي ملف BIOS — PPSSPP يستخدم نظام HLE مدمج بالكامل.",
-      "optional_retail_note": "",
+      "license": "Built-in HLE + Official PPSSPP Assets",
+      "description": "لا يتطلب BIOS — PPSSPP يستخدم HLE مدمجاً ويُحمّل ملفات الملحقات (PPSSPP.zip) تلقائياً إلى system/PPSSPP عند أول تشغيل.",
+      "optional_retail_note": "ملحقات تلقائية: PPSSPP.zip (خطوط وقواميس وواجهة)",
       "upload_file_name": "",
       "files": []
     },
@@ -127,10 +127,40 @@
       "id": "arcade",
       "short_name": "Arcade",
       "status": "optional_manual",
-      "license": "Board-specific",
-      "description": "معظم ألعاب الآركيد الكلاسيكية تعمل بدون BIOS إضافي.",
-      "optional_retail_note": "اختياري فقط لألعاب Neo Geo / PGM: neogeo.zip",
-      "upload_file_name": "",
+      "license": "Board-specific + Open hiscore.dat",
+      "description": "ملف hiscore.dat الرسمي لـ FBNeo مدمج وجاهز في system/fbneo/ مع دعم تلقائي لمحرك MAME 2003-Plus كبديل احتياطي.",
+      "optional_retail_note": "اختياري لأنظمة محددة: neogeo.zip / pgm.zip / qsound.zip / skns.zip / ym2608.zip",
+      "upload_file_name": "neogeo.zip",
+      "files": []
+    },
+    {
+      "id": "ps2",
+      "short_name": "PS2",
+      "status": "not_required",
+      "license": "Built-in HLE (Play! PS2) + Official LRPS2 GameIndex",
+      "description": "محاكي Play! يعمل بنظام HLE مدمج بدون الحاجة لأي BIOS، مع دمج حزمة GameIndex.yaml الرسمية في system/pcsx2/resources/ وفتح الرسوميات ثلاثية الأبعاد عبر OpenGL ES 3.0.",
+      "optional_retail_note": "اختياري لأعلى توافق مع LRPS2/PCSX2: scph39001.bin / SCPH-70012.bin / ps2_bios.zip",
+      "upload_file_name": "ps2_bios.zip",
+      "files": []
+    },
+    {
+      "id": "nds",
+      "short_name": "NDS",
+      "status": "not_required",
+      "license": "Built-in FreeBIOS / HLE (melonDS)",
+      "description": "لا يتطلب BIOS — melonDS يعمل بـ FreeBIOS/HLE مدمج ويشغل ألعاب Nintendo DS الحديثة (حجم كل لعبة 8MB – 512MB أقل بكثير من 1GB).",
+      "optional_retail_note": "اختياري: bios7.bin / bios9.bin / firmware.bin",
+      "upload_file_name": "nds_bios_pack.zip",
+      "files": []
+    },
+    {
+      "id": "dreamcast",
+      "short_name": "Dreamcast",
+      "status": "not_required",
+      "license": "Built-in HLE (Flycast)",
+      "description": "لا يتطلب BIOS — Flycast يستخدم HLE BIOS مدمجاً ويشغل ألعاب Dreamcast الحديثة (أقل من 1GB للقرص) وألعاب Naomi/Atomiswave عبر OpenGL ES 3.0.",
+      "optional_retail_note": "اختياري: dc_boot.bin / dc_flash.bin / naomi.zip / awbios.zip",
+      "upload_file_name": "dc_bios_pack.zip",
       "files": []
     }
   ]

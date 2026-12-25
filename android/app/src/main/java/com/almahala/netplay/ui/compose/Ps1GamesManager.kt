@@ -93,6 +93,7 @@ object Ps1GamesManager {
         "bin", "iso", "chd", "pbp", "cue", "img", "ccd", "m3u",
         "md", "gen", "smd", "sms", "gg", "smc", "sfc", "fig",
         "nes", "fds", "gba", "gbc", "gb", "n64", "z64", "v64",
+        "nds", "dsi", "ids", "cdi", "gdi", "elf", "isz", "zso",
         "a26", "cso", "7z", "zip"
     )
 
@@ -212,8 +213,12 @@ object Ps1GamesManager {
             ext == "gba" -> "gba"
             ext in setOf("gb", "gbc") -> "gbc"
             ext in setOf("n64", "z64", "v64") -> "n64"
+            ext in setOf("nds", "dsi", "ids") -> "nds"
+            ext in setOf("cdi", "gdi") -> "dreamcast"
+            ext in setOf("elf", "isz", "zso") -> "ps2"
             ext == "a26" -> "atari2600"
             ext == "cso" -> "psp"
+            cleanDeclared == "ps1" && ext == "iso" && fileSize > 800L * 1024L * 1024L -> "ps2"
             cleanDeclared == "ps1" && ext == "bin" && (
                 (fileSize in 1L..(16L * 1024L * 1024L)) ||
                     low.contains("sega") || low.contains("genesis") || low.contains("mega drive") ||
@@ -742,13 +747,72 @@ object Ps1GamesManager {
                 File(sysDir, "bios_CD_J.bin").writeBytes(bytes)
             }
         }
+        // FinalBurn Neo Arcade keeps BIOS zips intact inside system/fbneo/ AND system/
+        if (emulatorId.equals("arcade", true) || emulatorId.equals("fbneo", true)) {
+            val fbneoDir = File(sysDir, "fbneo").apply { if (!exists()) mkdirs() }
+            File(fbneoDir, safeName).writeBytes(bytes)
+        }
+        // PS2 (Play! / optional LRPS2) stores optional retail BIOS inside system/pcsx2/bios/
+        if (emulatorId.equals("ps2", true) || emulatorId.equals("play", true) || emulatorId.equals("pcsx2", true)) {
+            val ps2BiosDir = File(sysDir, "pcsx2/bios").apply { if (!exists()) mkdirs() }
+            File(ps2BiosDir, safeName).writeBytes(bytes)
+            if (safeName.endsWith(".zip", true)) {
+                val canonical = ps2BiosDir.canonicalPath + File.separator
+                runCatching {
+                    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory) {
+                                val entryName = File(entry.name).name
+                                val outFile = File(ps2BiosDir, entryName)
+                                if (entryName.isNotBlank() && outFile.canonicalPath.startsWith(canonical)) {
+                                    outFile.outputStream().use { zis.copyTo(it) }
+                                }
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                        }
+                    }
+                }
+            }
+        }
+        // Dreamcast (Flycast) stores optional BIOS inside system/dc/
+        if (emulatorId.equals("dreamcast", true) || emulatorId.equals("dc", true)) {
+            val dcDir = File(sysDir, "dc").apply { if (!exists()) mkdirs() }
+            File(dcDir, safeName).writeBytes(bytes)
+            if (safeName.endsWith(".zip", true)) {
+                val canonical = dcDir.canonicalPath + File.separator
+                runCatching {
+                    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory) {
+                                val entryName = File(entry.name).name
+                                val outFile = File(dcDir, entryName)
+                                if (entryName.isNotBlank() && outFile.canonicalPath.startsWith(canonical)) {
+                                    outFile.outputStream().use { zis.copyTo(it) }
+                                }
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                        }
+                    }
+                }
+            }
+        }
+        // Nintendo DS (melonDS) stores optional BIOS inside system/melonDS/ AND system/
+        if (emulatorId.equals("nds", true) || emulatorId.equals("ds", true)) {
+            val ndsDir = File(sysDir, "melonDS").apply { if (!exists()) mkdirs() }
+            File(ndsDir, safeName).writeBytes(bytes)
+        }
     }
 
     // =========================================================================
-    // MULTI-CONSOLE EMULATORS REGISTRY (PS1, Sega, SNES, NES, GBA, Custom)
+    // MULTI-CONSOLE EMULATORS REGISTRY (PS1, PS2, Sega, SNES, NES, GBA, NDS, Dreamcast, PSP, Arcade)
     // =========================================================================
     fun getBuiltinEmulators(): List<EmulatorPlatform> = listOf(
         EmulatorPlatform("ps1", "بلايستيشن 1 (PS1)", "PS1", "pcsx_rearmed_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/pcsx_rearmed_libretro_android.so.zip", extensions = "bin,iso,chd,pbp,cue,img,ccd,m3u", accentColorHex = "#2563EB", requiresBios = true),
+        EmulatorPlatform("ps2", "بلايستيشن 2 (PS2 - Play!)", "PS2", "play_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/play_libretro_android.so.zip", extensions = "iso,chd,cso,zso,bin,elf,isz,zip", accentColorHex = "#1D4ED8"),
         EmulatorPlatform("genesis", "سيجا ميجا درايف", "Sega", "genesis_plus_gx_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/genesis_plus_gx_libretro_android.so.zip", extensions = "md,gen,smd,bin,zip,sms,gg", accentColorHex = "#0EA5E9"),
         EmulatorPlatform("snes", "سوبر نينتندو", "SNES", "snes9x_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/snes9x_libretro_android.so.zip", extensions = "smc,sfc,fig,zip", accentColorHex = "#7C3AED"),
         EmulatorPlatform("nes", "نينتندو كلاسيك", "NES", "fceumm_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/fceumm_libretro_android.so.zip", extensions = "nes,fds,zip", accentColorHex = "#DC2626"),
@@ -756,8 +820,10 @@ object Ps1GamesManager {
         EmulatorPlatform("gbc", "جيم بوي كولر", "GBC", "gambatte_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/gambatte_libretro_android.so.zip", extensions = "gb,gbc,zip", accentColorHex = "#10B981"),
         EmulatorPlatform("n64", "نينتندو 64", "N64", "mupen64plus_next_gles3_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/mupen64plus_next_gles3_libretro_android.so.zip", extensions = "n64,z64,v64,zip", accentColorHex = "#F59E0B"),
         EmulatorPlatform("atari2600", "أتاري 2600", "Atari", "stella_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/stella_libretro_android.so.zip", extensions = "a26,bin,zip", accentColorHex = "#EA580C"),
-        EmulatorPlatform("psp", "بلايستيشن بورتابل", "PSP", "ppsspp_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/ppsspp_libretro_android.so.zip", extensions = "iso,cso,pbp", accentColorHex = "#4F46E5"),
-        EmulatorPlatform("arcade", "ألعاب الآركيد", "Arcade", "fbneo_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/fbneo_libretro_android.so.zip", extensions = "zip,7z", accentColorHex = "#DB2777")
+        EmulatorPlatform("psp", "بلايستيشن بورتابل (≤ 1GB)", "PSP", "ppsspp_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/ppsspp_libretro_android.so.zip", extensions = "iso,cso,chd,pbp", accentColorHex = "#4F46E5"),
+        EmulatorPlatform("arcade", "ألعاب الآركيد (FBNeo)", "Arcade", "fbneo_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/fbneo_libretro_android.so.zip", extensions = "zip,7z,chd,cue,bin", accentColorHex = "#DB2777"),
+        EmulatorPlatform("nds", "نينتندو DS الحديث (≤ 512MB)", "NDS", "melonds_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/melonds_libretro_android.so.zip", extensions = "nds,dsi,ids,zip", accentColorHex = "#0284C7"),
+        EmulatorPlatform("dreamcast", "سيجا دريم كاست (≤ 1GB)", "Dreamcast", "flycast_libretro_android.so", coreUrl = "https://buildbot.libretro.com/nightly/android/latest/{abi}/flycast_libretro_android.so.zip", extensions = "chd,cdi,gdi,cue,m3u,zip", accentColorHex = "#0891B2")
     )
 
     private fun parseEmulatorJson(o: JSONObject, baseUrl: String): EmulatorPlatform {
