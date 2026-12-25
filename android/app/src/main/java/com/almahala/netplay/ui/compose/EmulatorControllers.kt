@@ -234,8 +234,85 @@ private fun computeEightWayMask(dx: Float, dy: Float, radius: Float, deadZoneRat
 }
 
 /**
- * Elegant bar to switch between PlayStation / Sega 6-Btn / Nintendo / Arcade controllers
- * and toggle between D-Pad (8-way diagonal) and Circular Analog Joystick.
+ * Minimal crisp icon-only glyph representing each console controller layout.
+ */
+@Composable
+private fun ConsoleStyleMiniGlyph(
+    style: EmulatorControllerStyle,
+    active: Boolean,
+    sizeDp: Dp
+) {
+    Canvas(modifier = Modifier.size(sizeDp)) {
+        val w = size.width
+        val h = size.height
+        val cx = w / 2f
+        val cy = h / 2f
+        val fg = if (active) Color.White else style.accentColor
+        val muted = if (active) Color.White.copy(alpha = 0.72f) else style.accentColor.copy(alpha = 0.55f)
+        when (style) {
+            EmulatorControllerStyle.PLAYSTATION -> {
+                // Iconic 4-button diamond (△ ○ × □)
+                val r = w * 0.14f
+                val off = w * 0.27f
+                drawCircle(color = if (active) Color(0xFF86EFAC) else Color(0xFF22C55E), radius = r, center = Offset(cx, cy - off))
+                drawCircle(color = if (active) Color(0xFF93C5FD) else Color(0xFF3B82F6), radius = r, center = Offset(cx, cy + off))
+                drawCircle(color = if (active) Color(0xFFF9A8D4) else Color(0xFFEC4899), radius = r, center = Offset(cx - off, cy))
+                drawCircle(color = if (active) Color(0xFFFCA5A5) else Color(0xFFEF4444), radius = r, center = Offset(cx + off, cy))
+            }
+            EmulatorControllerStyle.SEGA -> {
+                // Classic Sega Genesis 6-button curved arcade cluster
+                val r = w * 0.115f
+                val dx = w * 0.26f
+                drawCircle(color = muted, radius = r * 0.9f, center = Offset(cx - dx, cy - h * 0.10f))
+                drawCircle(color = muted, radius = r * 0.9f, center = Offset(cx, cy - h * 0.19f))
+                drawCircle(color = muted, radius = r * 0.9f, center = Offset(cx + dx, cy - h * 0.26f))
+                drawCircle(color = fg, radius = r * 1.05f, center = Offset(cx - dx, cy + h * 0.20f))
+                drawCircle(color = fg, radius = r * 1.05f, center = Offset(cx, cy + h * 0.11f))
+                drawCircle(color = fg, radius = r * 1.05f, center = Offset(cx + dx, cy + h * 0.04f))
+            }
+            EmulatorControllerStyle.NINTENDO -> {
+                // Retro SNES / Nintendo rounded cross + colored A/B
+                val armW = w * 0.22f
+                val armL = w * 0.68f
+                drawRoundRect(
+                    color = fg,
+                    topLeft = Offset(cx - armW / 2f, cy - armL / 2f),
+                    size = androidx.compose.ui.geometry.Size(armW, armL),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
+                )
+                drawRoundRect(
+                    color = fg,
+                    topLeft = Offset(cx - armL / 2f, cy - armW / 2f),
+                    size = androidx.compose.ui.geometry.Size(armL, armW),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
+                )
+            }
+            EmulatorControllerStyle.ARCADE -> {
+                // Arcade fight stick (ball top + shaft + base)
+                drawCircle(color = fg, radius = w * 0.22f, center = Offset(cx, cy - h * 0.20f))
+                drawLine(
+                    color = fg,
+                    start = Offset(cx, cy),
+                    end = Offset(cx, cy + h * 0.26f),
+                    strokeWidth = w * 0.13f
+                )
+                drawRoundRect(
+                    color = muted,
+                    topLeft = Offset(w * 0.16f, cy + h * 0.20f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.68f, h * 0.18f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Single unified, sleek, icon-only controller toolbar combining:
+ * - 4 Controller layout icons (PlayStation / Sega 6-Btn / Nintendo / Arcade)
+ * - Compact segmented movement toggle (8-Way D-Pad / Circular Joystick)
+ * - Optional right-side action icons (Sync, Fullscreen/Play, Settings Gear)
+ * Zero text clutter, zero overlapping buttons, fits cleanly on one line.
  */
 @Composable
 fun ControllerQuickSwitcherBar(
@@ -243,107 +320,170 @@ fun ControllerQuickSwitcherBar(
     movementMode: MovementPadMode,
     isDark: Boolean,
     compact: Boolean = false,
+    isGameRunning: Boolean = false,
+    showPadSettings: Boolean = false,
     onSelectStyle: (EmulatorControllerStyle) -> Unit,
     onMovementModeChange: (MovementPadMode) -> Unit,
+    onResyncNow: (() -> Unit)? = null,
+    onFullscreenToggle: (() -> Unit)? = null,
+    onSettingsClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val bgCard = if (isDark) Color(0xFF0F172A).copy(alpha = if (compact) 0.72f else 0.96f) else Color.White.copy(alpha = if (compact) 0.85f else 1f)
-    val borderCol = if (isDark) Color(0xFF334155) else Color(0xFFCBD5E1)
+    val barBg = if (isDark) Color(0xFF0F172A).copy(alpha = if (compact) 0.78f else 0.96f)
+        else Color.White.copy(alpha = if (compact) 0.88f else 1f)
+    val barBorder = if (isDark) Color(0xFF334155) else Color(0xFFE2EAFD)
+    val subtleBg = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+    val btnHeight = if (compact) 28.dp else 32.dp
+    val iconCellW = if (compact) 30.dp else 34.dp
+    val glyphSize = if (compact) 15.dp else 17.dp
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+    Surface(
+        shape = RoundedCornerShape(if (compact) 12.dp else 14.dp),
+        color = barBg,
+        border = BorderStroke(1.dp, barBorder),
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = if (compact) 5.dp else 7.dp, vertical = if (compact) 4.dp else 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Left: Scrollable Controller Layout Switcher Pills
+            // 1. Controller layout icons (PlayStation / Sega / Nintendo / Arcade)
             Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 EmulatorControllerStyle.entries.forEach { style ->
                     val active = style == selectedStyle
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (active) style.accentColor else bgCard,
-                        border = BorderStroke(
-                            width = if (active) 1.2.dp else 1.dp,
-                            color = if (active) Color.White.copy(alpha = 0.65f) else borderCol
-                        ),
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelectStyle(style) }
+                            .size(width = iconCellW, height = btnHeight)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (active) style.accentColor else subtleBg)
+                            .border(
+                                width = if (active) 1.2.dp else 0.8.dp,
+                                color = if (active) Color.White.copy(alpha = 0.65f) else barBorder,
+                                shape = RoundedCornerShape(9.dp)
+                            )
+                            .clickable { onSelectStyle(style) },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (active) Color.White else style.accentColor)
-                            )
-                            Text(
-                                text = style.shortAr,
-                                fontSize = if (compact) 9.5.sp else 10.5.sp,
-                                fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                fontFamily = TajawalFontFamily,
-                                color = if (active) Color.White else (if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B)),
-                                maxLines = 1
-                            )
-                        }
+                        ConsoleStyleMiniGlyph(style = style, active = active, sizeDp = glyphSize)
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.width(6.dp))
+            // Hairline divider
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(btnHeight - 10.dp)
+                    .background(barBorder)
+            )
 
-            // Right: Sleek Segmented D-Pad vs Circular Joystick Toggle
-            Surface(
-                shape = RoundedCornerShape(11.dp),
-                color = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9),
-                border = BorderStroke(1.dp, selectedStyle.accentColor.copy(alpha = 0.45f))
+            // 2. Segmented Movement Toggle (8-Way D-Pad vs Circular Analog Joystick)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(subtleBg)
+                    .border(0.9.dp, selectedStyle.accentColor.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                MovementPadMode.entries.forEach { mode ->
+                    val active = mode == movementMode
+                    Box(
+                        modifier = Modifier
+                            .size(width = if (compact) 28.dp else 30.dp, height = btnHeight - 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) selectedStyle.accentColor else Color.Transparent)
+                            .clickable { onMovementModeChange(mode) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (mode == MovementPadMode.DPAD) Icons.Default.ControlCamera else Icons.Default.RadioButtonChecked,
+                            contentDescription = mode.shortAr,
+                            tint = if (active) Color.White else (if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)),
+                            modifier = Modifier.size(if (compact) 15.dp else 16.dp)
+                        )
+                    }
+                }
+            }
+
+            // 3. Action icons (Sync, Fullscreen/Play, Settings Gear) when supplied
+            if (onFullscreenToggle != null || onSettingsClick != null || (isGameRunning && onResyncNow != null)) {
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(btnHeight - 10.dp)
+                        .background(barBorder)
+                )
+
                 Row(
-                    modifier = Modifier.padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    MovementPadMode.entries.forEach { mode ->
-                        val active = mode == movementMode
+                    if (isGameRunning && onResyncNow != null) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(if (active) selectedStyle.accentColor else Color.Transparent)
-                                .clickable { onMovementModeChange(mode) }
-                                .padding(horizontal = if (compact) 7.dp else 9.dp, vertical = if (compact) 3.dp else 5.dp),
+                                .size(btnHeight)
+                                .clip(CircleShape)
+                                .background(Color(0xFF10B981).copy(alpha = 0.14f))
+                                .border(1.dp, Color(0xFF10B981).copy(alpha = 0.45f), CircleShape)
+                                .clickable { onResyncNow() },
                             contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (mode == MovementPadMode.DPAD) Icons.Default.ControlCamera else Icons.Default.RadioButtonChecked,
-                                    contentDescription = mode.shortAr,
-                                    tint = if (active) Color.White else (if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)),
-                                    modifier = Modifier.size(if (compact) 11.dp else 13.dp)
+                            Icon(
+                                imageVector = Icons.Default.Sync,
+                                contentDescription = "مزامنة فورية",
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
+                    if (onFullscreenToggle != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(btnHeight)
+                                .clip(CircleShape)
+                                .background(Color(0xFF2563EB).copy(alpha = 0.12f))
+                                .border(1.dp, Color(0xFF2563EB).copy(alpha = 0.38f), CircleShape)
+                                .clickable { onFullscreenToggle() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isGameRunning) Icons.Default.Fullscreen else Icons.Default.PlayArrow,
+                                contentDescription = if (isGameRunning) "ملء الشاشة" else "تشغيل",
+                                tint = Color(0xFF2563EB),
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+
+                    if (onSettingsClick != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(btnHeight)
+                                .clip(CircleShape)
+                                .background(if (showPadSettings) Color(0xFF2563EB) else subtleBg)
+                                .border(
+                                    1.dp,
+                                    if (showPadSettings) Color(0xFF60A5FA) else barBorder,
+                                    CircleShape
                                 )
-                                Text(
-                                    text = mode.shortAr,
-                                    fontSize = if (compact) 9.sp else 10.sp,
-                                    fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Medium,
-                                    fontFamily = TajawalFontFamily,
-                                    color = if (active) Color.White else (if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155))
-                                )
-                            }
+                                .clickable { onSettingsClick() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "إعدادات يد التحكم",
+                                tint = if (showPadSettings) Color.White else (if (isDark) Color(0xFFE2E8F0) else Color(0xFF334155)),
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }

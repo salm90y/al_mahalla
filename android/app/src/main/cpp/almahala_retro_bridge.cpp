@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <algorithm>
 #include <sys/stat.h>
 
 #define LOG_TAG "PS1NativeBridge"
@@ -99,6 +100,10 @@ static retro_serialize_t g_retro_serialize = nullptr;
 static retro_unserialize_t g_retro_unserialize = nullptr;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 static bool g_is_genesis_core = false;
+static bool g_is_psp_core = false;
+static float g_core_aspect_ratio = 0.0f;
+static unsigned g_hw_expected_w = 0;
+static unsigned g_hw_expected_h = 0;
 static std::atomic<int> g_video_quality_mode{0}; // 0=Standard, 1=HD Sharp 2x, 2=Ultra Scale2x / High-Res
 static std::atomic<bool> g_core_vars_updated{false};
 static std::vector<uint32_t> g_src_rgba_scratch;
@@ -121,10 +126,157 @@ static EGLSurface g_egl_pbuffer = EGL_NO_SURFACE;
 static ANativeWindow *g_egl_bound_window = nullptr;
 static int g_egl_surface_w = 0;
 static int g_egl_surface_h = 0;
+static int g_egl_context_version = 3;
+static GLuint g_hw_fbo = 0;
+static GLuint g_hw_fbo_tex = 0;
+static GLuint g_hw_depth_rb = 0;
+static GLuint g_hw_stencil_rb = 0;
+static unsigned g_hw_fbo_w = 0;
+static unsigned g_hw_fbo_h = 0;
 static std::vector<uint8_t> g_hw_readback_rgba;
 
+static void update_core_geometry(const retro_game_geometry *geom) {
+    if (!geom) return;
+    if (geom->aspect_ratio > 0.1f && geom->aspect_ratio < 5.0f) {
+        g_core_aspect_ratio = geom->aspect_ratio;
+    } else if (geom->base_width > 0 && geom->base_height > 0 && g_core_aspect_ratio <= 0.1f) {
+        g_core_aspect_ratio = static_cast<float>(geom->base_width) / static_cast<float>(geom->base_height);
+    }
+    if (geom->max_width > g_hw_expected_w) g_hw_expected_w = geom->max_width;
+    if (geom->max_height > g_hw_expected_h) g_hw_expected_h = geom->max_height;
+    if (geom->base_width > g_hw_expected_w) g_hw_expected_w = geom->base_width;
+    if (geom->base_height > g_hw_expected_h) g_hw_expected_h = geom->base_height;
+}
+
+static void hw_destroy_fbo() {
+    if (g_hw_fbo != 0) {
+        glDeleteFramebuffers(1, &g_hw_fbo);
+        g_hw_fbo = 0;
+    }
+    if (g_hw_fbo_tex != 0) {
+        glDeleteTextures(1, &g_hw_fbo_tex);
+        g_hw_fbo_tex = 0;
+    }
+    if (g_hw_depth_rb != 0) {
+        glDeleteRenderbuffers(1, &g_hw_depth_rb);
+        g_hw_depth_rb = 0;
+    }
+    if (g_hw_stencil_rb != 0) {
+        glDeleteRenderbuffers(1, &g_hw_stencil_rb);
+        g_hw_stencil_rb = 0;
+    }
+    g_hw_fbo_w = 0;
+    g_hw_fbo_h = 0;
+}
+
+static void hw_compute_desired_fbo_size(unsigned reqW, unsigned reqH, unsigned &outW, unsigned &outH) {
+    unsigned targetW = std::max({ reqW, g_hw_expected_w, g_hw_fbo_w, 640u });
+    unsigned targetH = std::max({ reqH, g_hw_expected_h, g_hw_fbo_h, 480u });
+    if (g_is_psp_core) {
+        const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
+        const unsigned pspW = (qm >= 2) ? 1440u : ((qm == 1) ? 960u : 480u);
+        const unsigned pspH = (qm >= 2) ? 816u : ((qm == 1) ? 544u : 272u);
+        targetW = std::max(targetW, pspW);
+        targetH = std::max(targetH, pspH);
+    }
+    GLint maxTex = 2048;
+    GLint maxRb = 2048;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &maxRb);
+    const unsigned cap = static_cast<unsigned>(std::max(1024, std::min({ maxTex, maxRb, 2560 })));
+    outW = std::min(targetW, cap);
+    outH = std::min(targetH, cap);
+}
+
+static bool hw_ensure_fbo(unsigned reqW, unsigned reqH) {
+    unsigned targetW = 0, targetH = 0;
+    hw_compute_desired_fbo_size(reqW, reqH, targetW, targetH);
+    if (g_hw_fbo != 0 && glIsFramebuffer(g_hw_fbo) && g_hw_fbo_w >= targetW && g_hw_fbo_h >= targetH) {
+        return true;
+    }
+
+    GLint prevFbo = 0, prevTex = 0, prevRb = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRb);
+
+    hw_destroy_fbo();
+
+    glGenTextures(1, &g_hw_fbo_tex);
+    glBindTexture(GL_TEXTURE_2D, g_hw_fbo_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (g_egl_context_version >= 3) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+
+    glGenFramebuffers(1, &g_hw_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_hw_fbo_tex, 0);
+
+    if (g_hw_render_cb.depth || g_hw_render_cb.stencil) {
+        glGenRenderbuffers(1, &g_hw_depth_rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, g_hw_depth_rb);
+        if (g_hw_render_cb.stencil && g_egl_context_version >= 3) {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH));
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_hw_depth_rb);
+        } else {
+            const GLenum depthFmt = (g_egl_context_version >= 3) ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16;
+            glRenderbufferStorage(GL_RENDERBUFFER, depthFmt, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH));
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_hw_depth_rb);
+        }
+    }
+
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE && g_hw_depth_rb != 0) {
+        LOGW("HW FBO incomplete (0x%x) — retrying with DEPTH_COMPONENT16", status);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+        glBindRenderbuffer(GL_RENDERBUFFER, g_hw_depth_rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, static_cast<GLsizei>(targetW), static_cast<GLsizei>(targetH));
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_hw_depth_rb);
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    }
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        LOGE("HW FBO creation failed: 0x%x (%ux%u)", status, targetW, targetH);
+        hw_destroy_fbo();
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+        glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRb));
+        return false;
+    }
+
+    g_hw_fbo_w = targetW;
+    g_hw_fbo_h = targetH;
+
+    // Clear new FBO cleanly to black
+    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prevMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+    glGetBooleanv(GL_COLOR_WRITEMASK, prevMask);
+    GLfloat prevClear[4] = { 0.f, 0.f, 0.f, 1.f };
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | ((g_hw_render_cb.depth || g_hw_render_cb.stencil) ? GL_DEPTH_BUFFER_BIT : 0));
+    glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+    glColorMask(prevMask[0], prevMask[1], prevMask[2], prevMask[3]);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRb));
+    LOGI("HW offscreen FBO ready: %ux%u (id=%u)", g_hw_fbo_w, g_hw_fbo_h, g_hw_fbo);
+    return true;
+}
+
 static uintptr_t hw_get_current_framebuffer_cb(void) {
-    return 0;
+    return static_cast<uintptr_t>(g_hw_fbo);
 }
 
 static retro_proc_address_t hw_get_proc_address_cb(const char *sym) {
@@ -158,6 +310,13 @@ static void hw_destroy_egl() {
         }
         g_hw_render_cb.context_destroy();
     }
+    if (g_egl_display != EGL_NO_DISPLAY && g_egl_context != EGL_NO_CONTEXT) {
+        EGLSurface tmp = (g_egl_surface != EGL_NO_SURFACE) ? g_egl_surface : g_egl_pbuffer;
+        if (tmp != EGL_NO_SURFACE) {
+            eglMakeCurrent(g_egl_display, tmp, tmp, g_egl_context);
+            hw_destroy_fbo();
+        }
+    }
     if (g_egl_display != EGL_NO_DISPLAY) {
         eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g_egl_surface != EGL_NO_SURFACE && g_egl_surface != g_egl_pbuffer) {
@@ -182,6 +341,13 @@ static void hw_destroy_egl() {
     g_egl_pbuffer = EGL_NO_SURFACE;
     g_egl_surface_w = 0;
     g_egl_surface_h = 0;
+    g_egl_context_version = 3;
+    g_hw_fbo = 0;
+    g_hw_fbo_tex = 0;
+    g_hw_depth_rb = 0;
+    g_hw_stencil_rb = 0;
+    g_hw_fbo_w = 0;
+    g_hw_fbo_h = 0;
     g_hw_context_needs_reset = false;
     g_hw_readback_rgba.clear();
 }
@@ -246,6 +412,7 @@ static bool hw_ensure_egl_context() {
             LOGE("eglCreateContext failed: 0x%x", eglGetError());
             return false;
         }
+        g_egl_context_version = ctxAttribs[1];
 
         const EGLint pbAttribs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
         g_egl_pbuffer = eglCreatePbufferSurface(g_egl_display, g_egl_config, pbAttribs);
@@ -291,6 +458,14 @@ static bool hw_ensure_egl_context() {
         }
     }
 
+    if (g_egl_surface != EGL_NO_SURFACE) {
+        eglQuerySurface(g_egl_display, g_egl_surface, EGL_WIDTH, &g_egl_surface_w);
+        eglQuerySurface(g_egl_display, g_egl_surface, EGL_HEIGHT, &g_egl_surface_h);
+    }
+
+    // Ensure offscreen FBO is allocated & large enough before core draws (especially on resolution change)
+    hw_ensure_fbo(g_hw_expected_w, g_hw_expected_h);
+
     if (g_hw_context_needs_reset) {
         g_hw_context_needs_reset = false;
         if (g_hw_render_cb.context_reset) {
@@ -298,12 +473,15 @@ static bool hw_ensure_egl_context() {
             g_hw_render_cb.context_reset();
         }
     }
+    if (g_hw_fbo != 0) {
+        glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
+    }
     return true;
 }
 
-static void capture_hw_mirror_frame_if_needed() {
+static void capture_hw_mirror_frame_if_needed(unsigned frameW, unsigned frameH) {
     if (!g_mirror_capture_enabled.load(std::memory_order_relaxed)) return;
-    if (g_egl_surface == EGL_NO_SURFACE || g_egl_surface_w <= 0 || g_egl_surface_h <= 0) return;
+    if (g_hw_fbo == 0 || frameW == 0 || frameH == 0) return;
     const uint64_t nowMs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -311,13 +489,19 @@ static void capture_hw_mirror_frame_if_needed() {
     if (nowMs - prevMs < 220) return;
     if (!g_mirror_last_capture_ms.compare_exchange_weak(prevMs, nowMs)) return;
 
-    const int srcW = g_egl_surface_w;
-    const int srcH = g_egl_surface_h;
+    const int srcW = static_cast<int>(std::min(frameW, g_hw_fbo_w));
+    const int srcH = static_cast<int>(std::min(frameH, g_hw_fbo_h));
+    if (srcW <= 0 || srcH <= 0) return;
     const size_t needed = static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 4;
     if (needed > 16 * 1024 * 1024) return;
     g_hw_readback_rgba.resize(needed);
+
+    GLint prevReadFbo = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_hw_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, srcW, srcH, GL_RGBA, GL_UNSIGNED_BYTE, g_hw_readback_rgba.data());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
 
     const unsigned dstW = std::min(static_cast<unsigned>(srcW), 320u);
     const unsigned dstH = std::max(1u, std::min(240u, static_cast<unsigned>((static_cast<uint64_t>(srcH) * dstW) / std::max(1, srcW))));
@@ -325,8 +509,10 @@ static void capture_hw_mirror_frame_if_needed() {
     g_mirror_rgb565.resize(static_cast<size_t>(dstW) * dstH);
     g_mirror_w = dstW;
     g_mirror_h = dstH;
+    const bool flipY = g_hw_render_cb.bottom_left_origin;
     for (unsigned y = 0; y < dstH; ++y) {
-        const unsigned sy = static_cast<unsigned>(srcH - 1) - ((y * static_cast<unsigned>(srcH)) / dstH);
+        const unsigned rawY = (y * static_cast<unsigned>(srcH)) / dstH;
+        const unsigned sy = flipY ? (static_cast<unsigned>(srcH - 1) - rawY) : rawY;
         const uint8_t *srcRow = g_hw_readback_rgba.data() + static_cast<size_t>(sy) * static_cast<size_t>(srcW) * 4;
         uint16_t *dstRow = g_mirror_rgb565.data() + static_cast<size_t>(y) * dstW;
         for (unsigned x = 0; x < dstW; ++x) {
@@ -338,6 +524,81 @@ static void capture_hw_mirror_frame_if_needed() {
             dstRow[x] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
         }
     }
+}
+
+static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
+    if (g_egl_display == EGL_NO_DISPLAY || g_egl_surface == EGL_NO_SURFACE || g_hw_fbo == 0) return;
+
+    int surfW = 0, surfH = 0;
+    eglQuerySurface(g_egl_display, g_egl_surface, EGL_WIDTH, &surfW);
+    eglQuerySurface(g_egl_display, g_egl_surface, EGL_HEIGHT, &surfH);
+    if (surfW <= 0 || surfH <= 0) return;
+    g_egl_surface_w = surfW;
+    g_egl_surface_h = surfH;
+
+    // Grow FBO on the next frame if core suddenly bumped its render dimensions
+    if (frameW > g_hw_expected_w) g_hw_expected_w = frameW;
+    if (frameH > g_hw_expected_h) g_hw_expected_h = frameH;
+
+    const int srcW = static_cast<int>(std::min(frameW, g_hw_fbo_w));
+    const int srcH = static_cast<int>(std::min(frameH, g_hw_fbo_h));
+    if (srcW <= 0 || srcH <= 0) return;
+
+    capture_hw_mirror_frame_if_needed(static_cast<unsigned>(srcW), static_cast<unsigned>(srcH));
+
+    // Exact aspect-ratio fit inside the real-time EGL window surface (zero cropping at ANY resolution!)
+    float targetAspect = g_core_aspect_ratio;
+    if (targetAspect <= 0.1f || targetAspect > 4.0f) {
+        targetAspect = g_is_psp_core
+            ? (480.0f / 272.0f)
+            : (static_cast<float>(srcW) / static_cast<float>(std::max(1, srcH)));
+    }
+    const float surfAspect = static_cast<float>(surfW) / static_cast<float>(std::max(1, surfH));
+    int dstW = surfW;
+    int dstH = surfH;
+    if (surfAspect > targetAspect) {
+        dstH = surfH;
+        dstW = std::max(1, std::min(surfW, static_cast<int>(std::lround(static_cast<double>(surfH) * targetAspect))));
+    } else {
+        dstW = surfW;
+        dstH = std::max(1, std::min(surfH, static_cast<int>(std::lround(static_cast<double>(surfW) / targetAspect))));
+    }
+    const int dstX = (surfW - dstW) / 2;
+    const int dstY = (surfH - dstH) / 2;
+
+    if (g_egl_context_version >= 3) {
+        GLint prevReadFbo = 0, prevDrawFbo = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLboolean prevMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+        glGetBooleanv(GL_COLOR_WRITEMASK, prevMask);
+        GLfloat prevClear[4] = { 0.f, 0.f, 0.f, 1.f };
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_hw_fbo);
+        const int srcY0 = g_hw_render_cb.bottom_left_origin ? 0 : srcH;
+        const int srcY1 = g_hw_render_cb.bottom_left_origin ? srcH : 0;
+        glBlitFramebuffer(
+            0, srcY0, srcW, srcY1,
+            dstX, dstY, dstX + dstW, dstY + dstH,
+            GL_COLOR_BUFFER_BIT, GL_LINEAR
+        );
+
+        glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+        glColorMask(prevMask[0], prevMask[1], prevMask[2], prevMask[3]);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+    }
+
+    eglSwapBuffers(g_egl_display, g_egl_surface);
 }
 
 static void set_error(const std::string &message) {
@@ -419,10 +680,7 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
 
     // Hardware-accelerated OpenGL ES frame presentation (Play! PS2, Flycast Dreamcast, PPSSPP PSP, Mupen64Plus)
     if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-        if (g_egl_display != EGL_NO_DISPLAY && g_egl_surface != EGL_NO_SURFACE) {
-            capture_hw_mirror_frame_if_needed();
-            eglSwapBuffers(g_egl_display, g_egl_surface);
-        }
+        hw_blit_fbo_to_window_surface(width, height);
         return;
     }
 
@@ -1084,19 +1342,26 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
             return true;
         case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
             const auto *av = static_cast<const retro_system_av_info *>(data);
-            if (av && av->timing.sample_rate >= 8000.0 && av->timing.sample_rate <= 96000.0) {
-                std::lock_guard<std::mutex> lock(g_audio_mutex);
-                g_core_sample_rate = av->timing.sample_rate;
-                g_resample_phase = 0.0;
-                LOGI("Core AV info updated: sample_rate=%.1f fps=%.2f", av->timing.sample_rate, av->timing.fps);
+            if (av) {
+                update_core_geometry(&av->geometry);
+                if (av->timing.sample_rate >= 8000.0 && av->timing.sample_rate <= 96000.0) {
+                    std::lock_guard<std::mutex> lock(g_audio_mutex);
+                    g_core_sample_rate = av->timing.sample_rate;
+                    g_resample_phase = 0.0;
+                    LOGI("Core AV info updated: sample_rate=%.1f fps=%.2f", av->timing.sample_rate, av->timing.fps);
+                }
             }
+            return true;
+        }
+        case RETRO_ENVIRONMENT_SET_GEOMETRY: {
+            const auto *geom = static_cast<const retro_game_geometry *>(data);
+            update_core_geometry(geom);
             return true;
         }
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
-        case RETRO_ENVIRONMENT_SET_GEOMETRY:
         case RETRO_ENVIRONMENT_SET_VARIABLES:
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
         case RETRO_ENVIRONMENT_GET_OVERSCAN:
@@ -1217,6 +1482,10 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_retro_init();
     g_core_initialized = true;
     g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
+    g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
+    g_core_aspect_ratio = g_is_psp_core ? (480.0f / 272.0f) : 0.0f;
+    g_hw_expected_w = g_is_psp_core ? 1440u : 0u;
+    g_hw_expected_h = g_is_psp_core ? 816u : 0u;
     g_hw_render_requested = false;
     g_hw_context_needs_reset = false;
     g_hw_render_cb = retro_hw_render_callback{};
@@ -1290,6 +1559,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         if (get_av_info) {
             retro_system_av_info av{};
             get_av_info(&av);
+            update_core_geometry(&av.geometry);
             if (av.timing.sample_rate >= 8000.0 && av.timing.sample_rate <= 96000.0) {
                 std::lock_guard<std::mutex> aLock(g_audio_mutex);
                 g_core_sample_rate = av.timing.sample_rate;
@@ -1339,6 +1609,10 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_game_loaded = false;
         g_core_initialized = false;
         g_is_genesis_core = false;
+        g_is_psp_core = false;
+        g_core_aspect_ratio = 0.0f;
+        g_hw_expected_w = 0;
+        g_hw_expected_h = 0;
         g_hw_render_requested = false;
         g_hw_context_needs_reset = false;
         g_hw_render_cb = retro_hw_render_callback{};

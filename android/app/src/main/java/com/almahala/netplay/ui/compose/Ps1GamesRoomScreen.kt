@@ -3870,170 +3870,19 @@ private fun Ps1GamepadSettingsPanel(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // COMPACT HEADER BAR WITH SMALL SETTINGS GEAR ICON
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = if (isDark) DarkSurface else Color.White,
-            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFE2EAFD)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF2563EB).copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Gamepad,
-                            contentDescription = null,
-                            tint = Color(0xFF2563EB),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    Column {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "يد التحكم • $activePlatformLabel",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = TajawalFontFamily,
-                                color = if (isDark) DarkTextPrimary else Color(0xFF0F172A),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val slotBadgeText = when {
-                                myPlayerSlot == 1 -> "أنت: P1"
-                                myPlayerSlot == 2 -> "أنت: P2"
-                                isHost -> "مضيف P1"
-                                else -> "مشاهدة"
-                            }
-                            val slotBadgeColor = when {
-                                myPlayerSlot == 1 || (myPlayerSlot == 0 && isHost) -> Color(0xFF2563EB)
-                                myPlayerSlot == 2 -> Color(0xFF059669)
-                                else -> Color(0xFF64748B)
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = slotBadgeColor.copy(alpha = 0.16f)
-                            ) {
-                                Text(
-                                    text = slotBadgeText,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontFamily = TajawalFontFamily,
-                                    color = slotBadgeColor,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                )
-                            }
-                        }
-                        val subInfo = when {
-                            syncStatusLabel.isNotBlank() -> syncStatusLabel
-                            isGameRunning && (p1Name.isNotBlank() || p2Name.isNotBlank()) ->
-                                "P1: ${p1Name.ifBlank { "-" }} • P2: ${p2Name.ifBlank { "-" }}"
-                            isGameRunning -> selectedGameTitle ?: "متصلة بالمحاكي الآن"
-                            else -> "جاهزة — اضغط للتجربة أو شغّل لعبة"
-                        }
-                        Text(
-                            text = subInfo,
-                            fontSize = 9.5.sp,
-                            fontFamily = TajawalFontFamily,
-                            color = if (isGameRunning) Color(0xFF10B981) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (isGameRunning) {
-                        IconButton(
-                            onClick = onResyncNow,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF10B981).copy(alpha = 0.14f))
-                                .border(1.dp, Color(0xFF10B981).copy(alpha = 0.4f), CircleShape)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Sync,
-                                contentDescription = "مزامنة فورية",
-                                tint = Color(0xFF10B981),
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = onFullscreenToggle,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF2563EB).copy(alpha = 0.12f))
-                            .border(1.dp, Color(0xFF2563EB).copy(alpha = 0.35f), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = if (isGameRunning) Icons.Default.Fullscreen else Icons.Default.PlayArrow,
-                            contentDescription = if (isGameRunning) "ملء الشاشة" else "تشغيل",
-                            tint = Color(0xFF2563EB),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    // Small Settings Gear Button for Gamepad Customization
-                    IconButton(
-                        onClick = { showPadSettings = !showPadSettings },
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (showPadSettings) Color(0xFF2563EB)
-                                else if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
-                            )
-                            .border(
-                                1.dp,
-                                if (showPadSettings) Color(0xFF60A5FA)
-                                else if (isDark) DarkBorder else Color(0xFFCBD5E1),
-                                CircleShape
-                            )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "إعدادات يد التحكم",
-                            tint = if (showPadSettings) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF334155)),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // ELEGANT CONTROLLER LAYOUT & D-PAD/CIRCULAR JOYSTICK SWITCHER BAR
+        // SINGLE UNIFIED SLEEK ICON-ONLY CONTROLLER TOOLBAR (no text clutter, no overlapping buttons)
         ControllerQuickSwitcherBar(
             selectedStyle = controllerStyle,
             movementMode = movementMode,
             isDark = isDark,
             compact = false,
+            isGameRunning = isGameRunning,
+            showPadSettings = showPadSettings,
             onSelectStyle = onControllerStyleChange,
-            onMovementModeChange = onMovementModeChange
+            onMovementModeChange = onMovementModeChange,
+            onResyncNow = onResyncNow,
+            onFullscreenToggle = onFullscreenToggle,
+            onSettingsClick = { showPadSettings = !showPadSettings }
         )
 
         // MULTI-CONSOLE VIRTUAL CONTROLLER (PS / SEGA 6-BTN / NINTENDO / ARCADE + 8-WAY DIAGONAL D-PAD OR CIRCULAR STICK)
