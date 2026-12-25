@@ -164,7 +164,9 @@ internal fun SharedMediaStreamPlayerBox(
     isRoomDisposed: Boolean,
     isDark: Boolean,
     webViewRefHolder: AtomicReference<WebView?>,
-    textureViewRefHolder: AtomicReference<TextureView?>
+    textureViewRefHolder: AtomicReference<TextureView?>,
+    enableSubtitles: Boolean = false,
+    onSubtitleButtonClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val currentStreamUrl = MediaStreamPlaybackHolder.currentStreamUrl
@@ -409,6 +411,13 @@ internal fun SharedMediaStreamPlayerBox(
                         Toast.makeText(context, "المشاهدة متزامنة — التحكم بالفيديو لصاحب الغرفة أو من لديه الإذن 🔒", Toast.LENGTH_SHORT).show()
                     }
             )
+        }
+
+        if (enableSubtitles && currentStreamUrl.isNotBlank()) {
+            M3uVideoSubtitleOverlay()
+            if (onSubtitleButtonClick != null) {
+                M3uSubtitleOverlayButton(onClick = onSubtitleButtonClick)
+            }
         }
     }
 }

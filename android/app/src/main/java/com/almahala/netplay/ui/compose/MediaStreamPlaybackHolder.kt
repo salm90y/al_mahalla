@@ -891,6 +891,8 @@ object MediaStreamPlaybackHolder {
         } catch (_: Throwable) {}
     }
 
+    @Volatile private var lastWebViewReportRealtimeMs: Long = 0L
+
     fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
         if (durSec > 5f && durSec.isFinite() && activeKind != MediaStreamRoomKind.TV) {
             isLiveStream = false
@@ -904,8 +906,27 @@ object MediaStreamPlaybackHolder {
                 pendingSeekSec = 0f
             }
             currentPositionSec = currSec.coerceAtLeast(0f)
+            lastWebViewReportRealtimeMs = android.os.SystemClock.elapsedRealtime()
         }
         if (durSec > 0f) totalDurationSec = durSec
+    }
+
+    fun getExactPlaybackPositionMs(): Long {
+        val player = exoPlayer
+        if (player != null && !useWebViewFallback) {
+            return try {
+                player.currentPosition.coerceAtLeast(0L)
+            } catch (_: Throwable) {
+                (currentPositionSec * 1000f).toLong().coerceAtLeast(0L)
+            }
+        }
+        val baseMs = (currentPositionSec * 1000f).toLong().coerceAtLeast(0L)
+        if (!useWebViewFallback || !isPlaying || lastWebViewReportRealtimeMs <= 0L) {
+            return baseMs
+        }
+        val elapsed = (android.os.SystemClock.elapsedRealtime() - lastWebViewReportRealtimeMs).coerceIn(0L, 1200L)
+        val totalMs = if (totalDurationSec > 1f) (totalDurationSec * 1000f).toLong() else Long.MAX_VALUE
+        return (baseMs + elapsed).coerceAtMost(totalMs)
     }
 
     fun setPlaybackPlaying(context: Context, play: Boolean, fromSystemInterrupt: Boolean = false) {

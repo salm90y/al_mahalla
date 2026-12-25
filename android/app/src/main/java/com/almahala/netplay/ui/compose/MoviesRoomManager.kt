@@ -546,7 +546,16 @@ class MoviesSyncWebSocket(
     private val onNetplayRestartReceived: ((gameId: String, frameSeq: Long) -> Unit)? = null,
     private val onNetplayHeartbeatReceived: ((gameId: String, frameSeq: Long, isRunning: Boolean, isPaused: Boolean) -> Unit)? = null,
     private val onNetplayFrameMirrorReceived: ((gameId: String, jpegBase64: String, frameSeq: Long) -> Unit)? = null,
-    private val onNetplayNeedMirrorReceived: ((requesterId: String) -> Unit)? = null
+    private val onNetplayNeedMirrorReceived: ((requesterId: String) -> Unit)? = null,
+    private val onSubtitleStateReceived: ((
+        url: String,
+        label: String,
+        lang: String,
+        offsetMs: Long,
+        timeScale: Float,
+        enabled: Boolean,
+        isEmbeddedHls: Boolean
+    ) -> Unit)? = null
 ) {
     @Volatile var lastNetplayGameSenderId: String = ""
         private set
@@ -840,6 +849,18 @@ class MoviesSyncWebSocket(
                                 onNetplayNeedMirrorReceived?.invoke(reqId)
                             }
                         }
+                        "movie_subtitle_state" -> {
+                            val subUrl = obj.optString("url", "")
+                            val subLabel = obj.optString("label", "")
+                            val subLang = obj.optString("lang", "ar")
+                            val subOffsetMs = obj.optLong("offsetMs", 0L)
+                            val subTimeScale = obj.optDouble("timeScale", 1.0).toFloat()
+                            val subEnabled = obj.optBoolean("enabled", true)
+                            val subEmbedded = obj.optBoolean("isEmbeddedHls", false)
+                            mainHandler.post {
+                                onSubtitleStateReceived?.invoke(subUrl, subLabel, subLang, subOffsetMs, subTimeScale, subEnabled, subEmbedded)
+                            }
+                        }
                         "yt_room_closed", "movie_room_closed", "tv_room_closed", "room_closed" -> {
                             mainHandler.post { onRoomClosed?.invoke() }
                         }
@@ -981,6 +1002,29 @@ class MoviesSyncWebSocket(
             put("type", "movie_playback_state")
             put("isPlaying", isPlaying)
             put("positionSec", positionSec.toDouble())
+        }
+        safeSend(payload)
+    }
+
+    fun broadcastSubtitleState(
+        url: String,
+        label: String,
+        lang: String,
+        offsetMs: Long,
+        timeScale: Float,
+        enabled: Boolean,
+        isEmbeddedHls: Boolean = false
+    ) {
+        if (isStealthMode) return
+        val payload = JSONObject().apply {
+            put("type", "movie_subtitle_state")
+            put("url", url)
+            put("label", label)
+            put("lang", lang)
+            put("offsetMs", offsetMs)
+            put("timeScale", timeScale.toDouble())
+            put("enabled", enabled)
+            put("isEmbeddedHls", isEmbeddedHls)
         }
         safeSend(payload)
     }

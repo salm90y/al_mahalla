@@ -1,0 +1,1446 @@
+package com.almahala.netplay.ui.compose
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import com.almahala.netplay.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.Charset
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+import kotlin.math.abs
+import kotlin.math.min
+
+data class SubtitleCue(
+    val index: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val text: String
+)
+
+enum class SubtitleFontOption(val id: String, val label: String) {
+    TAJAWAL_BOLD("tajawal_bold", "تجوال عريض"),
+    TAJAWAL_MEDIUM("tajawal_medium", "تجوال متوسط"),
+    TAJAWAL_REGULAR("tajawal_regular", "تجوال عادي"),
+    TAJAWAL_BLACK("tajawal_black", "تجوال سميك"),
+    SANS_SERIF("sans", "نظامي"),
+    SERIF("serif", "كلاسيكي"),
+    MONOSPACE("mono", "تقني"),
+    CURSIVE("cursive", "فني");
+
+    fun toComposeFontFamily(): FontFamily = when (this) {
+        TAJAWAL_REGULAR -> FontFamily(Font(R.font.tajawal_regular))
+        TAJAWAL_MEDIUM -> FontFamily(Font(R.font.tajawal_medium))
+        TAJAWAL_BOLD -> FontFamily(Font(R.font.tajawal_bold))
+        TAJAWAL_BLACK -> FontFamily(Font(R.font.tajawal_black))
+        SANS_SERIF -> FontFamily.SansSerif
+        SERIF -> FontFamily.Serif
+        MONOSPACE -> FontFamily.Monospace
+        CURSIVE -> FontFamily.Cursive
+    }
+
+    companion object {
+        fun fromId(id: String?): SubtitleFontOption =
+            values().firstOrNull { it.id == id } ?: TAJAWAL_BOLD
+    }
+}
+
+enum class SubtitleAlignOption(val id: String, val label: String) {
+    RIGHT("right", "يمين"),
+    CENTER("center", "وسط"),
+    LEFT("left", "يسار");
+
+    fun toTextAlign(): TextAlign = when (this) {
+        RIGHT -> TextAlign.Right
+        CENTER -> TextAlign.Center
+        LEFT -> TextAlign.Left
+    }
+
+    companion object {
+        fun fromId(id: String?): SubtitleAlignOption =
+            values().firstOrNull { it.id == id } ?: CENTER
+    }
+}
+
+data class SubtitleStyleConfig(
+    val fontOption: SubtitleFontOption = SubtitleFontOption.TAJAWAL_BOLD,
+    val textColorArgb: Long = 0xFFFFFFFFL,
+    val fontSizeSp: Float = 14.5f,
+    val isBold: Boolean = true,
+    val isItalic: Boolean = false,
+    val outlineDp: Float = 1.6f,
+    val outlineColorArgb: Long = 0xFF000000L,
+    val textOpacity: Float = 1.0f,
+    val bgColorArgb: Long = 0xFF000000L,
+    val bgOpacity: Float = 0.56f,
+    val cornerRadiusDp: Float = 8f,
+    val paddingHorizontalDp: Float = 10f,
+    val paddingVerticalDp: Float = 4f,
+    val maxWidthFraction: Float = 0.92f,
+    val bottomOffsetDp: Float = 12f,
+    val alignment: SubtitleAlignOption = SubtitleAlignOption.CENTER,
+    val lineSpacingMultiplier: Float = 1.22f,
+    val autoFetchEnabled: Boolean = true,
+    val syncWithRoom: Boolean = true
+) {
+    fun textColor(): Color = Color(textColorArgb).copy(alpha = textOpacity.coerceIn(0.2f, 1f))
+    fun bgColor(): Color = Color(bgColorArgb).copy(alpha = bgOpacity.coerceIn(0f, 1f))
+    fun outlineColor(): Color = Color(outlineColorArgb).copy(alpha = (textOpacity * 0.95f).coerceIn(0f, 1f))
+}
+
+data class ParsedMediaIdentity(
+    val rawTitle: String,
+    val cleanTitle: String,
+    val searchQueries: List<String>,
+    val year: Int?,
+    val season: Int?,
+    val episode: Int?,
+    val isSeries: Boolean,
+    val imdbId: String?,
+    val releaseHints: Set<String>
+)
+
+data class MediaSearchMatch(
+    val imdbId: String,
+    val title: String,
+    val year: Int?,
+    val isSeries: Boolean,
+    val posterUrl: String = "",
+    val score: Int = 0
+)
+
+data class SubtitleTrackCandidate(
+    val id: String,
+    val label: String,
+    val sourceName: String,
+    val lang: String,
+    val isArabic: Boolean,
+    val url: String,
+    val releaseName: String = "",
+    val matchScore: Int = 0,
+    val scoreReason: String = "",
+    val isEmbeddedHls: Boolean = false
+)
+
+data class SubtitleSyncAdvice(
+    val subtitleDurationSec: Float,
+    val videoDurationSec: Float,
+    val recommendedScale: Float,
+    val ratioLabel: String,
+    val isMismatchDetected: Boolean,
+    val message: String
+)
+
+object M3uSubtitlePreferences {
+    private const val PREF_NAME = "almahala_m3u_subtitles_prefs"
+
+    fun load(context: Context): SubtitleStyleConfig {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return SubtitleStyleConfig(
+            fontOption = SubtitleFontOption.fromId(sp.getString("font_id", SubtitleFontOption.TAJAWAL_BOLD.id)),
+            textColorArgb = sp.getLong("text_color", 0xFFFFFFFFL),
+            fontSizeSp = sp.getFloat("font_size", 14.5f).coerceIn(10f, 30f),
+            isBold = sp.getBoolean("is_bold", true),
+            isItalic = sp.getBoolean("is_italic", false),
+            outlineDp = sp.getFloat("outline_dp", 1.6f).coerceIn(0f, 4f),
+            outlineColorArgb = sp.getLong("outline_color", 0xFF000000L),
+            textOpacity = sp.getFloat("text_opacity", 1.0f).coerceIn(0.25f, 1.0f),
+            bgColorArgb = sp.getLong("bg_color", 0xFF000000L),
+            bgOpacity = sp.getFloat("bg_opacity", 0.56f).coerceIn(0.0f, 1.0f),
+            cornerRadiusDp = sp.getFloat("corner_radius", 8f).coerceIn(0f, 22f),
+            paddingHorizontalDp = sp.getFloat("pad_h", 10f).coerceIn(2f, 24f),
+            paddingVerticalDp = sp.getFloat("pad_v", 4f).coerceIn(1f, 16f),
+            maxWidthFraction = sp.getFloat("max_w", 0.92f).coerceIn(0.50f, 0.98f),
+            bottomOffsetDp = sp.getFloat("bottom_offset", 12f).coerceIn(0f, 110f),
+            alignment = SubtitleAlignOption.fromId(sp.getString("alignment", SubtitleAlignOption.CENTER.id)),
+            lineSpacingMultiplier = sp.getFloat("line_spacing", 1.22f).coerceIn(1.0f, 1.7f),
+            autoFetchEnabled = sp.getBoolean("auto_fetch", true),
+            syncWithRoom = sp.getBoolean("sync_room", true)
+        )
+    }
+
+    fun save(context: Context, style: SubtitleStyleConfig) {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        sp.edit()
+            .putString("font_id", style.fontOption.id)
+            .putLong("text_color", style.textColorArgb)
+            .putFloat("font_size", style.fontSizeSp)
+            .putBoolean("is_bold", style.isBold)
+            .putBoolean("is_italic", style.isItalic)
+            .putFloat("outline_dp", style.outlineDp)
+            .putLong("outline_color", style.outlineColorArgb)
+            .putFloat("text_opacity", style.textOpacity)
+            .putLong("bg_color", style.bgColorArgb)
+            .putFloat("bg_opacity", style.bgOpacity)
+            .putFloat("corner_radius", style.cornerRadiusDp)
+            .putFloat("pad_h", style.paddingHorizontalDp)
+            .putFloat("pad_v", style.paddingVerticalDp)
+            .putFloat("max_w", style.maxWidthFraction)
+            .putFloat("bottom_offset", style.bottomOffsetDp)
+            .putString("alignment", style.alignment.id)
+            .putFloat("line_spacing", style.lineSpacingMultiplier)
+            .putBoolean("auto_fetch", style.autoFetchEnabled)
+            .putBoolean("sync_room", style.syncWithRoom)
+            .apply()
+    }
+}
+
+object SubtitleSmartEngine {
+    private const val TAG = "M3uSubtitleEngine"
+    private const val RLM = "\u200F"
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(14, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private val knownNoiseTokens = listOf(
+        // Arabic streaming site junk
+        "مشاهدة فيلم", "مشاهدة مسلسل", "مشاهدة انمي", "مشاهدة حلقة", "مشاهدة",
+        "تحميل فيلم", "تحميل مسلسل", "تحميل ومشاهدة", "تحميل مباشر", "تحميل",
+        "مترجم اون لاين", "مترجمة اون لاين", "مترجم كامل", "مترجمة كاملة",
+        "مترجم عربي", "مترجم", "مترجمة", "مدبلج", "مدبلجة", "كامل", "كاملة",
+        "اون لاين", "اونلاين", "أون لاين", "أونلاين", "بجودة عالية", "بجوده عاليه",
+        "جودة عالية", "بدون اعلانات", "نسخة أصلية", "نسخة اصلية", "حصريا", "حصرياً",
+        "فيلم", "فلم", "مسلسل", "انمي", "أنمي", "عرب سيد", "عربسيد", "ماي سيما",
+        "ايجي بست", "إيجي بست", "فاصل اعلاني", "فاصل إعلاني", "اكوام", "أكوام",
+        "سيما كلوب", "سيما فور يو", "سيما فور اب", "سيما ناو", "توب سينما", "شاهد فور يو",
+        "لاروزا", "ايموشن", "بث مباشر", "سيرفر", "السيرفر", "تحديث", "مشغل",
+        // English streaming / release junk
+        "watch online free", "watch online", "full movie", "hd online", "stream online",
+        "free download", "direct download", "english subtitles", "arabic subtitles",
+        "subtitled", "egybest", "mycima", "wecima", "faselhd", "akwam", "arabseed",
+        "cimaclub", "cima4u", "cima4up", "cimanow", "topcinema", "shahid4u", "laroza",
+        "fmovies", "123movies", "putlocker", "soap2day", "yesmovies", "flixtor",
+        "hdtv", "hdrip", "webrip", "web-dl", "webdl", "bluray", "blu-ray", "bdrip",
+        "brrip", "dvdrip", "dvdscr", "hdcam", "camrip", "telesync", "remux", "proper",
+        "repack", "extended", "unrated", "directors cut", "imax", "nf", "amzn", "dsnp",
+        "atvp", "hmax", "hulu", "yts", "yify", "rarbg", "evo", "psa", "ntg", "tgx",
+        "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "ac3", "dts", "ddp5",
+        "dd5", "5.1", "7.1", "10bit", "hdr", "hdr10", "dv", "2160p", "1440p", "1080p",
+        "720p", "480p", "360p", "4k", "uhd", "fhd", "hd", "sd", "mp4", "mkv", "m3u8",
+        "avi", "webm", "dual audio", "multi", "esub", "msub", "dubbed", "subbed"
+    )
+
+    private val releaseHintKeywords = setOf(
+        "bluray", "bdrip", "brrip", "web-dl", "webdl", "webrip", "hdrip", "hdtv",
+        "dvdrip", "remux", "2160p", "1080p", "720p", "480p", "x264", "x265", "hevc",
+        "yts", "yify", "rarbg", "psa", "evo", "ntg", "amzn", "nf", "dsnp", "atvp",
+        "extended", "unrated", "imax", "proper", "repack"
+    )
+
+    private val knownFpsRatios = listOf(
+        0.95904f to "25→23.976 fps",
+        1.04271f to "23.976→25 fps",
+        0.96000f to "25→24 fps",
+        1.04167f to "24→25 fps",
+        0.99900f to "24→23.976 fps",
+        1.00100f to "23.976→24 fps"
+    )
+
+    fun extractIdentity(rawTitle: String, streamUrl: String = ""): ParsedMediaIdentity {
+        val combinedRaw = listOf(rawTitle, extractTitleFromUrl(streamUrl))
+            .filter { it.isNotBlank() }
+            .joinToString(" | ")
+
+        // 1. Check explicit IMDb ID
+        val imdbId = Regex("""\b(tt\d{7,8})\b""", RegexOption.IGNORE_CASE)
+            .find("$rawTitle $streamUrl")?.groupValues?.getOrNull(1)?.lowercase()
+
+        // 2. Detect Season / Episode (Arabic or English)
+        var season: Int? = null
+        var episode: Int? = null
+        val sePatterns = listOf(
+            Regex("""[Ss](\d{1,2})[\s._-]*[Ee](\d{1,3})"""),
+            Regex("""\b(\d{1,2})x(\d{1,3})\b""", RegexOption.IGNORE_CASE),
+            Regex("""Season\s*(\d{1,2})\s*Episode\s*(\d{1,3})""", RegexOption.IGNORE_CASE),
+            Regex("""الموسم\s*(\d{1,2}).*?الحلقة\s*(\d{1,3})""")
+        )
+        for (p in sePatterns) {
+            val m = p.find(combinedRaw)
+            if (m != null) {
+                season = m.groupValues[1].toIntOrNull()
+                episode = m.groupValues[2].toIntOrNull()
+                break
+            }
+        }
+        if (episode == null) {
+            val epOnly = Regex("""(?:Episode|Ep|الحلقة)\s*(\d{1,3})""", RegexOption.IGNORE_CASE).find(combinedRaw)
+            if (epOnly != null) {
+                episode = epOnly.groupValues[1].toIntOrNull()
+                if (season == null) season = 1
+            }
+        }
+        val isSeries = (season != null && episode != null) ||
+            combinedRaw.contains("مسلسل") ||
+            combinedRaw.contains("الحلقة") ||
+            combinedRaw.contains("Season ", ignoreCase = true)
+
+        // 3. Extract release hints from title & URL
+        val lowerAll = "$rawTitle $streamUrl".lowercase()
+        val hints = releaseHintKeywords.filter { lowerAll.contains(it) }.toSet()
+
+        // 4. Extract release year (1920..2030)
+        val yearMatch = Regex("""(?:^|[\s._(\[-])((?:19[2-9]\d|20[0-3]\d))(?:[\s._)\]-]|$)""")
+            .findAll(rawTitle.ifBlank { combinedRaw })
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .lastOrNull()
+
+        // 5. Pick the best title segment & clean it aggressively
+        val candidates = mutableListOf<String>()
+        rawTitle.split('|', '—', '–', '•', '»', '«', '\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach { seg ->
+                val cleaned = cleanTitleSegment(seg, yearMatch)
+                if (cleaned.length >= 2) candidates.add(cleaned)
+            }
+
+        val urlTitle = extractTitleFromUrl(streamUrl)
+        if (urlTitle.isNotBlank()) {
+            val cleanedUrl = cleanTitleSegment(urlTitle, yearMatch)
+            if (cleanedUrl.length >= 2) candidates.add(cleanedUrl)
+        }
+
+        val englishFocused = candidates.mapNotNull { c ->
+            val lat = extractDominantLatinPhrase(c)
+            lat?.takeIf { it.length >= 2 }
+        }
+
+        val primaryCleaned = cleanTitleSegment(rawTitle, yearMatch).ifBlank {
+            englishFocused.firstOrNull().orEmpty()
+        }.ifBlank {
+            candidates.firstOrNull().orEmpty()
+        }.ifBlank {
+            rawTitle.trim()
+        }
+
+        val queryList = LinkedHashSet<String>()
+        englishFocused.forEach { queryList.add(it) }
+        if (primaryCleaned.isNotBlank()) queryList.add(primaryCleaned)
+        candidates.forEach { queryList.add(it) }
+
+        // Add trimmed first 3 words variant for long messy titles
+        englishFocused.firstOrNull()?.split(Regex("""\s+"""))?.let { words ->
+            if (words.size >= 4) queryList.add(words.take(3).joinToString(" "))
+            if (words.size >= 3) queryList.add(words.take(2).joinToString(" "))
+        }
+
+        return ParsedMediaIdentity(
+            rawTitle = rawTitle,
+            cleanTitle = englishFocused.firstOrNull() ?: primaryCleaned,
+            searchQueries = queryList.map { it.trim() }.filter { it.length >= 2 }.take(6),
+            year = yearMatch,
+            season = season,
+            episode = episode,
+            isSeries = isSeries,
+            imdbId = imdbId,
+            releaseHints = hints
+        )
+    }
+
+    private fun extractTitleFromUrl(streamUrl: String): String {
+        if (streamUrl.isBlank()) return ""
+        return runCatching {
+            val path = streamUrl.substringBefore('?').substringBefore('#')
+            val last = path.substringAfterLast('/')
+                .replace(Regex("""\.(mp4|mkv|webm|m3u8|ts|avi|flv)$""", RegexOption.IGNORE_CASE), "")
+            val parent = path.substringBeforeLast('/').substringAfterLast('/')
+            val generic = setOf("index", "master", "playlist", "video", "stream", "play", "hls", "v", "live", "chunklist", "manifest", "embed")
+            val chosen = if (last.lowercase() in generic || last.length < 4 || last.all { it.isDigit() }) {
+                if (parent.lowercase() !in generic && parent.length >= 4 && !parent.all { it.isDigit() }) parent else ""
+            } else {
+                last
+            }
+            java.net.URLDecoder.decode(chosen, "UTF-8")
+                .replace('.', ' ')
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .trim()
+        }.getOrDefault("")
+    }
+
+    private fun cleanTitleSegment(input: String, year: Int?): String {
+        var s = input
+            .replace(Regex("""\.(mp4|mkv|webm|m3u8|ts|avi|srt|vtt)$""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""[_\.]+"""), " ")
+            .replace(Regex("""\[[^\]]*\]"""), " ")
+            .replace(Regex("""\{[^}]*\}"""), " ")
+            .replace(Regex("""[Ss]\d{1,2}\s*[Ee]\d{1,3}.*$"""), " ")
+            .replace(Regex("""الموسم\s*\d+.*$"""), " ")
+            .replace(Regex("""الحلقة\s*\d+.*$"""), " ")
+            .replace(Regex("""Episode\s*\d+.*$""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""\(\s*\d{4}\s*\)"""), " ")
+
+        if (year != null) {
+            s = s.replace(Regex("""\b$year\b.*$"""), " ")
+        }
+
+        // Remove known Arabic/English boilerplate tokens (longest first!)
+        val sortedNoise = knownNoiseTokens.sortedByDescending { it.length }
+        for (noise in sortedNoise) {
+            val pattern = if (noise.any { it in 'a'..'z' || it in 'A'..'Z' }) {
+                Regex("""\b${Regex.escape(noise)}\b""", RegexOption.IGNORE_CASE)
+            } else {
+                Regex(Regex.escape(noise))
+            }
+            s = s.replace(pattern, " ")
+        }
+
+        s = s.replace(Regex("""[^\p{L}\p{N}\s:'&!-]"""), " ")
+            .replace(Regex("""\s+-\s*$"""), "")
+            .replace(Regex("""^\s*-\s+"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        return s
+    }
+
+    private fun extractDominantLatinPhrase(text: String): String? {
+        val matches = Regex("""[A-Za-z0-9][A-Za-z0-9:'&!\s-]{1,}""").findAll(text)
+            .map { it.value.trim() }
+            .filter { cand ->
+                val letters = cand.count { it.isLetter() }
+                letters >= 2 && cand.lowercase() !in releaseHintKeywords
+            }
+            .sortedByDescending { it.count { ch -> ch.isLetter() } }
+            .toList()
+        return matches.firstOrNull()?.replace(Regex("""\s{2,}"""), " ")?.trim()
+    }
+
+    fun searchMediaMatches(
+        query: String,
+        yearHint: Int?,
+        preferSeries: Boolean
+    ): List<MediaSearchMatch> {
+        val q = query.trim()
+        if (q.length < 2) return emptyList()
+        val encoded = try { URLEncoder.encode(q, "UTF-8") } catch (_: Exception) { return emptyList() }
+        val results = LinkedHashMap<String, MediaSearchMatch>()
+
+        // 1. Stremio Cinemeta v3 (free, no API key)
+        val types = if (preferSeries) listOf("series", "movie") else listOf("movie", "series")
+        for (type in types) {
+            val url = "https://v3-cinemeta.strem.io/catalog/$type/top/search=$encoded.json"
+            val body = httpGetString(url) ?: continue
+            runCatching {
+                val metas = JSONObject(body).optJSONArray("metas") ?: return@runCatching
+                for (i in 0 until min(metas.length(), 10)) {
+                    val m = metas.optJSONObject(i) ?: continue
+                    val id = m.optString("imdb_id").ifBlank { m.optString("id") }.trim()
+                    if (!id.startsWith("tt")) continue
+                    val name = m.optString("name").trim()
+                    if (name.isBlank()) continue
+                    val relYear = parseYear(m.optString("releaseInfo").ifBlank { m.optString("year") })
+                    val poster = m.optString("poster").trim()
+                    val isSer = m.optString("type").equals("series", true) || type == "series"
+                    val score = scoreMediaMatch(q, name, yearHint, relYear, preferSeries, isSer)
+                    val prev = results[id]
+                    if (prev == null || score > prev.score) {
+                        results[id] = MediaSearchMatch(id, name, relYear, isSer, poster, score)
+                    }
+                }
+            }
+        }
+
+        // 2. IMDb Suggestion API (ultra-fast fallback, handles Arabic/fuzzy titles)
+        val imdbSugUrl = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
+        httpGetString(imdbSugUrl)?.let { body ->
+            runCatching {
+                val arr = JSONObject(body).optJSONArray("d") ?: return@runCatching
+                for (i in 0 until min(arr.length(), 10)) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id").trim()
+                    if (!id.startsWith("tt")) continue
+                    val name = item.optString("l").trim()
+                    if (name.isBlank()) continue
+                    val qType = item.optString("q").lowercase()
+                    val isSer = qType.contains("series") || qType.contains("tv") || qType.contains("mini")
+                    val relYear = item.optInt("y", 0).takeIf { it in 1900..2035 }
+                    val poster = item.optJSONObject("i")?.optString("imageUrl").orEmpty()
+                    val score = scoreMediaMatch(q, name, yearHint, relYear, preferSeries, isSer)
+                    val prev = results[id]
+                    if (prev == null || score > prev.score) {
+                        results[id] = MediaSearchMatch(id, name, relYear, isSer, poster, score)
+                    }
+                }
+            }
+        }
+
+        return results.values.sortedByDescending { it.score }
+    }
+
+    private fun parseYear(raw: String): Int? =
+        Regex("""\b(19[2-9]\d|20[0-3]\d)\b""").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+    private fun scoreMediaMatch(
+        query: String,
+        candidate: String,
+        yearHint: Int?,
+        candidateYear: Int?,
+        preferSeries: Boolean,
+        isSeries: Boolean
+    ): Int {
+        val qNorm = query.lowercase().replace(Regex("""[^\p{L}\p{N}\s]"""), " ").trim()
+        val cNorm = candidate.lowercase().replace(Regex("""[^\p{L}\p{N}\s]"""), " ").trim()
+        var score = 0
+        if (qNorm == cNorm) score += 120
+        else if (cNorm.startsWith(qNorm) || qNorm.startsWith(cNorm)) score += 75
+        else if (cNorm.contains(qNorm) || qNorm.contains(cNorm)) score += 50
+
+        val qTokens = qNorm.split(Regex("""\s+""")).filter { it.length >= 2 }.toSet()
+        val cTokens = cNorm.split(Regex("""\s+""")).filter { it.length >= 2 }.toSet()
+        if (qTokens.isNotEmpty() && cTokens.isNotEmpty()) {
+            val overlap = qTokens.intersect(cTokens).size
+            score += ((overlap.toFloat() / qTokens.size.toFloat()) * 45f).toInt()
+        }
+
+        if (yearHint != null && candidateYear != null) {
+            val diff = abs(yearHint - candidateYear)
+            score += when {
+                diff == 0 -> 40
+                diff == 1 -> 18
+                diff >= 3 -> -15
+                else -> 0
+            }
+        }
+        if (preferSeries == isSeries) score += 15
+        return score
+    }
+
+    fun fetchOpenSubtitlesV3Tracks(
+        imdbId: String,
+        isSeries: Boolean,
+        season: Int?,
+        episode: Int?,
+        releaseHints: Set<String>
+    ): List<SubtitleTrackCandidate> {
+        val cleanId = imdbId.trim().lowercase()
+        if (!cleanId.startsWith("tt")) return emptyList()
+        val endpoint = if (isSeries && season != null && episode != null) {
+            "https://opensubtitles-v3.strem.io/subtitles/series/$cleanId:$season:$episode.json"
+        } else {
+            "https://opensubtitles-v3.strem.io/subtitles/movie/$cleanId.json"
+        }
+        val body = httpGetString(endpoint) ?: return emptyList()
+        val out = mutableListOf<SubtitleTrackCandidate>()
+        runCatching {
+            val subs = JSONObject(body).optJSONArray("subtitles") ?: return@runCatching
+            for (i in 0 until subs.length()) {
+                val obj = subs.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                if (url.isBlank()) continue
+                val lang = obj.optString("lang").trim().lowercase()
+                val isArabic = lang == "ara" || lang == "ar" || lang == "arb" || lang.contains("arab")
+                val id = obj.optString("id").ifBlank { "os_${i}_${url.hashCode()}" }
+                val subEncoding = obj.optString("SubEncoding", "").lowercase()
+                val labelHint = obj.optString("release", "")
+                    .ifBlank { obj.optString("title", "") }
+                    .ifBlank { obj.optString("name", "") }
+                    .ifBlank { url.substringAfterLast('/').substringBefore('?') }
+                var score = 0
+                if (isArabic) score += 200
+                if (subEncoding.contains("utf")) score += 12
+                val lowerUrl = "$url $labelHint".lowercase()
+                var matchedHintCount = 0
+                for (hint in releaseHints) {
+                    if (lowerUrl.contains(hint)) {
+                        score += 22
+                        matchedHintCount++
+                    }
+                }
+                val reason = buildString {
+                    if (isArabic) append("عربي")
+                    else append(lang.uppercase(Locale.ROOT).ifBlank { "أخرى" })
+                    if (matchedHintCount > 0) append(" • مطابقة جودة ×$matchedHintCount")
+                }
+                out.add(
+                    SubtitleTrackCandidate(
+                        id = "osv3_$id",
+                        label = if (isArabic) "ترجمة عربية #${out.count { it.isArabic } + 1}" else "ترجمة ($lang) #${i + 1}",
+                        sourceName = "OpenSubtitles",
+                        lang = if (isArabic) "ar" else lang,
+                        isArabic = isArabic,
+                        url = url,
+                        releaseName = labelHint.take(90),
+                        matchScore = score,
+                        scoreReason = reason
+                    )
+                )
+            }
+        }
+        return out
+            .distinctBy { it.url }
+            .sortedByDescending { it.matchScore }
+    }
+
+    fun probeHlsEmbeddedSubtitles(m3u8Url: String): List<SubtitleTrackCandidate> {
+        if (!m3u8Url.contains(".m3u8", ignoreCase = true)) return emptyList()
+        val body = httpGetString(m3u8Url) ?: return emptyList()
+        if (!body.contains("TYPE=SUBTITLES", ignoreCase = true)) return emptyList()
+        val out = mutableListOf<SubtitleTrackCandidate>()
+        body.lineSequence().forEachIndexed { idx, rawLine ->
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-MEDIA", ignoreCase = true) && line.contains("TYPE=SUBTITLES", ignoreCase = true)) {
+                val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)?.trim() ?: return@forEachIndexed
+                val lang = Regex("LANGUAGE=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty().lowercase()
+                val name = Regex("NAME=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val resolved = resolveRelativeUrl(m3u8Url, uri) ?: return@forEachIndexed
+                val isArabic = lang.startsWith("ar") || name.contains("عرب") || name.contains("arab", true)
+                out.add(
+                    SubtitleTrackCandidate(
+                        id = "hls_sub_$idx",
+                        label = name.ifBlank { if (isArabic) "ترجمة عربية مدمجة" else "ترجمة مدمجة ($lang)" },
+                        sourceName = "HLS مدمج",
+                        lang = if (isArabic) "ar" else lang,
+                        isArabic = isArabic,
+                        url = resolved,
+                        releaseName = "مسار مدمج في البث الأصلي",
+                        matchScore = if (isArabic) 500 else 150,
+                        scoreReason = if (isArabic) "مدمج • تزامن مثالي 100%" else "مدمج في البث",
+                        isEmbeddedHls = true
+                    )
+                )
+            }
+        }
+        return out.sortedByDescending { it.matchScore }
+    }
+
+    fun fetchAndParseSubtitles(url: String, isEmbeddedHls: Boolean = false): List<SubtitleCue> {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return emptyList()
+        return if (isEmbeddedHls && cleanUrl.contains(".m3u8", ignoreCase = true)) {
+            fetchAndParseHlsSubtitlePlaylist(cleanUrl)
+        } else {
+            val bytes = httpGetBytes(cleanUrl) ?: return emptyList()
+            val text = decodeSubtitleBytes(bytes)
+            if (text.contains("#EXTM3U", ignoreCase = true) && text.contains("#EXTINF", ignoreCase = true)) {
+                parseHlsSubtitlePlaylistText(cleanUrl, text)
+            } else {
+                parseAnySubtitleText(text)
+            }
+        }
+    }
+
+    private fun fetchAndParseHlsSubtitlePlaylist(playlistUrl: String): List<SubtitleCue> {
+        val playlistText = httpGetString(playlistUrl) ?: return emptyList()
+        return parseHlsSubtitlePlaylistText(playlistUrl, playlistText)
+    }
+
+    private fun parseHlsSubtitlePlaylistText(playlistUrl: String, playlistText: String): List<SubtitleCue> {
+        val allCues = mutableListOf<SubtitleCue>()
+        val segUrls = playlistText.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .mapNotNull { resolveRelativeUrl(playlistUrl, it) }
+            .take(120) // Safety cap for huge playlists
+            .toList()
+        for (segUrl in segUrls) {
+            val bytes = httpGetBytes(segUrl) ?: continue
+            val parsed = parseAnySubtitleText(decodeSubtitleBytes(bytes))
+            allCues.addAll(parsed)
+        }
+        return normalizeCues(allCues)
+    }
+
+    fun decodeSubtitleBytes(rawBytes: ByteArray): String {
+        if (rawBytes.isEmpty()) return ""
+        val bytes = if (rawBytes.size >= 2 && rawBytes[0] == 0x1F.toByte() && rawBytes[1] == 0x8B.toByte()) {
+            runCatching {
+                GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+            }.getOrDefault(rawBytes)
+        } else {
+            rawBytes
+        }
+
+        // Check BOM markers first
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+
+        // Test UTF-8 validity strictly
+        val utf8Text = String(bytes, Charsets.UTF_8)
+        val replacementCount = utf8Text.count { it == '\uFFFD' }
+        val looksLikeValidUtf8 = replacementCount == 0 && (
+            bytes.count { (it.toInt() and 0xFF) >= 0xC0 } == 0 ||
+                utf8Text.any { it in '\u0600'..'\u06FF' } ||
+                utf8Text.count { it in '\u00C0'..'\u00FF' } < bytes.size / 20
+            )
+        if (looksLikeValidUtf8 && replacementCount == 0) {
+            return utf8Text
+        }
+
+        // Arabic Windows-1256 (CP1256) fallback — fixes garbled Arabic subtitles completely!
+        return runCatching {
+            val cp1256 = Charset.forName("windows-1256")
+            val decoded = String(bytes, cp1256)
+            if (decoded.count { it in '\u0600'..'\u06FF' } > utf8Text.count { it in '\u0600'..'\u06FF' }) {
+                decoded
+            } else {
+                utf8Text
+            }
+        }.getOrDefault(utf8Text)
+    }
+
+    fun parseAnySubtitleText(raw: String): List<SubtitleCue> {
+        val text = raw.replace("\uFEFF", "").replace("\r\n", "\n").replace("\r", "\n").trim()
+        if (text.isEmpty()) return emptyList()
+        return when {
+            text.startsWith("WEBVTT", ignoreCase = true) -> parseSrtOrVtt(text, isVtt = true)
+            text.contains("[Events]", ignoreCase = true) && text.contains("Dialogue:", ignoreCase = true) -> parseAssSsa(text)
+            else -> parseSrtOrVtt(text, isVtt = false)
+        }
+    }
+
+    private fun parseSrtOrVtt(text: String, isVtt: Boolean): List<SubtitleCue> {
+        val cues = mutableListOf<SubtitleCue>()
+        val timeLineRegex = Regex("""(\d{1,2}:)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}:)?(\d{1,2}):(\d{2})[,.](\d{1,3})""")
+        val blocks = text.split(Regex("""\n{2,}"""))
+        var nextIdx = 1
+        for (block in blocks) {
+            val lines = block.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
+            if (lines.isEmpty()) continue
+            if (isVtt && (lines[0].startsWith("WEBVTT", true) || lines[0].startsWith("NOTE") || lines[0].startsWith("STYLE"))) {
+                continue
+            }
+            val timeLineIdx = lines.indexOfFirst { it.contains("-->") }
+            if (timeLineIdx < 0) continue
+            val m = timeLineRegex.find(lines[timeLineIdx]) ?: continue
+            val startMs = parseTimestampMs(
+                h = m.groupValues[1].trimEnd(':'),
+                min = m.groupValues[2],
+                sec = m.groupValues[3],
+                ms = m.groupValues[4]
+            )
+            val endMs = parseTimestampMs(
+                h = m.groupValues[5].trimEnd(':'),
+                min = m.groupValues[6],
+                sec = m.groupValues[7],
+                ms = m.groupValues[8]
+            )
+            if (endMs <= startMs) continue
+            val bodyLines = lines.drop(timeLineIdx + 1)
+            val cleanedText = cleanCueText(bodyLines.joinToString("\n"))
+            if (cleanedText.isBlank()) continue
+            cues.add(SubtitleCue(nextIdx++, startMs, endMs, cleanedText))
+        }
+        return normalizeCues(cues)
+    }
+
+    private fun parseAssSsa(text: String): List<SubtitleCue> {
+        val cues = mutableListOf<SubtitleCue>()
+        val assTimeRegex = Regex("""(\d+):(\d{2}):(\d{2})[.,](\d{1,3})""")
+        var idx = 1
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("Dialogue:", ignoreCase = true)) continue
+            val payload = trimmed.substringAfter(':')
+            val parts = payload.split(',', limit = 10)
+            if (parts.size < 10) continue
+            val sm = assTimeRegex.find(parts[1].trim()) ?: continue
+            val em = assTimeRegex.find(parts[2].trim()) ?: continue
+            val startMs = parseTimestampMs(sm.groupValues[1], sm.groupValues[2], sm.groupValues[3], sm.groupValues[4], isCentis = sm.groupValues[4].length == 2)
+            val endMs = parseTimestampMs(em.groupValues[1], em.groupValues[2], em.groupValues[3], em.groupValues[4], isCentis = em.groupValues[4].length == 2)
+            if (endMs <= startMs) continue
+            val rawDialogue = parts[9].replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+            val cleaned = cleanCueText(rawDialogue)
+            if (cleaned.isBlank()) continue
+            cues.add(SubtitleCue(idx++, startMs, endMs, cleaned))
+        }
+        return normalizeCues(cues)
+    }
+
+    private fun parseTimestampMs(
+        h: String,
+        min: String,
+        sec: String,
+        ms: String,
+        isCentis: Boolean = false
+    ): Long {
+        val hours = h.toLongOrNull() ?: 0L
+        val minutes = min.toLongOrNull() ?: 0L
+        val seconds = sec.toLongOrNull() ?: 0L
+        val millis = when {
+            isCentis -> (ms.toLongOrNull() ?: 0L) * 10L
+            ms.length == 1 -> (ms.toLongOrNull() ?: 0L) * 100L
+            ms.length == 2 -> (ms.toLongOrNull() ?: 0L) * 10L
+            else -> ms.take(3).toLongOrNull() ?: 0L
+        }
+        return ((hours * 3600L) + (minutes * 60L) + seconds) * 1000L + millis
+    }
+
+    private fun cleanCueText(raw: String): String {
+        val stripped = raw
+            .replace(Regex("""\{[^}]*\}"""), "") // ASS override tags
+            .replace(Regex("""<[^>]+>"""), "")   // HTML/VTT tags
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n") { line ->
+                // Add RTL mark for Arabic lines so punctuation stays on the right edge cleanly
+                if (line.any { it in '\u0600'..'\u06FF' } && !line.startsWith(RLM)) "$RLM$line" else line
+            }
+        return stripped.trim()
+    }
+
+    private fun normalizeCues(cues: List<SubtitleCue>): List<SubtitleCue> {
+        if (cues.isEmpty()) return emptyList()
+        return cues
+            .distinctBy { "${it.startMs}_${it.endMs}_${it.text}" }
+            .sortedBy { it.startMs }
+            .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+    }
+
+    /**
+     * O(log N) binary-search cue resolver with offset + FPS timeScale support.
+     * Equation: subtitleTimeMs = (videoTimeMs - offsetMs) / timeScale
+     */
+    fun findActiveCueText(
+        cues: List<SubtitleCue>,
+        videoTimeMs: Long,
+        offsetMs: Long,
+        timeScale: Float
+    ): String {
+        if (cues.isEmpty()) return ""
+        val safeScale = timeScale.coerceIn(0.8f, 1.25f)
+        val subTimeMs = ((videoTimeMs - offsetMs).toDouble() / safeScale.toDouble()).toLong()
+        var low = 0
+        var high = cues.lastIndex
+        var hitIndex = -1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val cue = cues[mid]
+            if (cue.startMs <= subTimeMs) {
+                hitIndex = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        if (hitIndex < 0) return ""
+        val matchedLines = mutableListOf<String>()
+        val scanStart = (hitIndex - 3).coerceAtLeast(0)
+        for (i in scanStart..hitIndex) {
+            val c = cues[i]
+            if (subTimeMs in c.startMs..c.endMs) {
+                matchedLines.add(c.text)
+            }
+        }
+        return matchedLines.distinct().joinToString("\n")
+    }
+
+    /**
+     * Smart FPS / Duration Drift Detector: compares subtitle end timestamp against video duration.
+     */
+    fun analyzeDurationSync(cues: List<SubtitleCue>, videoDurationSec: Float): SubtitleSyncAdvice? {
+        if (cues.size < 10 || videoDurationSec < 120f) return null
+        val subEndSec = cues.last().endMs / 1000f
+        if (subEndSec < 120f) return null
+        val ratio = videoDurationSec / subEndSec
+        if (abs(ratio - 1.0f) <= 0.015f) {
+            return SubtitleSyncAdvice(
+                subtitleDurationSec = subEndSec,
+                videoDurationSec = videoDurationSec,
+                recommendedScale = 1.0f,
+                ratioLabel = "تطابق قياسي",
+                isMismatchDetected = false,
+                message = "مدة الترجمة متوافقة تماماً مع مدة الفيلم (${formatStreamTime(subEndSec)})"
+            )
+        }
+        val closestFps = knownFpsRatios.minByOrNull { abs(it.first - ratio) }
+        return if (closestFps != null && abs(closestFps.first - ratio) <= 0.018f) {
+            SubtitleSyncAdvice(
+                subtitleDurationSec = subEndSec,
+                videoDurationSec = videoDurationSec,
+                recommendedScale = closestFps.first,
+                ratioLabel = closestFps.second,
+                isMismatchDetected = true,
+                message = "اكتُشف فرق إطارات (${closestFps.second}) بين الفيلم والترجمة — اضغط للمزامنة التلقائية"
+            )
+        } else {
+            null
+        }
+    }
+
+    private fun resolveRelativeUrl(baseUrl: String, relative: String): String? {
+        if (relative.startsWith("http://", true) || relative.startsWith("https://", true)) return relative
+        return runCatching { URI(baseUrl).resolve(relative).toString() }.getOrNull()
+    }
+
+    private fun httpGetString(url: String): String? {
+        val bytes = httpGetBytes(url) ?: return null
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun httpGetBytes(url: String): ByteArray? = runCatching {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36")
+            .header("Accept", "*/*")
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                Log.w(TAG, "Subtitle HTTP ${resp.code} for $url")
+                return@use null
+            }
+            resp.body?.bytes()
+        }
+    }.getOrNull()
+}
+
+/**
+ * Reactive M3U Room Subtitle Controller holding active cues, smart matches, sync state, and style preferences.
+ */
+object M3uSubtitleManager {
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeJob: Job? = null
+    private var initializedPrefs = false
+
+    var style by mutableStateOf(SubtitleStyleConfig())
+        private set
+
+    var isEnabled by mutableStateOf(true)
+        private set
+
+    var isLoading by mutableStateOf(false)
+        private set
+
+    var statusMessage by mutableStateOf("")
+        private set
+
+    var errorText by mutableStateOf<String?>(null)
+        private set
+
+    var detectedIdentity by mutableStateOf<ParsedMediaIdentity?>(null)
+        private set
+
+    val searchMatches = mutableStateListOf<MediaSearchMatch>()
+    val candidates = mutableStateListOf<SubtitleTrackCandidate>()
+    var activeCandidate by mutableStateOf<SubtitleTrackCandidate?>(null)
+        private set
+
+    val cues = mutableStateListOf<SubtitleCue>()
+    val capturedBrowserSubUrls = mutableStateListOf<String>()
+
+    var offsetMs by mutableLongStateOf(0L)
+        private set
+    var timeScale by mutableFloatStateOf(1.0f)
+        private set
+
+    var syncAdvice by mutableStateOf<SubtitleSyncAdvice?>(null)
+        private set
+
+    var lastResolvedStreamKey by mutableStateOf("")
+        private set
+
+    fun ensurePrefsLoaded(context: Context) {
+        if (!initializedPrefs) {
+            initializedPrefs = true
+            style = M3uSubtitlePreferences.load(context)
+        }
+    }
+
+    fun updateStyle(context: Context, next: SubtitleStyleConfig) {
+        style = next
+        M3uSubtitlePreferences.save(context, next)
+    }
+
+    fun resetStyle(context: Context) {
+        val defaults = SubtitleStyleConfig(
+            autoFetchEnabled = style.autoFetchEnabled,
+            syncWithRoom = style.syncWithRoom
+        )
+        updateStyle(context, defaults)
+    }
+
+    fun registerBrowserSubtitleUrl(url: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        val lower = clean.lowercase().substringBefore('?')
+        if (!(lower.endsWith(".srt") || lower.endsWith(".vtt") || lower.endsWith(".ass") || lower.endsWith(".ssa") || clean.contains("subtitle", true))) return
+        mainHandler.post {
+            if (capturedBrowserSubUrls.none { it.equals(clean, ignoreCase = true) }) {
+                capturedBrowserSubUrls.add(0, clean)
+                if (capturedBrowserSubUrls.size > 15) {
+                    capturedBrowserSubUrls.removeAt(capturedBrowserSubUrls.lastIndex)
+                }
+            }
+        }
+    }
+
+    fun clearForRoomExit() {
+        activeJob?.cancel()
+        isLoading = false
+        statusMessage = ""
+        errorText = null
+        detectedIdentity = null
+        searchMatches.clear()
+        candidates.clear()
+        activeCandidate = null
+        cues.clear()
+        capturedBrowserSubUrls.clear()
+        offsetMs = 0L
+        timeScale = 1.0f
+        syncAdvice = null
+        lastResolvedStreamKey = ""
+    }
+
+    fun disableCurrentSubtitle() {
+        isEnabled = false
+        activeCandidate = null
+        cues.clear()
+        offsetMs = 0L
+        timeScale = 1.0f
+        syncAdvice = null
+        statusMessage = "الترجمة متوقفة"
+    }
+
+    fun setSubtitleEnabled(enabled: Boolean) {
+        isEnabled = enabled
+    }
+
+    fun adjustOffset(deltaMs: Long) {
+        offsetMs = (offsetMs + deltaMs).coerceIn(-120_000L, 120_000L)
+    }
+
+    fun setExactOffset(ms: Long) {
+        offsetMs = ms.coerceIn(-120_000L, 120_000L)
+    }
+
+    fun setExactTimeScale(scale: Float) {
+        timeScale = scale.coerceIn(0.85f, 1.20f)
+    }
+
+    fun applyRecommendedScale() {
+        val rec = syncAdvice?.recommendedScale ?: return
+        timeScale = rec.coerceIn(0.85f, 1.20f)
+        statusMessage = "تم تطبيق مزامنة الإطارات (${String.format(Locale.US, "%.4f×", timeScale)})"
+    }
+
+    fun tapToSyncCue(cue: SubtitleCue, currentVideoMs: Long) {
+        val scaledCueStart = (cue.startMs.toDouble() * timeScale.toDouble()).toLong()
+        offsetMs = (currentVideoMs - scaledCueStart).coerceIn(-120_000L, 120_000L)
+        statusMessage = "تمت المزامنة بدقة مع: \"${cue.text.replace("\n", " ").take(26)}\""
+    }
+
+    fun refreshSyncAdvice(videoDurationSec: Float) {
+        syncAdvice = SubtitleSmartEngine.analyzeDurationSync(cues, videoDurationSec)
+    }
+
+    fun autoResolveForStream(
+        context: Context,
+        streamUrl: String,
+        rawTitle: String,
+        videoDurationSec: Float,
+        isLive: Boolean,
+        extraSubtitleUrls: List<String> = emptyList(),
+        forceReload: Boolean = false,
+        onAutoTrackSelected: ((SubtitleTrackCandidate) -> Unit)? = null
+    ) {
+        ensurePrefsLoaded(context)
+        if (!forceReload && !style.autoFetchEnabled) return
+        val cleanUrl = streamUrl.trim()
+        val cleanTitle = rawTitle.trim()
+        if (cleanUrl.isBlank()) return
+        if (isLive && extraSubtitleUrls.isEmpty() && capturedBrowserSubUrls.isEmpty() && !cleanUrl.contains(".m3u8", true)) {
+            return
+        }
+
+        val streamKey = "${cleanUrl.substringBefore('?').lowercase()}|${cleanTitle.lowercase()}"
+        if (!forceReload && streamKey == lastResolvedStreamKey && (isLoading || cues.isNotEmpty())) {
+            return
+        }
+        lastResolvedStreamKey = streamKey
+
+        activeJob?.cancel()
+        isEnabled = true
+        isLoading = true
+        errorText = null
+        statusMessage = "جاري التعرف على الفيلم والبحث عن ترجمة عربية..."
+        cues.clear()
+        candidates.clear()
+        searchMatches.clear()
+        activeCandidate = null
+        offsetMs = 0L
+        timeScale = 1.0f
+        syncAdvice = null
+
+        val extraSnapshot = (extraSubtitleUrls + capturedBrowserSubUrls.toList()).distinct()
+
+        activeJob = scope.launch {
+            val identity = withContext(Dispatchers.Default) {
+                SubtitleSmartEngine.extractIdentity(cleanTitle, cleanUrl)
+            }
+            detectedIdentity = identity
+
+            val foundCandidates = mutableListOf<SubtitleTrackCandidate>()
+
+            // 1. Sniffed browser subtitle files (.srt/.vtt)
+            extraSnapshot.forEachIndexed { i, subUrl ->
+                val lower = subUrl.lowercase()
+                val looksArabic = lower.contains("ara") || lower.contains("_ar") || lower.contains("-ar") || lower.contains("arabic")
+                foundCandidates.add(
+                    SubtitleTrackCandidate(
+                        id = "sniffed_$i",
+                        label = if (looksArabic) "ترجمة عربية ملتقطة #${i + 1}" else "ترجمة ملتقطة من الموقع #${i + 1}",
+                        sourceName = "مُلتقط من الموقع",
+                        lang = if (looksArabic) "ar" else "auto",
+                        isArabic = looksArabic,
+                        url = subUrl,
+                        releaseName = subUrl.substringAfterLast('/').substringBefore('?').take(70),
+                        matchScore = if (looksArabic) 600 else 320,
+                        scoreReason = "مباشر من نفس مصدر الفيلم"
+                    )
+                )
+            }
+
+            // 2. Embedded HLS subtitle tracks inside master .m3u8
+            val hlsTracks = withContext(Dispatchers.IO) {
+                SubtitleSmartEngine.probeHlsEmbeddedSubtitles(cleanUrl)
+            }
+            foundCandidates.addAll(hlsTracks)
+
+            // 3. Auto-resolve IMDb ID & pull Arabic subtitles from OpenSubtitles v3 (zero API key!)
+            val resolvedMatches = mutableListOf<MediaSearchMatch>()
+            val chosenImdbId = withContext(Dispatchers.IO) {
+                if (!identity.imdbId.isNullOrBlank()) return@withContext identity.imdbId
+                for (q in identity.searchQueries) {
+                    val m = SubtitleSmartEngine.searchMediaMatches(q, identity.year, identity.isSeries)
+                    if (m.isNotEmpty()) {
+                        resolvedMatches.addAll(m)
+                        val best = m.first()
+                        if (best.score >= 35 || identity.searchQueries.size == 1) {
+                            return@withContext best.imdbId
+                        }
+                    }
+                }
+                resolvedMatches.maxByOrNull { it.score }?.imdbId
+            }
+
+            if (resolvedMatches.isNotEmpty()) {
+                searchMatches.clear()
+                searchMatches.addAll(resolvedMatches.distinctBy { it.imdbId }.sortedByDescending { it.score }.take(8))
+            }
+
+            if (!chosenImdbId.isNullOrBlank()) {
+                val matchedObj = searchMatches.firstOrNull { it.imdbId == chosenImdbId }
+                val isSer = matchedObj?.isSeries ?: identity.isSeries
+                statusMessage = "تم التعرف على: ${matchedObj?.title ?: identity.cleanTitle} — جاري جلب الترجمة..."
+                val osTracks = withContext(Dispatchers.IO) {
+                    SubtitleSmartEngine.fetchOpenSubtitlesV3Tracks(
+                        imdbId = chosenImdbId,
+                        isSeries = isSer,
+                        season = identity.season,
+                        episode = identity.episode,
+                        releaseHints = identity.releaseHints
+                    )
+                }
+                foundCandidates.addAll(osTracks)
+            }
+
+            val ranked = foundCandidates
+                .distinctBy { it.url }
+                .sortedByDescending { it.matchScore }
+
+            candidates.clear()
+            candidates.addAll(ranked)
+
+            val bestArabic = ranked.firstOrNull { it.isArabic } ?: ranked.firstOrNull { it.isEmbeddedHls }
+            if (bestArabic != null) {
+                val loadedCues = withContext(Dispatchers.IO) {
+                    SubtitleSmartEngine.fetchAndParseSubtitles(bestArabic.url, bestArabic.isEmbeddedHls)
+                }
+                if (loadedCues.isNotEmpty()) {
+                    activeCandidate = bestArabic
+                    cues.clear()
+                    cues.addAll(loadedCues)
+                    syncAdvice = SubtitleSmartEngine.analyzeDurationSync(loadedCues, videoDurationSec)
+                    statusMessage = "جاهز: ${bestArabic.label} (${loadedCues.size} سطر)"
+                    errorText = null
+                    isLoading = false
+                    onAutoTrackSelected?.invoke(bestArabic)
+                    return@launch
+                }
+            }
+
+            isLoading = false
+            statusMessage = when {
+                ranked.isNotEmpty() -> "عُثر على ${ranked.size} مسار — اختر يدوياً من القائمة"
+                identity.cleanTitle.isNotBlank() -> "لم يُعثر على ترجمة تلقائية لـ \"${identity.cleanTitle}\" — جرّب تعديل الاسم"
+                else -> "اكتب اسم الفيلم يدوياً أو اختر ملف SRT/VTT"
+            }
+            if (ranked.isEmpty()) {
+                errorText = "يمكنك كتابة اسم الفيلم بالإنجليزية أو تحميل ملف ترجمة .srt / .vtt من الهاتف"
+            }
+        }
+    }
+
+    fun manualSearch(
+        query: String,
+        yearText: String,
+        seasonText: String,
+        episodeText: String,
+        isSeries: Boolean
+    ) {
+        val cleanQ = query.trim()
+        if (cleanQ.length < 2) {
+            errorText = "اكتب اسم الفيلم أو المسلسل (حرفين على الأقل)"
+            return
+        }
+        val year = yearText.trim().toIntOrNull()
+        val season = seasonText.trim().toIntOrNull()
+        val episode = episodeText.trim().toIntOrNull()
+
+        activeJob?.cancel()
+        isLoading = true
+        errorText = null
+        statusMessage = "جاري البحث عن \"$cleanQ\"..."
+
+        activeJob = scope.launch {
+            val matches = withContext(Dispatchers.IO) {
+                if (cleanQ.startsWith("tt", true) && cleanQ.length >= 7) {
+                    listOf(MediaSearchMatch(cleanQ.lowercase(), cleanQ, year, isSeries, score = 200))
+                } else {
+                    SubtitleSmartEngine.searchMediaMatches(cleanQ, year, isSeries)
+                }
+            }
+            searchMatches.clear()
+            searchMatches.addAll(matches.take(8))
+
+            val best = matches.firstOrNull()
+            if (best == null) {
+                isLoading = false
+                statusMessage = "لا توجد نتائج لـ \"$cleanQ\""
+                errorText = "جرّب كتابة الاسم الإنجليزي للفيلم"
+                return@launch
+            }
+            detectedIdentity = ParsedMediaIdentity(
+                rawTitle = cleanQ,
+                cleanTitle = best.title,
+                searchQueries = listOf(cleanQ),
+                year = best.year ?: year,
+                season = season ?: detectedIdentity?.season,
+                episode = episode ?: detectedIdentity?.episode,
+                isSeries = best.isSeries,
+                imdbId = best.imdbId,
+                releaseHints = detectedIdentity?.releaseHints ?: emptySet()
+            )
+            fetchTracksForMatch(best, season ?: detectedIdentity?.season, episode ?: detectedIdentity?.episode)
+        }
+    }
+
+    fun selectMediaMatch(match: MediaSearchMatch, season: Int?, episode: Int?) {
+        activeJob?.cancel()
+        isLoading = true
+        errorText = null
+        statusMessage = "جاري جلب الترجمات العربية لـ ${match.title}..."
+        activeJob = scope.launch {
+            fetchTracksForMatch(match, season, episode)
+        }
+    }
+
+    private suspend fun fetchTracksForMatch(match: MediaSearchMatch, season: Int?, episode: Int?) {
+        val osTracks = withContext(Dispatchers.IO) {
+            SubtitleSmartEngine.fetchOpenSubtitlesV3Tracks(
+                imdbId = match.imdbId,
+                isSeries = match.isSeries,
+                season = if (match.isSeries) (season ?: 1) else null,
+                episode = if (match.isSeries) (episode ?: 1) else null,
+                releaseHints = detectedIdentity?.releaseHints ?: emptySet()
+            )
+        }
+        val keepLocal = candidates.filter { it.sourceName == "مُلتقط من الموقع" || it.sourceName == "HLS مدمج" || it.sourceName == "ملف محلي" }
+        candidates.clear()
+        candidates.addAll((keepLocal + osTracks).distinctBy { it.url }.sortedByDescending { it.matchScore })
+        isLoading = false
+        val arCount = osTracks.count { it.isArabic }
+        statusMessage = if (arCount > 0) "تم العثور على $arCount ترجمة عربية لـ ${match.title}" else "تم العثور على ${osTracks.size} ترجمة (لا توجد عربية لهذا المعرّف)"
+    }
+
+    fun selectCandidate(
+        candidate: SubtitleTrackCandidate,
+        videoDurationSec: Float,
+        onLoaded: ((SubtitleTrackCandidate) -> Unit)? = null
+    ) {
+        activeJob?.cancel()
+        isEnabled = true
+        isLoading = true
+        errorText = null
+        statusMessage = "جاري تحميل ${candidate.label}..."
+        activeJob = scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                SubtitleSmartEngine.fetchAndParseSubtitles(candidate.url, candidate.isEmbeddedHls)
+            }
+            isLoading = false
+            if (loaded.isEmpty()) {
+                errorText = "تعذر قراءة ملف الترجمة أو أنه فارغ — جرّب نسخة أخرى"
+                statusMessage = "فشل تحميل الترجمة"
+                return@launch
+            }
+            activeCandidate = candidate
+            cues.clear()
+            cues.addAll(loaded)
+            offsetMs = 0L
+            timeScale = 1.0f
+            syncAdvice = SubtitleSmartEngine.analyzeDurationSync(loaded, videoDurationSec)
+            statusMessage = "نشط: ${candidate.label} (${loaded.size} سطر)"
+            onLoaded?.invoke(candidate)
+        }
+    }
+
+    fun loadFromCustomUrl(
+        url: String,
+        videoDurationSec: Float,
+        label: String = "رابط ترجمة مخصص",
+        onLoaded: ((SubtitleTrackCandidate) -> Unit)? = null
+    ) {
+        val clean = url.trim()
+        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) {
+            errorText = "أدخل رابط ترجمة صحيح يبدأ بـ http:// أو https://"
+            return
+        }
+        val cand = SubtitleTrackCandidate(
+            id = "custom_${clean.hashCode()}",
+            label = label,
+            sourceName = "رابط مخصص",
+            lang = "ar",
+            isArabic = true,
+            url = clean,
+            releaseName = clean.substringAfterLast('/').substringBefore('?').take(80),
+            matchScore = 999,
+            scoreReason = "مُضاف يدوياً",
+            isEmbeddedHls = clean.contains(".m3u8", true)
+        )
+        candidates.removeAll { it.url == clean }
+        candidates.add(0, cand)
+        selectCandidate(cand, videoDurationSec, onLoaded)
+    }
+
+    fun loadFromLocalUri(
+        context: Context,
+        uri: Uri,
+        displayName: String,
+        videoDurationSec: Float
+    ) {
+        activeJob?.cancel()
+        isEnabled = true
+        isLoading = true
+        errorText = null
+        statusMessage = "جاري قراءة ملف الترجمة المحلي..."
+        activeJob = scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching emptyList()
+                    val decoded = SubtitleSmartEngine.decodeSubtitleBytes(bytes)
+                    SubtitleSmartEngine.parseAnySubtitleText(decoded)
+                }.getOrDefault(emptyList())
+            }
+            isLoading = false
+            if (loaded.isEmpty()) {
+                errorText = "تعذر تحليل الملف — تأكد أنه بصيغة .srt أو .vtt أو .ass"
+                statusMessage = "ملف ترجمة غير صالح"
+                return@launch
+            }
+            val cand = SubtitleTrackCandidate(
+                id = "local_${System.currentTimeMillis()}",
+                label = displayName.ifBlank { "ملف ترجمة محلي" },
+                sourceName = "ملف محلي",
+                lang = "ar",
+                isArabic = true,
+                url = uri.toString(),
+                releaseName = "محفوظ على الجهاز",
+                matchScore = 1000,
+                scoreReason = "ملف محلي"
+            )
+            activeCandidate = cand
+            candidates.removeAll { it.sourceName == "ملف محلي" }
+            candidates.add(0, cand)
+            cues.clear()
+            cues.addAll(loaded)
+            offsetMs = 0L
+            timeScale = 1.0f
+            syncAdvice = SubtitleSmartEngine.analyzeDurationSync(loaded, videoDurationSec)
+            statusMessage = "نشط محلياً: ${cand.label} (${loaded.size} سطر)"
+        }
+    }
+
+    fun applyRemoteRoomSubtitle(
+        url: String,
+        label: String,
+        lang: String,
+        remoteOffsetMs: Long,
+        remoteTimeScale: Float,
+        remoteEnabled: Boolean,
+        isEmbeddedHls: Boolean,
+        videoDurationSec: Float
+    ) {
+        if (!remoteEnabled) {
+            isEnabled = false
+            return
+        }
+        offsetMs = remoteOffsetMs.coerceIn(-120_000L, 120_000L)
+        timeScale = remoteTimeScale.coerceIn(0.85f, 1.20f)
+        if (url.isBlank()) return
+        if (activeCandidate?.url == url && cues.isNotEmpty()) {
+            isEnabled = true
+            return
+        }
+        val cand = SubtitleTrackCandidate(
+            id = "room_${url.hashCode()}",
+            label = label.ifBlank { "ترجمة الغرفة المتزامنة" },
+            sourceName = "مزامنة الغرفة",
+            lang = lang.ifBlank { "ar" },
+            isArabic = lang.startsWith("ar", true) || label.contains("عرب"),
+            url = url,
+            releaseName = "مشترك مع أعضاء الغرفة",
+            matchScore = 950,
+            scoreReason = "مزامنة المضيف ⚡",
+            isEmbeddedHls = isEmbeddedHls
+        )
+        selectCandidate(cand, videoDurationSec) {
+            offsetMs = remoteOffsetMs.coerceIn(-120_000L, 120_000L)
+            timeScale = remoteTimeScale.coerceIn(0.85f, 1.20f)
+        }
+    }
+}

@@ -1268,6 +1268,7 @@ fun M3uRoomScreen(
     var showRoomMembersDialog by remember { mutableStateOf(false) }
     var showSavedPlaylistsDialog by remember { mutableStateOf(false) }
     var showGoogleWebBrowser by remember(roomId) { mutableStateOf(false) }
+    var showSubtitleStudio by remember(roomId) { mutableStateOf(false) }
     var isBrowserCaptureActive by remember(roomId) { mutableStateOf(true) }
     var browserLastUrl by remember(roomId) { mutableStateOf("https://www.google.com") }
     val browserCapturedStreams = remember(roomId) { mutableStateListOf<M3uCapturedStreamItem>() }
@@ -1303,6 +1304,7 @@ fun M3uRoomScreen(
         try { roomMediaRecorder?.release() } catch (_: Throwable) {}
         roomMediaRecorder = null
         MediaStreamPlaybackHolder.releaseRoom(context.applicationContext, zegoRoomId)
+        M3uSubtitleManager.clearForRoomExit()
         if (RoomNavState.activeRoomId == zegoRoomId || RoomNavState.activeRoomId == roomId) {
             RoomNavState.clear()
         }
@@ -1685,8 +1687,50 @@ fun M3uRoomScreen(
                 try { cameraBoxShape = CameraBoxShape.valueOf(shapeStr) } catch (_: Throwable) {}
             },
             onVideoAudioShareStateReceived = { shared, _ -> MediaStreamPlaybackHolder.applyRemoteVideoAudioShared(shared) },
+            onSubtitleStateReceived = { subUrl, subLabel, subLang, subOffsetMs, subTimeScale, subEnabled, subEmbedded ->
+                if (!isHost && M3uSubtitleManager.style.syncWithRoom) {
+                    M3uSubtitleManager.applyRemoteRoomSubtitle(
+                        url = subUrl,
+                        label = subLabel,
+                        lang = subLang,
+                        remoteOffsetMs = subOffsetMs,
+                        remoteTimeScale = subTimeScale,
+                        remoteEnabled = subEnabled,
+                        isEmbeddedHls = subEmbedded,
+                        videoDurationSec = MediaStreamPlaybackHolder.totalDurationSec
+                    )
+                }
+            },
             onRoomClosed = { Toast.makeText(context, "تم إغلاق الغرفة من قبل المشرف", Toast.LENGTH_LONG).show(); exitRoomCleanly() }
         )
+    }
+
+    LaunchedEffect(roomId) {
+        M3uSubtitleManager.ensurePrefsLoaded(context)
+    }
+
+    LaunchedEffect(currentStreamUrl, MediaStreamPlaybackHolder.currentMediaTitle) {
+        val cleanUrl = currentStreamUrl.trim()
+        val mediaTitle = MediaStreamPlaybackHolder.currentMediaTitle.trim()
+        if (cleanUrl.isNotBlank() && M3uSubtitleManager.style.autoFetchEnabled) {
+            M3uSubtitleManager.autoResolveForStream(
+                context = context,
+                streamUrl = cleanUrl,
+                rawTitle = mediaTitle,
+                videoDurationSec = MediaStreamPlaybackHolder.totalDurationSec,
+                isLive = MediaStreamPlaybackHolder.isLiveStream
+            ) { picked ->
+                if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom && picked.sourceName != "ملف محلي") {
+                    syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, 0L, 1.0f, true, picked.isEmbeddedHls)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(totalDurationSec) {
+        if (totalDurationSec > 120f && M3uSubtitleManager.cues.isNotEmpty()) {
+            M3uSubtitleManager.refreshSyncAdvice(totalDurationSec)
+        }
     }
 
     val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -1758,6 +1802,18 @@ fun M3uRoomScreen(
         }
         activeSubTab = M3uRoomSubTab.PLAYER
         showGoogleWebBrowser = false
+        M3uSubtitleManager.autoResolveForStream(
+            context = context,
+            streamUrl = cleanUrl,
+            rawTitle = streamTitle,
+            videoDurationSec = item.durationSec?.toFloat() ?: MediaStreamPlaybackHolder.totalDurationSec,
+            isLive = item.isLive,
+            forceReload = true
+        ) { picked ->
+            if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom && picked.sourceName != "ملف محلي") {
+                syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, 0L, 1.0f, true, picked.isEmbeddedHls)
+            }
+        }
         Toast.makeText(context, "تم تحويل الفيديو إلى المشغل (${item.formatLabel})", Toast.LENGTH_SHORT).show()
     }
 
@@ -1905,6 +1961,7 @@ fun M3uRoomScreen(
 
     BackHandler {
         when {
+            showSubtitleStudio -> showSubtitleStudio = false
             isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             selectedUserId != null -> selectedUserId = null
             activeSubTab != M3uRoomSubTab.PLAYER -> activeSubTab = M3uRoomSubTab.PLAYER
@@ -1939,7 +1996,9 @@ fun M3uRoomScreen(
                     isRoomDisposed = isRoomDisposed,
                     isDark = isDark,
                     webViewRefHolder = webViewRefHolder,
-                    textureViewRefHolder = textureViewRefHolder
+                    textureViewRefHolder = textureViewRefHolder,
+                    enableSubtitles = true,
+                    onSubtitleButtonClick = { showSubtitleStudio = true }
                 )
 
                 val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
@@ -2792,6 +2851,25 @@ fun M3uRoomScreen(
                                         SettingsSwitchRow("تشغيل عبر بروكسي السحابة", "تفعيل البروكسي السحابي عند تعذر البث المباشر", MediaStreamPlaybackHolder.useCloudProxy, isDark) {
                                             MediaStreamPlaybackHolder.applyCloudProxyMode(context, it)
                                         }
+                                        OutlinedButton(
+                                            onClick = { showSubtitleStudio = true },
+                                            shape = RoundedCornerShape(12.dp),
+                                            border = BorderStroke(1.dp, if (isDark) DarkBorder else Color(0xFFBFDBFE)),
+                                            modifier = Modifier.fillMaxWidth().height(40.dp)
+                                        ) {
+                                            Icon(Icons.Default.Subtitles, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(17.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = if (M3uSubtitleManager.cues.isNotEmpty() && M3uSubtitleManager.isEnabled)
+                                                    "استوديو الترجمة العربية (نشطة • ${M3uSubtitleManager.cues.size} سطر)"
+                                                else
+                                                    "استوديو الترجمة العربية الذكية (خط، لون، مزامنة)",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color(0xFF2563EB)
+                                            )
+                                        }
                                         Column(modifier = Modifier.padding(top = 2.dp)) {
                                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2957,6 +3035,22 @@ fun M3uRoomScreen(
                     RoomNavState.activeM3uInvitedIds = roomInvitedIds.toList()
                 }
             }
+        )
+    }
+
+    if (showSubtitleStudio) {
+        M3uSubtitleStudioDialog(
+            roomTitle = roomTitle,
+            currentStreamUrl = currentStreamUrl,
+            currentMediaTitle = MediaStreamPlaybackHolder.currentMediaTitle,
+            videoDurationSec = totalDurationSec,
+            isLiveStream = MediaStreamPlaybackHolder.isLiveStream,
+            hasPlaybackPermission = hasPlaybackPermission,
+            isDark = isDark,
+            onBroadcastSubtitleToRoom = { url, label, lang, offsetMs, timeScale, enabled, isEmbeddedHls ->
+                syncSocket.broadcastSubtitleState(url, label, lang, offsetMs, timeScale, enabled, isEmbeddedHls)
+            },
+            onDismiss = { showSubtitleStudio = false }
         )
     }
 
@@ -4273,6 +4367,11 @@ private fun M3uWebBrowserSnifferDialog(
 
     fun handleDetectedUrl(rawUrl: String, fromHistoryPerf: Boolean = false, explicitFromVisibleTap: Boolean = false) {
         val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
+        val lowerClean = cleanUrl.lowercase().substringBefore('?').substringBefore('#')
+        if (lowerClean.endsWith(".srt") || lowerClean.endsWith(".vtt") || lowerClean.endsWith(".ass") || lowerClean.endsWith(".ssa")) {
+            M3uSubtitleManager.registerBrowserSubtitleUrl(cleanUrl)
+            return
+        }
         val format = detectCapturedMediaFormat(cleanUrl) ?: return
 
         if (explicitFromVisibleTap) {
@@ -5150,6 +5249,10 @@ private fun M3uWebBrowserSnifferDialog(
                                                         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                                             val rawReqUrl = request?.url?.toString().orEmpty()
                                                             val u = stripCfwrQueryParam(rawReqUrl)
+                                                            val uPathLower = u.lowercase().substringBefore('?').substringBefore('#')
+                                                            if (uPathLower.endsWith(".srt") || uPathLower.endsWith(".vtt") || uPathLower.endsWith(".ass") || uPathLower.endsWith(".ssa")) {
+                                                                M3uSubtitleManager.registerBrowserSubtitleUrl(u)
+                                                            }
                                                             if (detectCapturedMediaFormat(u) != null) {
                                                                 mainHandler.post { handleDetectedUrl(u, fromHistoryPerf = false) }
                                                             }
