@@ -551,6 +551,56 @@ object SubtitleSmartEngine {
         return score
     }
 
+    private val arabicUrlTokenRegex = Regex(
+        """(?:^|[/_.\-?&=])(ara|ar|arb|egy|arabic|ar[-_][a-z]{2})(?:[/_.\-&=]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val nonArabicUrlTokenRegex = Regex(
+        """(?:^|[/_.\-?&=])(eng|english|en[-_][a-z]{2}|fra|fre|french|spa|spanish|deu|ger|german|ita|italian|por|pob|portuguese|tur|turkish|rus|russian|fas|per|persian|farsi|heb|hebrew|hin|hindi|ind|indonesian|pol|polish|nld|dut|dutch|swe|nor|dan|fin|ell|gre|greek|ron|rum|ces|cze|kor|jpn|zho|chi)(?:[/_.\-&=]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isArabicLanguageTag(rawLang: String): Boolean {
+        val lang = rawLang.trim().lowercase(Locale.ROOT)
+        if (lang.isEmpty()) return false
+        return lang == "ara" || lang == "ar" || lang == "arb" || lang == "egy" ||
+            lang.startsWith("ar-") || lang.startsWith("ar_") || lang.contains("arabic")
+    }
+
+    fun isArabicSubtitleUrl(url: String): Boolean {
+        val lower = url.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty()) return false
+        if (arabicUrlTokenRegex.containsMatchIn(lower)) return true
+        return false
+    }
+
+    fun isExplicitlyNonArabicUrl(url: String): Boolean {
+        val lower = url.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty() || isArabicSubtitleUrl(lower)) return false
+        return nonArabicUrlTokenRegex.containsMatchIn(lower)
+    }
+
+    /**
+     * Verifies that downloaded subtitle cues genuinely contain Arabic script (guards against
+     * mislabeled OpenSubtitles files and English tracks with false URL substring matches).
+     */
+    fun isContentActuallyArabic(cues: List<SubtitleCue>): Boolean {
+        if (cues.isEmpty()) return false
+        val sample = cues.take(45)
+        var arabicLetters = 0
+        var latinLetters = 0
+        for (cue in sample) {
+            for (ch in cue.text) {
+                when {
+                    ch in '\u0600'..'\u06FF' || ch in '\u0750'..'\u077F' || ch in '\u08A0'..'\u08FF' -> arabicLetters++
+                    ch in 'A'..'Z' || ch in 'a'..'z' -> latinLetters++
+                }
+            }
+        }
+        return arabicLetters >= 15 && arabicLetters >= latinLetters
+    }
+
     fun fetchOpenSubtitlesV3Tracks(
         imdbId: String,
         isSeries: Boolean,
@@ -574,20 +624,29 @@ object SubtitleSmartEngine {
                 val url = obj.optString("url").trim()
                 if (url.isBlank()) continue
                 val lang = obj.optString("lang").trim().lowercase()
-                val isArabic = lang == "ara" || lang == "ar" || lang == "arb" || lang.contains("arab")
-                val id = obj.optString("id").ifBlank { "os_${i}_${url.hashCode()}" }
-                val subEncoding = obj.optString("SubEncoding", "").lowercase()
-                val labelHint = obj.optString("release", "")
+                val movieRelease = obj.optString("movieReleaseName", "")
+                val subFileName = obj.optString("subtitleFileName", "")
+                val releaseFormat = obj.optString("releaseFormat", "")
+                val labelHint = movieRelease
+                    .ifBlank { subFileName }
+                    .ifBlank { obj.optString("release", "") }
                     .ifBlank { obj.optString("title", "") }
                     .ifBlank { obj.optString("name", "") }
                     .ifBlank { url.substringAfterLast('/').substringBefore('?') }
+                val isArabic = isArabicLanguageTag(lang) ||
+                    subFileName.contains("arabic", true) ||
+                    movieRelease.contains("arabic", true) ||
+                    labelHint.any { it in '\u0600'..'\u06FF' }
+                val id = obj.optString("id").ifBlank { "os_${i}_${url.hashCode()}" }
+                val subEncoding = obj.optString("SubEncoding", "").lowercase()
                 var score = 0
-                if (isArabic) score += 200
-                if (subEncoding.contains("utf")) score += 12
-                val lowerUrl = "$url $labelHint".lowercase()
+                if (isArabic) score += 300
+                if (subEncoding.contains("utf") || url.contains("utf8", true)) score += 15
+                if (subEncoding.contains("1256")) score += 10
+                val lowerMeta = "$url $movieRelease $subFileName $releaseFormat $labelHint".lowercase()
                 var matchedHintCount = 0
                 for (hint in releaseHints) {
-                    if (lowerUrl.contains(hint)) {
+                    if (lowerMeta.contains(hint)) {
                         score += 22
                         matchedHintCount++
                     }
@@ -595,7 +654,8 @@ object SubtitleSmartEngine {
                 val reason = buildString {
                     if (isArabic) append("عربي")
                     else append(lang.uppercase(Locale.ROOT).ifBlank { "أخرى" })
-                    if (matchedHintCount > 0) append(" • مطابقة جودة ×$matchedHintCount")
+                    if (releaseFormat.isNotBlank()) append(" • $releaseFormat")
+                    if (matchedHintCount > 0) append(" • مطابقة ×$matchedHintCount")
                 }
                 out.add(
                     SubtitleTrackCandidate(
@@ -629,7 +689,10 @@ object SubtitleSmartEngine {
                 val lang = Regex("LANGUAGE=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty().lowercase()
                 val name = Regex("NAME=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
                 val resolved = resolveRelativeUrl(m3u8Url, uri) ?: return@forEachIndexed
-                val isArabic = lang.startsWith("ar") || name.contains("عرب") || name.contains("arab", true)
+                val isArabic = isArabicLanguageTag(lang) ||
+                    name.contains("عرب") ||
+                    name.contains("arabic", true) ||
+                    isArabicSubtitleUrl(uri)
                 out.add(
                     SubtitleTrackCandidate(
                         id = "hls_sub_$idx",
@@ -639,8 +702,8 @@ object SubtitleSmartEngine {
                         isArabic = isArabic,
                         url = resolved,
                         releaseName = "مسار مدمج في البث الأصلي",
-                        matchScore = if (isArabic) 500 else 150,
-                        scoreReason = if (isArabic) "مدمج • تزامن مثالي 100%" else "مدمج في البث",
+                        matchScore = if (isArabic) 550 else 50,
+                        scoreReason = if (isArabic) "عربي مدمج • تزامن مثالي 100%" else "مدمج في البث (غير عربي)",
                         isEmbeddedHls = true
                     )
                 )
@@ -707,28 +770,28 @@ object SubtitleSmartEngine {
             return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
         }
 
-        // Test UTF-8 validity strictly
+        // Always check UTF-8 Arabic count vs Windows-1256 (CP1256) Arabic count so CP1256 Arabic never garbles!
         val utf8Text = String(bytes, Charsets.UTF_8)
         val replacementCount = utf8Text.count { it == '\uFFFD' }
-        val looksLikeValidUtf8 = replacementCount == 0 && (
-            bytes.count { (it.toInt() and 0xFF) >= 0xC0 } == 0 ||
-                utf8Text.any { it in '\u0600'..'\u06FF' } ||
-                utf8Text.count { it in '\u00C0'..'\u00FF' } < bytes.size / 20
-            )
-        if (looksLikeValidUtf8 && replacementCount == 0) {
+        val utf8ArabicCount = utf8Text.count { it in '\u0600'..'\u06FF' }
+
+        if (utf8ArabicCount >= 20 && replacementCount == 0) {
             return utf8Text
         }
 
-        // Arabic Windows-1256 (CP1256) fallback — fixes garbled Arabic subtitles completely!
-        return runCatching {
-            val cp1256 = Charset.forName("windows-1256")
-            val decoded = String(bytes, cp1256)
-            if (decoded.count { it in '\u0600'..'\u06FF' } > utf8Text.count { it in '\u0600'..'\u06FF' }) {
-                decoded
-            } else {
-                utf8Text
-            }
-        }.getOrDefault(utf8Text)
+        val cp1256Decoded = runCatching {
+            String(bytes, Charset.forName("windows-1256"))
+        }.getOrNull()
+        val cp1256ArabicCount = cp1256Decoded?.count { it in '\u0600'..'\u06FF' } ?: 0
+
+        if (cp1256Decoded != null && cp1256ArabicCount >= 15 && cp1256ArabicCount > utf8ArabicCount * 2) {
+            return cp1256Decoded
+        }
+
+        if (replacementCount == 0) {
+            return utf8Text
+        }
+        return cp1256Decoded ?: utf8Text
     }
 
     fun parseAnySubtitleText(raw: String): List<SubtitleCue> {
@@ -1265,21 +1328,37 @@ object M3uSubtitleManager {
 
             val foundCandidates = mutableListOf<SubtitleTrackCandidate>()
 
-            // 1. Sniffed browser subtitle files (.srt/.vtt)
+            // 1. Sniffed browser subtitle files (.srt/.vtt) — strict Arabic token check (no false "ara" in "character"/"drama"!)
             extraSnapshot.forEachIndexed { i, subUrl ->
-                val lower = subUrl.lowercase()
-                val looksArabic = lower.contains("ara") || lower.contains("_ar") || lower.contains("-ar") || lower.contains("arabic")
+                val looksArabic = SubtitleSmartEngine.isArabicSubtitleUrl(subUrl)
+                val looksNonArabic = SubtitleSmartEngine.isExplicitlyNonArabicUrl(subUrl)
                 foundCandidates.add(
                     SubtitleTrackCandidate(
                         id = "sniffed_$i",
-                        label = if (looksArabic) "ترجمة عربية ملتقطة #${i + 1}" else "ترجمة ملتقطة من الموقع #${i + 1}",
+                        label = when {
+                            looksArabic -> "ترجمة عربية ملتقطة #${i + 1}"
+                            looksNonArabic -> "ترجمة ملتقطة (غير عربية) #${i + 1}"
+                            else -> "ترجمة ملتقطة من الموقع #${i + 1}"
+                        },
                         sourceName = "مُلتقط من الموقع",
-                        lang = if (looksArabic) "ar" else "auto",
+                        lang = when {
+                            looksArabic -> "ar"
+                            looksNonArabic -> "other"
+                            else -> "auto"
+                        },
                         isArabic = looksArabic,
                         url = subUrl,
                         releaseName = subUrl.substringAfterLast('/').substringBefore('?').take(70),
-                        matchScore = if (looksArabic) 600 else 320,
-                        scoreReason = "مباشر من نفس مصدر الفيلم"
+                        matchScore = when {
+                            looksArabic -> 600
+                            looksNonArabic -> 40
+                            else -> 120
+                        },
+                        scoreReason = when {
+                            looksArabic -> "عربي مباشر من نفس مصدر الفيلم"
+                            looksNonArabic -> "غير عربي — متجاهَل تلقائياً"
+                            else -> "لغة غير معروفة (سيتم التحقق)"
+                        }
                     )
                 )
             }
@@ -1290,35 +1369,46 @@ object M3uSubtitleManager {
             }
             foundCandidates.addAll(hlsTracks)
 
-            // 3. Auto-resolve IMDb ID & pull Arabic subtitles from OpenSubtitles v3 (zero API key!)
+            // 3. Auto-resolve IMDb IDs & pull Arabic subtitles from OpenSubtitles v3 (zero API key!)
             val resolvedMatches = mutableListOf<MediaSearchMatch>()
-            val chosenImdbId = withContext(Dispatchers.IO) {
-                if (!identity.imdbId.isNullOrBlank()) return@withContext identity.imdbId
-                for (q in identity.searchQueries) {
-                    val m = SubtitleSmartEngine.searchMediaMatches(q, identity.year, identity.isSeries)
-                    if (m.isNotEmpty()) {
-                        resolvedMatches.addAll(m)
-                        val best = m.first()
-                        if (best.score >= 35 || identity.searchQueries.size == 1) {
-                            return@withContext best.imdbId
+            withContext(Dispatchers.IO) {
+                if (!identity.imdbId.isNullOrBlank()) {
+                    resolvedMatches.add(
+                        MediaSearchMatch(
+                            imdbId = identity.imdbId,
+                            title = identity.cleanTitle.ifBlank { identity.imdbId },
+                            year = identity.year,
+                            isSeries = identity.isSeries,
+                            score = 500
+                        )
+                    )
+                } else {
+                    for (q in identity.searchQueries) {
+                        val m = SubtitleSmartEngine.searchMediaMatches(q, identity.year, identity.isSeries)
+                        if (m.isNotEmpty()) {
+                            resolvedMatches.addAll(m)
+                            if (m.first().score >= 85) break
                         }
                     }
                 }
-                resolvedMatches.maxByOrNull { it.score }?.imdbId
             }
 
-            if (resolvedMatches.isNotEmpty()) {
+            val topMatches = resolvedMatches
+                .distinctBy { it.imdbId }
+                .sortedByDescending { it.score }
+                .take(8)
+            if (topMatches.isNotEmpty()) {
                 searchMatches.clear()
-                searchMatches.addAll(resolvedMatches.distinctBy { it.imdbId }.sortedByDescending { it.score }.take(8))
+                searchMatches.addAll(topMatches)
             }
 
-            if (!chosenImdbId.isNullOrBlank()) {
-                val matchedObj = searchMatches.firstOrNull { it.imdbId == chosenImdbId }
-                val isSer = matchedObj?.isSeries ?: identity.isSeries
-                statusMessage = "تم التعرف على: ${matchedObj?.title ?: identity.cleanTitle} — جاري جلب الترجمة..."
+            // Try top IMDb matches (up to 3) until we actually find Arabic OpenSubtitles tracks!
+            for (matchObj in topMatches.take(3)) {
+                val isSer = matchObj.isSeries || identity.isSeries
+                statusMessage = "تم التعرف على: ${matchObj.title} — جاري جلب الترجمة العربية..."
                 val osTracks = withContext(Dispatchers.IO) {
                     SubtitleSmartEngine.fetchOpenSubtitlesV3Tracks(
-                        imdbId = chosenImdbId,
+                        imdbId = matchObj.imdbId,
                         isSeries = isSer,
                         season = identity.season,
                         episode = identity.episode,
@@ -1326,41 +1416,60 @@ object M3uSubtitleManager {
                     )
                 }
                 foundCandidates.addAll(osTracks)
+                if (osTracks.any { it.isArabic }) {
+                    break
+                }
             }
 
             val ranked = foundCandidates
                 .distinctBy { it.url }
-                .sortedByDescending { it.matchScore }
+                .sortedWith(
+                    compareByDescending<SubtitleTrackCandidate> { it.isArabic }
+                        .thenByDescending { it.matchScore }
+                )
 
             candidates.clear()
             candidates.addAll(ranked)
 
-            val bestArabic = ranked.firstOrNull { it.isArabic } ?: ranked.firstOrNull { it.isEmbeddedHls }
-            if (bestArabic != null) {
+            // STRICT ARABIC VERIFICATION:
+            // Try up to 8 Arabic-tagged candidates (plus up to 2 untagged site/HLS tracks only if their text is truly Arabic!).
+            // NEVER fall back automatically to an English subtitle!
+            val arabicQueue = ranked.filter { it.isArabic }.take(8)
+            val untaggedQueue = ranked.filter { !it.isArabic && (it.lang == "auto" || it.lang.isBlank()) }.take(2)
+
+            for (cand in arabicQueue + untaggedQueue) {
+                statusMessage = "جاري التحقق من: ${cand.label}..."
                 val loadedCues = withContext(Dispatchers.IO) {
-                    SubtitleSmartEngine.fetchAndParseSubtitles(bestArabic.url, bestArabic.isEmbeddedHls)
+                    SubtitleSmartEngine.fetchAndParseSubtitles(cand.url, cand.isEmbeddedHls)
                 }
-                if (loadedCues.isNotEmpty()) {
-                    activeCandidate = bestArabic
+                if (loadedCues.isNotEmpty() && SubtitleSmartEngine.isContentActuallyArabic(loadedCues)) {
+                    val verifiedCand = if (!cand.isArabic) {
+                        cand.copy(
+                            isArabic = true,
+                            lang = "ar",
+                            label = "ترجمة عربية (${cand.sourceName})",
+                            scoreReason = "تم التحقق: نص عربي فعلي ✓"
+                        )
+                    } else cand
+                    activeCandidate = verifiedCand
                     replaceCues(loadedCues)
                     maybeAutoCalibrateFps(loadedCues, videoDurationSec)
-                    statusMessage = "جاهز: ${bestArabic.label} (${loadedCues.size} سطر)"
+                    statusMessage = "جاهز: ${verifiedCand.label} (${loadedCues.size} سطر)"
                     errorText = null
                     isLoading = false
-                    onAutoTrackSelected?.invoke(bestArabic)
+                    onAutoTrackSelected?.invoke(verifiedCand)
                     return@launch
                 }
             }
 
             isLoading = false
+            val arCount = ranked.count { it.isArabic }
             statusMessage = when {
-                ranked.isNotEmpty() -> "عُثر على ${ranked.size} مسار — اختر يدوياً من القائمة"
-                identity.cleanTitle.isNotBlank() -> "لم يُعثر على ترجمة تلقائية لـ \"${identity.cleanTitle}\" — جرّب تعديل الاسم"
-                else -> "اكتب اسم الفيلم يدوياً أو اختر ملف SRT/VTT"
+                arCount > 0 -> "تعذر تحميل الترجمات العربية (${arCount}) — جرّب اختيار نسخة أخرى من الاستوديو"
+                identity.cleanTitle.isNotBlank() -> "لم يُعثر على ترجمة عربية لـ \"${identity.cleanTitle}\" — جرّب تعديل الاسم بالإنجليزية"
+                else -> "اكتب اسم الفيلم بالإنجليزية للبحث عن ترجمة عربية"
             }
-            if (ranked.isEmpty()) {
-                errorText = "يمكنك كتابة اسم الفيلم بالإنجليزية أو تحميل ملف ترجمة .srt / .vtt من الهاتف"
-            }
+            errorText = "لم يتم تفعيل أي ترجمة غير عربية تلقائياً — ابحث باسم الفيلم في الاستوديو أو اختر ملف .srt عربي"
         }
     }
 
