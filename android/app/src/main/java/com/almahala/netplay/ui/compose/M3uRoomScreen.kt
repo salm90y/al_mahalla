@@ -1802,16 +1802,18 @@ fun M3uRoomScreen(
         }
         activeSubTab = M3uRoomSubTab.PLAYER
         showGoogleWebBrowser = false
-        M3uSubtitleManager.autoResolveForStream(
-            context = context,
-            streamUrl = cleanUrl,
-            rawTitle = streamTitle,
-            videoDurationSec = item.durationSec?.toFloat() ?: MediaStreamPlaybackHolder.totalDurationSec,
-            isLive = item.isLive,
-            forceReload = true
-        ) { picked ->
-            if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom && picked.sourceName != "ملف محلي") {
-                syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, 0L, 1.0f, true, picked.isEmbeddedHls)
+        if (M3uSubtitleManager.isEnabled && M3uSubtitleManager.style.autoFetchEnabled) {
+            M3uSubtitleManager.autoResolveForStream(
+                context = context,
+                streamUrl = cleanUrl,
+                rawTitle = streamTitle,
+                videoDurationSec = item.durationSec?.toFloat() ?: MediaStreamPlaybackHolder.totalDurationSec,
+                isLive = item.isLive,
+                forceReload = true
+            ) { picked ->
+                if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom && picked.sourceName != "ملف محلي") {
+                    syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, M3uSubtitleManager.offsetMs, M3uSubtitleManager.timeScale, true, picked.isEmbeddedHls)
+                }
             }
         }
         Toast.makeText(context, "تم تحويل الفيديو إلى المشغل (${item.formatLabel})", Toast.LENGTH_SHORT).show()

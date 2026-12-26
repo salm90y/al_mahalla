@@ -33,6 +33,7 @@ import java.nio.charset.Charset
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -712,6 +713,211 @@ object SubtitleSmartEngine {
         return out.sortedByDescending { it.matchScore }
     }
 
+    /**
+     * Fetches human-verified Arabic (and English timing-fallback) subtitles from YTS-Subs.com (zero API key!).
+     * Especially strong for classic/old films (1940s–2020s) where OpenSubtitles v3 often has few Arabic tracks.
+     */
+    fun fetchYtsSubsTracks(
+        imdbId: String,
+        releaseHints: Set<String>
+    ): List<SubtitleTrackCandidate> {
+        val cleanId = imdbId.trim().lowercase(Locale.ROOT)
+        if (!cleanId.startsWith("tt")) return emptyList()
+        val pageUrl = "https://yts-subs.com/movie-imdb/$cleanId"
+        val html = httpGetString(pageUrl) ?: return emptyList()
+        if (!html.contains("sub-lang", ignoreCase = true)) return emptyList()
+
+        val rowRegex = Regex("""<tr[^>]*data-id="[^"]+"[\s\S]*?</tr>""", RegexOption.IGNORE_CASE)
+        val langRegex = Regex("""class="sub-lang">\s*([^<]+?)\s*<""", RegexOption.IGNORE_CASE)
+        val ratingRegex = Regex("""class="label[^"]*">\s*(-?\d+)\s*<""", RegexOption.IGNORE_CASE)
+        val slugRegexTight = Regex("href=\"(/subtitles/[^\"]+)\"", RegexOption.IGNORE_CASE)
+        val linkTextRegex = Regex("""href="/subtitles/[^"]+"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+
+        val out = mutableListOf<SubtitleTrackCandidate>()
+        var arCount = 0
+        var enCount = 0
+        val seenZipUrls = HashSet<String>()
+
+        for (match in rowRegex.findAll(html)) {
+            val row = match.value
+            val langRaw = langRegex.find(row)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val langLower = langRaw.lowercase(Locale.ROOT)
+            val isArabic = langLower.contains("arabic") || isArabicLanguageTag(langLower)
+            val isEnglish = langLower == "english" || langLower == "eng" || langLower == "en"
+            if (!isArabic && !isEnglish) continue
+
+            val slugPath = slugRegexTight.find(row)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val cleanSlugPath = slugPath.trimEnd('/')
+            val zipUrl = "https://subtitles.yts-subs.com$cleanSlugPath.zip"
+            if (!seenZipUrls.add(zipUrl)) continue
+
+            val rating = ratingRegex.find(row)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val rawName = linkTextRegex.find(row)?.groupValues?.getOrNull(1).orEmpty()
+                .replace(Regex("""<[^>]+>"""), " ")
+                .replace(Regex("""^\s*subtitle\s*""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+                .ifBlank { cleanSlugPath.substringAfterLast('/') }
+
+            val lowerMeta = "$rawName $cleanSlugPath".lowercase(Locale.ROOT)
+            var matchedHintCount = 0
+            for (hint in releaseHints) {
+                if (lowerMeta.contains(hint)) matchedHintCount++
+            }
+
+            if (isArabic) {
+                arCount++
+                val score = 320 + rating.coerceIn(-10, 30) * 3 + matchedHintCount * 22
+                val reason = buildString {
+                    append("عربي • YTS")
+                    if (rating != 0) append(" ★$rating")
+                    if (matchedHintCount > 0) append(" • مطابقة ×$matchedHintCount")
+                }
+                out.add(
+                    SubtitleTrackCandidate(
+                        id = "yts_ar_${cleanSlugPath.hashCode()}",
+                        label = "ترجمة عربية YTS #$arCount",
+                        sourceName = "YTS-Subs",
+                        lang = "ar",
+                        isArabic = true,
+                        url = zipUrl,
+                        releaseName = rawName.take(90),
+                        matchScore = score,
+                        scoreReason = reason
+                    )
+                )
+            } else if (enCount < 5) {
+                enCount++
+                val score = 110 + rating.coerceIn(-10, 25) * 2 + matchedHintCount * 20
+                out.add(
+                    SubtitleTrackCandidate(
+                        id = "yts_en_${cleanSlugPath.hashCode()}",
+                        label = "إنجليزي YTS #$enCount (للترجمة الفورية)",
+                        sourceName = "YTS-Subs",
+                        lang = "en",
+                        isArabic = false,
+                        url = zipUrl,
+                        releaseName = rawName.take(90),
+                        matchScore = score,
+                        scoreReason = "مصدر توقيت للترجمة العربية الفورية"
+                    )
+                )
+            }
+        }
+        return out.sortedWith(
+            compareByDescending<SubtitleTrackCandidate> { it.isArabic }
+                .thenByDescending { it.matchScore }
+        )
+    }
+
+    /**
+     * Zero-key batch English -> Arabic translator keeping exact 1:1 cue order so timestamps stay 100% locked.
+     */
+    fun translateBatchEnToAr(texts: List<String>): List<String>? {
+        if (texts.isEmpty()) return emptyList()
+        val markerPrefix = "ZZQ"
+        val joined = texts.mapIndexed { idx, s ->
+            val cleaned = s.replace("\n", " // ").replace(markerPrefix, "").trim()
+            "$markerPrefix${idx}X $cleaned"
+        }.joinToString("\n")
+        val encoded = try { URLEncoder.encode(joined, "UTF-8") } catch (_: Exception) { return null }
+
+        // Endpoint 1: Google GTX (fast, accurate natural Arabic on user mobile IPs)
+        val gtxUrl = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q=$encoded"
+        val gtxOut = httpGetString(gtxUrl)?.let { parseGoogleGtxResponse(it) }
+        if (!gtxOut.isNullOrBlank()) {
+            val mapped = splitMarkedTranslations(gtxOut, markerPrefix, texts.size)
+            if (mapped != null) return mapped
+        }
+
+        // Endpoint 2: Google Chrome dict-ex endpoint
+        val c5Url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=ar&q=$encoded"
+        val c5Out = httpGetString(c5Url)?.let { parseGoogleClients5Response(it) }
+        if (!c5Out.isNullOrBlank()) {
+            val mapped = splitMarkedTranslations(c5Out, markerPrefix, texts.size)
+            if (mapped != null) return mapped
+        }
+
+        return null
+    }
+
+    fun translateSingleEnToAr(text: String): String? {
+        val cleaned = text.replace("\n", " ").trim()
+        if (cleaned.isBlank()) return ""
+        val enc = try { URLEncoder.encode(cleaned, "UTF-8") } catch (_: Exception) { return null }
+
+        val gtx = httpGetString("https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q=$enc")
+            ?.let { parseGoogleGtxResponse(it) }?.trim()
+        if (!gtx.isNullOrBlank() && gtx.any { it in '\u0600'..'\u06FF' }) return formatTranslatedArabic(gtx)
+
+        val mm = httpGetString("https://api.mymemory.translated.net/get?q=$enc&langpair=en|ar")
+            ?.let { body ->
+                runCatching {
+                    JSONObject(body).optJSONObject("responseData")?.optString("translatedText")?.trim()
+                }.getOrNull()
+            }
+        if (!mm.isNullOrBlank() && mm.any { it in '\u0600'..'\u06FF' }) return formatTranslatedArabic(mm)
+        return null
+    }
+
+    private fun parseGoogleGtxResponse(body: String): String? = runCatching {
+        val root = JSONArray(body)
+        val sentences = root.optJSONArray(0) ?: return@runCatching null
+        val sb = StringBuilder()
+        for (i in 0 until sentences.length()) {
+            val part = sentences.optJSONArray(i)?.optString(0).orEmpty()
+            sb.append(part)
+        }
+        sb.toString()
+    }.getOrNull()
+
+    private fun parseGoogleClients5Response(body: String): String? = runCatching {
+        val root = JSONArray(body)
+        if (root.length() == 0) return@runCatching null
+        val first = root.opt(0)
+        when (first) {
+            is String -> first
+            is JSONArray -> first.optString(0)
+            else -> null
+        }
+    }.getOrNull()
+
+    private fun splitMarkedTranslations(raw: String, markerPrefix: String, expectedCount: Int): List<String>? {
+        val markerRegex = Regex("""$markerPrefix\s*(\d+)\s*X\s*""", RegexOption.IGNORE_CASE)
+        val hits = markerRegex.findAll(raw).toList()
+        if (hits.size < (expectedCount * 3) / 4) return null
+        val result = Array<String?>(expectedCount) { null }
+        for (i in hits.indices) {
+            val idx = hits[i].groupValues[1].toIntOrNull() ?: continue
+            if (idx !in 0 until expectedCount) continue
+            val start = hits[i].range.last + 1
+            val end = if (i + 1 < hits.size) hits[i + 1].range.first else raw.length
+            val piece = raw.substring(start, end).trim()
+            if (piece.isNotBlank()) {
+                result[idx] = formatTranslatedArabic(piece)
+            }
+        }
+        val arabicHits = result.count { !it.isNullOrBlank() && it.any { ch -> ch in '\u0600'..'\u06FF' } }
+        return if (arabicHits >= (expectedCount + 1) / 2) {
+            result.map { it.orEmpty() }
+        } else {
+            null
+        }
+    }
+
+    private fun formatTranslatedArabic(raw: String): String {
+        return raw
+            .replace(" // ", "\n")
+            .replace("//", "\n")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n") { line ->
+                if (line.any { it in '\u0600'..'\u06FF' } && !line.startsWith(RLM)) "$RLM$line" else line
+            }
+            .trim()
+    }
+
     fun fetchAndParseSubtitles(url: String, isEmbeddedHls: Boolean = false): List<SubtitleCue> {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return emptyList()
@@ -749,15 +955,64 @@ object SubtitleSmartEngine {
         return normalizeCues(allCues)
     }
 
+    private fun extractFirstSubtitleFromZip(rawBytes: ByteArray): ByteArray? {
+        return runCatching {
+            val entries = mutableListOf<Pair<String, ByteArray>>()
+            ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val name = entry.name.orEmpty()
+                    val lower = name.lowercase(Locale.ROOT)
+                    if (!entry.isDirectory &&
+                        !lower.contains("__macosx") &&
+                        (lower.endsWith(".srt") || lower.endsWith(".vtt") || lower.endsWith(".ass") || lower.endsWith(".ssa"))
+                    ) {
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (total < 3_000_000) {
+                            val r = zis.read(buf)
+                            if (r <= 0) break
+                            out.write(buf, 0, r)
+                            total += r
+                        }
+                        val data = out.toByteArray()
+                        if (data.size >= 250) {
+                            entries.add(name to data)
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            if (entries.isEmpty()) return@runCatching null
+            val preferred = entries.firstOrNull { (name, _) ->
+                isArabicSubtitleUrl(name) || name.contains("عرب")
+            }
+            (preferred ?: entries.maxByOrNull { it.second.size })?.second
+        }.getOrNull()
+    }
+
     fun decodeSubtitleBytes(rawBytes: ByteArray): String {
         if (rawBytes.isEmpty()) return ""
-        val bytes = if (rawBytes.size >= 2 && rawBytes[0] == 0x1F.toByte() && rawBytes[1] == 0x8B.toByte()) {
-            runCatching {
-                GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
-            }.getOrDefault(rawBytes)
-        } else {
-            rawBytes
+        val afterArchive = when {
+            rawBytes.size >= 4 &&
+                rawBytes[0] == 0x50.toByte() &&
+                rawBytes[1] == 0x4B.toByte() &&
+                rawBytes[2] == 0x03.toByte() &&
+                rawBytes[3] == 0x04.toByte() -> {
+                extractFirstSubtitleFromZip(rawBytes) ?: return ""
+            }
+            rawBytes.size >= 2 &&
+                rawBytes[0] == 0x1F.toByte() &&
+                rawBytes[1] == 0x8B.toByte() -> {
+                runCatching {
+                    GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+                }.getOrDefault(rawBytes)
+            }
+            else -> rawBytes
         }
+        val bytes = afterArchive
 
         // Check BOM markers first
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
@@ -1189,8 +1444,12 @@ object M3uSubtitleManager {
         }
     }
 
+    private var activeTranslateJob: Job? = null
+    private val translatedCueCache = LinkedHashMap<String, List<SubtitleCue>>(8)
+
     fun clearForRoomExit() {
         activeJob?.cancel()
+        activeTranslateJob?.cancel()
         isLoading = false
         statusMessage = ""
         errorText = null
@@ -1209,6 +1468,7 @@ object M3uSubtitleManager {
 
     fun disableCurrentSubtitle() {
         activeJob?.cancel()
+        activeTranslateJob?.cancel()
         isLoading = false
         isEnabled = false
         activeCandidate = null
@@ -1225,6 +1485,7 @@ object M3uSubtitleManager {
         M3uSubtitlePreferences.saveEnabled(context, enabled)
         if (!enabled) {
             activeJob?.cancel()
+            activeTranslateJob?.cancel()
             isLoading = false
             statusMessage = "الترجمة متوقفة"
         }
@@ -1235,6 +1496,7 @@ object M3uSubtitleManager {
         isEnabled = enabled
         if (!enabled) {
             activeJob?.cancel()
+            activeTranslateJob?.cancel()
             isLoading = false
             statusMessage = "الترجمة متوقفة"
         }
@@ -1302,13 +1564,14 @@ object M3uSubtitleManager {
         lastResolvedStreamKey = streamKey
 
         activeJob?.cancel()
+        activeTranslateJob?.cancel()
         if (forceReload) {
             isEnabled = true
             M3uSubtitlePreferences.saveEnabled(context, true)
         }
         isLoading = true
         errorText = null
-        statusMessage = "جاري التعرف على الفيلم والبحث عن ترجمة عربية..."
+        statusMessage = "جاري البحث الشامل عن ترجمة عربية في كل المصادر..."
         replaceCues(emptyList())
         candidates.clear()
         searchMatches.clear()
@@ -1328,7 +1591,7 @@ object M3uSubtitleManager {
 
             val foundCandidates = mutableListOf<SubtitleTrackCandidate>()
 
-            // 1. Sniffed browser subtitle files (.srt/.vtt) — strict Arabic token check (no false "ara" in "character"/"drama"!)
+            // 1. Sniffed browser subtitle files (.srt/.vtt/.ass) — strict Arabic token check
             extraSnapshot.forEachIndexed { i, subUrl ->
                 val looksArabic = SubtitleSmartEngine.isArabicSubtitleUrl(subUrl)
                 val looksNonArabic = SubtitleSmartEngine.isExplicitlyNonArabicUrl(subUrl)
@@ -1343,7 +1606,7 @@ object M3uSubtitleManager {
                         sourceName = "مُلتقط من الموقع",
                         lang = when {
                             looksArabic -> "ar"
-                            looksNonArabic -> "other"
+                            looksNonArabic -> "en"
                             else -> "auto"
                         },
                         isArabic = looksArabic,
@@ -1351,12 +1614,12 @@ object M3uSubtitleManager {
                         releaseName = subUrl.substringAfterLast('/').substringBefore('?').take(70),
                         matchScore = when {
                             looksArabic -> 600
-                            looksNonArabic -> 40
-                            else -> 120
+                            looksNonArabic -> 160
+                            else -> 130
                         },
                         scoreReason = when {
                             looksArabic -> "عربي مباشر من نفس مصدر الفيلم"
-                            looksNonArabic -> "غير عربي — متجاهَل تلقائياً"
+                            looksNonArabic -> "توقيت مطابق — متاح للترجمة الفورية للعربية"
                             else -> "لغة غير معروفة (سيتم التحقق)"
                         }
                     )
@@ -1369,7 +1632,7 @@ object M3uSubtitleManager {
             }
             foundCandidates.addAll(hlsTracks)
 
-            // 3. Auto-resolve IMDb IDs & pull Arabic subtitles from OpenSubtitles v3 (zero API key!)
+            // 3. Auto-resolve IMDb IDs across Cinemeta + IMDb Suggestion (zero API key!)
             val resolvedMatches = mutableListOf<MediaSearchMatch>()
             withContext(Dispatchers.IO) {
                 if (!identity.imdbId.isNullOrBlank()) {
@@ -1387,7 +1650,7 @@ object M3uSubtitleManager {
                         val m = SubtitleSmartEngine.searchMediaMatches(q, identity.year, identity.isSeries)
                         if (m.isNotEmpty()) {
                             resolvedMatches.addAll(m)
-                            if (m.first().score >= 85) break
+                            if (m.first().score >= 95) break
                         }
                     }
                 }
@@ -1402,10 +1665,10 @@ object M3uSubtitleManager {
                 searchMatches.addAll(topMatches)
             }
 
-            // Try top IMDb matches (up to 3) until we actually find Arabic OpenSubtitles tracks!
-            for (matchObj in topMatches.take(3)) {
+            // 4. Multi-source Arabic harvest: OpenSubtitles v3 + YTS-Subs.com (classic & modern movies!)
+            for (matchObj in topMatches.take(5)) {
                 val isSer = matchObj.isSeries || identity.isSeries
-                statusMessage = "تم التعرف على: ${matchObj.title} — جاري جلب الترجمة العربية..."
+                statusMessage = "جاري البحث عن ترجمة عربية لـ ${matchObj.title}..."
                 val osTracks = withContext(Dispatchers.IO) {
                     SubtitleSmartEngine.fetchOpenSubtitlesV3Tracks(
                         imdbId = matchObj.imdbId,
@@ -1416,7 +1679,18 @@ object M3uSubtitleManager {
                     )
                 }
                 foundCandidates.addAll(osTracks)
-                if (osTracks.any { it.isArabic }) {
+
+                if (!isSer) {
+                    val ytsTracks = withContext(Dispatchers.IO) {
+                        SubtitleSmartEngine.fetchYtsSubsTracks(
+                            imdbId = matchObj.imdbId,
+                            releaseHints = identity.releaseHints
+                        )
+                    }
+                    foundCandidates.addAll(ytsTracks)
+                }
+
+                if (foundCandidates.any { it.isArabic }) {
                     break
                 }
             }
@@ -1431,10 +1705,8 @@ object M3uSubtitleManager {
             candidates.clear()
             candidates.addAll(ranked)
 
-            // STRICT ARABIC VERIFICATION:
-            // Try up to 8 Arabic-tagged candidates (plus up to 2 untagged site/HLS tracks only if their text is truly Arabic!).
-            // NEVER fall back automatically to an English subtitle!
-            val arabicQueue = ranked.filter { it.isArabic }.take(8)
+            // TIER 1: Human-verified Arabic subtitles across ALL sources (OpenSubtitles + YTS-Subs + HLS + Sniffed)
+            val arabicQueue = ranked.filter { it.isArabic }.take(12)
             val untaggedQueue = ranked.filter { !it.isArabic && (it.lang == "auto" || it.lang.isBlank()) }.take(2)
 
             for (cand in arabicQueue + untaggedQueue) {
@@ -1462,6 +1734,33 @@ object M3uSubtitleManager {
                 }
             }
 
+            // TIER 2: Frame-locked Live English -> Arabic Translation Fallback!
+            // If no human Arabic .srt exists (rare/old movie), take the BEST synced English track
+            // and translate it live into natural Arabic with 100% IDENTICAL startMs/endMs timestamps!
+            val englishFallback = ranked.firstOrNull {
+                !it.isArabic && (
+                    it.lang.startsWith("en", true) ||
+                        it.sourceName == "مُلتقط من الموقع" ||
+                        it.isEmbeddedHls
+                    )
+            }
+            if (englishFallback != null) {
+                statusMessage = "لا يوجد ملف عربي — جاري تحميل التوقيت الإنجليزي وترجمته فوراً للعربية..."
+                val sourceCues = withContext(Dispatchers.IO) {
+                    SubtitleSmartEngine.fetchAndParseSubtitles(englishFallback.url, englishFallback.isEmbeddedHls)
+                }
+                if (sourceCues.isNotEmpty()) {
+                    isLoading = false
+                    errorText = null
+                    startLiveEnToArTranslation(
+                        sourceTrack = englishFallback,
+                        sourceCues = sourceCues,
+                        videoDurationSec = videoDurationSec
+                    )
+                    return@launch
+                }
+            }
+
             isLoading = false
             val arCount = ranked.count { it.isArabic }
             statusMessage = when {
@@ -1469,7 +1768,118 @@ object M3uSubtitleManager {
                 identity.cleanTitle.isNotBlank() -> "لم يُعثر على ترجمة عربية لـ \"${identity.cleanTitle}\" — جرّب تعديل الاسم بالإنجليزية"
                 else -> "اكتب اسم الفيلم بالإنجليزية للبحث عن ترجمة عربية"
             }
-            errorText = "لم يتم تفعيل أي ترجمة غير عربية تلقائياً — ابحث باسم الفيلم في الاستوديو أو اختر ملف .srt عربي"
+            errorText = "ابحث باسم الفيلم بالإنجليزية في الاستوديو أو اختر ملف .srt عربي من الهاتف"
+        }
+    }
+
+    /**
+     * Translates a synced English cue list into Arabic in rolling batches starting RIGHT at the
+     * current playback timestamp, preserving 100% identical startMs/endMs lip-sync timing.
+     */
+    private fun startLiveEnToArTranslation(
+        sourceTrack: SubtitleTrackCandidate,
+        sourceCues: List<SubtitleCue>,
+        videoDurationSec: Float,
+        onReady: ((SubtitleTrackCandidate) -> Unit)? = null
+    ) {
+        activeTranslateJob?.cancel()
+        val cacheKey = sourceTrack.url
+        val virtualCand = sourceTrack.copy(
+            id = "auto_tr_${cacheKey.hashCode()}",
+            label = "ترجمة عربية فورية (${sourceTrack.sourceName})",
+            lang = "ar",
+            isArabic = true,
+            scoreReason = "مترجمة لحظياً بنفس توقيت النسخة الإنجليزية ⚡"
+        )
+        activeCandidate = virtualCand
+
+        val cached = translatedCueCache[cacheKey]
+        if (cached != null && cached.isNotEmpty()) {
+            replaceCues(cached)
+            maybeAutoCalibrateFps(cached, videoDurationSec)
+            statusMessage = "جاهز (مترجمة للعربية • ${cached.size} سطر)"
+            onReady?.invoke(virtualCand)
+            return
+        }
+
+        // Keep an array where only translated Arabic cues are exposed (no raw English flashing!)
+        val translatedMap = arrayOfNulls<SubtitleCue>(sourceCues.size)
+        val total = sourceCues.size
+        val nowMs = MediaStreamPlaybackHolder.getExactPlaybackPositionMs()
+        val startIdx = sourceCues.indexOfFirst { it.endMs >= nowMs }.takeIf { it >= 0 } ?: 0
+
+        val batchSize = 18
+        val orderedRanges = mutableListOf<IntRange>()
+        // Priority 1: from current playback position forward
+        var p = startIdx
+        while (p < total) {
+            orderedRanges.add(p until min(p + batchSize, total))
+            p += batchSize
+        }
+        // Priority 2: earlier cues before current playback position
+        var b = startIdx - batchSize
+        while (b >= 0) {
+            orderedRanges.add(b until (b + batchSize).coerceAtMost(startIdx))
+            b -= batchSize
+        }
+        val remStart = if (startIdx % batchSize != 0) 0 else -1
+        if (remStart == 0 && orderedRanges.none { it.first == 0 }) {
+            val firstEnd = (startIdx % batchSize).coerceAtMost(startIdx)
+            if (firstEnd > 0) orderedRanges.add(0 until firstEnd)
+        }
+
+        statusMessage = "جاري الترجمة العربية الفورية (0/$total)..."
+        onReady?.invoke(virtualCand)
+
+        activeTranslateJob = scope.launch {
+            var doneCount = 0
+            for (range in orderedRanges) {
+                if (!isEnabled) break
+                val batchTexts = range.map { sourceCues[it].text }
+                val translatedBatch = withContext(Dispatchers.IO) {
+                    SubtitleSmartEngine.translateBatchEnToAr(batchTexts) ?: run {
+                        // Graceful single-cue fallback for the first urgent batch only
+                        if (doneCount < 36) {
+                            val fallback = batchTexts.map { line -> SubtitleSmartEngine.translateSingleEnToAr(line).orEmpty() }
+                            if (fallback.any { s -> s.any { ch -> ch in '\u0600'..'\u06FF' } }) fallback else null
+                        } else null
+                    }
+                }
+                if (translatedBatch == null) {
+                    if (doneCount == 0) {
+                        statusMessage = "خدمة الترجمة الفورية مشغولة مؤقتاً — جرّب اختيار نسخة عربية من YTS/OpenSubtitles"
+                        errorText = "تعذر الاتصال بخدمة الترجمة الفورية — ابحث في الاستوديو عن ترجمة عربية جاهزة"
+                    }
+                    break
+                }
+                var updatedAny = false
+                range.forEachIndexed { offset, cueIdx ->
+                    val arText = translatedBatch.getOrNull(offset).orEmpty().trim()
+                    if (arText.isNotEmpty() && arText.any { it in '\u0600'..'\u06FF' }) {
+                        val orig = sourceCues[cueIdx]
+                        translatedMap[cueIdx] = SubtitleCue(orig.index, orig.startMs, orig.endMs, arText)
+                        doneCount++
+                        updatedAny = true
+                    }
+                }
+                if (updatedAny) {
+                    val snapshot = translatedMap.filterNotNull().sortedBy { it.startMs }
+                    replaceCues(snapshot)
+                    if (doneCount <= batchSize) {
+                        maybeAutoCalibrateFps(sourceCues, videoDurationSec)
+                    }
+                    statusMessage = "ترجمة عربية فورية متزامنة ($doneCount/$total سطر)"
+                }
+            }
+            if (doneCount > 0) {
+                val finalList = translatedMap.filterNotNull().sortedBy { it.startMs }
+                if (translatedCueCache.size >= 8) {
+                    val oldestKey = translatedCueCache.keys.firstOrNull()
+                    if (oldestKey != null) translatedCueCache.remove(oldestKey)
+                }
+                translatedCueCache[cacheKey] = finalList
+                statusMessage = "جاهز: ترجمة عربية متزامنة ($doneCount سطر)"
+            }
         }
     }
 
@@ -1547,12 +1957,26 @@ object M3uSubtitleManager {
                 releaseHints = detectedIdentity?.releaseHints ?: emptySet()
             )
         }
+        val ytsTracks = if (!match.isSeries) {
+            withContext(Dispatchers.IO) {
+                SubtitleSmartEngine.fetchYtsSubsTracks(
+                    imdbId = match.imdbId,
+                    releaseHints = detectedIdentity?.releaseHints ?: emptySet()
+                )
+            }
+        } else emptyList()
         val keepLocal = candidates.filter { it.sourceName == "مُلتقط من الموقع" || it.sourceName == "HLS مدمج" || it.sourceName == "ملف محلي" }
+        val combined = (keepLocal + ytsTracks + osTracks)
+            .distinctBy { it.url }
+            .sortedWith(
+                compareByDescending<SubtitleTrackCandidate> { it.isArabic }
+                    .thenByDescending { it.matchScore }
+            )
         candidates.clear()
-        candidates.addAll((keepLocal + osTracks).distinctBy { it.url }.sortedByDescending { it.matchScore })
+        candidates.addAll(combined)
         isLoading = false
-        val arCount = osTracks.count { it.isArabic }
-        statusMessage = if (arCount > 0) "تم العثور على $arCount ترجمة عربية لـ ${match.title}" else "تم العثور على ${osTracks.size} ترجمة (لا توجد عربية لهذا المعرّف)"
+        val arCount = combined.count { it.isArabic }
+        statusMessage = if (arCount > 0) "تم العثور على $arCount ترجمة عربية لـ ${match.title} (OpenSubtitles + YTS)" else "لا توجد ترجمة عربية جاهزة لـ ${match.title} — تتوفر ${combined.size} نسخة للترجمة الفورية"
     }
 
     fun selectCandidate(
@@ -1561,6 +1985,7 @@ object M3uSubtitleManager {
         onLoaded: ((SubtitleTrackCandidate) -> Unit)? = null
     ) {
         activeJob?.cancel()
+        activeTranslateJob?.cancel()
         isEnabled = true
         isLoading = true
         errorText = null
@@ -1621,6 +2046,7 @@ object M3uSubtitleManager {
         videoDurationSec: Float
     ) {
         activeJob?.cancel()
+        activeTranslateJob?.cancel()
         isEnabled = true
         isLoading = true
         errorText = null
