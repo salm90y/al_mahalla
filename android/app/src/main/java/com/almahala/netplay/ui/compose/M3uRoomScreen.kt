@@ -1712,7 +1712,7 @@ fun M3uRoomScreen(
     LaunchedEffect(currentStreamUrl, MediaStreamPlaybackHolder.currentMediaTitle) {
         val cleanUrl = currentStreamUrl.trim()
         val mediaTitle = MediaStreamPlaybackHolder.currentMediaTitle.trim()
-        if (cleanUrl.isNotBlank() && M3uSubtitleManager.style.autoFetchEnabled) {
+        if (cleanUrl.isNotBlank() && M3uSubtitleManager.isEnabled && M3uSubtitleManager.style.autoFetchEnabled) {
             M3uSubtitleManager.autoResolveForStream(
                 context = context,
                 streamUrl = cleanUrl,
@@ -1721,7 +1721,7 @@ fun M3uRoomScreen(
                 isLive = MediaStreamPlaybackHolder.isLiveStream
             ) { picked ->
                 if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom && picked.sourceName != "ملف محلي") {
-                    syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, 0L, 1.0f, true, picked.isEmbeddedHls)
+                    syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, M3uSubtitleManager.offsetMs, M3uSubtitleManager.timeScale, true, picked.isEmbeddedHls)
                 }
             }
         }
@@ -1997,8 +1997,7 @@ fun M3uRoomScreen(
                     isDark = isDark,
                     webViewRefHolder = webViewRefHolder,
                     textureViewRefHolder = textureViewRefHolder,
-                    enableSubtitles = true,
-                    onSubtitleButtonClick = { showSubtitleStudio = true }
+                    enableSubtitles = true
                 )
 
                 val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
@@ -2851,6 +2850,44 @@ fun M3uRoomScreen(
                                         SettingsSwitchRow("تشغيل عبر بروكسي السحابة", "تفعيل البروكسي السحابي عند تعذر البث المباشر", MediaStreamPlaybackHolder.useCloudProxy, isDark) {
                                             MediaStreamPlaybackHolder.applyCloudProxyMode(context, it)
                                         }
+                                        SettingsSwitchRow(
+                                            "تفعيل الترجمة العربية",
+                                            when {
+                                                M3uSubtitleManager.isLoading -> "جاري التعرف على الفيلم ومزامنة الترجمة..."
+                                                M3uSubtitleManager.isEnabled && M3uSubtitleManager.cues.isNotEmpty() -> "نشطة ومزامنة لحظياً (${M3uSubtitleManager.cues.size} سطر)"
+                                                M3uSubtitleManager.isEnabled -> "مفعّلة — جاهزة للجلب التلقائي عند تشغيل فيلم"
+                                                else -> "متوقفة تماماً — بدون أي حمل على المشغل"
+                                            },
+                                            M3uSubtitleManager.isEnabled,
+                                            isDark
+                                        ) { enabled ->
+                                            M3uSubtitleManager.setSubtitleEnabled(context, enabled)
+                                            if (enabled) {
+                                                val cleanUrl = currentStreamUrl.trim()
+                                                if (cleanUrl.isNotBlank() && M3uSubtitleManager.immutableCues.isEmpty()) {
+                                                    M3uSubtitleManager.autoResolveForStream(
+                                                        context = context,
+                                                        streamUrl = cleanUrl,
+                                                        rawTitle = MediaStreamPlaybackHolder.currentMediaTitle.trim(),
+                                                        videoDurationSec = MediaStreamPlaybackHolder.totalDurationSec,
+                                                        isLive = MediaStreamPlaybackHolder.isLiveStream,
+                                                        forceReload = true
+                                                    ) { picked ->
+                                                        if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom && picked.sourceName != "ملف محلي") {
+                                                            syncSocket.broadcastSubtitleState(picked.url, picked.label, picked.lang, M3uSubtitleManager.offsetMs, M3uSubtitleManager.timeScale, true, picked.isEmbeddedHls)
+                                                        }
+                                                    }
+                                                } else if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom) {
+                                                    M3uSubtitleManager.activeCandidate?.let { act ->
+                                                        if (act.sourceName != "ملف محلي") {
+                                                            syncSocket.broadcastSubtitleState(act.url, act.label, act.lang, M3uSubtitleManager.offsetMs, M3uSubtitleManager.timeScale, true, act.isEmbeddedHls)
+                                                        }
+                                                    }
+                                                }
+                                            } else if (hasPlaybackPermission && M3uSubtitleManager.style.syncWithRoom) {
+                                                syncSocket.broadcastSubtitleState("", "", "", 0L, 1.0f, false, false)
+                                            }
+                                        }
                                         OutlinedButton(
                                             onClick = { showSubtitleStudio = true },
                                             shape = RoundedCornerShape(12.dp),
@@ -2861,9 +2898,9 @@ fun M3uRoomScreen(
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(
                                                 text = if (M3uSubtitleManager.cues.isNotEmpty() && M3uSubtitleManager.isEnabled)
-                                                    "استوديو الترجمة العربية (نشطة • ${M3uSubtitleManager.cues.size} سطر)"
+                                                    "إعدادات استوديو الترجمة (الخط، اللون، المزامنة)"
                                                 else
-                                                    "استوديو الترجمة العربية الذكية (خط، لون، مزامنة)",
+                                                    "استوديو الترجمة العربية (خط، لون، مزامنة)",
                                                 fontSize = 11.5.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 fontFamily = TajawalFontFamily,

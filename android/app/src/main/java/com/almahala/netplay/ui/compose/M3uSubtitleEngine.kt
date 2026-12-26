@@ -156,6 +156,11 @@ data class SubtitleSyncAdvice(
     val message: String
 )
 
+data class ActiveCueWindow(
+    val text: String,
+    val nextBoundaryInMs: Long
+)
+
 object M3uSubtitlePreferences {
     private const val PREF_NAME = "almahala_m3u_subtitles_prefs"
 
@@ -207,6 +212,16 @@ object M3uSubtitlePreferences {
             .putBoolean("auto_fetch", style.autoFetchEnabled)
             .putBoolean("sync_room", style.syncWithRoom)
             .apply()
+    }
+
+    fun loadEnabled(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean("subtitles_enabled", true)
+    }
+
+    fun saveEnabled(context: Context, enabled: Boolean) {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        sp.edit().putBoolean("subtitles_enabled", enabled).apply()
     }
 }
 
@@ -870,6 +885,76 @@ object SubtitleSmartEngine {
     }
 
     /**
+     * Zero-polling cue-edge window resolver.
+     * Returns the exact active subtitle text AND the exact milliseconds until the next cue start/end boundary,
+     * so the UI overlay can sleep peacefully between lines (0 wasted CPU, 0 frame drops, exact lip-sync edge).
+     */
+    fun findActiveCueWindow(
+        cues: List<SubtitleCue>,
+        videoTimeMs: Long,
+        offsetMs: Long,
+        timeScale: Float
+    ): ActiveCueWindow {
+        if (cues.isEmpty()) return ActiveCueWindow("", 1200L)
+        val safeScale = timeScale.coerceIn(0.8f, 1.25f).toDouble()
+        val subTimeMs = ((videoTimeMs - offsetMs).toDouble() / safeScale).toLong()
+
+        var low = 0
+        var high = cues.lastIndex
+        var hitIndex = -1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (cues[mid].startMs <= subTimeMs) {
+                hitIndex = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+
+        var nextEdgeSubMs = Long.MAX_VALUE
+        var firstText: String? = null
+        var multiBuilder: StringBuilder? = null
+
+        if (hitIndex >= 0) {
+            val scanStart = (hitIndex - 3).coerceAtLeast(0)
+            for (i in scanStart..hitIndex) {
+                val c = cues[i]
+                if (subTimeMs >= c.startMs && subTimeMs < c.endMs) {
+                    if (c.endMs < nextEdgeSubMs) nextEdgeSubMs = c.endMs
+                    if (firstText == null) {
+                        firstText = c.text
+                    } else if (firstText != c.text) {
+                        if (multiBuilder == null) {
+                            multiBuilder = StringBuilder(firstText)
+                        }
+                        if (!multiBuilder.contains(c.text)) {
+                            multiBuilder.append('\n').append(c.text)
+                        }
+                    }
+                }
+            }
+        }
+
+        val nextIdx = hitIndex + 1
+        if (nextIdx in cues.indices) {
+            val nextStart = cues[nextIdx].startMs
+            if (nextStart > subTimeMs && nextStart < nextEdgeSubMs) {
+                nextEdgeSubMs = nextStart
+            }
+        }
+
+        val resolvedText = multiBuilder?.toString() ?: firstText.orEmpty()
+        val nextVideoDelayMs = if (nextEdgeSubMs == Long.MAX_VALUE) {
+            1200L
+        } else {
+            val edgeVideoMs = (nextEdgeSubMs.toDouble() * safeScale).toLong() + offsetMs
+            (edgeVideoMs - videoTimeMs).coerceIn(24L, 1200L)
+        }
+        return ActiveCueWindow(text = resolvedText, nextBoundaryInMs = nextVideoDelayMs)
+    }
+
+    /**
      * Smart FPS / Duration Drift Detector: compares subtitle end timestamp against video duration.
      */
     fun analyzeDurationSync(cues: List<SubtitleCue>, videoDurationSec: Float): SubtitleSyncAdvice? {
@@ -961,12 +1046,17 @@ object M3uSubtitleManager {
         private set
 
     val cues = mutableStateListOf<SubtitleCue>()
+    var immutableCues by mutableStateOf<List<SubtitleCue>>(emptyList())
+        private set
     val capturedBrowserSubUrls = mutableStateListOf<String>()
 
     var offsetMs by mutableLongStateOf(0L)
         private set
     var timeScale by mutableFloatStateOf(1.0f)
         private set
+    var syncEpoch by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+    @Volatile private var userManuallySetScale = false
 
     var syncAdvice by mutableStateOf<SubtitleSyncAdvice?>(null)
         private set
@@ -974,10 +1064,37 @@ object M3uSubtitleManager {
     var lastResolvedStreamKey by mutableStateOf("")
         private set
 
+    private fun bumpSyncEpoch() {
+        syncEpoch = syncEpoch + 1
+    }
+
+    private fun replaceCues(newCues: List<SubtitleCue>) {
+        cues.clear()
+        if (newCues.isNotEmpty()) {
+            cues.addAll(newCues)
+        }
+        immutableCues = if (newCues.isEmpty()) emptyList() else newCues.toList()
+        bumpSyncEpoch()
+    }
+
+    private fun maybeAutoCalibrateFps(loadedCues: List<SubtitleCue>, videoDurationSec: Float) {
+        val advice = SubtitleSmartEngine.analyzeDurationSync(loadedCues, videoDurationSec)
+        syncAdvice = advice
+        if (advice != null && advice.isMismatchDetected && !userManuallySetScale) {
+            val ratio = if (advice.subtitleDurationSec > 1f) advice.videoDurationSec / advice.subtitleDurationSec else 1f
+            if (abs(ratio - advice.recommendedScale) <= 0.014f) {
+                timeScale = advice.recommendedScale.coerceIn(0.85f, 1.20f)
+                statusMessage = "تمت المزامنة التلقائية للإطارات (${advice.ratioLabel})"
+                bumpSyncEpoch()
+            }
+        }
+    }
+
     fun ensurePrefsLoaded(context: Context) {
         if (!initializedPrefs) {
             initializedPrefs = true
             style = M3uSubtitlePreferences.load(context)
+            isEnabled = M3uSubtitlePreferences.loadEnabled(context)
         }
     }
 
@@ -1018,54 +1135,82 @@ object M3uSubtitleManager {
         searchMatches.clear()
         candidates.clear()
         activeCandidate = null
-        cues.clear()
+        replaceCues(emptyList())
         capturedBrowserSubUrls.clear()
         offsetMs = 0L
         timeScale = 1.0f
+        userManuallySetScale = false
         syncAdvice = null
         lastResolvedStreamKey = ""
     }
 
     fun disableCurrentSubtitle() {
+        activeJob?.cancel()
+        isLoading = false
         isEnabled = false
         activeCandidate = null
-        cues.clear()
+        replaceCues(emptyList())
         offsetMs = 0L
         timeScale = 1.0f
+        userManuallySetScale = false
         syncAdvice = null
         statusMessage = "الترجمة متوقفة"
     }
 
+    fun setSubtitleEnabled(context: Context, enabled: Boolean) {
+        isEnabled = enabled
+        M3uSubtitlePreferences.saveEnabled(context, enabled)
+        if (!enabled) {
+            activeJob?.cancel()
+            isLoading = false
+            statusMessage = "الترجمة متوقفة"
+        }
+        bumpSyncEpoch()
+    }
+
     fun setSubtitleEnabled(enabled: Boolean) {
         isEnabled = enabled
+        if (!enabled) {
+            activeJob?.cancel()
+            isLoading = false
+            statusMessage = "الترجمة متوقفة"
+        }
+        bumpSyncEpoch()
     }
 
     fun adjustOffset(deltaMs: Long) {
         offsetMs = (offsetMs + deltaMs).coerceIn(-120_000L, 120_000L)
+        bumpSyncEpoch()
     }
 
     fun setExactOffset(ms: Long) {
         offsetMs = ms.coerceIn(-120_000L, 120_000L)
+        bumpSyncEpoch()
     }
 
     fun setExactTimeScale(scale: Float) {
+        userManuallySetScale = true
         timeScale = scale.coerceIn(0.85f, 1.20f)
+        bumpSyncEpoch()
     }
 
     fun applyRecommendedScale() {
         val rec = syncAdvice?.recommendedScale ?: return
+        userManuallySetScale = true
         timeScale = rec.coerceIn(0.85f, 1.20f)
         statusMessage = "تم تطبيق مزامنة الإطارات (${String.format(Locale.US, "%.4f×", timeScale)})"
+        bumpSyncEpoch()
     }
 
     fun tapToSyncCue(cue: SubtitleCue, currentVideoMs: Long) {
         val scaledCueStart = (cue.startMs.toDouble() * timeScale.toDouble()).toLong()
         offsetMs = (currentVideoMs - scaledCueStart).coerceIn(-120_000L, 120_000L)
         statusMessage = "تمت المزامنة بدقة مع: \"${cue.text.replace("\n", " ").take(26)}\""
+        bumpSyncEpoch()
     }
 
     fun refreshSyncAdvice(videoDurationSec: Float) {
-        syncAdvice = SubtitleSmartEngine.analyzeDurationSync(cues, videoDurationSec)
+        maybeAutoCalibrateFps(immutableCues, videoDurationSec)
     }
 
     fun autoResolveForStream(
@@ -1079,7 +1224,7 @@ object M3uSubtitleManager {
         onAutoTrackSelected: ((SubtitleTrackCandidate) -> Unit)? = null
     ) {
         ensurePrefsLoaded(context)
-        if (!forceReload && !style.autoFetchEnabled) return
+        if (!forceReload && (!style.autoFetchEnabled || !isEnabled)) return
         val cleanUrl = streamUrl.trim()
         val cleanTitle = rawTitle.trim()
         if (cleanUrl.isBlank()) return
@@ -1088,22 +1233,26 @@ object M3uSubtitleManager {
         }
 
         val streamKey = "${cleanUrl.substringBefore('?').lowercase()}|${cleanTitle.lowercase()}"
-        if (!forceReload && streamKey == lastResolvedStreamKey && (isLoading || cues.isNotEmpty())) {
+        if (!forceReload && streamKey == lastResolvedStreamKey && (isLoading || immutableCues.isNotEmpty())) {
             return
         }
         lastResolvedStreamKey = streamKey
 
         activeJob?.cancel()
-        isEnabled = true
+        if (forceReload) {
+            isEnabled = true
+            M3uSubtitlePreferences.saveEnabled(context, true)
+        }
         isLoading = true
         errorText = null
         statusMessage = "جاري التعرف على الفيلم والبحث عن ترجمة عربية..."
-        cues.clear()
+        replaceCues(emptyList())
         candidates.clear()
         searchMatches.clear()
         activeCandidate = null
         offsetMs = 0L
         timeScale = 1.0f
+        userManuallySetScale = false
         syncAdvice = null
 
         val extraSnapshot = (extraSubtitleUrls + capturedBrowserSubUrls.toList()).distinct()
@@ -1193,9 +1342,8 @@ object M3uSubtitleManager {
                 }
                 if (loadedCues.isNotEmpty()) {
                     activeCandidate = bestArabic
-                    cues.clear()
-                    cues.addAll(loadedCues)
-                    syncAdvice = SubtitleSmartEngine.analyzeDurationSync(loadedCues, videoDurationSec)
+                    replaceCues(loadedCues)
+                    maybeAutoCalibrateFps(loadedCues, videoDurationSec)
                     statusMessage = "جاهز: ${bestArabic.label} (${loadedCues.size} سطر)"
                     errorText = null
                     isLoading = false
@@ -1319,11 +1467,11 @@ object M3uSubtitleManager {
                 return@launch
             }
             activeCandidate = candidate
-            cues.clear()
-            cues.addAll(loaded)
             offsetMs = 0L
             timeScale = 1.0f
-            syncAdvice = SubtitleSmartEngine.analyzeDurationSync(loaded, videoDurationSec)
+            userManuallySetScale = false
+            replaceCues(loaded)
+            maybeAutoCalibrateFps(loaded, videoDurationSec)
             statusMessage = "نشط: ${candidate.label} (${loaded.size} سطر)"
             onLoaded?.invoke(candidate)
         }
@@ -1396,11 +1544,11 @@ object M3uSubtitleManager {
             activeCandidate = cand
             candidates.removeAll { it.sourceName == "ملف محلي" }
             candidates.add(0, cand)
-            cues.clear()
-            cues.addAll(loaded)
             offsetMs = 0L
             timeScale = 1.0f
-            syncAdvice = SubtitleSmartEngine.analyzeDurationSync(loaded, videoDurationSec)
+            userManuallySetScale = false
+            replaceCues(loaded)
+            maybeAutoCalibrateFps(loaded, videoDurationSec)
             statusMessage = "نشط محلياً: ${cand.label} (${loaded.size} سطر)"
         }
     }
@@ -1417,13 +1565,17 @@ object M3uSubtitleManager {
     ) {
         if (!remoteEnabled) {
             isEnabled = false
+            bumpSyncEpoch()
             return
         }
         offsetMs = remoteOffsetMs.coerceIn(-120_000L, 120_000L)
         timeScale = remoteTimeScale.coerceIn(0.85f, 1.20f)
+        userManuallySetScale = true
+        bumpSyncEpoch()
         if (url.isBlank()) return
-        if (activeCandidate?.url == url && cues.isNotEmpty()) {
+        if (activeCandidate?.url == url && immutableCues.isNotEmpty()) {
             isEnabled = true
+            bumpSyncEpoch()
             return
         }
         val cand = SubtitleTrackCandidate(
@@ -1441,6 +1593,8 @@ object M3uSubtitleManager {
         selectCandidate(cand, videoDurationSec) {
             offsetMs = remoteOffsetMs.coerceIn(-120_000L, 120_000L)
             timeScale = remoteTimeScale.coerceIn(0.85f, 1.20f)
+            userManuallySetScale = true
+            bumpSyncEpoch()
         }
     }
 }

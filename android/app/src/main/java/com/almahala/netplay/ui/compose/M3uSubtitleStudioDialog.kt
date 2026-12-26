@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
@@ -88,7 +89,8 @@ private val FPS_PRESETS = listOf(
 
 /**
  * Renders the styled Arabic subtitle line right inside the bottom of the video player box.
- * Uses a 60ms precision clock loop so lines appear/disappear accurately during playback & scrubbing.
+ * Uses zero-polling cue-edge scheduling locked to MediaStreamPlaybackHolder's real-time clock,
+ * and an isolated GPU graphicsLayer so video frames stay silky smooth with zero stutter.
  */
 @Composable
 internal fun BoxScope.M3uVideoSubtitleOverlay(
@@ -99,31 +101,41 @@ internal fun BoxScope.M3uVideoSubtitleOverlay(
 
     val isEnabled = M3uSubtitleManager.isEnabled
     val style = M3uSubtitleManager.style
-    val cues = M3uSubtitleManager.cues
+    val cues = M3uSubtitleManager.immutableCues
     val offsetMs = M3uSubtitleManager.offsetMs
     val timeScale = M3uSubtitleManager.timeScale
+    val syncEpoch = M3uSubtitleManager.syncEpoch
+    val clockRev = MediaStreamPlaybackHolder.playbackClockRevision
+    val isPlaying = MediaStreamPlaybackHolder.isPlaying
+    val isResolving = MediaStreamPlaybackHolder.isResolvingStream
+    val activeCandId = M3uSubtitleManager.activeCandidate?.id
 
     var activeCueText by remember { mutableStateOf("") }
 
-    val activeCandId = M3uSubtitleManager.activeCandidate?.id
-
-    LaunchedEffect(isEnabled, activeCandId, cues.size, offsetMs, timeScale) {
+    LaunchedEffect(isEnabled, activeCandId, cues, offsetMs, timeScale, syncEpoch, clockRev, isPlaying, isResolving) {
         if (!isEnabled || cues.isEmpty()) {
-            activeCueText = ""
+            if (activeCueText.isNotEmpty()) activeCueText = ""
             return@LaunchedEffect
         }
         while (true) {
             val posMs = MediaStreamPlaybackHolder.getExactPlaybackPositionMs()
-            val nextText = SubtitleSmartEngine.findActiveCueText(
+            val window = SubtitleSmartEngine.findActiveCueWindow(
                 cues = cues,
                 videoTimeMs = posMs,
                 offsetMs = offsetMs,
                 timeScale = timeScale
             )
-            if (nextText != activeCueText) {
-                activeCueText = nextText
+            if (window.text != activeCueText) {
+                activeCueText = window.text
             }
-            delay(65)
+            // Park completely with zero CPU wakeups while paused or buffering
+            if (!MediaStreamPlaybackHolder.isActivelyPlaying()) {
+                return@LaunchedEffect
+            }
+            val speed = MediaStreamPlaybackHolder.getPlaybackSpeedSafe()
+            val rawWait = (window.nextBoundaryInMs.toDouble() / speed.toDouble()).toLong()
+            val sleepMs = if (rawWait <= 180L) (rawWait + 3L).coerceAtLeast(24L) else rawWait.coerceAtMost(1200L)
+            delay(sleepMs)
         }
     }
 
@@ -138,6 +150,7 @@ internal fun BoxScope.M3uVideoSubtitleOverlay(
     Box(
         modifier = modifier
             .align(hAlign)
+            .graphicsLayer { }
             .padding(
                 start = 10.dp,
                 end = 10.dp,
@@ -161,21 +174,26 @@ internal fun StyledSubtitleBubble(
     modifier: Modifier = Modifier
 ) {
     val fontFamily = remember(style.fontOption) { style.fontOption.toComposeFontFamily() }
-    val shadowBlur = (style.outlineDp * 3.0f).coerceAtLeast(0f)
-    val shadowOffset = (style.outlineDp * 0.7f).coerceAtLeast(0f)
-    val textShadow = if (style.outlineDp > 0.05f) {
-        Shadow(
-            color = style.outlineColor(),
-            offset = Offset(shadowOffset, shadowOffset),
-            blurRadius = shadowBlur
-        )
-    } else null
+    val textShadow = remember(style.outlineDp, style.outlineColorArgb, style.textOpacity) {
+        if (style.outlineDp > 0.05f) {
+            Shadow(
+                color = style.outlineColor(),
+                offset = Offset(
+                    x = (style.outlineDp * 0.55f).coerceIn(0.4f, 1.8f),
+                    y = (style.outlineDp * 0.65f).coerceIn(0.5f, 2.0f)
+                ),
+                blurRadius = (style.outlineDp * 1.15f).coerceIn(0.5f, 2.2f)
+            )
+        } else null
+    }
+    val textColor = remember(style.textColorArgb, style.textOpacity) { style.textColor() }
+    val bgColor = remember(style.bgColorArgb, style.bgOpacity) { style.bgColor() }
+    val hasBg = style.bgOpacity > 0.01f
+    val shape = remember(style.cornerRadiusDp) { RoundedCornerShape(style.cornerRadiusDp.dp) }
 
-    val shape = RoundedCornerShape(style.cornerRadiusDp.dp)
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(style.bgColor(), shape)
+            .then(if (hasBg) Modifier.background(bgColor, shape) else Modifier)
             .padding(
                 horizontal = style.paddingHorizontalDp.dp,
                 vertical = style.paddingVerticalDp.dp
@@ -183,7 +201,7 @@ internal fun StyledSubtitleBubble(
     ) {
         Text(
             text = text,
-            color = style.textColor(),
+            color = textColor,
             fontSize = style.fontSizeSp.sp,
             lineHeight = (style.fontSizeSp * style.lineSpacingMultiplier).sp,
             fontFamily = fontFamily,
@@ -328,7 +346,7 @@ internal fun M3uSubtitleStudioDialog(
     LaunchedEffect(Unit) {
         while (true) {
             liveVideoPosMs = MediaStreamPlaybackHolder.getExactPlaybackPositionMs()
-            delay(180)
+            delay(350)
         }
     }
 
@@ -421,7 +439,7 @@ internal fun M3uSubtitleStudioDialog(
                             Switch(
                                 checked = isEnabled,
                                 onCheckedChange = { next ->
-                                    M3uSubtitleManager.setSubtitleEnabled(next)
+                                    M3uSubtitleManager.setSubtitleEnabled(context, next)
                                     emitSyncIfAllowed()
                                 },
                                 modifier = Modifier.height(26.dp),

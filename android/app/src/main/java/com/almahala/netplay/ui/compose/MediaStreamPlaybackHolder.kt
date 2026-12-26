@@ -119,6 +119,14 @@ object MediaStreamPlaybackHolder {
         private set
     var lastVideoSizeHeight by mutableIntStateOf(0)
         private set
+    var playbackClockRevision by mutableIntStateOf(0)
+        private set
+    var playbackSpeed by mutableFloatStateOf(1.0f)
+        private set
+
+    private fun bumpPlaybackClock() {
+        playbackClockRevision = playbackClockRevision + 1
+    }
 
     // Video-audio broadcast state
     var shareVideoAudioEnabled by mutableStateOf(false)
@@ -584,17 +592,40 @@ object MediaStreamPlaybackHolder {
                                 currentPositionSec = pendingSeekSec
                                 pendingSeekSec = 0f
                             }
+                            bumpPlaybackClock()
                         }
                         Player.STATE_BUFFERING -> {
                             if (!isMediaPrepared) isResolvingStream = true
+                            bumpPlaybackClock()
                         }
                         Player.STATE_ENDED -> {
                             if (!isLiveStream) {
                                 isPlaying = false
                                 YouTubePlaybackService.startOrUpdate(appCtx, currentMediaTitle, false)
                             }
+                            bumpPlaybackClock()
                         }
                     }
+                }
+
+                override fun onIsPlayingChanged(isCurrentlyPlaying: Boolean) {
+                    if (exoPlayer !== player) return
+                    bumpPlaybackClock()
+                }
+
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int
+                ) {
+                    if (exoPlayer !== player) return
+                    bumpPlaybackClock()
+                }
+
+                override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
+                    if (exoPlayer !== player) return
+                    playbackSpeed = playbackParameters.speed.coerceIn(0.25f, 4.0f)
+                    bumpPlaybackClock()
                 }
 
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -892,6 +923,7 @@ object MediaStreamPlaybackHolder {
     }
 
     @Volatile private var lastWebViewReportRealtimeMs: Long = 0L
+    @Volatile private var lastWebViewPosMs: Long = 0L
 
     fun updateWebViewReportedTime(currSec: Float, durSec: Float) {
         if (durSec > 5f && durSec.isFinite() && activeKind != MediaStreamRoomKind.TV) {
@@ -905,10 +937,35 @@ object MediaStreamPlaybackHolder {
             if (pendingSeekSec > 0f && kotlin.math.abs(currSec - pendingSeekSec) <= 3f) {
                 pendingSeekSec = 0f
             }
+            val nowRt = android.os.SystemClock.elapsedRealtime()
+            val newPosMs = (currSec.coerceAtLeast(0f) * 1000f).toLong()
+            val predictedMs = if (lastWebViewReportRealtimeMs > 0L && isPlaying) {
+                lastWebViewPosMs + ((nowRt - lastWebViewReportRealtimeMs).coerceIn(0L, 4000L) * getPlaybackSpeedSafe()).toLong()
+            } else {
+                newPosMs
+            }
             currentPositionSec = currSec.coerceAtLeast(0f)
-            lastWebViewReportRealtimeMs = android.os.SystemClock.elapsedRealtime()
+            lastWebViewPosMs = newPosMs
+            lastWebViewReportRealtimeMs = nowRt
+            if (kotlin.math.abs(newPosMs - predictedMs) > 420L) {
+                bumpPlaybackClock()
+            }
         }
         if (durSec > 0f) totalDurationSec = durSec
+    }
+
+    fun getPlaybackSpeedSafe(): Float = playbackSpeed.coerceIn(0.25f, 4.0f)
+
+    fun isActivelyPlaying(): Boolean {
+        val player = exoPlayer
+        if (player != null && !useWebViewFallback) {
+            return try {
+                player.isPlaying
+            } catch (_: Throwable) {
+                isPlaying
+            }
+        }
+        return isPlaying && !isResolvingStream
     }
 
     fun getExactPlaybackPositionMs(): Long {
@@ -920,13 +977,17 @@ object MediaStreamPlaybackHolder {
                 (currentPositionSec * 1000f).toLong().coerceAtLeast(0L)
             }
         }
-        val baseMs = (currentPositionSec * 1000f).toLong().coerceAtLeast(0L)
+        val baseMs = if (lastWebViewReportRealtimeMs > 0L) {
+            lastWebViewPosMs
+        } else {
+            (currentPositionSec * 1000f).toLong().coerceAtLeast(0L)
+        }
         if (!useWebViewFallback || !isPlaying || lastWebViewReportRealtimeMs <= 0L) {
             return baseMs
         }
-        val elapsed = (android.os.SystemClock.elapsedRealtime() - lastWebViewReportRealtimeMs).coerceIn(0L, 1200L)
+        val elapsed = (android.os.SystemClock.elapsedRealtime() - lastWebViewReportRealtimeMs).coerceIn(0L, 3500L)
         val totalMs = if (totalDurationSec > 1f) (totalDurationSec * 1000f).toLong() else Long.MAX_VALUE
-        return (baseMs + elapsed).coerceAtMost(totalMs)
+        return (baseMs + (elapsed * getPlaybackSpeedSafe()).toLong()).coerceAtMost(totalMs)
     }
 
     fun setPlaybackPlaying(context: Context, play: Boolean, fromSystemInterrupt: Boolean = false) {
@@ -954,12 +1015,15 @@ object MediaStreamPlaybackHolder {
             } catch (_: Throwable) {}
         }
         if (useWebViewFallback) {
+            lastWebViewReportRealtimeMs = android.os.SystemClock.elapsedRealtime()
+            lastWebViewPosMs = (currentPositionSec * 1000f).toLong().coerceAtLeast(0L)
             if (play) {
                 evaluateJsInRetainedWebView("if (typeof playVideo === 'function') { playVideo(); }")
             } else {
                 evaluateJsInRetainedWebView("if (typeof pauseVideo === 'function') { pauseVideo(); }")
             }
         }
+        bumpPlaybackClock()
     }
 
     fun seekTo(targetSec: Float) {
@@ -967,6 +1031,8 @@ object MediaStreamPlaybackHolder {
         val safeSec = targetSec.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
         currentPositionSec = safeSec
         pendingSeekSec = safeSec
+        lastWebViewPosMs = (safeSec * 1000f).toLong()
+        lastWebViewReportRealtimeMs = android.os.SystemClock.elapsedRealtime()
         val player = exoPlayer
         if (player != null && !useWebViewFallback) {
             if (isMediaPrepared) {
@@ -978,6 +1044,7 @@ object MediaStreamPlaybackHolder {
         } else {
             evaluateJsInRetainedWebView("if (typeof seekTo === 'function') { seekTo($safeSec); }")
         }
+        bumpPlaybackClock()
     }
 
     private fun releaseExoPlayerOnly() {

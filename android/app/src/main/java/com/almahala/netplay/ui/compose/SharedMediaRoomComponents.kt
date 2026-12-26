@@ -415,9 +415,6 @@ internal fun SharedMediaStreamPlayerBox(
 
         if (enableSubtitles && currentStreamUrl.isNotBlank()) {
             M3uVideoSubtitleOverlay()
-            if (onSubtitleButtonClick != null) {
-                M3uSubtitleOverlayButton(onClick = onSubtitleButtonClick)
-            }
         }
     }
 }
