@@ -105,9 +105,56 @@ static float g_core_aspect_ratio = 0.0f;
 static unsigned g_hw_expected_w = 0;
 static unsigned g_hw_expected_h = 0;
 static std::atomic<int> g_video_quality_mode{0}; // 0=Standard, 1=HD Sharp 2x, 2=Ultra Scale2x / High-Res
+static std::atomic<int> g_psp_res_scale{0}; // 0=follow video quality, 1..4 = explicit 1x..4x PSP res
+static std::atomic<int> g_psp_frameskip{0}; // 0..3
+static std::atomic<int> g_psp_aniso{4}; // 0, 2, 4, 8, 16
+static std::atomic<int> g_psp_tex_scale{1}; // 1=off, 2=2x, 3=3x
 static std::atomic<bool> g_fill_screen_mode{false}; // true = edge-to-edge zero black bars in fullscreen landscape
 static std::atomic<bool> g_core_vars_updated{false};
 static std::vector<uint32_t> g_src_rgba_scratch;
+
+static int resolve_effective_psp_scale() {
+    const int explicitScale = g_psp_res_scale.load(std::memory_order_relaxed);
+    if (explicitScale >= 1 && explicitScale <= 4) return explicitScale;
+    const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
+    return (qm >= 2) ? 3 : ((qm == 1) ? 2 : 1);
+}
+
+static const char *psp_resolution_str(int scale) {
+    switch (scale) {
+        case 4: return "1920x1088";
+        case 3: return "1440x816";
+        case 2: return "960x544";
+        default: return "480x272";
+    }
+}
+
+static const char *psp_frameskip_str(int fs) {
+    switch (fs) {
+        case 3: return "3";
+        case 2: return "2";
+        case 1: return "1";
+        default: return "0";
+    }
+}
+
+static const char *psp_aniso_str(int aniso) {
+    switch (aniso) {
+        case 16: return "16";
+        case 8: return "8";
+        case 4: return "4";
+        case 2: return "2";
+        default: return "off";
+    }
+}
+
+static const char *psp_tex_scale_str(int texScale) {
+    switch (texScale) {
+        case 3: return "3";
+        case 2: return "2";
+        default: return "off";
+    }
+}
 static std::atomic<uint16_t> g_p1_input_mask{0};
 static std::atomic<uint16_t> g_p2_input_mask{0};
 static double g_core_sample_rate = 44100.0;
@@ -143,7 +190,9 @@ static std::vector<uint8_t> g_hw_readback_rgba;
 
 static void update_core_geometry(const retro_game_geometry *geom) {
     if (!geom) return;
-    if (geom->aspect_ratio > 0.1f && geom->aspect_ratio < 5.0f) {
+    if (g_is_psp_core) {
+        g_core_aspect_ratio = 480.0f / 272.0f;
+    } else if (geom->aspect_ratio > 0.1f && geom->aspect_ratio < 5.0f) {
         g_core_aspect_ratio = geom->aspect_ratio;
     } else if (geom->base_width > 0 && geom->base_height > 0 && g_core_aspect_ratio <= 0.1f) {
         g_core_aspect_ratio = static_cast<float>(geom->base_width) / static_cast<float>(geom->base_height);
@@ -882,11 +931,12 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
     if (!g_native_window) return;
 
     const int qualityMode = g_video_quality_mode.load(std::memory_order_relaxed);
-    const bool useSoftwareUpscale2x = (qualityMode >= 1) && (width <= 512 && height <= 400);
+    const bool useSoftwareUpscale2x = (qualityMode >= 1) && (width <= 640 && height <= 480);
+    const bool useInPlaceEnhance = (qualityMode >= 1) && !useSoftwareUpscale2x;
     const unsigned outW = useSoftwareUpscale2x ? (width * 2u) : width;
     const unsigned outH = useSoftwareUpscale2x ? (height * 2u) : height;
 
-    const int32_t desiredFormat = useSoftwareUpscale2x
+    const int32_t desiredFormat = (useSoftwareUpscale2x || useInPlaceEnhance)
         ? WINDOW_FORMAT_RGBA_8888
         : ((g_pixel_format == RETRO_PIXEL_FORMAT_RGB565) ? WINDOW_FORMAT_RGB_565 : WINDOW_FORMAT_RGBA_8888);
     if (g_last_window_w != outW || g_last_window_h != outH || g_last_window_format != desiredFormat) {
@@ -915,8 +965,8 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
         return;
     }
 
-    // Fast software upscaler for Sega, PS1, SNES, NES, GBA, Arcade, NDS when qualityMode >= 1
-    if (useSoftwareUpscale2x && b.format == WINDOW_FORMAT_RGBA_8888 &&
+    // Smart HD / Ultra Image Upscaling Engine for ALL software cores (Sega, PS1, SNES, NES, GBA, Arcade, NDS)
+    if ((useSoftwareUpscale2x || useInPlaceEnhance) && b.format == WINDOW_FORMAT_RGBA_8888 &&
         static_cast<unsigned>(b.width) >= outW && static_cast<unsigned>(b.height) >= outH) {
         const size_t srcCount = static_cast<size_t>(width) * static_cast<size_t>(height);
         g_src_rgba_scratch.resize(srcCount);
@@ -963,25 +1013,90 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
         const size_t dstStride = static_cast<size_t>(b.stride);
         const uint32_t *sp = g_src_rgba_scratch.data();
 
-        auto blend50 = [](uint32_t a, uint32_t c) -> uint32_t {
-            return 0xFF000000u | ((((a & 0x00FEFEFEu) + (c & 0x00FEFEFEu)) >> 1));
+        auto clamp255 = [](int v) -> uint32_t {
+            return static_cast<uint32_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
         };
-        auto sharpenPx = [](uint32_t e, uint32_t bpx, uint32_t dpx, uint32_t fpx, uint32_t hpx) -> uint32_t {
+        auto cdist = [](uint32_t a, uint32_t c) -> int {
+            int dr = static_cast<int>(a & 0xFF) - static_cast<int>(c & 0xFF);
+            int dg = static_cast<int>((a >> 8) & 0xFF) - static_cast<int>((c >> 8) & 0xFF);
+            int db = static_cast<int>((a >> 16) & 0xFF) - static_cast<int>((c >> 16) & 0xFF);
+            if (dr < 0) dr = -dr;
+            if (dg < 0) dg = -dg;
+            if (db < 0) db = -db;
+            return dr + dg + db;
+        };
+        auto mix2 = [](uint32_t a, uint32_t c, int wA, int wC) -> uint32_t {
+            const int denom = wA + wC;
+            const uint32_t r = (static_cast<int>(a & 0xFF) * wA + static_cast<int>(c & 0xFF) * wC + (denom >> 1)) / denom;
+            const uint32_t g = (static_cast<int>((a >> 8) & 0xFF) * wA + static_cast<int>((c >> 8) & 0xFF) * wC + (denom >> 1)) / denom;
+            const uint32_t bv = (static_cast<int>((a >> 16) & 0xFF) * wA + static_cast<int>((c >> 16) & 0xFF) * wC + (denom >> 1)) / denom;
+            return 0xFF000000u | (bv << 16) | (g << 8) | r;
+        };
+        auto mix4 = [](uint32_t a, uint32_t c, uint32_t d, uint32_t e, int wa, int wc, int wd, int we) -> uint32_t {
+            const int denom = wa + wc + wd + we;
+            const uint32_t r = (static_cast<int>(a & 0xFF) * wa + static_cast<int>(c & 0xFF) * wc +
+                                static_cast<int>(d & 0xFF) * wd + static_cast<int>(e & 0xFF) * we + (denom >> 1)) / denom;
+            const uint32_t g = (static_cast<int>((a >> 8) & 0xFF) * wa + static_cast<int>((c >> 8) & 0xFF) * wc +
+                                static_cast<int>((d >> 8) & 0xFF) * wd + static_cast<int>((e >> 8) & 0xFF) * we + (denom >> 1)) / denom;
+            const uint32_t bv = (static_cast<int>((a >> 16) & 0xFF) * wa + static_cast<int>((c >> 16) & 0xFF) * wc +
+                                 static_cast<int>((d >> 16) & 0xFF) * wd + static_cast<int>((e >> 16) & 0xFF) * we + (denom >> 1)) / denom;
+            return 0xFF000000u | (bv << 16) | (g << 8) | r;
+        };
+        // Contrast-Adaptive Sharpen + subtle vibrance/clarity pop (fixed-point integer math for 60fps!)
+        auto casVibrance = [&](uint32_t e, uint32_t bpx, uint32_t dpx, uint32_t fpx, uint32_t hpx,
+                               int sharpNum256, int satNum256, int contrastNum256) -> uint32_t {
             int er = static_cast<int>(e & 0xFF);
             int eg = static_cast<int>((e >> 8) & 0xFF);
             int eb = static_cast<int>((e >> 16) & 0xFF);
-            int nr = (static_cast<int>(bpx & 0xFF) + static_cast<int>(dpx & 0xFF) + static_cast<int>(fpx & 0xFF) + static_cast<int>(hpx & 0xFF)) >> 2;
-            int ng = (static_cast<int>((bpx >> 8) & 0xFF) + static_cast<int>((dpx >> 8) & 0xFF) + static_cast<int>((fpx >> 8) & 0xFF) + static_cast<int>((hpx >> 8) & 0xFF)) >> 2;
-            int nb = (static_cast<int>((bpx >> 16) & 0xFF) + static_cast<int>((dpx >> 16) & 0xFF) + static_cast<int>((fpx >> 16) & 0xFF) + static_cast<int>((hpx >> 16) & 0xFF)) >> 2;
-            int rr = er + ((er - nr) / 3);
-            int rg = eg + ((eg - ng) / 3);
-            int rb = eb + ((eb - nb) / 3);
-            if (rr < 0) rr = 0; else if (rr > 255) rr = 255;
-            if (rg < 0) rg = 0; else if (rg > 255) rg = 255;
-            if (rb < 0) rb = 0; else if (rb > 255) rb = 255;
-            return 0xFF000000u | (static_cast<uint32_t>(rb) << 16) | (static_cast<uint32_t>(rg) << 8) | static_cast<uint32_t>(rr);
+            int nr = (static_cast<int>(bpx & 0xFF) + static_cast<int>(dpx & 0xFF) +
+                      static_cast<int>(fpx & 0xFF) + static_cast<int>(hpx & 0xFF)) >> 2;
+            int ng = (static_cast<int>((bpx >> 8) & 0xFF) + static_cast<int>((dpx >> 8) & 0xFF) +
+                      static_cast<int>((fpx >> 8) & 0xFF) + static_cast<int>((hpx >> 8) & 0xFF)) >> 2;
+            int nb = (static_cast<int>((bpx >> 16) & 0xFF) + static_cast<int>((dpx >> 16) & 0xFF) +
+                      static_cast<int>((fpx >> 16) & 0xFF) + static_cast<int>((hpx >> 16) & 0xFF)) >> 2;
+
+            // Adaptive weight avoids haloing on extreme high-contrast edges
+            int rr = er + (((er - nr) * sharpNum256) >> 8);
+            int rg = eg + (((eg - ng) * sharpNum256) >> 8);
+            int rb = eb + (((eb - nb) * sharpNum256) >> 8);
+
+            // Subtle contrast around mid-gray (128)
+            rr = 128 + (((rr - 128) * contrastNum256) >> 8);
+            rg = 128 + (((rg - 128) * contrastNum256) >> 8);
+            rb = 128 + (((rb - 128) * contrastNum256) >> 8);
+
+            // Subtle saturation/vibrance boost using fast luma approximation
+            int luma = (rr * 77 + rg * 150 + rb * 29) >> 8;
+            rr = luma + (((rr - luma) * satNum256) >> 8);
+            rg = luma + (((rg - luma) * satNum256) >> 8);
+            rb = luma + (((rb - luma) * satNum256) >> 8);
+
+            return 0xFF000000u | (clamp255(rb) << 16) | (clamp255(rg) << 8) | clamp255(rr);
         };
 
+        const int sharpW = (qualityMode >= 2) ? 168 : 118;     // ~0.66 / ~0.46 CAS
+        const int satW = (qualityMode >= 2) ? 292 : 276;       // +14% / +8% vibrance
+        const int contrastW = (qualityMode >= 2) ? 272 : 266;  // +6% / +4% contrast
+
+        if (useInPlaceEnhance) {
+            for (unsigned y = 0; y < height; ++y) {
+                const unsigned ym1 = (y > 0) ? (y - 1) : 0;
+                const unsigned yp1 = (y + 1 < height) ? (y + 1) : (height - 1);
+                const uint32_t *rowM = sp + static_cast<size_t>(y) * width;
+                const uint32_t *rowU = sp + static_cast<size_t>(ym1) * width;
+                const uint32_t *rowD = sp + static_cast<size_t>(yp1) * width;
+                uint32_t *dstRow = dst + static_cast<size_t>(y) * dstStride;
+                for (unsigned x = 0; x < width; ++x) {
+                    const unsigned xm1 = (x > 0) ? (x - 1) : 0;
+                    const unsigned xp1 = (x + 1 < width) ? (x + 1) : (width - 1);
+                    dstRow[x] = casVibrance(rowM[x], rowU[x], rowM[xm1], rowM[xp1], rowD[x], sharpW, satW, contrastW);
+                }
+            }
+            ANativeWindow_unlockAndPost(g_native_window);
+            return;
+        }
+
+        const int fuzzyThreshold = 68; // Perceptual RGB Manhattan threshold for Sega/PS1 shaded sprites & 3D textures
         for (unsigned y = 0; y < height; ++y) {
             const unsigned ym1 = (y > 0) ? (y - 1) : 0;
             const unsigned yp1 = (y + 1 < height) ? (y + 1) : (height - 1);
@@ -994,37 +1109,59 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
             for (unsigned x = 0; x < width; ++x) {
                 const unsigned xm1 = (x > 0) ? (x - 1) : 0;
                 const unsigned xp1 = (x + 1 < width) ? (x + 1) : (width - 1);
-                const uint32_t E = rowM[x];
+                const uint32_t A = rowU[xm1];
                 const uint32_t B = rowU[x];
+                const uint32_t C = rowU[xp1];
                 const uint32_t D = rowM[xm1];
+                uint32_t E = rowM[x];
                 const uint32_t F = rowM[xp1];
+                const uint32_t G = rowD[xm1];
                 const uint32_t H = rowD[x];
+                const uint32_t I = rowD[xp1];
                 const unsigned ox = x * 2u;
 
                 if (qualityMode == 2) {
-                    // Scale2x (AdvMAME2x) smooth edge-preserving pixel doubling
-                    uint32_t e0 = E, e1 = E, e2 = E, e3 = E;
-                    if (B != H && D != F) {
-                        if (D == B) e0 = D;
-                        if (B == F) e1 = F;
-                        if (D == H) e2 = D;
-                        if (H == F) e3 = F;
+                    // Ultra HD+ 2x: Anti-dither checkerboard smoothing + perceptual fuzzy Scale2x + CAS + vibrance
+                    const int dfDiff = cdist(D, F);
+                    const int edDiff = cdist(E, D);
+                    if (dfDiff < 26 && edDiff > 22 && edDiff < 145) {
+                        // Gently melt Sega Genesis / PS1 checkerboard dithering patterns
+                        E = mix2(E, mix2(D, F, 1, 1), 3, 2);
+                    }
+                    const uint32_t ec = casVibrance(E, B, D, F, H, sharpW, satW, contrastW);
+                    uint32_t e0 = ec, e1 = ec, e2 = ec, e3 = ec;
+
+                    const bool bhDiff = cdist(B, H) > fuzzyThreshold / 2;
+                    const bool dfAreDiff = dfDiff > fuzzyThreshold / 2;
+                    if (bhDiff && dfAreDiff) {
+                        if (cdist(D, B) <= fuzzyThreshold) e0 = mix2(ec, casVibrance(mix2(D, B, 1, 1), B, D, F, H, 80, satW, contrastW), 1, 3);
+                        else e0 = mix4(ec, D, B, A, 5, 2, 2, 1);
+
+                        if (cdist(B, F) <= fuzzyThreshold) e1 = mix2(ec, casVibrance(mix2(B, F, 1, 1), B, D, F, H, 80, satW, contrastW), 1, 3);
+                        else e1 = mix4(ec, F, B, C, 5, 2, 2, 1);
+
+                        if (cdist(D, H) <= fuzzyThreshold) e2 = mix2(ec, casVibrance(mix2(D, H, 1, 1), B, D, F, H, 80, satW, contrastW), 1, 3);
+                        else e2 = mix4(ec, D, H, G, 5, 2, 2, 1);
+
+                        if (cdist(H, F) <= fuzzyThreshold) e3 = mix2(ec, casVibrance(mix2(H, F, 1, 1), B, D, F, H, 80, satW, contrastW), 1, 3);
+                        else e3 = mix4(ec, F, H, I, 5, 2, 2, 1);
                     } else {
-                        // Subtle anti-jag blend only when colors differ very closely
-                        if (D == B && B != H) e0 = blend50(E, D);
-                        if (B == F && B != H) e1 = blend50(E, F);
+                        e0 = mix4(ec, D, B, A, 6, 1, 1, 1);
+                        e1 = mix4(ec, F, B, C, 6, 1, 1, 1);
+                        e2 = mix4(ec, D, H, G, 6, 1, 1, 1);
+                        e3 = mix4(ec, F, H, I, 6, 1, 1, 1);
                     }
                     dst0[ox] = e0;
                     dst0[ox + 1] = e1;
                     dst1[ox] = e2;
                     dst1[ox + 1] = e3;
                 } else {
-                    // Mode 1: HD Crisp 2x with gentle edge sharpening
-                    const uint32_t s = sharpenPx(E, B, D, F, H);
-                    dst0[ox] = s;
-                    dst0[ox + 1] = s;
-                    dst1[ox] = s;
-                    dst1[ox + 1] = s;
+                    // Mode 1: HD Crisp 2x — true 2x bilinear edge-aware sub-pixels + CAS sharpening + vibrance
+                    const uint32_t ec = casVibrance(E, B, D, F, H, sharpW, satW, contrastW);
+                    dst0[ox] = mix4(ec, D, B, A, 9, 3, 3, 1);
+                    dst0[ox + 1] = mix4(ec, F, B, C, 9, 3, 3, 1);
+                    dst1[ox] = mix4(ec, D, H, G, 9, 3, 3, 1);
+                    dst1[ox + 1] = mix4(ec, F, H, I, 9, 3, 3, 1);
                 }
             }
         }
@@ -1273,6 +1410,21 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = (g_video_quality_mode.load(std::memory_order_relaxed) >= 2) ? "enabled" : "disabled";
                 return true;
             }
+            if (strcmp(var->key, "pcsx_rearmed_neon_interlace_enable") == 0) {
+                var->value = (g_video_quality_mode.load(std::memory_order_relaxed) >= 1) ? "disabled" : "enabled";
+                return true;
+            }
+            if (strcmp(var->key, "duckstation_GPU.ResolutionScale") == 0 ||
+                strcmp(var->key, "swanstation_GPU_ResolutionScale") == 0) {
+                const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
+                var->value = (qm >= 2) ? "3" : ((qm == 1) ? "2" : "1");
+                return true;
+            }
+            if (strcmp(var->key, "swanstation_GPU_TrueColor") == 0 ||
+                strcmp(var->key, "swanstation_GPU_DisableInterlacing") == 0) {
+                var->value = (g_video_quality_mode.load(std::memory_order_relaxed) >= 1) ? "true" : "false";
+                return true;
+            }
             if (strcmp(var->key, "pcsx_rearmed_region") == 0) {
                 var->value = "auto";
                 return true;
@@ -1494,25 +1646,45 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "TV (RGB)";
                 return true;
             }
-            // PPSSPP (PSP) options — keep exact 1.0x real-time pacing (prevent football/sports games running fast!)
+            // PPSSPP (PSP) options — exact 1.0x pacing & user-configurable HD options from Games Room Settings
             if (strcmp(var->key, "ppsspp_rendering_mode") == 0) {
                 var->value = "buffered";
                 return true;
             }
             if (strcmp(var->key, "ppsspp_internal_resolution") == 0) {
-                const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
-                var->value = (qm >= 2) ? "1440x816" : ((qm == 1) ? "960x544" : "480x272");
+                var->value = psp_resolution_str(resolve_effective_psp_scale());
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_texture_anisotropic_filtering") == 0) {
+                var->value = psp_aniso_str(g_psp_aniso.load(std::memory_order_relaxed));
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_texture_scaling_level") == 0) {
+                var->value = psp_tex_scale_str(g_psp_tex_scale.load(std::memory_order_relaxed));
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_texture_scaling_type") == 0) {
+                var->value = "xbrz";
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_texture_filtering") == 0) {
+                var->value = "auto";
                 return true;
             }
             if (strcmp(var->key, "ppsspp_fast_memory") == 0 ||
                 strcmp(var->key, "ppsspp_separate_io_thread") == 0 ||
-                strcmp(var->key, "ppsspp_ignore_bad_memory_access") == 0) {
+                strcmp(var->key, "ppsspp_ignore_bad_memory_access") == 0 ||
+                strcmp(var->key, "ppsspp_software_skinning") == 0 ||
+                strcmp(var->key, "ppsspp_lazy_texture_caching") == 0 ||
+                strcmp(var->key, "ppsspp_retain_changed_textures") == 0 ||
+                strcmp(var->key, "ppsspp_vertex_cache") == 0) {
                 var->value = "enabled";
                 return true;
             }
             if (strcmp(var->key, "ppsspp_auto_frameskip") == 0 ||
                 strcmp(var->key, "ppsspp_force_max_fps") == 0 ||
-                strcmp(var->key, "ppsspp_frame_duplication") == 0) {
+                strcmp(var->key, "ppsspp_frame_duplication") == 0 ||
+                strcmp(var->key, "ppsspp_speed_hack") == 0) {
                 var->value = "disabled";
                 return true;
             }
@@ -1525,7 +1697,7 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 return true;
             }
             if (strcmp(var->key, "ppsspp_frameskip") == 0) {
-                var->value = "0";
+                var->value = psp_frameskip_str(g_psp_frameskip.load(std::memory_order_relaxed));
                 return true;
             }
             var->value = nullptr;
@@ -1690,8 +1862,14 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
     g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
     g_core_aspect_ratio = g_is_psp_core ? (480.0f / 272.0f) : 0.0f;
-    g_hw_expected_w = g_is_psp_core ? 1440u : 0u;
-    g_hw_expected_h = g_is_psp_core ? 816u : 0u;
+    if (g_is_psp_core) {
+        const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
+        g_hw_expected_w = 480u * pScale;
+        g_hw_expected_h = 272u * pScale;
+    } else {
+        g_hw_expected_w = 0u;
+        g_hw_expected_h = 0u;
+    }
     g_hw_render_requested = false;
     g_hw_context_needs_reset = false;
     g_hw_render_cb = retro_hw_render_callback{};
@@ -1991,15 +2169,37 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
     int qm = quality_mode;
     if (qm < 0) qm = 0;
     if (qm > 2) qm = 2;
-    const int prev = g_video_quality_mode.exchange(qm, std::memory_order_acq_rel);
-    if (prev != qm) {
-        g_core_vars_updated.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> lock(g_window_mutex);
-        g_last_window_w = 0;
-        g_last_window_h = 0;
-        g_last_window_format = -1;
-        LOGI("Video quality updated: %d (0=Standard, 1=HD Sharp 2x, 2=Ultra Scale2x/High-Res)", qm);
+    g_video_quality_mode.store(qm, std::memory_order_release);
+    if (g_is_psp_core) {
+        const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
+        g_hw_expected_w = 480u * pScale;
+        g_hw_expected_h = 272u * pScale;
     }
+    g_core_vars_updated.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    g_last_window_w = 0;
+    g_last_window_h = 0;
+    g_last_window_format = -1;
+    LOGI("Video quality updated: %d (0=Standard, 1=HD Sharp 2x, 2=Ultra HD+ 2x)", qm);
+}
+
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetPspOptions(
+        JNIEnv *, jobject, jint res_scale, jint frame_skip, jint aniso, jint tex_scale) {
+    const int rs = (res_scale >= 1 && res_scale <= 4) ? res_scale : 0;
+    const int fs = (frame_skip < 0) ? 0 : (frame_skip > 3 ? 3 : frame_skip);
+    const int af = (aniso == 2 || aniso == 4 || aniso == 8 || aniso == 16) ? aniso : 0;
+    const int ts = (tex_scale == 2 || tex_scale == 3) ? tex_scale : 1;
+    g_psp_res_scale.store(rs, std::memory_order_release);
+    g_psp_frameskip.store(fs, std::memory_order_release);
+    g_psp_aniso.store(af, std::memory_order_release);
+    g_psp_tex_scale.store(ts, std::memory_order_release);
+    if (g_is_psp_core) {
+        const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
+        g_hw_expected_w = 480u * pScale;
+        g_hw_expected_h = 272u * pScale;
+    }
+    g_core_vars_updated.store(true, std::memory_order_release);
+    LOGI("PSP options updated: resScale=%d frameSkip=%d aniso=%d texScale=%d", rs, fs, af, ts);
 }
 
 JNIEXPORT jdouble JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeGetCoreFps(JNIEnv *, jobject) {

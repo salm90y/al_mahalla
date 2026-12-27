@@ -3,6 +3,7 @@ package com.almahala.netplay.ui.compose
 import android.content.Context
 import android.content.Intent
 import android.widget.*
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -137,6 +138,7 @@ fun RootAppShell() {
             return@CompositionLocalProvider
         }
         BlueGlassWaveBackground(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.fillMaxSize()) {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
                 containerColor = if (tokens.isBlueGlass) Color.Transparent else MaterialTheme.colorScheme.background,
@@ -1239,6 +1241,16 @@ fun RootAppShell() {
                         }
                     }
                 }
+            }
+            val activeFullscreenOverlay = FullscreenOverlayHost.content
+            if (activeFullscreenOverlay != null) {
+                BackHandler(enabled = true) {
+                    FullscreenOverlayHost.onBackPressed?.invoke()
+                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    activeFullscreenOverlay()
+                }
+            }
             }
         }
     }

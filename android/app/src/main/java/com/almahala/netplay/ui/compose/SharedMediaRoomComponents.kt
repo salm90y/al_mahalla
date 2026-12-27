@@ -1572,6 +1572,12 @@ internal fun findHostActivityForFullscreen(context: Context): Activity? {
     return null
 }
 
+internal object FullscreenOverlayHost {
+    var content by mutableStateOf<(@Composable () -> Unit)?>(null)
+    var onBackPressed by mutableStateOf<(() -> Unit)?>(null)
+    var ownerToken: Any? = null
+}
+
 internal fun configureImmersiveFullscreenWindow(
     window: Window?,
     enable: Boolean,
@@ -1587,12 +1593,12 @@ internal fun configureImmersiveFullscreenWindow(
             )
             window.setDimAmount(0f)
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window.statusBarColor = AndroidColor.TRANSPARENT
-            window.navigationBarColor = AndroidColor.TRANSPARENT
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                window.isStatusBarContrastEnforced = false
-                window.isNavigationBarContrastEnforced = false
-            }
+        }
+        window.statusBarColor = AndroidColor.TRANSPARENT
+        window.navigationBarColor = AndroidColor.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
         }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1605,12 +1611,14 @@ internal fun configureImmersiveFullscreenWindow(
             window.attributes = attrs
         }
         if (enable) {
+            window.setBackgroundDrawable(ColorDrawable(AndroidColor.BLACK))
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
             if (isDialogWindow) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
             }
         } else {
+            window.setBackgroundDrawable(ColorDrawable(AndroidColor.TRANSPARENT))
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             window.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
             if (isDialogWindow) {
@@ -2216,201 +2224,213 @@ internal fun SharedFullscreenLandscapeShell(
         }
     }
 
-    Dialog(
-        onDismissRequest = onExitFullscreen,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-            securePolicy = AppSettingsManager.composeRoomSecurePolicy()
-        )
-    ) {
-        val dialogView = LocalView.current
-        DisposableEffect(dialogView) {
-            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
-            configureImmersiveFullscreenWindow(dialogWindow, enable = true, isDialogWindow = true)
-            onDispose {
-                configureImmersiveFullscreenWindow(dialogWindow, enable = false, isDialogWindow = true)
-            }
-        }
-        // Re-assert edge-to-edge immersive flags whenever view re-attaches after rotation
-        LaunchedEffect(dialogView) {
-            delay(120L)
-            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
-            configureImmersiveFullscreenWindow(dialogWindow, enable = true, isDialogWindow = true)
-        }
+    val hostToken = remember { Any() }
+    val roomUsersState = rememberUpdatedState(roomUsers)
+    val chatMessagesState = rememberUpdatedState(chatMessages)
+    val currentUserIdState = rememberUpdatedState(currentUserId)
+    val isLocalTalkingState = rememberUpdatedState(isLocalTalking)
+    val isLocalCameraActiveState = rememberUpdatedState(isLocalCameraActive)
+    val isFillScreenState = rememberUpdatedState(isFillScreen)
+    val onToggleFillScreenState = rememberUpdatedState(onToggleFillScreen)
+    val onExitFullscreenState = rememberUpdatedState(onExitFullscreen)
+    val mediaContentState = rememberUpdatedState(mediaContent)
+    val topBarExtraContentState = rememberUpdatedState(topBarExtraContent)
+    val persistentOverlayState = rememberUpdatedState(persistentOverlay)
 
-        // Physical LTR outer frame so the Social HUD is guaranteed on the PHYSICAL LEFT side
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black)
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = {
-                                if (showTopBar) {
-                                    showTopBar = false
-                                    showFloatingTrigger = false
-                                } else if (showFloatingTrigger) {
-                                    showFloatingTrigger = false
-                                } else {
-                                    showFloatingTrigger = true
+    // Re-assert edge-to-edge immersive flags after orientation finishes rotating
+    LaunchedEffect(Unit) {
+        val activity = findHostActivityForFullscreen(context)
+        delay(150L)
+        configureImmersiveFullscreenWindow(activity?.window, enable = true, isDialogWindow = false)
+        delay(350L)
+        configureImmersiveFullscreenWindow(activity?.window, enable = true, isDialogWindow = false)
+    }
+
+    // Mount directly inside RootAppShell's root Box outside Scaffold (zero Dialog window margins!)
+    DisposableEffect(hostToken) {
+        FullscreenOverlayHost.ownerToken = hostToken
+        FullscreenOverlayHost.onBackPressed = { onExitFullscreenState.value() }
+        FullscreenOverlayHost.content = {
+            // Physical LTR outer frame so the Social HUD is guaranteed on the PHYSICAL LEFT side
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .pointerInput(hostToken) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (showTopBar) {
+                                        showTopBar = false
+                                        showFloatingTrigger = false
+                                    } else if (showFloatingTrigger) {
+                                        showFloatingTrigger = false
+                                    } else {
+                                        showFloatingTrigger = true
+                                    }
                                 }
-                            }
-                        )
-                    }
-            ) {
-                // 1. True edge-to-edge media/game surface
-                mediaContent()
-
-                // 2. Physical LEFT-side smart social HUD (speaking voice, mini cameras, soft chat)
-                SharedLeftSideSmartSocialHud(
-                    roomUsers = roomUsers,
-                    chatMessages = chatMessages,
-                    currentUserId = currentUserId,
-                    isLocalTalking = isLocalTalking,
-                    isLocalCameraActive = isLocalCameraActive,
-                    showVoice = showVoiceHud,
-                    showCameras = showCameraHud,
-                    showChat = showChatHud,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = 12.dp, top = if (showTopBar) 50.dp else 12.dp)
-                )
-
-                // 3. Persistent overlay (Games Room gamepad/joystick stays visible even when top bar hides!)
-                persistentOverlay()
-
-                // 4. Tiny light icon-only floating trigger button (no text!) near top edge
-                AnimatedVisibility(
-                    visible = showFloatingTrigger && !showTopBar,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(180)),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 8.dp)
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xFF0F172A).copy(alpha = 0.50f),
-                        border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.28f)),
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                showTopBar = true
-                                showFloatingTrigger = true
-                                resetAutoHideTimer()
-                            }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Tune,
-                                contentDescription = "إظهار الإعدادات",
-                                tint = Color.White.copy(alpha = 0.92f),
-                                modifier = Modifier.size(16.dp)
                             )
                         }
-                    }
-                }
-
-                // 5. Sleek auto-hiding Top Settings Bar (icon-only, hides after 5s of inactivity)
-                AnimatedVisibility(
-                    visible = showTopBar,
-                    enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { -it / 2 },
-                    exit = fadeOut(tween(220)) + slideOutVertically(tween(220)) { -it / 2 },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    // 1. True edge-to-edge media/game surface filling 100% of screen bounds
+                    mediaContentState.value(this)
+
+                    // 2. Physical LEFT-side smart social HUD (speaking voice, mini cameras, soft chat)
+                    SharedLeftSideSmartSocialHud(
+                        roomUsers = roomUsersState.value,
+                        chatMessages = chatMessagesState.value,
+                        currentUserId = currentUserIdState.value,
+                        isLocalTalking = isLocalTalkingState.value,
+                        isLocalCameraActive = isLocalCameraActiveState.value,
+                        showVoice = showVoiceHud,
+                        showCameras = showCameraHud,
+                        showChat = showChatHud,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(start = 12.dp, top = if (showTopBar) 50.dp else 12.dp)
+                    )
+
+                    // 3. Persistent overlay (Games Room gamepad/joystick stays visible even when top bar hides!)
+                    persistentOverlayState.value(this)
+
+                    // 4. Tiny light icon-only floating trigger button (no text!) near top edge
+                    AnimatedVisibility(
+                        visible = showFloatingTrigger && !showTopBar,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(180)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xFF0F172A).copy(alpha = 0.50f),
+                            border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.28f)),
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    showTopBar = true
+                                    showFloatingTrigger = true
+                                    resetAutoHideTimer()
+                                }
                         ) {
-                            // Exit Fullscreen
-                            FullscreenIconChip(
-                                icon = Icons.Default.FullscreenExit,
-                                contentDescription = "تصغير",
-                                onClick = {
-                                    resetAutoHideTimer()
-                                    onExitFullscreen()
-                                }
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = "إظهار الإعدادات",
+                                    tint = Color.White.copy(alpha = 0.92f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
 
-                            // Aspect Fill / Fit toggle (zero black sidebars <-> exact aspect)
-                            FullscreenIconChip(
-                                icon = if (isFillScreen) Icons.Default.FitScreen else Icons.Default.AspectRatio,
-                                contentDescription = if (isFillScreen) "ملء الشاشة الكامل" else "الأبعاد الأصلية",
-                                active = isFillScreen,
-                                onClick = {
-                                    resetAutoHideTimer()
-                                    onToggleFillScreen()
-                                }
-                            )
-
-                            // Room-specific slot (Controller switcher in Games / Play-Pause + Mute in Video rooms)
+                    // 5. Sleek auto-hiding Top Settings Bar (icon-only, hides after 5s of inactivity)
+                    AnimatedVisibility(
+                        visible = showTopBar,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { -it / 2 },
+                        exit = fadeOut(tween(220)) + slideOutVertically(tween(220)) { -it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                             Row(
-                                modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                topBarExtraContent(resetAutoHideTimer)
+                                // Exit Fullscreen
+                                FullscreenIconChip(
+                                    icon = Icons.Default.FullscreenExit,
+                                    contentDescription = "تصغير",
+                                    onClick = {
+                                        resetAutoHideTimer()
+                                        onExitFullscreenState.value()
+                                    }
+                                )
+
+                                // Aspect Fill / Fit toggle (zero black sidebars <-> exact aspect)
+                                FullscreenIconChip(
+                                    icon = if (isFillScreenState.value) Icons.Default.FitScreen else Icons.Default.AspectRatio,
+                                    contentDescription = if (isFillScreenState.value) "ملء الشاشة الكامل" else "الأبعاد الأصلية",
+                                    active = isFillScreenState.value,
+                                    onClick = {
+                                        resetAutoHideTimer()
+                                        onToggleFillScreenState.value()
+                                    }
+                                )
+
+                                // Room-specific slot (Controller switcher in Games / Play-Pause + Mute in Video rooms)
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    topBarExtraContentState.value(this, resetAutoHideTimer)
+                                }
+
+                                // 3 Icon-Only Social HUD toggles (Voice / Camera / Chat)
+                                FullscreenIconChip(
+                                    icon = if (showVoiceHud) Icons.Default.RecordVoiceOver else Icons.Default.VoiceOverOff,
+                                    contentDescription = if (showVoiceHud) "إخفاء المتكلمين" else "إظهار المتكلمين",
+                                    active = showVoiceHud,
+                                    onClick = {
+                                        resetAutoHideTimer()
+                                        val next = !showVoiceHud
+                                        showVoiceHud = next
+                                        FullscreenHudPrefs.setShowVoice(context, next)
+                                    }
+                                )
+
+                                FullscreenIconChip(
+                                    icon = if (showCameraHud) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                    contentDescription = if (showCameraHud) "إخفاء الكاميرا" else "إظهار الكاميرا",
+                                    active = showCameraHud,
+                                    onClick = {
+                                        resetAutoHideTimer()
+                                        val next = !showCameraHud
+                                        showCameraHud = next
+                                        FullscreenHudPrefs.setShowCamera(context, next)
+                                    }
+                                )
+
+                                FullscreenIconChip(
+                                    icon = if (showChatHud) Icons.Default.ChatBubble else Icons.Default.SpeakerNotesOff,
+                                    contentDescription = if (showChatHud) "إخفاء الدردشة" else "إظهار الدردشة",
+                                    active = showChatHud,
+                                    onClick = {
+                                        resetAutoHideTimer()
+                                        val next = !showChatHud
+                                        showChatHud = next
+                                        FullscreenHudPrefs.setShowChat(context, next)
+                                    }
+                                )
+
+                                // Quick hide top bar immediately
+                                FullscreenIconChip(
+                                    icon = Icons.Default.ExpandLess,
+                                    contentDescription = "إخفاء الشريط",
+                                    size = 30.dp,
+                                    iconSize = 17.dp,
+                                    onClick = {
+                                        showTopBar = false
+                                        showFloatingTrigger = true
+                                    }
+                                )
                             }
-
-                            // 3 Icon-Only Social HUD toggles (Voice / Camera / Chat)
-                            FullscreenIconChip(
-                                icon = if (showVoiceHud) Icons.Default.RecordVoiceOver else Icons.Default.VoiceOverOff,
-                                contentDescription = if (showVoiceHud) "إخفاء المتكلمين" else "إظهار المتكلمين",
-                                active = showVoiceHud,
-                                onClick = {
-                                    resetAutoHideTimer()
-                                    val next = !showVoiceHud
-                                    showVoiceHud = next
-                                    FullscreenHudPrefs.setShowVoice(context, next)
-                                }
-                            )
-
-                            FullscreenIconChip(
-                                icon = if (showCameraHud) Icons.Default.Videocam else Icons.Default.VideocamOff,
-                                contentDescription = if (showCameraHud) "إخفاء الكاميرا" else "إظهار الكاميرا",
-                                active = showCameraHud,
-                                onClick = {
-                                    resetAutoHideTimer()
-                                    val next = !showCameraHud
-                                    showCameraHud = next
-                                    FullscreenHudPrefs.setShowCamera(context, next)
-                                }
-                            )
-
-                            FullscreenIconChip(
-                                icon = if (showChatHud) Icons.Default.ChatBubble else Icons.Default.SpeakerNotesOff,
-                                contentDescription = if (showChatHud) "إخفاء الدردشة" else "إظهار الدردشة",
-                                active = showChatHud,
-                                onClick = {
-                                    resetAutoHideTimer()
-                                    val next = !showChatHud
-                                    showChatHud = next
-                                    FullscreenHudPrefs.setShowChat(context, next)
-                                }
-                            )
-
-                            // Quick hide top bar immediately
-                            FullscreenIconChip(
-                                icon = Icons.Default.ExpandLess,
-                                contentDescription = "إخفاء الشريط",
-                                size = 30.dp,
-                                iconSize = 17.dp,
-                                onClick = {
-                                    showTopBar = false
-                                    showFloatingTrigger = true
-                                }
-                            )
                         }
                     }
                 }
+            }
+        }
+        onDispose {
+            if (FullscreenOverlayHost.ownerToken === hostToken) {
+                FullscreenOverlayHost.ownerToken = null
+                FullscreenOverlayHost.onBackPressed = null
+                FullscreenOverlayHost.content = null
             }
         }
     }

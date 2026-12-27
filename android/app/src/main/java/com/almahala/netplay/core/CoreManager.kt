@@ -659,8 +659,145 @@ private fun selectSupportedAbi(): String {
             }
             "psp" -> {
                 ensurePpssppAssets(systemDir, onStatus)
+                writeManagedPpssppIni(context, saveDir, systemDir)
             }
         }
+    }
+
+    /**
+     * Writes/updates a clean managed ppsspp.ini so PPSSPP libretro runs at exact real-time 1.0x speed
+     * (preventing PES/FIFA football speed-up bugs) and applies the user's Games Room Settings automatically.
+     */
+    fun writeManagedPpssppIni(
+        ctx: Context = context,
+        saveDir: File = File(ctx.filesDir, "saves"),
+        systemDir: File = File(ctx.filesDir, "system"),
+        resScaleOverride: Int? = null,
+        frameSkipOverride: Int? = null,
+        anisoOverride: Int? = null,
+        texScaleOverride: Int? = null,
+        speedPercentOverride: Int? = null
+    ) {
+        val prefs = ctx.applicationContext.getSharedPreferences("almahala_game_controls_v1", Context.MODE_PRIVATE)
+        val resScale = (resScaleOverride ?: prefs.getInt("psp_res_scale", 2)).coerceIn(1, 4)
+        val frameSkip = (frameSkipOverride ?: prefs.getInt("psp_frameskip", 0)).coerceIn(0, 2)
+        val anisoRaw = anisoOverride ?: prefs.getInt("psp_aniso", 4)
+        val anisoLevel = when (anisoRaw) {
+            16 -> 4
+            8 -> 3
+            4 -> 2
+            2 -> 1
+            else -> 0
+        }
+        val texScale = (texScaleOverride ?: prefs.getInt("psp_tex_scale", 1)).coerceIn(1, 3)
+        val speedPct = (speedPercentOverride ?: prefs.getInt("game_speed_pct", 100)).coerceIn(60, 100)
+        val maxFpsCap = when {
+            speedPct <= 75 -> 45
+            speedPct <= 83 -> 50
+            speedPct <= 90 -> 54
+            else -> 60
+        }
+
+        val managedSections: Map<String, Map<String, String>> = linkedMapOf(
+            "General" to linkedMapOf(
+                "FirstRun" to "False",
+                "CheckForNewVersion" to "False",
+                "ShowFrameCounter" to "0",
+                "AutoSaveSymbolMap" to "False",
+                "FastForwardMode" to "0"
+            ),
+            "CPU" to linkedMapOf(
+                "CPUCore" to "1",
+                "SeparateIOThread" to "True",
+                "IOTimingMethod" to "0",
+                "FastMemoryAccess" to "True",
+                "LockedCPUSpeed" to "0"
+            ),
+            "Graphics" to linkedMapOf(
+                "RenderingMode" to "1",
+                "InternalResolution" to resScale.toString(),
+                "FrameSkip" to frameSkip.toString(),
+                "FrameSkipType" to "0",
+                "AutoFrameSkip" to "False",
+                "FrameRate" to maxFpsCap.toString(),
+                "FrameRate2" to "-1",
+                "Unthrottled" to "False",
+                "AlternativeSpeed" to "0",
+                "VSync" to "True",
+                "VSyncInterval" to "False",
+                "HardwareTransform" to "True",
+                "SoftwareSkinning" to "True",
+                "VertexCache" to "True",
+                "LazyTextureCaching" to "True",
+                "RetainChangedTextures" to "True",
+                "DisableSlowFramebufEffects" to "False",
+                "AnisotropyLevel" to anisoLevel.toString(),
+                "TexScalingLevel" to texScale.toString(),
+                "TexScalingType" to "0",
+                "TextureFiltering" to "1",
+                "SmallDisplayZoomType" to "2",
+                "BufferGraphicsCommands" to "1"
+            ),
+            "Sound" to linkedMapOf(
+                "Enable" to "True",
+                "AudioLatency" to "1"
+            )
+        )
+
+        val targets = listOf(
+            File(saveDir, "PSP/SYSTEM/ppsspp.ini"),
+            File(systemDir, "PPSSPP/PSP/SYSTEM/ppsspp.ini")
+        )
+        for (iniFile in targets) {
+            runCatching {
+                iniFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                mergePpssppIniFile(iniFile, managedSections)
+            }.onFailure {
+                Log.w(tag, "Failed writing managed ppsspp.ini to ${iniFile.absolutePath}: ${it.message}")
+            }
+        }
+    }
+
+    private fun mergePpssppIniFile(file: File, updates: Map<String, Map<String, String>>) {
+        val sectionOrder = mutableListOf<String>()
+        val data = linkedMapOf<String, LinkedHashMap<String, String>>()
+        if (file.isFile) {
+            var currentSection = ""
+            file.readLines(Charsets.UTF_8).forEach { rawLine ->
+                val line = rawLine.trim()
+                if (line.startsWith("[") && line.endsWith("]")) {
+                    currentSection = line.substring(1, line.length - 1).trim()
+                    if (currentSection.isNotEmpty() && !data.containsKey(currentSection)) {
+                        sectionOrder.add(currentSection)
+                        data[currentSection] = linkedMapOf()
+                    }
+                } else if (currentSection.isNotEmpty() && line.contains("=") && !line.startsWith("#") && !line.startsWith(";")) {
+                    val idx = line.indexOf('=')
+                    val k = line.substring(0, idx).trim()
+                    val v = line.substring(idx + 1).trim()
+                    if (k.isNotEmpty()) data[currentSection]?.put(k, v)
+                }
+            }
+        }
+        for ((section, kv) in updates) {
+            val map = data.getOrPut(section) {
+                sectionOrder.add(section)
+                linkedMapOf()
+            }
+            for ((k, v) in kv) {
+                map[k] = v
+            }
+        }
+        val sb = StringBuilder()
+        for (section in sectionOrder) {
+            val map = data[section] ?: continue
+            sb.append('[').append(section).append("]\n")
+            for ((k, v) in map) {
+                sb.append(k).append(" = ").append(v).append('\n')
+            }
+            sb.append('\n')
+        }
+        file.writeText(sb.toString(), Charsets.UTF_8)
     }
 
     private fun resolvePlayablePs1PathFromZip(

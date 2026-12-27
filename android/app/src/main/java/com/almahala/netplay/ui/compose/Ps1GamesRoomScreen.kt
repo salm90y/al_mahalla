@@ -290,6 +290,12 @@ fun Ps1GamesRoomScreen(
     }
     var movementMode by remember { mutableStateOf(GameControlPrefs.getMovementMode(context)) }
     var videoQualityMode by remember { mutableIntStateOf(GameControlPrefs.getVideoQuality(context)) }
+    var pspResScale by remember { mutableIntStateOf(GameControlPrefs.getPspResScale(context)) }
+    var pspFrameSkip by remember { mutableIntStateOf(GameControlPrefs.getPspFrameSkip(context)) }
+    var pspAniso by remember { mutableIntStateOf(GameControlPrefs.getPspAniso(context)) }
+    var pspTexScale by remember { mutableIntStateOf(GameControlPrefs.getPspTexScale(context)) }
+    var gameSpeedPercent by remember { mutableIntStateOf(GameControlPrefs.getGameSpeedPercent(context)) }
+    val gameSpeedPercentRef = remember { AtomicInteger(gameSpeedPercent) }
     var panelTouchMask by remember { mutableIntStateOf(0) }
     val fullscreenTouchButtons = remember { mutableStateMapOf<Int, Boolean>() }
     var fullscreenDirectionMask by remember { mutableIntStateOf(0) }
@@ -297,6 +303,26 @@ fun Ps1GamesRoomScreen(
     LaunchedEffect(videoQualityMode) {
         GameControlPrefs.setVideoQuality(context, videoQualityMode)
         NativeCoreBridge.safeSetVideoQuality(videoQualityMode)
+    }
+
+    LaunchedEffect(pspResScale, pspFrameSkip, pspAniso, pspTexScale, gameSpeedPercent) {
+        gameSpeedPercentRef.set(gameSpeedPercent.coerceIn(60, 100))
+        GameControlPrefs.setPspResScale(context, pspResScale)
+        GameControlPrefs.setPspFrameSkip(context, pspFrameSkip)
+        GameControlPrefs.setPspAniso(context, pspAniso)
+        GameControlPrefs.setPspTexScale(context, pspTexScale)
+        GameControlPrefs.setGameSpeedPercent(context, gameSpeedPercent)
+        NativeCoreBridge.safeSetPspOptions(pspResScale, pspFrameSkip, pspAniso, pspTexScale)
+        withContext(Dispatchers.IO) {
+            coreManager.writeManagedPpssppIni(
+                ctx = context,
+                resScaleOverride = pspResScale,
+                frameSkipOverride = pspFrameSkip,
+                anisoOverride = pspAniso,
+                texScaleOverride = pspTexScale,
+                speedPercentOverride = gameSpeedPercent
+            )
+        }
     }
 
     LaunchedEffect(selectedGame?.platform) {
@@ -342,7 +368,9 @@ fun Ps1GamesRoomScreen(
         val emuThread = Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             var coreFps = NativeCoreBridge.safeGetCoreFps().coerceIn(24.0, 60.1)
-            var frameNanos = (1_000_000_000.0 / coreFps).toLong()
+            var lastSpeedPct = gameSpeedPercentRef.get().coerceIn(60, 100)
+            var effectiveFps = (coreFps * (lastSpeedPct / 100.0)).coerceIn(20.0, 60.1)
+            var frameNanos = (1_000_000_000.0 / effectiveFps).toLong()
             var fpsRefreshCounter = 0
             var nextFrame = System.nanoTime()
             var lastSentMask = -1
@@ -360,13 +388,23 @@ fun Ps1GamesRoomScreen(
                     continue
                 }
 
+                // Instant mid-match speed lock updates (fixes fast PES/FIFA PSP football games!)
+                val currentSpeedPct = gameSpeedPercentRef.get().coerceIn(60, 100)
+                if (currentSpeedPct != lastSpeedPct) {
+                    lastSpeedPct = currentSpeedPct
+                    effectiveFps = (coreFps * (lastSpeedPct / 100.0)).coerceIn(20.0, 60.1)
+                    frameNanos = (1_000_000_000.0 / effectiveFps).toLong()
+                    nextFrame = System.nanoTime()
+                }
+
                 // Periodically refresh core FPS (handles cores that finalize PAL 50Hz / NTSC 59.94Hz after boot)
                 if (++fpsRefreshCounter >= 30) {
                     fpsRefreshCounter = 0
                     val freshFps = NativeCoreBridge.safeGetCoreFps().coerceIn(24.0, 60.1)
                     if (kotlin.math.abs(freshFps - coreFps) > 0.25) {
                         coreFps = freshFps
-                        frameNanos = (1_000_000_000.0 / coreFps).toLong()
+                        effectiveFps = (coreFps * (lastSpeedPct / 100.0)).coerceIn(20.0, 60.1)
+                        frameNanos = (1_000_000_000.0 / effectiveFps).toLong()
                         nextFrame = System.nanoTime()
                     }
                 }
@@ -2618,6 +2656,30 @@ fun Ps1GamesRoomScreen(
                                                 videoQualityMode = it
                                                 GameControlPrefs.setVideoQuality(context, it)
                                                 NativeCoreBridge.safeSetVideoQuality(it)
+                                            }
+                                        )
+
+                                        HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
+
+                                        PspAdvancedSettingsSection(
+                                            pspResScale = pspResScale,
+                                            pspFrameSkip = pspFrameSkip,
+                                            pspAniso = pspAniso,
+                                            pspTexScale = pspTexScale,
+                                            gameSpeedPercent = gameSpeedPercent,
+                                            isDark = isDark,
+                                            onPspResScaleChange = { pspResScale = it },
+                                            onPspFrameSkipChange = { pspFrameSkip = it },
+                                            onPspAnisoChange = { pspAniso = it },
+                                            onPspTexScaleChange = { pspTexScale = it },
+                                            onGameSpeedPercentChange = { gameSpeedPercent = it },
+                                            onResetDefaults = {
+                                                pspResScale = 2
+                                                pspFrameSkip = 0
+                                                pspAniso = 4
+                                                pspTexScale = 1
+                                                gameSpeedPercent = 100
+                                                Toast.makeText(context, "تمت استعادة إعدادات PSP الافتراضية ✅", Toast.LENGTH_SHORT).show()
                                             }
                                         )
 

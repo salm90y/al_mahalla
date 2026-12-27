@@ -204,6 +204,42 @@ object GameControlPrefs {
     fun setShowTouch(context: Context, show: Boolean) {
         prefs(context).edit().putBoolean(KEY_SHOW_TOUCH, show).apply()
     }
+
+    // Managed PPSSPP (PSP) & Universal Speed Lock Preferences
+    private const val KEY_PSP_RES_SCALE = "psp_res_scale"
+    private const val KEY_PSP_FRAMESKIP = "psp_frameskip"
+    private const val KEY_PSP_ANISO = "psp_aniso"
+    private const val KEY_PSP_TEX_SCALE = "psp_tex_scale"
+    private const val KEY_GAME_SPEED_PCT = "game_speed_pct"
+
+    fun getPspResScale(context: Context): Int = prefs(context).getInt(KEY_PSP_RES_SCALE, 2).coerceIn(1, 4)
+    fun setPspResScale(context: Context, scale: Int) {
+        prefs(context).edit().putInt(KEY_PSP_RES_SCALE, scale.coerceIn(1, 4)).apply()
+    }
+
+    fun getPspFrameSkip(context: Context): Int = prefs(context).getInt(KEY_PSP_FRAMESKIP, 0).coerceIn(0, 2)
+    fun setPspFrameSkip(context: Context, skip: Int) {
+        prefs(context).edit().putInt(KEY_PSP_FRAMESKIP, skip.coerceIn(0, 2)).apply()
+    }
+
+    fun getPspAniso(context: Context): Int = prefs(context).getInt(KEY_PSP_ANISO, 4).let {
+        if (it == 0 || it == 4 || it == 8 || it == 16) it else 4
+    }
+    fun setPspAniso(context: Context, aniso: Int) {
+        val clean = if (aniso == 0 || aniso == 4 || aniso == 8 || aniso == 16) aniso else 4
+        prefs(context).edit().putInt(KEY_PSP_ANISO, clean).apply()
+    }
+
+    fun getPspTexScale(context: Context): Int = prefs(context).getInt(KEY_PSP_TEX_SCALE, 1).coerceIn(1, 3)
+    fun setPspTexScale(context: Context, scale: Int) {
+        prefs(context).edit().putInt(KEY_PSP_TEX_SCALE, scale.coerceIn(1, 3)).apply()
+    }
+
+    // 100 = exact core speed, 90 = balanced, 83 = 50Hz PAL lock, 75 = slower
+    fun getGameSpeedPercent(context: Context): Int = prefs(context).getInt(KEY_GAME_SPEED_PCT, 100).coerceIn(60, 100)
+    fun setGameSpeedPercent(context: Context, pct: Int) {
+        prefs(context).edit().putInt(KEY_GAME_SPEED_PCT, pct.coerceIn(60, 100)).apply()
+    }
 }
 
 private const val DIR_MASK_ALL =
@@ -557,6 +593,207 @@ fun VideoQualitySelectorSection(
             fontSize = 9.5.sp,
             fontFamily = TajawalFontFamily,
             color = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+        )
+    }
+}
+
+/**
+ * Managed PPSSPP (PSP) & Emulator Speed Lock Settings panel inside the Games Room Settings tab.
+ * Eliminates ever needing to open PPSSPP's hidden internal menu.
+ */
+@Composable
+private fun PspMiniOptionRow(
+    label: String,
+    options: List<Pair<Int, String>>,
+    selectedValue: Int,
+    titleColor: Color,
+    chipBgIdle: Color,
+    chipBorderIdle: Color,
+    chipTextIdle: Color,
+    onSelect: (Int) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = label,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = TajawalFontFamily,
+            color = titleColor
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            options.forEach { (value, text) ->
+                val active = value == selectedValue
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (active) Color(0xFF2563EB) else chipBgIdle,
+                    border = BorderStroke(
+                        width = if (active) 1.3.dp else 1.dp,
+                        color = if (active) Color(0xFF93C5FD) else chipBorderIdle
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { onSelect(value) }
+                ) {
+                    Text(
+                        text = text,
+                        fontSize = 9.5.sp,
+                        fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                        fontFamily = TajawalFontFamily,
+                        color = if (active) Color.White else chipTextIdle,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        modifier = Modifier.padding(vertical = 7.dp, horizontal = 2.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PspAdvancedSettingsSection(
+    pspResScale: Int,
+    pspFrameSkip: Int,
+    pspAniso: Int,
+    pspTexScale: Int,
+    gameSpeedPercent: Int,
+    isDark: Boolean,
+    onPspResScaleChange: (Int) -> Unit,
+    onPspFrameSkipChange: (Int) -> Unit,
+    onPspAnisoChange: (Int) -> Unit,
+    onPspTexScaleChange: (Int) -> Unit,
+    onGameSpeedPercentChange: (Int) -> Unit,
+    onResetDefaults: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val titleColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+    val subColor = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+    val chipBgIdle = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+    val chipBorderIdle = if (isDark) DarkBorder else Color(0xFFCBD5E1)
+    val chipTextIdle = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Default.Tune, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(17.dp))
+                Text(
+                    text = "إعدادات PSP وتثبيت السرعة",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = titleColor
+                )
+            }
+            Text(
+                text = "افتراضي",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = Color(0xFF2563EB),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onResetDefaults() }
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+
+        PspMiniOptionRow(
+            label = "سرعة اللعب وتثبيت الإطارات (لألعاب كرة القدم):",
+            options = listOf(
+                100 to "تلقائي",
+                90 to "90%",
+                83 to "50Hz",
+                75 to "75%"
+            ),
+            selectedValue = gameSpeedPercent,
+            titleColor = titleColor,
+            chipBgIdle = chipBgIdle,
+            chipBorderIdle = chipBorderIdle,
+            chipTextIdle = chipTextIdle,
+            onSelect = onGameSpeedPercentChange
+        )
+
+        PspMiniOptionRow(
+            label = "دقة محاكي PSP الداخلية:",
+            options = listOf(
+                1 to "1× 272p",
+                2 to "2× HD",
+                3 to "3× FHD",
+                4 to "4×"
+            ),
+            selectedValue = pspResScale,
+            titleColor = titleColor,
+            chipBgIdle = chipBgIdle,
+            chipBorderIdle = chipBorderIdle,
+            chipTextIdle = chipTextIdle,
+            onSelect = onPspResScaleChange
+        )
+
+        PspMiniOptionRow(
+            label = "تخطي الإطارات (Frame Skip):",
+            options = listOf(
+                0 to "0 (ثابت)",
+                1 to "1",
+                2 to "2"
+            ),
+            selectedValue = pspFrameSkip,
+            titleColor = titleColor,
+            chipBgIdle = chipBgIdle,
+            chipBorderIdle = chipBorderIdle,
+            chipTextIdle = chipTextIdle,
+            onSelect = onPspFrameSkipChange
+        )
+
+        PspMiniOptionRow(
+            label = "تنقية الخامات (Anisotropic):",
+            options = listOf(
+                0 to "إيقاف",
+                4 to "4×",
+                8 to "8×",
+                16 to "16×"
+            ),
+            selectedValue = pspAniso,
+            titleColor = titleColor,
+            chipBgIdle = chipBgIdle,
+            chipBorderIdle = chipBorderIdle,
+            chipTextIdle = chipTextIdle,
+            onSelect = onPspAnisoChange
+        )
+
+        PspMiniOptionRow(
+            label = "تكبير خامات PSP (xBRZ):",
+            options = listOf(
+                1 to "إيقاف",
+                2 to "2×",
+                3 to "3×"
+            ),
+            selectedValue = pspTexScale,
+            titleColor = titleColor,
+            chipBgIdle = chipBgIdle,
+            chipBorderIdle = chipBorderIdle,
+            chipTextIdle = chipTextIdle,
+            onSelect = onPspTexScaleChange
+        )
+
+        Text(
+            text = "تُحفظ إعدادات PPSSPP وتُطبق تلقائياً قبل التشغيل دون الحاجة لقائمة المحاكي الداخلية.",
+            fontSize = 9.sp,
+            fontFamily = TajawalFontFamily,
+            color = subColor
         )
     }
 }

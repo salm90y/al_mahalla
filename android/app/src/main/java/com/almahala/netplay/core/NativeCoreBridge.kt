@@ -46,6 +46,7 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeSetMirrorCaptureEnabled(enabled: Boolean)
     external fun nativeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray?
     external fun nativeSetVideoQuality(qualityMode: Int)
+    external fun nativeSetPspOptions(resScale: Int, frameSkip: Int, aniso: Int, texScale: Int)
     external fun nativeGetCoreFps(): Double
     external fun nativeSetFillScreenMode(fill: Boolean)
 fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
@@ -129,6 +130,16 @@ fun safeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int =
     fun safeSetVideoQuality(qualityMode: Int) {
         if (ensureLoaded()) runCatching { nativeSetVideoQuality(qualityMode.coerceIn(0, 2)) }
             .onFailure { Log.e(TAG, "nativeSetVideoQuality failed", it) }
+    }
+    fun safeSetPspOptions(resScale: Int, frameSkip: Int, aniso: Int, texScale: Int) {
+        if (ensureLoaded()) runCatching {
+            nativeSetPspOptions(
+                resScale.coerceIn(0, 4),
+                frameSkip.coerceIn(0, 3),
+                aniso,
+                texScale.coerceIn(1, 3)
+            )
+        }.onFailure { Log.e(TAG, "nativeSetPspOptions failed", it) }
     }
     fun safeGetCoreFps(): Double =
         if (libraryLoaded) runCatching {
