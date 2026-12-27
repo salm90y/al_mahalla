@@ -128,6 +128,8 @@ object YouTubeRoomPlaybackHolder {
         private set
     var lastVideoSizeHeight by mutableIntStateOf(0)
         private set
+    var fullscreenFillMode by mutableStateOf(true)
+        private set
 
     // Room video audio sharing states
     var shareVideoAudioEnabled by mutableStateOf(false)
@@ -865,6 +867,16 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
+    fun setFullscreenFill(enabled: Boolean) {
+        if (fullscreenFillMode == enabled) return
+        fullscreenFillMode = enabled
+        currentTextureView?.let { tv ->
+            if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
+                applyTextureAspectRatio(tv, lastVideoSizeWidth, lastVideoSizeHeight)
+            }
+        }
+    }
+
     fun applyTextureAspectRatio(tv: TextureView, videoWidth: Int, videoHeight: Int) {
         if (videoWidth <= 0 || videoHeight <= 0) return
         val viewWidth = tv.width.toFloat()
@@ -874,13 +886,24 @@ object YouTubeRoomPlaybackHolder {
         val viewAspect = viewWidth / viewHeight
         val scaleX: Float
         val scaleY: Float
-        // Full-bleed centerCrop scaling so there are zero side/top/bottom black margins
-        if (videoAspect > viewAspect) {
-            scaleX = videoAspect / viewAspect
-            scaleY = 1f
+        if (fullscreenFillMode) {
+            // Full-bleed centerCrop scaling so there are zero side/top/bottom black margins
+            if (videoAspect > viewAspect) {
+                scaleX = videoAspect / viewAspect
+                scaleY = 1f
+            } else {
+                scaleX = 1f
+                scaleY = viewAspect / videoAspect
+            }
         } else {
-            scaleX = 1f
-            scaleY = viewAspect / videoAspect
+            // Exact original aspect fit
+            if (videoAspect > viewAspect) {
+                scaleX = 1f
+                scaleY = viewAspect / videoAspect
+            } else {
+                scaleX = videoAspect / viewAspect
+                scaleY = 1f
+            }
         }
         val matrix = Matrix()
         matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)

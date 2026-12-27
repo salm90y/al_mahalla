@@ -47,6 +47,7 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeGrabMirrorFrameRgb565(outDims: IntArray): ByteArray?
     external fun nativeSetVideoQuality(qualityMode: Int)
     external fun nativeGetCoreFps(): Double
+    external fun nativeSetFillScreenMode(fill: Boolean)
 fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
         if (ensureLoaded()) runCatching { nativeSetDirectories(systemPath, savePath) }.getOrElse {
             Log.e(TAG, "nativeSetDirectories failed", it); false
@@ -134,4 +135,8 @@ fun safeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int =
             val fps = nativeGetCoreFps()
             if (fps in 20.0..65.0) fps else 60.0
         }.getOrDefault(60.0) else 60.0
+    fun safeSetFillScreenMode(fill: Boolean) {
+        if (libraryLoaded) runCatching { nativeSetFillScreenMode(fill) }
+            .onFailure { Log.e(TAG, "nativeSetFillScreenMode failed", it) }
+    }
 }

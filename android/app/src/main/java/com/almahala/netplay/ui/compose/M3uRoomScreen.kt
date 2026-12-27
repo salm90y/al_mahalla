@@ -1249,6 +1249,14 @@ fun M3uRoomScreen(
 
     var activeSubTab by remember(roomId) { mutableStateOf(M3uRoomSubTab.PLAYER) }
     var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenPlay by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenFillScreen by remember(roomId) { mutableStateOf(FullscreenHudPrefs.fillScreen(context)) }
+    LaunchedEffect(isFullscreenPlay, isFullscreenFillScreen) {
+        MediaStreamPlaybackHolder.setFullscreenFill(isFullscreenPlay && isFullscreenFillScreen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { MediaStreamPlaybackHolder.setFullscreenFill(false) }
+    }
     var isWebViewMounted by remember(roomId) { mutableStateOf(false) }
     var isRoomDisposed by remember(roomId) { mutableStateOf(false) }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
@@ -1963,6 +1971,7 @@ fun M3uRoomScreen(
 
     BackHandler {
         when {
+            isFullscreenPlay -> isFullscreenPlay = false
             showSubtitleStudio -> showSubtitleStudio = false
             isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             selectedUserId != null -> selectedUserId = null
@@ -1986,21 +1995,55 @@ fun M3uRoomScreen(
                 SharedMediaRoomHeader(roomTitle = roomTitle.ifBlank { "غرفة M3U الخاصة" }, isDark = isDark) { isExitConfirmDialogOpen = true }
                 Spacer(modifier = Modifier.height(4.dp))
 
-                SharedMediaStreamPlayerBox(
-                    roomId = zegoRoomId,
-                    playerHeight = playerHeight,
-                    emptyIcon = Icons.Default.PlaylistPlay,
-                    emptyTitle = "بانتظار تشغيل البث أو اختيار قناة",
-                    emptySubtitle = if (isAdmin) "اختر قناة من القائمة أو حدّث ملف M3U / TS / MP4" else "بانتظار قيام الإدارة بتشغيل القناة أو الفيديو...",
-                    loadingLabel = "جاري تحميل البث المباشر...",
-                    hasPlaybackPermission = hasPlaybackPermission,
-                    isWebViewMounted = isWebViewMounted,
-                    isRoomDisposed = isRoomDisposed,
-                    isDark = isDark,
-                    webViewRefHolder = webViewRefHolder,
-                    textureViewRefHolder = textureViewRefHolder,
-                    enableSubtitles = true
-                )
+                if (!isFullscreenPlay) {
+                    SharedMediaStreamPlayerBox(
+                        roomId = zegoRoomId,
+                        playerHeight = playerHeight,
+                        emptyIcon = Icons.Default.PlaylistPlay,
+                        emptyTitle = "بانتظار تشغيل البث أو اختيار قناة",
+                        emptySubtitle = if (isAdmin) "اختر قناة من القائمة أو حدّث ملف M3U / TS / MP4" else "بانتظار قيام الإدارة بتشغيل القناة أو الفيديو...",
+                        loadingLabel = "جاري تحميل البث المباشر...",
+                        hasPlaybackPermission = hasPlaybackPermission,
+                        isWebViewMounted = isWebViewMounted,
+                        isRoomDisposed = isRoomDisposed,
+                        isDark = isDark,
+                        webViewRefHolder = webViewRefHolder,
+                        textureViewRefHolder = textureViewRefHolder,
+                        enableSubtitles = true
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(playerHeight)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Fullscreen, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(34.dp))
+                    }
+                }
+
+                if (!isCompactChatTyping) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    val isLocalVolMuted = MediaStreamPlaybackHolder.userVolume <= 0.01f
+                    SharedMediaPortraitQuickBar(
+                        isPlaying = isPlaying,
+                        isMuted = isLocalVolMuted,
+                        isExpanded = isPlayerExpanded,
+                        isDark = isDark,
+                        onFullscreenClick = { isFullscreenPlay = true },
+                        onTogglePlayPause = if (hasPlaybackPermission) ({
+                            val next = !isPlaying
+                            MediaStreamPlaybackHolder.setPlaybackPlaying(context, next)
+                            syncSocket.broadcastPlaybackState(next, currentPositionSec)
+                        }) else null,
+                        onToggleMute = {
+                            MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+                        },
+                        onToggleExpand = { isPlayerExpanded = !isPlayerExpanded }
+                    )
+                }
 
                 val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
                 val activeCamCount = roomUsers.count { it.hasCameraActive }
@@ -3073,6 +3116,68 @@ fun M3uRoomScreen(
                     roomInvitedIds.add(friendId)
                     RoomNavState.activeM3uInvitedIds = roomInvitedIds.toList()
                 }
+            }
+        )
+    }
+
+    if (isFullscreenPlay) {
+        val isLocalVolMuted = MediaStreamPlaybackHolder.userVolume <= 0.01f
+        SharedFullscreenLandscapeShell(
+            roomUsers = roomUsers,
+            chatMessages = chatMessages,
+            currentUserId = currentUserId,
+            isLocalTalking = isIntercomTalking,
+            isLocalCameraActive = isCameraActive,
+            isFillScreen = isFullscreenFillScreen,
+            onToggleFillScreen = {
+                val next = !isFullscreenFillScreen
+                isFullscreenFillScreen = next
+                FullscreenHudPrefs.setFillScreen(context, next)
+                MediaStreamPlaybackHolder.setFullscreenFill(next)
+            },
+            onExitFullscreen = { isFullscreenPlay = false },
+            mediaContent = {
+                SharedMediaStreamPlayerBox(
+                    roomId = zegoRoomId,
+                    playerHeight = 0.dp,
+                    emptyIcon = Icons.Default.PlaylistPlay,
+                    emptyTitle = "بانتظار تشغيل البث أو اختيار قناة",
+                    emptySubtitle = "اختر قناة أو فيلماً للعرض بملء الشاشة",
+                    loadingLabel = "جاري تحميل البث المباشر...",
+                    hasPlaybackPermission = hasPlaybackPermission,
+                    isWebViewMounted = isWebViewMounted,
+                    isRoomDisposed = isRoomDisposed,
+                    isDark = true,
+                    webViewRefHolder = webViewRefHolder,
+                    textureViewRefHolder = textureViewRefHolder,
+                    enableSubtitles = true,
+                    isFullscreen = true
+                )
+            },
+            topBarExtraContent = { onInteract ->
+                if (hasPlaybackPermission) {
+                    FullscreenIconChip(
+                        icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "إيقاف مؤقت" else "تشغيل",
+                        active = isPlaying,
+                        onClick = {
+                            onInteract()
+                            val next = !isPlaying
+                            MediaStreamPlaybackHolder.setPlaybackPlaying(context, next)
+                            syncSocket.broadcastPlaybackState(next, currentPositionSec)
+                        }
+                    )
+                }
+                FullscreenIconChip(
+                    icon = if (isLocalVolMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                    contentDescription = if (isLocalVolMuted) "تشغيل الصوت" else "كتم الصوت",
+                    active = isLocalVolMuted,
+                    activeColor = Color(0xFFDC2626),
+                    onClick = {
+                        onInteract()
+                        MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+                    }
+                )
             }
         )
     }

@@ -243,7 +243,7 @@ fun Ps1GamesRoomScreen(
     }
     var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
     var isFullscreenPlay by remember(roomId) { mutableStateOf(false) }
-    var showFullscreenSocialHud by remember(roomId) { mutableStateOf(true) }
+    var isFullscreenFillScreen by remember(roomId) { mutableStateOf(FullscreenHudPrefs.fillScreen(context)) }
     var isRoomDisposed by remember(roomId) { mutableStateOf(false) }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
     var isDownloadCatalogOpen by remember { mutableStateOf(false) }
@@ -324,34 +324,12 @@ fun Ps1GamesRoomScreen(
         runningGameIdRef.set(runningGameId.orEmpty())
     }
 
-    // Auto-rotate to landscape when fullscreen play is active, and cleanly restore portrait on exit/dispose
-    DisposableEffect(isFullscreenPlay, isGameRunning) {
-        val activity = findActivityForOrientation(context)
-        val shouldRotate = isFullscreenPlay && isGameRunning
-        if (shouldRotate && activity != null) {
-            runCatching {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                val win = activity.window
-                if (win != null) {
-                    WindowCompat.getInsetsController(win, win.decorView).apply {
-                        systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                        hide(WindowInsetsCompat.Type.systemBars())
-                    }
-                }
-            }
-            onDispose {
-                runCatching {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    val win = activity.window
-                    if (win != null) {
-                        WindowCompat.getInsetsController(win, win.decorView)
-                            .show(WindowInsetsCompat.Type.systemBars())
-                    }
-                }
-            }
-        } else {
-            onDispose { }
-        }
+    // Sync native fill-screen mode (edge-to-edge zero black sidebars in fullscreen landscape)
+    LaunchedEffect(isFullscreenPlay, isGameRunning, isFullscreenFillScreen) {
+        NativeCoreBridge.safeSetFillScreenMode(isFullscreenPlay && isGameRunning && isFullscreenFillScreen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { NativeCoreBridge.safeSetFillScreenMode(false) }
     }
 
     // Dedicated real-time core-FPS-locked emulation thread (fixes PAL/NTSC 50/60 Hz & eliminates catch-up bursts)
@@ -2692,47 +2670,35 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Fullscreen Game Display with Multi-Console Touch Controller Overlay & Hideable Social HUD
+    // Fullscreen Edge-to-Edge Game Display (unified rotated shell + 5s auto-hide bar + physical-left HUD + persistent gamepad)
     if (isFullscreenPlay && isGameRunning) {
-        Dialog(
-            onDismissRequest = {
-                fullscreenTouchButtons.clear()
-                fullscreenDirectionMask = 0
-                panelTouchMask = 0
-                isFullscreenPlay = false
+        val exitGameFullscreen = {
+            fullscreenTouchButtons.clear()
+            fullscreenDirectionMask = 0
+            panelTouchMask = 0
+            isFullscreenPlay = false
+        }
+        SharedFullscreenLandscapeShell(
+            roomUsers = roomUsers,
+            chatMessages = chatMessages,
+            currentUserId = currentUserId,
+            isLocalTalking = isIntercomTalking,
+            isLocalCameraActive = isCameraActive,
+            isFillScreen = isFullscreenFillScreen,
+            onToggleFillScreen = {
+                val next = !isFullscreenFillScreen
+                isFullscreenFillScreen = next
+                FullscreenHudPrefs.setFillScreen(context, next)
+                NativeCoreBridge.safeSetFillScreenMode(next)
             },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-                securePolicy = AppSettingsManager.composeRoomSecurePolicy()
-            )
-        ) {
-            // Also keep the Dialog window itself fully immersive in landscape
-            val dialogView = LocalView.current
-            DisposableEffect(dialogView) {
-                runCatching {
-                    val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
-                    if (dialogWindow != null) {
-                        WindowCompat.getInsetsController(dialogWindow, dialogWindow.decorView).apply {
-                            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                            hide(WindowInsetsCompat.Type.systemBars())
-                        }
-                    }
-                }
-                onDispose { }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black)
-            ) {
+            onExitFullscreen = exitGameFullscreen,
+            mediaContent = {
                 val mirrorSnap = if (!isHost && !hasExactStateSync) mirrorFrameBitmap else null
                 if (mirrorSnap != null) {
                     Image(
                         bitmap = mirrorSnap,
                         contentDescription = null,
-                        contentScale = ContentScale.Fit,
+                        contentScale = if (isFullscreenFillScreen) ContentScale.FillBounds else ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -2753,118 +2719,48 @@ fun Ps1GamesRoomScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-
-                // Compact translucent top switcher bar (exit + controller switcher + D-pad/Joystick toggle)
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xFF0F172A).copy(alpha = 0.65f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                fullscreenTouchButtons.clear()
-                                fullscreenDirectionMask = 0
-                                panelTouchMask = 0
-                                isFullscreenPlay = false
-                            }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.FullscreenExit, contentDescription = "تصغير", tint = Color.White, modifier = Modifier.size(17.dp))
-                        }
-                    }
-
-                    if (showTouchControls) {
-                        ControllerQuickSwitcherBar(
-                            selectedStyle = controllerStyle,
-                            movementMode = movementMode,
-                            isDark = true,
-                            compact = true,
-                            onSelectStyle = {
-                                controllerStyle = it
-                                GameControlPrefs.setControllerStyle(context, it)
-                            },
-                            onMovementModeChange = {
-                                movementMode = it
-                                GameControlPrefs.setMovementMode(context, it)
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
-
-                    // Toggle fullscreen social HUD (speakers, mini cameras, soft chat)
-                    Surface(
-                        shape = CircleShape,
-                        color = if (showFullscreenSocialHud) Color(0xFF2563EB).copy(alpha = 0.80f) else Color(0xFF0F172A).copy(alpha = 0.65f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable { showFullscreenSocialHud = !showFullscreenSocialHud }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (showFullscreenSocialHud) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                contentDescription = if (showFullscreenSocialHud) "إخفاء المتواجدين والدردشة" else "إظهار المتواجدين والدردشة",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    // Toggle overlay visibility quickly
-                    Surface(
-                        shape = CircleShape,
-                        color = if (showTouchControls) controllerStyle.accentColor.copy(alpha = 0.78f) else Color(0xFF0F172A).copy(alpha = 0.65f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                val next = !showTouchControls
-                                showTouchControls = next
-                                GameControlPrefs.setShowTouch(context, next)
-                                if (!next) {
-                                    fullscreenTouchButtons.clear()
-                                    fullscreenDirectionMask = 0
-                                    panelTouchMask = 0
-                                }
-                            }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Gamepad, contentDescription = "أزرار التحكم", tint = Color.White, modifier = Modifier.size(17.dp))
-                        }
-                    }
-                }
-
-                // Hideable Social HUD on the opposite top corner: voice pills (blue speaking / yellow silent), mini cameras, soft chat
-                AnimatedVisibility(
-                    visible = showFullscreenSocialHud,
-                    enter = fadeIn(animationSpec = tween(220)),
-                    exit = fadeOut(animationSpec = tween(180)),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 46.dp, end = 10.dp)
-                ) {
-                    FullscreenSocialHudOverlay(
-                        roomUsers = roomUsers,
-                        chatMessages = chatMessages,
-                        currentUserId = currentUserId,
-                        isLocalTalking = isIntercomTalking,
-                        isLocalCameraActive = isCameraActive
+            },
+            topBarExtraContent = { onInteract ->
+                if (showTouchControls) {
+                    ControllerQuickSwitcherBar(
+                        selectedStyle = controllerStyle,
+                        movementMode = movementMode,
+                        isDark = true,
+                        compact = true,
+                        onSelectStyle = {
+                            onInteract()
+                            controllerStyle = it
+                            GameControlPrefs.setControllerStyle(context, it)
+                        },
+                        onMovementModeChange = {
+                            onInteract()
+                            movementMode = it
+                            GameControlPrefs.setMovementMode(context, it)
+                        },
+                        modifier = Modifier.weight(1f)
                     )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
                 }
-
+                FullscreenIconChip(
+                    icon = Icons.Default.Gamepad,
+                    contentDescription = "أزرار التحكم",
+                    active = showTouchControls,
+                    activeColor = controllerStyle.accentColor,
+                    onClick = {
+                        onInteract()
+                        val next = !showTouchControls
+                        showTouchControls = next
+                        GameControlPrefs.setShowTouch(context, next)
+                        if (!next) {
+                            fullscreenTouchButtons.clear()
+                            fullscreenDirectionMask = 0
+                            panelTouchMask = 0
+                        }
+                    }
+                )
+            },
+            persistentOverlay = {
                 if (showTouchControls) {
                     MultiConsoleControllerDeck(
                         style = controllerStyle,
@@ -2900,7 +2796,7 @@ fun Ps1GamesRoomScreen(
                     )
                 }
             }
-        }
+        )
     }
 
     // NEARLY FULL-SCREEN GAME STORE OVERLAY (Host / Moderator only — strictly locked for Guests)

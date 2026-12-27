@@ -123,6 +123,8 @@ object MediaStreamPlaybackHolder {
         private set
     var playbackSpeed by mutableFloatStateOf(1.0f)
         private set
+    var fullscreenFillMode by mutableStateOf(false)
+        private set
 
     private fun bumpPlaybackClock() {
         playbackClockRevision = playbackClockRevision + 1
@@ -810,11 +812,26 @@ object MediaStreamPlaybackHolder {
         }
     }
 
+    fun setFullscreenFill(enabled: Boolean) {
+        if (fullscreenFillMode == enabled) return
+        fullscreenFillMode = enabled
+        currentTextureView?.let { tv ->
+            if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
+                applyTextureAspectRatio(tv, lastVideoSizeWidth, lastVideoSizeHeight)
+            }
+        }
+    }
+
     fun applyTextureAspectRatio(tv: TextureView, videoWidth: Int, videoHeight: Int) {
         if (videoWidth <= 0 || videoHeight <= 0) return
         val viewWidth = tv.width.toFloat()
         val viewHeight = tv.height.toFloat()
         if (viewWidth <= 0f || viewHeight <= 0f) return
+        if (fullscreenFillMode) {
+            // Identity transform fills 100% of the rotated screen edge-to-edge without cropping subtitles
+            tv.setTransform(Matrix())
+            return
+        }
         val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
         val viewAspect = viewWidth / viewHeight
         val sx = if (videoAspect > viewAspect) 1f else videoAspect / viewAspect

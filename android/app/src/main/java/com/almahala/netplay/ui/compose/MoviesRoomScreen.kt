@@ -185,6 +185,14 @@ fun MoviesRoomScreen(
     // Sub-tab & UI States
     var activeSubTab by remember(roomId) { mutableStateOf(MoviesRoomSubTab.PLAYER) }
     var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenPlay by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenFillScreen by remember(roomId) { mutableStateOf(FullscreenHudPrefs.fillScreen(context)) }
+    LaunchedEffect(isFullscreenPlay, isFullscreenFillScreen) {
+        MediaStreamPlaybackHolder.setFullscreenFill(isFullscreenPlay && isFullscreenFillScreen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { MediaStreamPlaybackHolder.setFullscreenFill(false) }
+    }
     var isWebViewMounted by remember(roomId) { mutableStateOf(false) }
     var isRoomDisposed by remember(roomId) { mutableStateOf(false) }
     var isExitConfirmDialogOpen by remember { mutableStateOf(false) }
@@ -939,6 +947,7 @@ fun MoviesRoomScreen(
 
     BackHandler {
         when {
+            isFullscreenPlay -> isFullscreenPlay = false
             isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             selectedUserId != null -> selectedUserId = null
             activeSubTab != MoviesRoomSubTab.PLAYER -> activeSubTab = MoviesRoomSubTab.PLAYER
@@ -977,20 +986,50 @@ fun MoviesRoomScreen(
                 SharedMediaRoomHeader(roomTitle = roomTitle, isDark = isDark) { isExitConfirmDialogOpen = true }
                 Spacer(modifier = Modifier.height(4.dp))
 
-                SharedMediaStreamPlayerBox(
-                    roomId = roomId,
-                    playerHeight = playerHeight,
-                    emptyIcon = Icons.Default.Movie,
-                    emptyTitle = "بانتظار اختيار فيلم أو مسلسل",
-                    emptySubtitle = if (hasPlaybackPermission) "اختر أي فيلم من القائمة بالأسفل لبدء المشاهدة المتزامنة" else "بانتظار قيام صاحب الغرفة باختيار الفيلم...",
-                    loadingLabel = "جاري تجهيز بث الفيلم...",
-                    hasPlaybackPermission = hasPlaybackPermission,
-                    isWebViewMounted = isWebViewMounted,
-                    isRoomDisposed = isRoomDisposed,
-                    isDark = isDark,
-                    webViewRefHolder = webViewRefHolder,
-                    textureViewRefHolder = textureViewRefHolder
-                )
+                if (!isFullscreenPlay) {
+                    SharedMediaStreamPlayerBox(
+                        roomId = roomId,
+                        playerHeight = playerHeight,
+                        emptyIcon = Icons.Default.Movie,
+                        emptyTitle = "بانتظار اختيار فيلم أو مسلسل",
+                        emptySubtitle = if (hasPlaybackPermission) "اختر أي فيلم من القائمة بالأسفل لبدء المشاهدة المتزامنة" else "بانتظار قيام صاحب الغرفة باختيار الفيلم...",
+                        loadingLabel = "جاري تجهيز بث الفيلم...",
+                        hasPlaybackPermission = hasPlaybackPermission,
+                        isWebViewMounted = isWebViewMounted,
+                        isRoomDisposed = isRoomDisposed,
+                        isDark = isDark,
+                        webViewRefHolder = webViewRefHolder,
+                        textureViewRefHolder = textureViewRefHolder
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(playerHeight)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Fullscreen, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(34.dp))
+                    }
+                }
+
+                if (!isCompactChatTyping) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    val isLocalVolMuted = MediaStreamPlaybackHolder.userVolume <= 0.01f
+                    SharedMediaPortraitQuickBar(
+                        isPlaying = isPlaying,
+                        isMuted = isLocalVolMuted,
+                        isExpanded = isPlayerExpanded,
+                        isDark = isDark,
+                        onFullscreenClick = { isFullscreenPlay = true },
+                        onTogglePlayPause = if (hasPlaybackPermission) ({ togglePlayback() }) else null,
+                        onToggleMute = {
+                            MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+                        },
+                        onToggleExpand = { isPlayerExpanded = !isPlayerExpanded }
+                    )
+                }
 
                 val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
                 val activeCamCount = roomUsers.count { it.hasCameraActive }
@@ -1496,6 +1535,65 @@ fun MoviesRoomScreen(
             isLoadingInviteFriends = isLoadingInviteFriends,
             invitedFriendIds = invitedFriendIds,
             onDismiss = { isInviteFriendsDialogOpen = false }
+        )
+    }
+
+    if (isFullscreenPlay) {
+        val isLocalVolMuted = MediaStreamPlaybackHolder.userVolume <= 0.01f
+        SharedFullscreenLandscapeShell(
+            roomUsers = roomUsers,
+            chatMessages = chatMessages,
+            currentUserId = currentUserId,
+            isLocalTalking = isIntercomTalking,
+            isLocalCameraActive = isCameraActive,
+            isFillScreen = isFullscreenFillScreen,
+            onToggleFillScreen = {
+                val next = !isFullscreenFillScreen
+                isFullscreenFillScreen = next
+                FullscreenHudPrefs.setFillScreen(context, next)
+                MediaStreamPlaybackHolder.setFullscreenFill(next)
+            },
+            onExitFullscreen = { isFullscreenPlay = false },
+            mediaContent = {
+                SharedMediaStreamPlayerBox(
+                    roomId = roomId,
+                    playerHeight = 0.dp,
+                    emptyIcon = Icons.Default.Movie,
+                    emptyTitle = "بانتظار اختيار فيلم أو مسلسل",
+                    emptySubtitle = "اختر فيلماً لبدء العرض بملء الشاشة",
+                    loadingLabel = "جاري تجهيز بث الفيلم...",
+                    hasPlaybackPermission = hasPlaybackPermission,
+                    isWebViewMounted = isWebViewMounted,
+                    isRoomDisposed = isRoomDisposed,
+                    isDark = true,
+                    webViewRefHolder = webViewRefHolder,
+                    textureViewRefHolder = textureViewRefHolder,
+                    isFullscreen = true
+                )
+            },
+            topBarExtraContent = { onInteract ->
+                if (hasPlaybackPermission) {
+                    FullscreenIconChip(
+                        icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "إيقاف مؤقت" else "تشغيل",
+                        active = isPlaying,
+                        onClick = {
+                            onInteract()
+                            togglePlayback()
+                        }
+                    )
+                }
+                FullscreenIconChip(
+                    icon = if (isLocalVolMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                    contentDescription = if (isLocalVolMuted) "تشغيل الصوت" else "كتم الصوت",
+                    active = isLocalVolMuted,
+                    activeColor = Color(0xFFDC2626),
+                    onClick = {
+                        onInteract()
+                        MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+                    }
+                )
+            }
         )
     }
 }

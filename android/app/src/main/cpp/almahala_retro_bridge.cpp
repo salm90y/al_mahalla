@@ -105,6 +105,7 @@ static float g_core_aspect_ratio = 0.0f;
 static unsigned g_hw_expected_w = 0;
 static unsigned g_hw_expected_h = 0;
 static std::atomic<int> g_video_quality_mode{0}; // 0=Standard, 1=HD Sharp 2x, 2=Ultra Scale2x / High-Res
+static std::atomic<bool> g_fill_screen_mode{false}; // true = edge-to-edge zero black bars in fullscreen landscape
 static std::atomic<bool> g_core_vars_updated{false};
 static std::vector<uint32_t> g_src_rgba_scratch;
 static std::atomic<uint16_t> g_p1_input_mask{0};
@@ -683,15 +684,19 @@ static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
     const float surfAspect = static_cast<float>(surfW) / static_cast<float>(std::max(1, surfH));
     int dstW = surfW;
     int dstH = surfH;
-    if (surfAspect > targetAspect) {
-        dstH = surfH;
-        dstW = std::max(1, std::min(surfW, static_cast<int>(std::lround(static_cast<double>(surfH) * targetAspect))));
-    } else {
-        dstW = surfW;
-        dstH = std::max(1, std::min(surfH, static_cast<int>(std::lround(static_cast<double>(surfW) / targetAspect))));
+    int dstX = 0;
+    int dstY = 0;
+    if (!g_fill_screen_mode.load(std::memory_order_relaxed)) {
+        if (surfAspect > targetAspect) {
+            dstH = surfH;
+            dstW = std::max(1, std::min(surfW, static_cast<int>(std::lround(static_cast<double>(surfH) * targetAspect))));
+        } else {
+            dstW = surfW;
+            dstH = std::max(1, std::min(surfH, static_cast<int>(std::lround(static_cast<double>(surfW) / targetAspect))));
+        }
+        dstX = (surfW - dstW) / 2;
+        dstY = (surfH - dstH) / 2;
     }
-    const int dstX = (surfW - dstW) / 2;
-    const int dstY = (surfH - dstH) / 2;
 
     // Save core GL state completely (works identically on both GLES 2.0 and GLES 3.0)
     GLint prevFbo = 0, prevProg = 0, prevActiveTex = GL_TEXTURE0, prevTex0 = 0, prevArrBuf = 0, prevVao = 0;
@@ -2001,6 +2006,10 @@ JNIEXPORT jdouble JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_native
     const double fps = g_core_fps.load(std::memory_order_relaxed);
     if (fps >= 20.0 && fps <= 65.0) return fps;
     return g_is_psp_core ? 59.94 : 60.0;
+}
+
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetFillScreenMode(JNIEnv *, jobject, jboolean fill) {
+    g_fill_screen_mode.store(fill == JNI_TRUE, std::memory_order_relaxed);
 }
 
 } // extern "C"

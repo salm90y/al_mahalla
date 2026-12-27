@@ -256,6 +256,14 @@ fun YouTubeRoomScreen(
     var unreadChatCount by remember(roomId) { mutableIntStateOf(0) }
     var isSyncConnected by remember(roomId) { mutableStateOf(false) }
     var isPlayerExpanded by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenPlay by remember(roomId) { mutableStateOf(false) }
+    var isFullscreenFillScreen by remember(roomId) { mutableStateOf(FullscreenHudPrefs.fillScreen(context)) }
+    LaunchedEffect(isFullscreenPlay, isFullscreenFillScreen) {
+        YouTubeRoomPlaybackHolder.setFullscreenFill(if (isFullscreenPlay) isFullscreenFillScreen else true)
+    }
+    DisposableEffect(Unit) {
+        onDispose { YouTubeRoomPlaybackHolder.setFullscreenFill(true) }
+    }
     var isSendingImage by remember { mutableStateOf(false) }
     var isSendingAudioNote by remember { mutableStateOf(false) }
     var isRecordingAudioNote by remember { mutableStateOf(false) }
@@ -1908,6 +1916,7 @@ fun YouTubeRoomScreen(
     // System phone Back button / gesture handling
     BackHandler {
         when {
+            isFullscreenPlay -> isFullscreenPlay = false
             isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             selectedUserForPermissions != null -> selectedUserForPermissions = null
             isSearchModalOpen -> isSearchModalOpen = false
@@ -2028,7 +2037,9 @@ fun YouTubeRoomScreen(
                         .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (currentVideo.id.isBlank()) {
+                    if (isFullscreenPlay) {
+                        Icon(Icons.Default.Fullscreen, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(34.dp))
+                    } else if (currentVideo.id.isBlank()) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -2705,7 +2716,7 @@ window.__almahalaEmbedLoaded=true;
 
                     // Strict Passive Touch-Shield Overlay: blocks ALL direct touches/clicks on video surface
                     // Play/Pause/Seek controls are exclusively available in the Room Settings tab
-                    if (currentVideo.id.isNotBlank() && !webViewCrashFallback) {
+                    if (!isFullscreenPlay && currentVideo.id.isNotBlank() && !webViewCrashFallback) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -2719,6 +2730,23 @@ window.__almahalaEmbedLoaded=true;
                                 }
                         )
                     }
+                }
+
+                if (!isKeyboardOpen) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    val isLocalVolMuted = videoVolume <= 0.01f
+                    SharedMediaPortraitQuickBar(
+                        isPlaying = isPlaying,
+                        isMuted = isLocalVolMuted,
+                        isExpanded = isPlayerExpanded,
+                        isDark = isDark,
+                        onFullscreenClick = { isFullscreenPlay = true },
+                        onTogglePlayPause = if (hasPlaybackPermission) ({ togglePlayback() }) else null,
+                        onToggleMute = {
+                            YouTubeRoomPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+                        },
+                        onToggleExpand = { isPlayerExpanded = !isPlayerExpanded }
+                    )
                 }
 
                 // ====================================================
@@ -5957,6 +5985,131 @@ window.__almahalaEmbedLoaded=true;
                 }
             }
         }
+    }
+
+    if (isFullscreenPlay) {
+        val isLocalVolMuted = videoVolume <= 0.01f
+        SharedFullscreenLandscapeShell(
+            roomUsers = roomUsers,
+            chatMessages = chatMessages,
+            currentUserId = currentUserId,
+            isLocalTalking = isIntercomTalking,
+            isLocalCameraActive = isCameraActive,
+            isFillScreen = isFullscreenFillScreen,
+            onToggleFillScreen = {
+                val next = !isFullscreenFillScreen
+                isFullscreenFillScreen = next
+                FullscreenHudPrefs.setFillScreen(context, next)
+                YouTubeRoomPlaybackHolder.setFullscreenFill(next)
+            },
+            onExitFullscreen = { isFullscreenPlay = false },
+            mediaContent = {
+                when {
+                    currentVideo.id.isBlank() -> {
+                        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.SmartDisplay, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(48.dp))
+                        }
+                    }
+                    !useWebViewFallback && resolvedDirectStream != null -> {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    textureViewRefHolder.set(this)
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                            YouTubeRoomPlaybackHolder.onSurfaceTextureAvailable(this@apply, st)
+                                        }
+                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                            YouTubeRoomPlaybackHolder.onSurfaceTextureSizeChanged(this@apply)
+                                        }
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            return YouTubeRoomPlaybackHolder.onSurfaceTextureDestroyed(st)
+                                        }
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                    }
+                                    YouTubeRoomPlaybackHolder.attachTextureView(this)
+                                }
+                            },
+                            update = { tv ->
+                                textureViewRefHolder.set(tv)
+                                YouTubeRoomPlaybackHolder.attachTextureView(tv)
+                            },
+                            onRelease = { tv ->
+                                textureViewRefHolder.compareAndSet(tv, null)
+                                YouTubeRoomPlaybackHolder.detachTextureView(tv)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    isWebViewMounted -> {
+                        AndroidView(
+                            factory = { ctx ->
+                                FrameLayout(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) {}
+                                    webViewRefHolder.set(wv)
+                                    removeAllViews()
+                                    addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                                }
+                            },
+                            update = { container ->
+                                val child = container.getChildAt(0) as? WebView
+                                if (child != null && child.tag != "wv_destroyed") {
+                                    webViewRefHolder.set(child)
+                                    try {
+                                        child.onResume()
+                                        child.resumeTimers()
+                                    } catch (_: Throwable) {}
+                                }
+                            },
+                            onRelease = { container ->
+                                val wv = container.getChildAt(0) as? WebView
+                                if (wv != null) {
+                                    webViewRefHolder.compareAndSet(wv, null)
+                                    YouTubeRoomPlaybackHolder.detachRetainedWebView(wv)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    else -> {
+                        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = Color(0xFF3B82F6), strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+                        }
+                    }
+                }
+            },
+            topBarExtraContent = { onInteract ->
+                if (hasPlaybackPermission) {
+                    FullscreenIconChip(
+                        icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "إيقاف مؤقت" else "تشغيل",
+                        active = isPlaying,
+                        onClick = {
+                            onInteract()
+                            togglePlayback()
+                        }
+                    )
+                }
+                FullscreenIconChip(
+                    icon = if (isLocalVolMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                    contentDescription = if (isLocalVolMuted) "تشغيل الصوت" else "كتم الصوت",
+                    active = isLocalVolMuted,
+                    activeColor = Color(0xFFDC2626),
+                    onClick = {
+                        onInteract()
+                        YouTubeRoomPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+                    }
+                )
+            }
+        )
     }
 }
 
