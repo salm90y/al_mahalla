@@ -1,16 +1,29 @@
-# Al-Mahalla Optimized Proguard & R8 Rules
-# Keep application activities, services, receivers, and application class
+# Al-Mahalla Hardened ProGuard / R8 Rules
+# Full obfuscation & shrinking enabled for app code (com.almahala.netplay.**)
+
+# Keep Android entry points (names referenced by AndroidManifest.xml)
 -keep public class * extends android.app.Activity
 -keep public class * extends android.app.Application
 -keep public class * extends android.app.Service
 -keep public class * extends android.content.BroadcastReceiver
 -keep public class * extends android.content.ContentProvider
 
-# Keep all AlMahala app classes, native bridges and models
--keep class com.almahala.netplay.** { *; }
--keepclassmembers class com.almahala.netplay.** { *; }
+# Explicit @Keep support
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep <fields>;
+    @androidx.annotation.Keep <methods>;
+}
 
-# Keep Serializable and Parcelable models
+# JNI native bridge (matches C++ symbol names in almahala_retro_bridge.cpp)
+-keep class com.almahala.netplay.core.NativeCoreBridge {
+    native <methods>;
+}
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+
+# Serializable, Parcelable, and Enum
 -keepclassmembers class * implements java.io.Serializable {
     static final long serialVersionUID;
     private static final java.io.ObjectStreamField[] serialPersistentFields;
@@ -23,62 +36,37 @@
 -keep class * implements android.os.Parcelable {
     public static final ** CREATOR;
 }
-
-# JNI & Native
--keepclasseswithmembernames class * {
-    native <methods>;
-}
-
-# Keep attributes and annotations for JNI and WebView reflection
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,JavascriptInterface
-
-# Zego Express Video & Audio Calling Engine (Full SDK protection for JNI & R8 Full Mode)
--keep class **.zego.** { *; }
--keepclassmembers class **.zego.** { *; }
--dontwarn **.zego.**
--keep class im.zego.** { *; }
--keepclassmembers class im.zego.** { *; }
--dontwarn im.zego.**
--keep class com.zego.** { *; }
--keepclassmembers class com.zego.** { *; }
--dontwarn com.zego.**
--keep class org.webrtc.** { *; }
--keepclassmembers class org.webrtc.** { *; }
--dontwarn org.webrtc.**
-# Agora RTC Video & Audio Calling Engine (JNI & R8 Full Mode protection)
--keep class io.agora.** { *; }
--keepclassmembers class io.agora.** { *; }
--dontwarn io.agora.**
 -keepclassmembers public class * extends java.lang.Enum {
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
 
-# Android WebView & JavaScript Interface
+# WebView @JavascriptInterface callbacks
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
--keep class android.webkit.** { *; }
--dontwarn android.webkit.**
--keepclassmembers class * extends android.webkit.WebView { public *; }
--keepclassmembers class * extends android.webkit.WebViewClient { public *; }
--keepclassmembers class * extends android.webkit.WebChromeClient { public *; }
+-keepattributes *Annotation*,JavascriptInterface,InnerClasses,EnclosingMethod,Signature
 
-# OkHttp & Coroutines
+# Strip verbose/debug/info logs from release builds
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}
+
+# Agora RTC Video & Audio Calling Engine (JNI protection)
+-keep class io.agora.** { *; }
+-keepclassmembers class io.agora.** { *; }
+-dontwarn io.agora.**
+
+# OkHttp / Coroutines / Coil (allow shrinking & obfuscation; suppress harmless warnings)
 -dontwarn okhttp3.**
 -dontwarn okio.**
--keep class okhttp3.** { *; }
--keep interface okhttp3.** { *; }
 -dontwarn kotlinx.coroutines.**
-
-# Coil Image Loader
--keep class coil.** { *; }
 -dontwarn coil.**
-
-# Jetpack Compose & Material
 -dontwarn androidx.compose.**
--keep class androidx.compose.** { *; }
+-dontwarn org.webrtc.**
 
-# ZXing QR code generation & scanning
+# ZXing QR code core
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**

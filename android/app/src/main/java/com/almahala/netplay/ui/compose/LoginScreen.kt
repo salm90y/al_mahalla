@@ -69,14 +69,18 @@ fun LoginScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val prefs: SharedPreferences = remember {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also {
+            if (it.contains(KEY_SAVED_PASSWORD)) {
+                it.edit().remove(KEY_SAVED_PASSWORD).apply()
+            }
+        }
     }
 
     var username by remember {
         mutableStateOf(prefs.getString(KEY_SAVED_USERNAME, "") ?: "")
     }
     var password by remember {
-        mutableStateOf(prefs.getString(KEY_SAVED_PASSWORD, "") ?: "")
+        mutableStateOf("")
     }
     var isPasswordVisible by remember { mutableStateOf(false) }
     var isRememberMeChecked by remember {
@@ -160,7 +164,7 @@ fun LoginScreen(
             if (isRememberMeChecked) {
                 prefs.edit()
                     .putString(KEY_SAVED_USERNAME, trimmedUser)
-                    .putString(KEY_SAVED_PASSWORD, trimmedPass)
+                    .remove(KEY_SAVED_PASSWORD)
                     .putBoolean(KEY_REMEMBER_ME, true)
                     .apply()
             } else {

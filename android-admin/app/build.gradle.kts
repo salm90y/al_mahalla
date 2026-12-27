@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace = "com.almahala.admin"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.almahala.admin"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 35
         val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
         versionCode = 1 + ciRunNumber
         versionName = "1.0.$ciRunNumber"

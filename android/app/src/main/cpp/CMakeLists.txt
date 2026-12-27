@@ -7,7 +7,7 @@ add_definitions(-D__LIBRETRO__ -DANDROID)
 add_library(almahala_netplay_core SHARED almahala_retro_bridge.cpp netplay_sync.cpp combat3_netplay_protocol.cpp)
 
 target_compile_options(almahala_netplay_core PRIVATE -Oz -fvisibility=hidden -fvisibility-inlines-hidden -fdata-sections -ffunction-sections)
-set_target_properties(almahala_netplay_core PROPERTIES LINK_FLAGS "-Wl,--gc-sections -Wl,--strip-all")
+set_target_properties(almahala_netplay_core PROPERTIES LINK_FLAGS "-Wl,--gc-sections -Wl,--strip-all -Wl,-z,max-page-size=16384")
 
 find_library(log-lib log)
 find_library(android-lib android)

@@ -2340,7 +2340,7 @@ async function signHmacText(text, secret) {
   return btoa(String.fromCharCode(...new Uint8Array(sig))).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 var DEFAULT_ZEGO_APP_ID = 1477087305;
-var DEFAULT_ZEGO_APP_SIGN = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d";
+var DEFAULT_ZEGO_APP_SIGN = "";
 async function getZegoRuntimeConfig(env) {
   let kvCfg = null;
   try {
@@ -3942,7 +3942,6 @@ var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const method = request.method;
-    const jwtSecret = env.JWT_SECRET || "ps1-ahmed1986y-secret-2026";
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
@@ -3960,6 +3959,10 @@ var index_default = {
         ...corsHeaders
       }
     });
+    const jwtSecret = String(env.JWT_SECRET || "").trim();
+    if (jwtSecret.length < 32 && url.pathname !== "/api/health") {
+      return json({ error: "Server JWT_SECRET is not configured" }, 500);
+    }
     async function resolveUserFast(rawKey) {
       const cleanKey = String(rawKey || "").trim().replace(/^@+/, "");
       if (!cleanKey || cleanKey === "null" || cleanKey === "undefined" || cleanKey === "user_me" || cleanKey === "\u0623\u0646\u0627") return null;

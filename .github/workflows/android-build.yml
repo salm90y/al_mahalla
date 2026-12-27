@@ -85,7 +85,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./gradlew :app:assembleModernRelease :app:assembleLegacyRelease --no-daemon --stacktrace
+          ./gradlew :app:assembleModernRelease :app:assembleLegacyRelease :app:bundleModernRelease --no-daemon --stacktrace
 
       - name: Verify Generated APKs
         run: |
@@ -174,5 +174,13 @@ jobs:
         with:
           name: AlMahalla-v1.6.${{ github.run_number }}-Legacy-armeabi-v7a-GalaxyJ6-APK
           path: android/app/build/outputs/apk/legacy/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Google Play AAB Artifact (Modern arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlMahalla-v1.6.${{ github.run_number }}-GooglePlay-AAB
+          path: android/app/build/outputs/bundle/modernRelease/*.aab
           if-no-files-found: error
           retention-days: 14

@@ -2749,7 +2749,7 @@ async function signHmacText(text: string, secret: string): Promise<string> {
 }
 
 const DEFAULT_ZEGO_APP_ID = 1477087305;
-const DEFAULT_ZEGO_APP_SIGN = "29c005b621138958b88eea14c91bd62b2189095171ce962ffe3680974493b41d";
+const DEFAULT_ZEGO_APP_SIGN = "";
 
 async function getZegoRuntimeConfig(env: Env): Promise<{
   appId: number;
@@ -4506,8 +4506,6 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method;
-    const jwtSecret = env.JWT_SECRET || "ps1-ahmed1986y-secret-2026";
-
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
@@ -4528,6 +4526,11 @@ export default {
           ...corsHeaders
         },
       });
+
+    const jwtSecret = String(env.JWT_SECRET || "").trim();
+    if (jwtSecret.length < 32 && url.pathname !== "/api/health") {
+      return json({ error: "Server JWT_SECRET is not configured" }, 500);
+    }
 
     async function resolveUserFast(rawKey: string): Promise<{ id: string; username: string; email?: string; display_name?: string; avatar_url?: string } | null> {
       const cleanKey = String(rawKey || "").trim().replace(/^@+/, "");

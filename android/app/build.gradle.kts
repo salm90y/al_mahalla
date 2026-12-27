@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.almahala.netplay"
-    compileSdk = 34
+    compileSdk = 35
 
     // Auto-detect installed NDK on the environment (e.g. GitHub Actions runner or local SDK)
     val sdkDir = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: ""
@@ -22,7 +22,7 @@ android {
     defaultConfig {
         applicationId = "com.almahala.netplay"
         minSdk = 21
-        targetSdk = 34
+        targetSdk = 35
         val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
         versionCode = 16 + ciRunNumber
         versionName = "1.6.$ciRunNumber"
@@ -132,13 +132,9 @@ android {
             }
         }
         debug {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = false
+            isShrinkResources = false
             signingConfig = signingConfigs.getByName("debug")
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
             ndk {
                 debugSymbolLevel = "NONE"
             }

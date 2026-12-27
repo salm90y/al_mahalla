@@ -32,9 +32,8 @@ jobs:
       - name: Build Worker Bundle
         run: |
           npx --yes esbuild worker/src/index.ts --bundle --outfile=worker.js --platform=browser --target=es2022 --format=esm
-          mkdir -p dist public
+          mkdir -p dist
           cp worker.js dist/worker.bundle.js
-          cp worker.js public/worker.js
 
       - name: Deploy Worker to Cloudflare
         env:
