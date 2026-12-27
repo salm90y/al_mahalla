@@ -1383,7 +1383,19 @@ fun M3uRoomScreen(
         }
         CloudflareClient.fetchM3uRoomLatestWithStatus(context, zegoRoomId) { latest, httpCode ->
             if (isRoomDisposed) return@fetchM3uRoomLatestWithStatus
-            if (httpCode == 403 || httpCode == 404) {
+            if (httpCode == 403) {
+                Toast.makeText(context, "انتهت صلاحية الدخول إلى هذه الغرفة الخاصة", Toast.LENGTH_SHORT).show()
+                exitRoomCleanly()
+                return@fetchM3uRoomLatestWithStatus
+            }
+            if (httpCode == 503) {
+                if (hasInitialTrustedAccess || isAppOwner) {
+                    accessVerified = true
+                    Toast.makeText(context, "الخادم في وضع الحماية المؤقت، تم إبقاء الغرفة مفتوحة", Toast.LENGTH_SHORT).show()
+                    return@fetchM3uRoomLatestWithStatus
+                }
+            }
+            if (httpCode == 404 && !hasInitialTrustedAccess && !isAppOwner) {
                 Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
                 exitRoomCleanly()
                 return@fetchM3uRoomLatestWithStatus
@@ -1422,7 +1434,9 @@ fun M3uRoomScreen(
                         roomInvitedIds.addAll(matched.invitedUserIds)
                         if (matched.streamUrl.isNotBlank()) lastServerStreamUrl = matched.streamUrl.trim()
                         applyParsedPlaylistOrDirect(matched.streamUrl.ifBlank { initialStreamUrl }, matched.m3uContent.ifBlank { initialM3uContent }, matched.currentChannelTitle.ifBlank { matched.title })
-                    } else if (!hasInitialTrustedAccess && !isAppOwner) {
+                    } else if (hasInitialTrustedAccess || isAppOwner) {
+                        accessVerified = true
+                    } else {
                         Toast.makeText(context, "هذه الغرفة متاحة للحسابات المصرح لها أو المدير فقط", Toast.LENGTH_SHORT).show()
                         exitRoomCleanly()
                     }
@@ -1434,15 +1448,29 @@ fun M3uRoomScreen(
     // Live polling sync for M3U rooms (catches Admin-pushed updates + kicks if room ended/deleted or access revoked)
     LaunchedEffect(accessVerified, zegoRoomId) {
         if (!accessVerified || zegoRoomId.isBlank()) return@LaunchedEffect
+        var consecutiveNotFound = 0
         while (!isRoomDisposed) {
             delay(6000)
             CloudflareClient.fetchM3uRoomLatestWithStatus(context, zegoRoomId) { updated, httpCode ->
                 if (isRoomDisposed) return@fetchM3uRoomLatestWithStatus
-                if (httpCode == 403 || httpCode == 404) {
-                    Toast.makeText(context, "انتهت صلاحية الدخول أو تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                if (httpCode == 403) {
+                    Toast.makeText(context, "انتهت صلاحية الدخول إلى هذه الغرفة الخاصة", Toast.LENGTH_SHORT).show()
                     exitRoomCleanly()
                     return@fetchM3uRoomLatestWithStatus
                 }
+                if (httpCode == 503) {
+                    consecutiveNotFound = 0
+                    return@fetchM3uRoomLatestWithStatus
+                }
+                if (httpCode == 404) {
+                    consecutiveNotFound++
+                    if (consecutiveNotFound >= 2 && !isAppOwner) {
+                        Toast.makeText(context, "تم إغلاق الغرفة", Toast.LENGTH_SHORT).show()
+                        exitRoomCleanly()
+                    }
+                    return@fetchM3uRoomLatestWithStatus
+                }
+                consecutiveNotFound = 0
                 if (updated != null) {
                     val isServerHost = updated.hostId.isNotBlank() && userAliases.contains(updated.hostId.trim().lowercase())
                     val hasExplicitInvite = updated.invitedUserIds.any { id ->

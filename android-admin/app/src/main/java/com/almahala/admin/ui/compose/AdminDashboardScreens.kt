@@ -2661,14 +2661,20 @@ private fun SystemSettingsTab(
                     ServerHealthRow("نقطة الاتصال", AdminApiClient.getBaseUrl(context), true, textPrimary, textMuted)
                     val d1StatusText = if (stats?.d1Healthy != false) {
                         "تعمل بكفاءة"
+                    } else if (stats?.r2Healthy != false) {
+                        if (!stats?.d1Error.isNullOrBlank()) {
+                            "درع R2 نشط (تجاوز حصة D1 مؤقتاً) — ${stats?.d1Error}"
+                        } else {
+                            "درع R2 نشط (مزامنة تلقائية مع D1 عند التجديد)"
+                        }
                     } else if (!stats?.d1Error.isNullOrBlank()) {
                         "وضع الطوارئ KV — ${stats?.d1Error}"
                     } else {
                         "وضع الطوارئ KV (مزامنة تلقائية مع D1)"
                     }
                     ServerHealthRow("قاعدة بيانات D1", d1StatusText, stats?.d1Healthy != false, textPrimary, textMuted)
-                    ServerHealthRow("مساحة التخزين R2", if (stats?.r2Healthy != false) "متصلة" else "غير متصلة", stats?.r2Healthy != false, textPrimary, textMuted)
-                    ServerHealthRow("ذاكرة الجلسات KV", if (stats?.kvHealthy != false) "متصلة" else "غير متصلة", stats?.kvHealthy != false, textPrimary, textMuted)
+                    ServerHealthRow("مساحة التخزين R2", if (stats?.r2Healthy != false) "متصلة (درع الحماية نشط)" else "غير متصلة", stats?.r2Healthy != false, textPrimary, textMuted)
+                    ServerHealthRow("ذاكرة الجلسات KV", if (stats?.kvHealthy != false) "متصلة" else "تجاوز الحصة اليومية مؤقتاً", stats?.kvHealthy != false, textPrimary, textMuted)
                 }
             }
         }

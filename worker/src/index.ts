@@ -742,10 +742,26 @@ const isolateAppConfigCache = new Map<string, string>();
 const isolateProxyCookieJarCache = new Map<string, string>();
 let isolateAppConfigTableReady = false;
 let isolateKvPutQuotaExceededUntil = 0;
+let isolateKvGetQuotaExceededUntil = 0;
 
 function isKvQuotaError(err: any): boolean {
   const msg = String(err?.message || err || "").toLowerCase();
-  return msg.includes("limit exceeded") || msg.includes("quota") || msg.includes("kv put") || msg.includes("too many requests");
+  return msg.includes("limit exceeded") || msg.includes("quota") || msg.includes("kv put") || msg.includes("kv get") || msg.includes("too many requests");
+}
+
+async function safeKvGet(env: Env | undefined, key: string): Promise<{ value: string | null; ok: boolean; quotaError: boolean }> {
+  if (!env?.SESSIONS || !key) return { value: null, ok: false, quotaError: false };
+  if (Date.now() < isolateKvGetQuotaExceededUntil) return { value: null, ok: false, quotaError: true };
+  try {
+    const val = await env.SESSIONS.get(key);
+    return { value: val, ok: true, quotaError: false };
+  } catch (err: any) {
+    if (isKvQuotaError(err)) {
+      isolateKvGetQuotaExceededUntil = Date.now() + 5 * 60_000;
+      return { value: null, ok: false, quotaError: true };
+    }
+    return { value: null, ok: false, quotaError: false };
+  }
 }
 
 async function safeKvPut(
@@ -766,6 +782,114 @@ async function safeKvPut(
     }
     return false;
   }
+}
+
+const M3U_ROOMS_R2_KEY = "_state/m3u_rooms.json";
+
+async function readR2M3uRooms(env: Env | undefined, maxAgeMs = 15_000): Promise<any[]> {
+  const data = await readR2JsonState<any[]>(env, M3U_ROOMS_R2_KEY, maxAgeMs);
+  return Array.isArray(data) ? data.filter((r) => r && r.roomId) : [];
+}
+
+async function upsertR2M3uRoom(env: Env | undefined, roomData: any): Promise<boolean> {
+  if (!env?.MEDIA_BUCKET || !roomData?.roomId) return false;
+  try {
+    const list = await readR2M3uRooms(env, 0);
+    const idStr = String(roomData.roomId).trim();
+    const filtered = list.filter((r: any) => String(r?.roomId || "").trim() !== idStr);
+    const next = [roomData, ...filtered].slice(0, 120);
+    return await writeR2JsonState(env, M3U_ROOMS_R2_KEY, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function deleteR2M3uRoom(env: Env | undefined, roomId: string): Promise<boolean> {
+  if (!env?.MEDIA_BUCKET || !roomId) return false;
+  try {
+    const list = await readR2M3uRooms(env, 0);
+    const idStr = String(roomId).trim();
+    const next = list.filter((r: any) => String(r?.roomId || "").trim() !== idStr);
+    if (next.length === list.length) return true;
+    return await writeR2JsonState(env, M3U_ROOMS_R2_KEY, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function lookupUserInR2OrMemory(
+  env: Env | undefined,
+  criteria: {
+    id?: string;
+    username?: string;
+    email?: string | null;
+    provider?: string;
+    sub?: string;
+    isManagerEmail?: boolean;
+  }
+): Promise<{ user: any | null; r2Readable: boolean }> {
+  const idL = String(criteria.id || "").trim().toLowerCase();
+  const unameL = String(criteria.username || "").trim().toLowerCase();
+  const emailL = String(criteria.email || "").trim().toLowerCase();
+  const provL = String(criteria.provider || "").trim().toLowerCase();
+  const subS = String(criteria.sub || "").trim();
+  const isMgr = !!criteria.isManagerEmail || emailL === ADMIN_MANAGER_EMAIL || idL === "u_ahmed_1986" || unameL === "ahmed";
+
+  const matchFromList = (list: any[]): any | null => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    // 1. Exact OAuth provider + sub
+    if (provL && subS) {
+      const hitSub = list.find((u: any) =>
+        u &&
+        String(u.auth_provider || "").trim().toLowerCase() === provL &&
+        String(u.oauth_sub || "").trim() === subS
+      );
+      if (hitSub) return hitSub;
+    }
+    // 2. Exact email (case-insensitive)
+    if (emailL) {
+      const hitEmail = list.find((u: any) => u && String(u.email || "").trim().toLowerCase() === emailL);
+      if (hitEmail) return hitEmail;
+    }
+    // 3. Exact id
+    if (idL) {
+      const hitId = list.find((u: any) => u && String(u.id || "").trim().toLowerCase() === idL);
+      if (hitId) return hitId;
+    }
+    // 4. Exact username
+    if (unameL) {
+      const hitUn = list.find((u: any) => u && String(u.username || "").trim().toLowerCase() === unameL);
+      if (hitUn) return hitUn;
+    }
+    // 5. Manager canonical account
+    if (isMgr) {
+      const hitMgr = list.find((u: any) =>
+        u && (
+          String(u.id || "").trim().toLowerCase() === "u_ahmed_1986" ||
+          String(u.username || "").trim().toLowerCase() === "ahmed" ||
+          String(u.email || "").trim().toLowerCase() === ADMIN_MANAGER_EMAIL
+        )
+      );
+      if (hitMgr) return hitMgr;
+    }
+    return null;
+  };
+
+  let found = matchFromList(isolateLastKnownD1Users);
+  if (!found && isolateUnifiedUsersCache?.users?.length) {
+    found = matchFromList(isolateUnifiedUsersCache.users);
+  }
+  let r2Readable = false;
+  if (env?.MEDIA_BUCKET) {
+    const r2List = await readR2JsonState<any[]>(env, "_state/users_directory.json", 30_000);
+    if (Array.isArray(r2List)) {
+      r2Readable = true;
+      if (!found) {
+        found = matchFromList(r2List);
+      }
+    }
+  }
+  return { user: found ? { ...found } : null, r2Readable };
 }
 
 // ============================================================================
@@ -1959,9 +2083,9 @@ async function ensureAuthenticatedUserPersisted(
 async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean; forceFresh?: boolean }): Promise<{ users: any[]; d1Healthy: boolean; d1Error: string; d1Source: string }> {
   const allowBackfill = options?.allowBackfill === true;
   const forceFresh = options?.forceFresh === true;
-  // 2-minute RAM cache when D1 is healthy (and 60s when serving cached mirror) to protect D1 & KV free quotas
+  // 5-minute RAM cache when D1 is healthy (and 2m when serving cached mirror) to protect D1 & KV free quotas
   if (!forceFresh && !allowBackfill && isolateUnifiedUsersCache && isolateUnifiedUsersCache.users.length > 0) {
-    const maxAge = isolateUnifiedUsersCache.d1Healthy ? 120_000 : 60_000;
+    const maxAge = isolateUnifiedUsersCache.d1Healthy ? 300_000 : 120_000;
     if ((Date.now() - isolateUnifiedUsersCache.ts) < maxAge) {
       return {
         users: isolateUnifiedUsersCache.users,
@@ -2456,7 +2580,17 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     } catch (_) {}
   }
 
-  // Fallback recovery: keep emergency mode anchored to the last known main D1 snapshot (never an isolated empty store)
+  // Fallback recovery: keep emergency mode anchored to R2 State Shield + last known main D1 snapshot (never an isolated empty store)
+  let r2DirAlreadyMerged = false;
+  if (env.MEDIA_BUCKET && (!d1ReadDone || byKey.size <= 1 || forceFresh || allowBackfill)) {
+    const r2Dir = await readR2JsonState<any[]>(env, "_state/users_directory.json", forceFresh ? 0 : 60_000);
+    if (Array.isArray(r2Dir) && r2Dir.length > 0) {
+      previousCachedCount = Math.max(previousCachedCount, r2Dir.length);
+      mergeIntoMap(r2Dir, "kv_dir");
+      r2DirAlreadyMerged = true;
+      if (!d1ReadDone) d1Source = "r2_shield";
+    }
+  }
   if (!d1ReadDone && isolateLastKnownD1Users.length > 0) {
     mergeIntoMap(isolateLastKnownD1Users, "kv_dir");
   }
@@ -2530,7 +2664,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       const missingInD1 = !d1Ids.has(String(u.id).toLowerCase());
       return allowBackfill ? missingInD1 : (missingInD1 && !!u.needs_d1_sync);
     });
-    const maxBackfillBatch = allowBackfill ? 6 : 3;
+    const maxBackfillBatch = allowBackfill ? 15 : 5;
     for (const u of kvMissingForD1.slice(0, maxBackfillBatch)) {
       const syncRes = await upsertUserRowInD1(env.DB, env, u, undefined, false);
       if (syncRes.quotaError) {
@@ -2548,7 +2682,7 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
       const toHealPerms = finalList.filter((u) => {
         const lid = String(u?.id || "").toLowerCase();
         return lid && d1MissingExplicitRoomPerms.has(lid) && explicitRoomPermsMap.get(lid) === true;
-      }).slice(0, 6);
+      }).slice(0, 10);
       for (const u of toHealPerms) {
         try {
           await env.DB.prepare("UPDATE users SET room_permissions = ? WHERE id = ? COLLATE NOCASE")
@@ -2558,8 +2692,8 @@ async function getAllUnifiedUsers(env: Env, options?: { allowBackfill?: boolean;
     }
   }
 
-  // R2 State Shield recovery: if D1/KV returned <= 1 user, merge _state/users_directory.json from R2
-  if (env.MEDIA_BUCKET && (!d1ReadDone || byKey.size <= 1 || forceFresh || allowBackfill)) {
+  // R2 State Shield recovery (skip if already merged above)
+  if (!r2DirAlreadyMerged && env.MEDIA_BUCKET && (!d1ReadDone || byKey.size <= 1 || forceFresh || allowBackfill)) {
     const r2Dir = await readR2JsonState<any[]>(env, "_state/users_directory.json", forceFresh ? 0 : 60_000);
     if (Array.isArray(r2Dir) && r2Dir.length > 0) {
       previousCachedCount = Math.max(previousCachedCount, r2Dir.length);
@@ -3336,9 +3470,10 @@ async function upsertVerifiedOAuthUser(
   const cleanAvatar = params.avatarUrl.trim();
 
   let existingUser: any = null;
-  let d1Available = !!env.DB;
+  let d1Available = !!env.DB && Date.now() >= isolateD1CooldownUntil;
+  let kvLookupHealthy = !!env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil;
 
-  if (env.DB) {
+  if (d1Available && env.DB) {
     const queryOAuthAndEmail = async () => {
       let found = await env.DB!.prepare(
         `SELECT id, username, display_name, email, phone, avatar_url, status, role, is_banned, ban_reason, auth_provider, oauth_sub, password_hash, room_permissions, created_at, last_seen
@@ -3372,6 +3507,11 @@ async function upsertVerifiedOAuthUser(
     } catch (e: any) {
       if (isD1QuotaOrLockError(e)) {
         d1Available = false;
+        if (isD1HardQuotaError(e)) {
+          isolateLastD1Error = String(e?.message || e).slice(0, 180);
+          isolateD1CooldownUntil = Date.now() + 600_000;
+          isolateD1UsersCooldownUntil = isolateD1CooldownUntil;
+        }
       } else if (isD1SchemaColumnError(e)) {
         await ensureAllTables(env.DB, env, true).catch(() => {});
         try {
@@ -3401,20 +3541,41 @@ async function upsertVerifiedOAuthUser(
     }
   }
 
-  // Fallback lookup from KV whenever not found in D1 (e.g., D1 quota exceeded or previously KV-registered)
-  if (!existingUser && env.SESSIONS) {
+  // Fallback lookup from KV whenever not found in D1 (guarded against KV get() quota exhaustion)
+  if (!existingUser && env.SESSIONS && kvLookupHealthy) {
     try {
-      const bySubRaw = await env.SESSIONS.get(`oauth_user:${params.provider}:${params.sub}`);
-      if (bySubRaw) existingUser = JSON.parse(bySubRaw);
-      if (!existingUser && cleanEmail) {
-        const byEmailRaw = await env.SESSIONS.get(`email_user:${cleanEmail}`);
-        if (byEmailRaw) existingUser = JSON.parse(byEmailRaw);
+      const bySubRes = await safeKvGet(env, `oauth_user:${params.provider}:${params.sub}`);
+      if (bySubRes.quotaError) kvLookupHealthy = false;
+      if (bySubRes.value) existingUser = JSON.parse(bySubRes.value);
+      if (!existingUser && cleanEmail && kvLookupHealthy) {
+        const byEmailRes = await safeKvGet(env, `email_user:${cleanEmail}`);
+        if (byEmailRes.quotaError) kvLookupHealthy = false;
+        if (byEmailRes.value) existingUser = JSON.parse(byEmailRes.value);
       }
-      if (!existingUser && isManagerEmail) {
-        const byMgrRaw = await env.SESSIONS.get("user_profile:u_ahmed_1986");
-        if (byMgrRaw) existingUser = JSON.parse(byMgrRaw);
+      if (!existingUser && isManagerEmail && kvLookupHealthy) {
+        const byMgrRes = await safeKvGet(env, "user_profile:u_ahmed_1986");
+        if (byMgrRes.quotaError) kvLookupHealthy = false;
+        if (byMgrRes.value) existingUser = JSON.parse(byMgrRes.value);
       }
     } catch (_) {}
+  }
+
+  // R2 State Shield + in-memory snapshot fallback (prevents treating existing accounts as new when D1 & KV hit daily limits)
+  if (!existingUser) {
+    const r2Lookup = await lookupUserInR2OrMemory(env, {
+      provider: params.provider,
+      sub: params.sub,
+      email: cleanEmail,
+      isManagerEmail
+    });
+    if (r2Lookup.user && r2Lookup.user.password_hash !== "auto_gen") {
+      existingUser = r2Lookup.user;
+    }
+  }
+
+  // Anti-duplicate guard: NEVER mint a brand-new orphan UUID account (is_new=1) when both D1 & KV could not verify existence
+  if (!existingUser && !isManagerEmail && !d1Available && !kvLookupHealthy) {
+    throw new Error("QUOTA_UNAVAILABLE:تعذر التحقق من حسابك الحالي بسبب تجاوز الحصة اليومية المؤقتة لقاعدة البيانات، يرجى المحاولة بعد قليل دون إنشاء حساب جديد");
   }
 
   if (existingUser && Number(existingUser.is_banned || 0) === 1 && !isManagerEmail) {
@@ -4788,8 +4949,22 @@ export default {
       });
       if (kvOverride && isManagerUserIdentity(kvOverride)) return parseRoomPermissions(null, true);
 
+      let r2PermsRow: any = null;
+      if (!d1Row && (!kvOverride || !hasExplicitRoomPermissionsRaw(kvOverride))) {
+        const r2Lookup = await lookupUserInR2OrMemory(env, {
+          id: auth.id,
+          username: auth.username,
+          email: auth.email
+        });
+        if (r2Lookup.user) {
+          r2PermsRow = r2Lookup.user;
+          if (isManagerUserIdentity(r2PermsRow)) return parseRoomPermissions(null, true);
+        }
+      }
+
       const d1HasExplicit = hasExplicitRoomPermissionsRaw(d1Row);
       const kvHasExplicit = hasExplicitRoomPermissionsRaw(kvOverride);
+      const r2HasExplicit = hasExplicitRoomPermissionsRaw(r2PermsRow);
       const d1Ts = Number(d1Row?.admin_updated_at || 0);
       const kvTs = Number(kvOverride?.admin_updated_at || 0);
 
@@ -4799,8 +4974,14 @@ export default {
       if (d1Row && d1HasExplicit) {
         return parseRoomPermissions(d1Row.room_permissions, false);
       }
+      if (r2PermsRow && r2HasExplicit) {
+        return parseRoomPermissions(r2PermsRow.room_permissions, false);
+      }
       if (kvOverride) {
         return parseRoomPermissions(kvOverride.room_permissions, false);
+      }
+      if (r2PermsRow) {
+        return parseRoomPermissions(r2PermsRow.room_permissions, false);
       }
       return parseRoomPermissions(null, false);
     }
@@ -5187,19 +5368,32 @@ export default {
           }
         }
 
-        if (!user && env.SESSIONS) {
+        if (!user && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const mapRaw = await env.SESSIONS.get(`username_map:${lookupKey}`);
-            const mapped = mapRaw ? JSON.parse(mapRaw) : null;
-            if (mapped?.id) {
-              const profRaw = await env.SESSIONS.get(`user_profile:${mapped.id}`);
-              if (profRaw) user = JSON.parse(profRaw);
+            const mapRes = await safeKvGet(env, `username_map:${lookupKey}`);
+            const mapped = mapRes.value ? JSON.parse(mapRes.value) : null;
+            if (mapped?.id && Date.now() >= isolateKvGetQuotaExceededUntil) {
+              const profRes = await safeKvGet(env, `user_profile:${mapped.id}`);
+              if (profRes.value) user = JSON.parse(profRes.value);
             }
-            if (!user && lookupKey.includes("@")) {
-              const emRaw = await env.SESSIONS.get(`email_user:${lookupKey}`);
-              if (emRaw) user = JSON.parse(emRaw);
+            if (!user && lookupKey.includes("@") && Date.now() >= isolateKvGetQuotaExceededUntil) {
+              const emRes = await safeKvGet(env, `email_user:${lookupKey}`);
+              if (emRes.value) user = JSON.parse(emRes.value);
             }
           } catch (_) {}
+        }
+
+        if (!user) {
+          const r2Lookup = await lookupUserInR2OrMemory(env, {
+            username: lookupKey.includes("@") ? undefined : lookupKey,
+            email: lookupKey.includes("@") ? lookupKey : undefined
+          });
+          if (r2Lookup.user) {
+            if (!r2Lookup.user.password_hash) {
+              return json({ error: "قاعدة البيانات الرئيسية في وضع الحماية اليومية المؤقت، يرجى تسجيل الدخول عبر Google أو المحاولة بعد قليل" }, 503);
+            }
+            user = r2Lookup.user;
+          }
         }
 
         if (!user) {
@@ -5351,8 +5545,19 @@ export default {
         }
 
         if (!user) {
+          const r2Lookup = await lookupUserInR2OrMemory(env, {
+            id: auth.id,
+            username: auth.username,
+            email: auth.email
+          });
+          if (r2Lookup.user) {
+            user = r2Lookup.user;
+          }
+        }
+
+        if (!user) {
           await ensureAuthenticatedUserPersisted(env, auth);
-          if (env.DB) {
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               user = await env.DB.prepare("SELECT * FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
                 .bind(auth.id).first<any>();
@@ -5509,7 +5714,9 @@ export default {
           return redirectToApp(`${deepBase}?token=${encodeURIComponent(token)}${isNew ? "&is_new=1" : ""}`);
         } catch (oauthErr: any) {
           const rawMsg = String(oauthErr?.message || "");
-          const msg = rawMsg.startsWith("BANNED:") ? rawMsg.slice(7) : "تعذر تسجيل الدخول عبر Google";
+          const msg = rawMsg.startsWith("BANNED:")
+            ? rawMsg.slice(7)
+            : (rawMsg.startsWith("QUOTA_UNAVAILABLE:") ? rawMsg.slice("QUOTA_UNAVAILABLE:".length) : "تعذر تسجيل الدخول عبر Google");
           return redirectToApp(`${deepBase}?error=${encodeURIComponent(msg)}`);
         }
       }
@@ -5579,16 +5786,24 @@ export default {
           return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent("تعذر قراءة بيانات حساب فيسبوك الموثق")}`);
         }
 
-        const { token, isNew } = await upsertVerifiedOAuthUser(env, jwtSecret, {
-          provider: "facebook",
-          sub: String(fbUser.id),
-          email: fbUser.email ? String(fbUser.email) : null,
-          emailVerified: !!fbUser.email,
-          displayName: String(fbUser.name || `Facebook User`),
-          avatarUrl: String(fbUser.picture?.data?.url || "")
-        });
+        try {
+          const { token, isNew } = await upsertVerifiedOAuthUser(env, jwtSecret, {
+            provider: "facebook",
+            sub: String(fbUser.id),
+            email: fbUser.email ? String(fbUser.email) : null,
+            emailVerified: !!fbUser.email,
+            displayName: String(fbUser.name || `Facebook User`),
+            avatarUrl: String(fbUser.picture?.data?.url || "")
+          });
 
-        return redirectToApp(`almahala://auth/callback?token=${encodeURIComponent(token)}${isNew ? "&is_new=1" : ""}`);
+          return redirectToApp(`almahala://auth/callback?token=${encodeURIComponent(token)}${isNew ? "&is_new=1" : ""}`);
+        } catch (oauthErr: any) {
+          const rawMsg = String(oauthErr?.message || "");
+          const msg = rawMsg.startsWith("BANNED:")
+            ? rawMsg.slice(7)
+            : (rawMsg.startsWith("QUOTA_UNAVAILABLE:") ? rawMsg.slice("QUOTA_UNAVAILABLE:".length) : "تعذر تسجيل الدخول عبر Facebook");
+          return redirectToApp(`almahala://auth/callback?error=${encodeURIComponent(msg)}`);
+        }
       }
 
       // POST /auth/google or /api/auth/google - Strictly requires a genuine Google ID Token verified with Google
@@ -6315,7 +6530,8 @@ export default {
             d1_error: d1Error,
             d1_source: d1Source,
             r2_healthy: !!env.MEDIA_BUCKET,
-            kv_healthy: !!env.SESSIONS,
+            kv_healthy: !!env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil && Date.now() >= isolateKvPutQuotaExceededUntil,
+            storage_mode: d1Healthy ? "d1_primary_r2_shield" : (env.MEDIA_BUCKET ? "r2_shield_active" : (env.SESSIONS ? "kv_fallback" : "degraded")),
             server_time: now
           },
           recent_users: recentUsers
@@ -6423,7 +6639,34 @@ export default {
 
         isolateD1UsersCooldownUntil = 0;
         isolateD1CooldownUntil = 0;
+        isolateKvGetQuotaExceededUntil = 0;
+        isolateKvPutQuotaExceededUntil = 0;
         const unified = await getAllUnifiedUsers(env, { allowBackfill: true, forceFresh: true });
+        let syncedM3uRooms = 0;
+        if (unified.d1Healthy && env.DB && env.MEDIA_BUCKET) {
+          try {
+            await ensureMediaRoomsTable(env.DB).catch(() => {});
+            const r2Rooms = await readR2M3uRooms(env, 0);
+            for (const r of r2Rooms.slice(0, 60)) {
+              if (!r?.roomId) continue;
+              const nowSync = Date.now();
+              await env.DB.prepare(
+                `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+                 VALUES (?, 'm3u', ?, ?, ?, ?, 'PRIVATE', ?, 1, ?, ?)`
+              ).bind(
+                String(r.roomId),
+                String(r.roomCode || ""),
+                String(r.title || "غرفة M3U"),
+                String(r.hostId || ""),
+                String(r.hostName || "مضيف"),
+                JSON.stringify({ ...r, needs_d1_sync: false }),
+                Number(r.createdAt || nowSync),
+                Number(r.lastActive || nowSync)
+              ).run();
+              syncedM3uRooms++;
+            }
+          } catch (_) {}
+        }
         if (!unified.d1Healthy && unified.users.length === 0) {
           return json({ error: "قاعدة البيانات مشغولة مؤقتاً", users: [], d1_healthy: false, d1_error: unified.d1Error, d1_source: unified.d1Source }, 503);
         }
@@ -6431,9 +6674,12 @@ export default {
           success: true,
           total: unified.users.length,
           users: unified.users,
+          synced_m3u_rooms: syncedM3uRooms,
           d1_healthy: unified.d1Healthy,
           d1_error: unified.d1Error,
           d1_source: unified.d1Source,
+          r2_healthy: !!env.MEDIA_BUCKET,
+          kv_healthy: !!env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil && Date.now() >= isolateKvPutQuotaExceededUntil,
           server_time: Date.now()
         });
       }
@@ -16347,7 +16593,7 @@ export default {
       // Private M3U Watch Room creation (Admin/Manager OR authenticated user with M3U room permission)
       if (url.pathname === "/api/m3u/rooms/create" && method === "POST") {
         try {
-          if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) await ensureMediaRoomsTable(env.DB).catch(() => {});
           const auth = await getAuthUser();
           if (!auth) {
             return json({ success: false, error: "يرجى تسجيل الدخول أولاً" }, 401);
@@ -16372,7 +16618,7 @@ export default {
           const codeAlpha = roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
           const now = Date.now();
 
-          const roomData = {
+          const roomData: any = {
             roomId,
             roomCode,
             title,
@@ -16385,24 +16631,36 @@ export default {
             privacyMode: "PRIVATE",
             isLive: true,
             createdAt: now,
-            lastActive: now
+            lastActive: now,
+            needs_d1_sync: false
           };
 
-          if (env.DB) {
+          let d1Saved = false;
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               await env.DB.prepare(
                 `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
                  VALUES (?, 'm3u', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
               ).bind(roomId, roomCode, title, auth.id, roomData.hostName, roomData.privacyMode, JSON.stringify(roomData), now, now).run();
-            } catch (_) {}
+              d1Saved = true;
+            } catch (e: any) {
+              if (isD1HardQuotaError(e)) {
+                isolateLastD1Error = String(e?.message || e).slice(0, 180);
+                isolateD1CooldownUntil = Date.now() + 600_000;
+              }
+            }
           }
+          roomData.needs_d1_sync = !d1Saved;
 
-          if (env.SESSIONS) {
+          // R2 State Shield: always mirror M3U room so rooms survive D1 & KV daily quota exhaustion
+          await upsertR2M3uRoom(env, roomData).catch(() => {});
+
+          if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
             try {
               await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 604800 });
               if (codeAlpha) await safeKvPut(env, `m3u_code:${codeAlpha}`, roomId, { expirationTtl: 604800 });
-              const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
-              const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+              const idxRes = await safeKvGet(env, "m3u_rooms_index_v1");
+              const idxList: string[] = idxRes.value ? JSON.parse(idxRes.value) : [];
               const nextIdx = [roomId, ...idxList.filter((id: string) => id !== roomId)].slice(0, 80);
               await safeKvPut(env, "m3u_rooms_index_v1", JSON.stringify(nextIdx), { expirationTtl: 604800 });
             } catch (_) {}
@@ -16428,7 +16686,7 @@ export default {
       }
 
       if (url.pathname === "/api/m3u/rooms/list" && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) await ensureMediaRoomsTable(env.DB).catch(() => {});
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, rooms: [] }, 401);
@@ -16438,12 +16696,14 @@ export default {
         const aliasesLower = new Set(getIdentityAliases(auth).map(a => a.toLowerCase()));
         const allRooms: any[] = [];
         const seenIds = new Set<string>();
+        let d1ReadOk = false;
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'm3u' ORDER BY last_active DESC LIMIT 80`
             ).all();
+            d1ReadOk = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -16453,19 +16713,56 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            if (isD1HardQuotaError(e)) {
+              isolateLastD1Error = String(e?.message || e).slice(0, 180);
+              isolateD1CooldownUntil = Date.now() + 600_000;
+            }
+          }
         }
 
-        if (env.SESSIONS) {
+        // Merge R2 State Shield (_state/m3u_rooms.json) so rooms stay 100% live during D1 & KV quota limits
+        if (env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2M3uRooms(env, 15_000);
+          for (const r of r2Rooms) {
+            if (!r?.roomId || seenIds.has(r.roomId)) continue;
+            seenIds.add(r.roomId);
+            allRooms.push(r);
+            // Automatically backfill R2-only rooms into D1 once D1 recovers
+            if (d1ReadOk && env.DB && r.needs_d1_sync) {
+              try {
+                const syncedRoom = { ...r, needs_d1_sync: false };
+                await env.DB.prepare(
+                  `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+                   VALUES (?, 'm3u', ?, ?, ?, ?, 'PRIVATE', ?, 1, ?, ?)`
+                ).bind(
+                  String(r.roomId),
+                  String(r.roomCode || ""),
+                  String(r.title || "غرفة M3U"),
+                  String(r.hostId || ""),
+                  String(r.hostName || "مضيف"),
+                  JSON.stringify(syncedRoom),
+                  Number(r.createdAt || Date.now()),
+                  Number(r.lastActive || Date.now())
+                ).run();
+                r.needs_d1_sync = false;
+                await upsertR2M3uRoom(env, syncedRoom).catch(() => {});
+              } catch (_) {}
+            }
+          }
+        }
+
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
-            const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+            const idxRes = await safeKvGet(env, "m3u_rooms_index_v1");
+            const idxList: string[] = idxRes.value ? JSON.parse(idxRes.value) : [];
             for (const rId of idxList) {
               if (!rId || seenIds.has(rId)) continue;
-              const rRaw = await env.SESSIONS.get(`m3u_room:${rId}`);
-              if (rRaw) {
+              const rRes = await safeKvGet(env, `m3u_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) {
                 try {
-                  const parsed = JSON.parse(rRaw);
+                  const parsed = JSON.parse(rRes.value);
                   if (parsed?.roomId && !seenIds.has(parsed.roomId)) {
                     seenIds.add(parsed.roomId);
                     allRooms.push(parsed);
@@ -16474,6 +16771,11 @@ export default {
               }
             }
           } catch (_) {}
+        }
+
+        // Seed R2 mirror once D1 succeeds so future quota hits keep every room intact
+        if (d1ReadOk && env.MEDIA_BUCKET && allRooms.length > 0 && isolateR2StateCache.get(M3U_ROOMS_R2_KEY)?.data == null) {
+          await writeR2JsonState(env, M3U_ROOMS_R2_KEY, allRooms.slice(0, 120)).catch(() => {});
         }
 
         const sanitized = allRooms.map((r: any) => ({
@@ -16503,7 +16805,7 @@ export default {
       }
 
       if (url.pathname === "/api/m3u/rooms/get" && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) await ensureMediaRoomsTable(env.DB).catch(() => {});
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -16515,7 +16817,10 @@ export default {
         const rawCodeDigits = (url.searchParams.get("code") || "").replace(/[^0-9]/g, "");
 
         let foundRoom: any = null;
-        if (env.DB) {
+        let d1Failed = !env.DB || Date.now() < isolateD1CooldownUntil;
+        let kvFailed = !env.SESSIONS || Date.now() < isolateKvGetQuotaExceededUntil;
+
+        if (env.DB && !d1Failed) {
           try {
             let row: any = null;
             if (rawRoomId) {
@@ -16527,27 +16832,51 @@ export default {
               ).bind(rawCode, `M3U${d}`, rawCode).first();
             }
             if (row?.payload_json) foundRoom = JSON.parse(row.payload_json);
-          } catch (_) {}
+          } catch (e: any) {
+            d1Failed = true;
+            if (isD1HardQuotaError(e)) {
+              isolateLastD1Error = String(e?.message || e).slice(0, 180);
+              isolateD1CooldownUntil = Date.now() + 600_000;
+            }
+          }
         }
-        if (!foundRoom && env.SESSIONS) {
+        // R2 State Shield lookup
+        if (!foundRoom && env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2M3uRooms(env, 15_000);
+          if (rawRoomId) {
+            foundRoom = r2Rooms.find((r: any) => String(r?.roomId || "").trim() === rawRoomId) || null;
+          } else if (rawCode) {
+            foundRoom = r2Rooms.find((r: any) => {
+              const cAlpha = String(r?.roomCode || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
+              const cDigits = String(r?.roomCode || "").replace(/[^0-9]/g, "");
+              return cAlpha === rawCode || (rawCodeDigits && cDigits === rawCodeDigits);
+            }) || null;
+          }
+        }
+        if (!foundRoom && env.SESSIONS && !kvFailed) {
           try {
             let targetId = rawRoomId;
             if (!targetId && rawCode) {
-              targetId = (await env.SESSIONS.get(`m3u_code:${rawCode}`))
-                || (rawCodeDigits ? await env.SESSIONS.get(`m3u_code:M3U${rawCodeDigits}`) : null)
-                || "";
+              const c1 = await safeKvGet(env, `m3u_code:${rawCode}`);
+              if (c1.quotaError) kvFailed = true;
+              const c2 = (!c1.value && rawCodeDigits && !kvFailed) ? await safeKvGet(env, `m3u_code:M3U${rawCodeDigits}`) : { value: null, ok: true, quotaError: false };
+              if (c2.quotaError) kvFailed = true;
+              targetId = c1.value || c2.value || "";
             }
-            if (targetId) {
-              const raw = await env.SESSIONS.get(`m3u_room:${targetId}`);
-              if (raw) foundRoom = JSON.parse(raw);
-            } else if (rawCode) {
-              const idxRaw = await env.SESSIONS.get("m3u_rooms_index_v1");
-              const idxList: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+            if (targetId && !kvFailed) {
+              const rRes = await safeKvGet(env, `m3u_room:${targetId}`);
+              if (rRes.quotaError) kvFailed = true;
+              if (rRes.value) foundRoom = JSON.parse(rRes.value);
+            } else if (rawCode && !kvFailed) {
+              const idxRes = await safeKvGet(env, "m3u_rooms_index_v1");
+              if (idxRes.quotaError) kvFailed = true;
+              const idxList: string[] = idxRes.value ? JSON.parse(idxRes.value) : [];
               for (const rId of idxList.slice(0, 60)) {
-                const raw = await env.SESSIONS.get(`m3u_room:${rId}`).catch(() => null);
-                if (!raw) continue;
+                const rRes = await safeKvGet(env, `m3u_room:${rId}`);
+                if (rRes.quotaError) { kvFailed = true; break; }
+                if (!rRes.value) continue;
                 try {
-                  const candidate = JSON.parse(raw);
+                  const candidate = JSON.parse(rRes.value);
                   const cAlpha = String(candidate?.roomCode || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
                   const cDigits = String(candidate?.roomCode || "").replace(/[^0-9]/g, "");
                   if (cAlpha === rawCode || (rawCodeDigits && cDigits === rawCodeDigits)) {
@@ -16557,9 +16886,14 @@ export default {
                 } catch (_) {}
               }
             }
-          } catch (_) {}
+          } catch (_) {
+            kvFailed = true;
+          }
         }
         if (!foundRoom) {
+          if (d1Failed && kvFailed) {
+            return json({ success: false, error: "قاعدة البيانات في وضع الحماية اليومي المؤقت، يرجى إعادة المحاولة", storage_degraded: true }, 503);
+          }
           return json({ success: false, error: "غرفة M3U غير موجودة أو انتهت" }, 404);
         }
 
@@ -16598,19 +16932,26 @@ export default {
           : [];
 
         let existing: any = null;
-        if (env.DB) {
+        let d1FailedMembers = !env.DB || Date.now() < isolateD1CooldownUntil;
+        if (env.DB && !d1FailedMembers) {
           try {
             const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'm3u' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
             if (row?.payload_json) existing = JSON.parse(row.payload_json);
-          } catch (_) {}
+          } catch (_) { d1FailedMembers = true; }
         }
-        if (!existing && env.SESSIONS) {
+        if (!existing && env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2M3uRooms(env, 15_000);
+          existing = r2Rooms.find((r: any) => String(r?.roomId || "").trim() === roomId) || null;
+        }
+        if (!existing && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const raw = await env.SESSIONS.get(`m3u_room:${roomId}`);
-            if (raw) existing = JSON.parse(raw);
+            const rRes = await safeKvGet(env, `m3u_room:${roomId}`);
+            if (rRes.value) existing = JSON.parse(rRes.value);
           } catch (_) {}
         }
-        if (!existing) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        if (!existing) {
+          return json({ success: false, error: d1FailedMembers ? "قاعدة البيانات في وضع الحماية المؤقت" : "الغرفة غير موجودة" }, d1FailedMembers ? 503 : 404);
+        }
 
         const hostLower = String(existing.hostId || "").trim().toLowerCase();
         const isRoomHost = hostLower !== "" && aliasesLower.has(hostLower);
@@ -16629,13 +16970,17 @@ export default {
         existing.privacyMode = "PRIVATE";
         existing.lastActive = now;
 
-        if (env.DB) {
+        let d1UpdatedMembers = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             await env.DB.prepare(`UPDATE media_rooms SET privacy_mode = ?, payload_json = ?, last_active = ? WHERE room_id = ?`)
-              .bind(existing.privacyMode, JSON.stringify(existing), now, roomId).run();
+              .bind(existing.privacyMode, JSON.stringify({ ...existing, needs_d1_sync: false }), now, roomId).run();
+            d1UpdatedMembers = true;
           } catch (_) {}
         }
-        if (env.SESSIONS) {
+        existing.needs_d1_sync = !d1UpdatedMembers;
+        await upsertR2M3uRoom(env, existing).catch(() => {});
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
         }
         for (const invRawId of invitedUserIds) {
@@ -16685,19 +17030,26 @@ export default {
         if (!roomId) return json({ success: false, error: "Missing roomId" }, 400);
 
         let existing: any = null;
-        if (env.DB) {
+        let d1FailedUpdate = !env.DB || Date.now() < isolateD1CooldownUntil;
+        if (env.DB && !d1FailedUpdate) {
           try {
             const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'm3u' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
             if (row?.payload_json) existing = JSON.parse(row.payload_json);
-          } catch (_) {}
+          } catch (_) { d1FailedUpdate = true; }
         }
-        if (!existing && env.SESSIONS) {
+        if (!existing && env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2M3uRooms(env, 15_000);
+          existing = r2Rooms.find((r: any) => String(r?.roomId || "").trim() === roomId) || null;
+        }
+        if (!existing && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const raw = await env.SESSIONS.get(`m3u_room:${roomId}`);
-            if (raw) existing = JSON.parse(raw);
+            const rRes = await safeKvGet(env, `m3u_room:${roomId}`);
+            if (rRes.value) existing = JSON.parse(rRes.value);
           } catch (_) {}
         }
-        if (!existing) return json({ success: false, error: "الغرفة غير موجودة" }, 404);
+        if (!existing) {
+          return json({ success: false, error: d1FailedUpdate ? "قاعدة البيانات في وضع الحماية المؤقت" : "الغرفة غير موجودة" }, d1FailedUpdate ? 503 : 404);
+        }
 
         const hostLower = String(existing.hostId || "").trim().toLowerCase();
         const invited: string[] = Array.isArray(existing.invitedUserIds) ? existing.invitedUserIds : [];
@@ -16722,13 +17074,17 @@ export default {
         }
         existing.lastActive = now;
 
-        if (env.DB) {
+        let d1UpdatedRoom = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             await env.DB.prepare(`UPDATE media_rooms SET title = ?, payload_json = ?, last_active = ? WHERE room_id = ?`)
-              .bind(existing.title || "غرفة M3U", JSON.stringify(existing), now, roomId).run();
+              .bind(existing.title || "غرفة M3U", JSON.stringify({ ...existing, needs_d1_sync: false }), now, roomId).run();
+            d1UpdatedRoom = true;
           } catch (_) {}
         }
-        if (env.SESSIONS) {
+        existing.needs_d1_sync = !d1UpdatedRoom;
+        await upsertR2M3uRoom(env, existing).catch(() => {});
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(existing), { expirationTtl: 604800 }).catch(() => {});
         }
         return json({ success: true, room: existing });
@@ -16764,11 +17120,23 @@ export default {
             }
           } catch (_) {}
         }
-        if (!roomHostId && env.SESSIONS) {
+        if (!roomHostId && env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2M3uRooms(env, 15_000);
+          const rObj = r2Rooms.find((r: any) => String(r?.roomId || "").trim() === roomId);
+          if (rObj) {
+            if (rObj.hostId) roomHostId = String(rObj.hostId);
+            if (!roomCodeToClean && rObj.roomCode) roomCodeToClean = String(rObj.roomCode);
+            for (const uid of (Array.isArray(rObj.invitedUserIds) ? rObj.invitedUserIds : [])) {
+              const norm = String(uid || "").trim().toLowerCase();
+              if (norm && norm !== "*") inviteesToClean.add(norm);
+            }
+          }
+        }
+        if (!roomHostId && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const rRaw = await env.SESSIONS.get(`m3u_room:${roomId}`);
-            if (rRaw) {
-              const rObj = JSON.parse(rRaw);
+            const rRes = await safeKvGet(env, `m3u_room:${roomId}`);
+            if (rRes.value) {
+              const rObj = JSON.parse(rRes.value);
               if (rObj?.hostId) roomHostId = String(rObj.hostId);
               if (!roomCodeToClean && rObj?.roomCode) roomCodeToClean = String(rObj.roomCode);
             }
@@ -16779,7 +17147,9 @@ export default {
           return json({ success: false, error: "غير مصرح" }, 403);
         }
 
-        if (env.DB) {
+        await deleteR2M3uRoom(env, roomId).catch(() => {});
+
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const invRows = await env.DB.prepare(`SELECT DISTINCT invitee_id FROM room_invites WHERE room_id = ?`).bind(roomId).all();
             for (const ir of (invRows.results || []) as any[]) {
@@ -18816,6 +19186,9 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
             kvOk = true;
           } catch (e: any) {
             kvError = String(e?.message || e).slice(0, 220);
+            if (isKvQuotaError(e)) {
+              isolateKvGetQuotaExceededUntil = Date.now() + 5 * 60_000;
+            }
           }
         }
 
@@ -18845,7 +19218,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
 
         return json({
           status: "ok",
-          version: "2026-12-23-r2-shield-v2",
+          version: "2026-12-27-r2-shield-v3",
           d1_bound: d1Bound,
           d1_ok: d1Ok,
           d1_error: d1Error,
