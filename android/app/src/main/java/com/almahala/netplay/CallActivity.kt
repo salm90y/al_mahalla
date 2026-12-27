@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
 import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.LaunchedEffect
@@ -114,6 +115,15 @@ class CallActivity : AppCompatActivity() {
         } catch (_: Throwable) {}
     }
 
+    private fun minimizeCallSafely() {
+        if (isEnding) return
+        isMinimizing = true
+        releaseProximityWakeLock(waitForNoProximity = false)
+        if (!isFinishing && !isDestroyed) {
+            finish()
+        }
+    }
+
     private fun terminateCallSafely() {
         if (isEnding) return
         isEnding = true
@@ -165,6 +175,11 @@ class CallActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                minimizeCallSafely()
+            }
+        })
         AppSettingsManager.applyScreenshotBlock(this, AppSettingsManager.shouldBlockCurrentScreen(this, this))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -323,9 +338,7 @@ class CallActivity : AppCompatActivity() {
                             terminateCallSafely()
                         },
                     onMinimize = {
-                        isMinimizing = true
-                        releaseProximityWakeLock(waitForNoProximity = false)
-                        finish()
+                        minimizeCallSafely()
                     },
                     onToggleMute = { muted ->
                         try {
@@ -415,7 +428,7 @@ class CallActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        terminateCallSafely()
+        minimizeCallSafely()
     }
 
     override fun onDestroy() {
@@ -428,17 +441,22 @@ class CallActivity : AppCompatActivity() {
             return
         }
 
-        val keepAliveMinimized = isMinimizing &&
+        val wasRingingOnly = isRingingOnly || isShowingIncomingUi
+        val keepActiveMinimized = isMinimizing &&
             !isEnding &&
             CallSignalingManager.currentSession != null &&
             CallSignalingManager.callState != CallState.ENDED &&
             CallSignalingManager.callState != CallState.IDLE
+        val keepRingingMinimized = isMinimizing &&
+            !isEnding &&
+            wasRingingOnly &&
+            isIncoming &&
+            CallSignalingManager.globalIncomingCall != null
 
-        if (keepAliveMinimized) {
+        if (keepActiveMinimized || keepRingingMinimized) {
             return
         }
 
-        val wasRingingOnly = isRingingOnly || isShowingIncomingUi
         isRingingOnly = false
         isShowingIncomingUi = false
         isCallActive = false

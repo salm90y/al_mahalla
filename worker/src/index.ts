@@ -817,6 +817,105 @@ async function deleteR2M3uRoom(env: Env | undefined, roomId: string): Promise<bo
   }
 }
 
+function sanitizeR2KeyPart(raw: string): string {
+  return String(raw || "").trim().toLowerCase().replace(/[^a-z0-9@._-]/g, "_").slice(0, 96);
+}
+
+async function readR2ConvStore(env: Env | undefined, alias: string, maxAgeMs = 1_500): Promise<any[]> {
+  const clean = sanitizeR2KeyPart(alias);
+  if (!env?.MEDIA_BUCKET || !clean) return [];
+  const data = await readR2JsonState<any[]>(env, `_state/convs/${clean}.json`, maxAgeMs);
+  return Array.isArray(data) ? data : [];
+}
+
+async function upsertR2ConvStore(env: Env | undefined, alias: string, entry: any, incrementUnread: boolean): Promise<boolean> {
+  const clean = sanitizeR2KeyPart(alias);
+  if (!env?.MEDIA_BUCKET || !clean || !entry) return false;
+  try {
+    const arr = await readR2ConvStore(env, clean, 0);
+    const entryOtherL = String(entry.other_user_id || "").trim().toLowerCase();
+    const entryIdL = String(entry.id || "").trim().toLowerCase();
+    const prev = arr.find((c: any) =>
+      (entryOtherL && String(c?.other_user_id || "").trim().toLowerCase() === entryOtherL) ||
+      (entryIdL && String(c?.id || "").trim().toLowerCase() === entryIdL)
+    );
+    const nextEntry = {
+      ...entry,
+      unread_count: incrementUnread ? (Number(prev?.unread_count || 0) + 1) : 0
+    };
+    const next = arr.filter((c: any) =>
+      (!entryOtherL || String(c?.other_user_id || "").trim().toLowerCase() !== entryOtherL) &&
+      (!entryIdL || String(c?.id || "").trim().toLowerCase() !== entryIdL)
+    );
+    next.unshift(nextEntry);
+    return await writeR2JsonState(env, `_state/convs/${clean}.json`, next.slice(0, 80));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function clearR2ConvUnread(env: Env | undefined, aliases: string[], otherAliases: string[]): Promise<void> {
+  if (!env?.MEDIA_BUCKET || aliases.length === 0 || otherAliases.length === 0) return;
+  const otherSet = new Set(otherAliases.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean));
+  for (const a of aliases.slice(0, 3)) {
+    const clean = sanitizeR2KeyPart(a);
+    if (!clean) continue;
+    try {
+      const arr = await readR2ConvStore(env, clean, 1_500);
+      if (arr.length === 0) continue;
+      let changed = false;
+      const next = arr.map((c: any) => {
+        const oid = String(c?.other_user_id || "").trim().toLowerCase();
+        const oun = String(c?.other_username || "").trim().toLowerCase();
+        if ((oid && otherSet.has(oid)) || (oun && otherSet.has(oun))) {
+          if (Number(c?.unread_count || 0) > 0) {
+            changed = true;
+            return { ...c, unread_count: 0 };
+          }
+        }
+        return c;
+      });
+      if (changed) {
+        await writeR2JsonState(env, `_state/convs/${clean}.json`, next);
+      }
+    } catch (_) {}
+  }
+}
+
+async function readR2CallStatus(env: Env | undefined, roomId: string): Promise<any | null> {
+  const clean = sanitizeR2KeyPart(roomId);
+  if (!env?.MEDIA_BUCKET || !clean) return null;
+  return await readR2JsonState<any>(env, `_state/calls/status_${clean}.json`, 0);
+}
+
+async function writeR2CallStatus(env: Env | undefined, roomId: string, payload: any): Promise<boolean> {
+  const clean = sanitizeR2KeyPart(roomId);
+  if (!env?.MEDIA_BUCKET || !clean) return false;
+  return await writeR2JsonState(env, `_state/calls/status_${clean}.json`, payload);
+}
+
+async function readR2IncomingCall(env: Env | undefined, alias: string): Promise<any | null> {
+  const clean = sanitizeR2KeyPart(alias);
+  if (!env?.MEDIA_BUCKET || !clean) return null;
+  return await readR2JsonState<any>(env, `_state/calls/incoming_${clean}.json`, 0);
+}
+
+async function writeR2IncomingCall(env: Env | undefined, alias: string, callRecord: any): Promise<boolean> {
+  const clean = sanitizeR2KeyPart(alias);
+  if (!env?.MEDIA_BUCKET || !clean) return false;
+  return await writeR2JsonState(env, `_state/calls/incoming_${clean}.json`, callRecord);
+}
+
+async function deleteR2IncomingCall(env: Env | undefined, alias: string): Promise<void> {
+  const clean = sanitizeR2KeyPart(alias);
+  if (!env?.MEDIA_BUCKET || !clean) return;
+  const key = `_state/calls/incoming_${clean}.json`;
+  try {
+    await env.MEDIA_BUCKET.delete(key);
+    isolateR2StateCache.delete(key);
+  } catch (_) {}
+}
+
 async function lookupUserInR2OrMemory(
   env: Env | undefined,
   criteria: {
@@ -1539,10 +1638,11 @@ function buildUserDirMetadata(cleanUser: any) {
 
 async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 8): Promise<Map<string, string>> {
   const result = new Map<string, string>();
-  if (!env?.SESSIONS || keys.length === 0) return result;
+  if (!env?.SESSIONS || keys.length === 0 || Date.now() < isolateKvGetQuotaExceededUntil) return result;
   const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
   let singleReadsUsed = 0;
   for (let i = 0; i < uniqueKeys.length; i += 100) {
+    if (Date.now() < isolateKvGetQuotaExceededUntil) break;
     const chunk = uniqueKeys.slice(i, i + 100);
     if (chunk.length > 1) {
       try {
@@ -1554,13 +1654,21 @@ async function kvBatchGetMap(env: Env, keys: string[], maxSingleReads = 8): Prom
           }
           continue;
         }
-      } catch (_) {}
+      } catch (err: any) {
+        if (isKvQuotaError(err)) {
+          isolateKvGetQuotaExceededUntil = Date.now() + 5 * 60_000;
+          break;
+        }
+      }
     }
     const remainingBudget = Math.max(0, maxSingleReads - singleReadsUsed);
     if (remainingBudget <= 0) break;
     const bounded = chunk.slice(0, remainingBudget);
     singleReadsUsed += bounded.length;
-    const vals = await Promise.all(bounded.map((k) => env.SESSIONS!.get(k).catch(() => null)));
+    const vals = await Promise.all(bounded.map(async (k) => {
+      const r = await safeKvGet(env, k);
+      return r.value;
+    }));
     bounded.forEach((k, idx) => {
       const v = vals[idx];
       if (typeof v === "string" && v) result.set(k, v);
@@ -11324,13 +11432,14 @@ export default {
               }
             } catch (_) {}
           }
-          if (env.SESSIONS) {
+          if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
             for (const sk of sKeys) {
               for (const prefix of [`friends_store:${sk}`, `friends_cache:${sk}`]) {
                 try {
-                  const rawArr = await env.SESSIONS.get(prefix);
-                  if (!rawArr) continue;
-                  const parsedArr = JSON.parse(rawArr);
+                  const res = await safeKvGet(env, prefix);
+                  if (res.quotaError) break;
+                  if (!res.value) continue;
+                  const parsedArr = JSON.parse(res.value);
                   if (Array.isArray(parsedArr)) {
                     const hit = parsedArr.find((f: any) =>
                       rKeys.includes(String(f?.id || "").toLowerCase()) ||
@@ -11342,6 +11451,20 @@ export default {
                     }
                   }
                 } catch (_) {}
+              }
+            }
+          }
+          // R2 Social Graph Shield so accepted friends can keep messaging during D1 & KV quota exhaustion
+          if (env.MEDIA_BUCKET) {
+            for (const sk of sKeys) {
+              const soc = await readR2SocialUser(env, sk).catch(() => ({ friends: [], incoming: [], outgoing: [] }));
+              const hit = soc.friends.find((f: any) =>
+                rKeys.includes(String(f?.id || "").toLowerCase()) ||
+                rKeys.includes(String(f?.username || "").toLowerCase())
+              );
+              if (hit) {
+                if (Number(hit.is_blocked || 0) === 1) return { allowed: false, reason: "لا يمكنك المراسلة بسبب الحظر" };
+                return { allowed: true };
               }
             }
           }
@@ -11424,7 +11547,55 @@ export default {
           }
         }
 
-        // 3. Always mirror message + conversation summary to KV so D1 outages/quotas never hide chats or messages
+        // 3. Always mirror conversation summary to R2 State Shield (_state/convs/) so inbox & notifications stay 100% live during D1 & KV limits
+        const senderAliasesForConv = await getExpandedPresenceAliases(env, senderId, auth?.username || resolvedSender?.username || "", auth?.email || resolvedSender?.email || "");
+        const receiverAliasesForConv = await getExpandedPresenceAliases(env, receiverId, resolvedReceiver?.username || "", resolvedReceiver?.email || "");
+        const senderProfileFallback = (!resolvedSender?.display_name && env.MEDIA_BUCKET)
+          ? (await lookupUserInR2OrMemory(env, { id: senderId, username: auth?.username || "", email: auth?.email || "" })).user
+          : null;
+        const receiverProfileFallback = (!resolvedReceiver?.display_name && env.MEDIA_BUCKET)
+          ? (await lookupUserInR2OrMemory(env, { id: receiverId, username: String(receiver_id || "") })).user
+          : null;
+        const previewTextForInbox = content || `[${type}]`;
+        const senderDisplayForInbox = pickHumanName(resolvedSender?.display_name, senderProfileFallback?.display_name, resolvedSender?.username, senderProfileFallback?.username, auth?.username, senderId);
+        const receiverDisplayForInbox = pickHumanName(resolvedReceiver?.display_name, receiverProfileFallback?.display_name, resolvedReceiver?.username, receiverProfileFallback?.username, receiverId);
+        const senderObjForInbox = {
+          id: canonicalConvId,
+          user1_id: sortedIds[0],
+          user2_id: sortedIds[1],
+          other_user_id: receiverId,
+          other_username: resolvedReceiver?.username || receiverProfileFallback?.username || receiverDisplayForInbox,
+          other_display_name: receiverDisplayForInbox,
+          other_avatar: resolvedReceiver?.avatar_url || receiverProfileFallback?.avatar_url || "",
+          last_message_id: messageId,
+          last_message_text: previewTextForInbox,
+          last_message_at: now,
+          unread_count: 0
+        };
+        const receiverObjForInbox = {
+          id: canonicalConvId,
+          user1_id: sortedIds[0],
+          user2_id: sortedIds[1],
+          other_user_id: senderId,
+          other_username: resolvedSender?.username || senderProfileFallback?.username || auth?.username || senderDisplayForInbox,
+          other_display_name: senderDisplayForInbox,
+          other_avatar: resolvedSender?.avatar_url || senderProfileFallback?.avatar_url || "",
+          last_message_id: messageId,
+          last_message_text: previewTextForInbox,
+          last_message_at: now,
+          unread_count: 1
+        };
+
+        if (env.MEDIA_BUCKET) {
+          const senderR2Keys = senderAliasesForConv.slice(0, 2);
+          const receiverR2Keys = receiverAliasesForConv.slice(0, 2);
+          await Promise.all([
+            ...senderR2Keys.map((sa) => upsertR2ConvStore(env, sa, senderObjForInbox, false).catch(() => {})),
+            ...receiverR2Keys.map((ra) => upsertR2ConvStore(env, ra, receiverObjForInbox, true).catch(() => {}))
+          ]);
+        }
+
+        // 4. Always mirror message + conversation summary to KV when KV is healthy
         let kvSaved = false;
         if (env.SESSIONS) {
           try {
@@ -11436,40 +11607,8 @@ export default {
 
             const syncConvStoreKv = async () => {
               try {
-                const senderAliases = await getExpandedPresenceAliases(env, senderId, auth?.username || resolvedSender?.username || "", auth?.email || resolvedSender?.email || "");
-                const receiverAliases = await getExpandedPresenceAliases(env, receiverId, resolvedReceiver?.username || "", resolvedReceiver?.email || "");
-                const previewText = content || `[${type}]`;
-                const senderDisplay = pickHumanName(resolvedSender?.display_name, resolvedSender?.username, auth?.username, senderId);
-                const receiverDisplay = pickHumanName(resolvedReceiver?.display_name, resolvedReceiver?.username, receiverId);
-
-                const senderObj = {
-                  id: canonicalConvId,
-                  user1_id: sortedIds[0],
-                  user2_id: sortedIds[1],
-                  other_user_id: receiverId,
-                  other_username: resolvedReceiver?.username || receiverDisplay,
-                  other_display_name: receiverDisplay,
-                  other_avatar: resolvedReceiver?.avatar_url || "",
-                  last_message_id: messageId,
-                  last_message_text: previewText,
-                  last_message_at: now,
-                  unread_count: 0
-                };
-                const receiverObj = {
-                  id: canonicalConvId,
-                  user1_id: sortedIds[0],
-                  user2_id: sortedIds[1],
-                  other_user_id: senderId,
-                  other_username: resolvedSender?.username || auth?.username || senderDisplay,
-                  other_display_name: senderDisplay,
-                  other_avatar: resolvedSender?.avatar_url || "",
-                  last_message_id: messageId,
-                  last_message_text: previewText,
-                  last_message_at: now,
-                  unread_count: 1
-                };
-                const senderKey = senderAliases[0] ? `conv_store:${senderAliases[0]}` : "";
-                const receiverKey = receiverAliases[0] ? `conv_store:${receiverAliases[0]}` : "";
+                const senderKey = senderAliasesForConv[0] ? `conv_store:${senderAliasesForConv[0]}` : "";
+                const receiverKey = receiverAliasesForConv[0] ? `conv_store:${receiverAliasesForConv[0]}` : "";
                 const existingConvMap = await kvBatchGetMap(env, [senderKey, receiverKey].filter(Boolean), 4);
 
                 const upsertConvKv = async (key: string, entry: any, incrementUnread: boolean) => {
@@ -11491,11 +11630,11 @@ export default {
                   next.unshift(nextEntry);
                   await safeKvPut(env, key, JSON.stringify(next.slice(0, 80))).catch(() => {});
                 };
-                for (const sa of senderAliases) isolateLastConvCacheSig.delete(sa);
-                for (const ra of receiverAliases) isolateLastConvCacheSig.delete(ra);
+                for (const sa of senderAliasesForConv) isolateLastConvCacheSig.delete(sa);
+                for (const ra of receiverAliasesForConv) isolateLastConvCacheSig.delete(ra);
                 await Promise.all([
-                  upsertConvKv(senderKey, senderObj, false),
-                  upsertConvKv(receiverKey, receiverObj, true)
+                  upsertConvKv(senderKey, senderObjForInbox, false),
+                  upsertConvKv(receiverKey, receiverObjForInbox, true)
                 ]);
               } catch (_) {}
             };
@@ -12141,6 +12280,11 @@ export default {
           .sort((a, b) => (a.created_at || 0) - (b.created_at || 0))
           .slice(-limit);
 
+        // Reset unread count in R2 conversation summary when user opens the chat
+        if (env.MEDIA_BUCKET && otherAliases.length > 0 && myIdentifiers.length > 0) {
+          ctx.waitUntil(clearR2ConvUnread(env, myIdentifiers, otherAliases).catch(() => {}));
+        }
+
         // Only issue UPDATE if there are actual unread messages for current user
         const hasUnread = finalMessages.some(
           (m) => Number(m.is_read || 0) === 0 && myIdentifiers.includes(String(m.receiver_id || "").toLowerCase())
@@ -12168,20 +12312,26 @@ export default {
         const auth = await getAuthUser();
         const body = await request.json<any>();
         const senderId = auth?.id || body.caller_id || request.headers.get("x-user-id") || "user_me";
-        if (env.SESSIONS && String(senderId).toLowerCase() !== "u_ahmed_1986") {
-          const banReason = await env.SESSIONS.get(`banned_user:${String(senderId).toLowerCase()}`).catch(() => null);
-          if (banReason) return json({ error: banReason }, 403);
+        if (env.SESSIONS && String(senderId).toLowerCase() !== "u_ahmed_1986" && Date.now() >= isolateKvGetQuotaExceededUntil) {
+          const banRes = await safeKvGet(env, `banned_user:${String(senderId).toLowerCase()}`);
+          if (banRes.value) return json({ error: banRes.value }, 403);
         }
         const resolvedCaller = await resolveUserFast(String(senderId)).catch(() => null);
         let callerDisplayName = pickHumanName(body.caller_name, auth?.username, resolvedCaller?.username, senderId);
-        if (env.SESSIONS && resolvedCaller?.id) {
+        if (env.SESSIONS && resolvedCaller?.id && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const pRaw = await env.SESSIONS.get(`user_profile:${resolvedCaller.id}`);
-            if (pRaw) {
-              const p = JSON.parse(pRaw);
+            const pRes = await safeKvGet(env, `user_profile:${resolvedCaller.id}`);
+            if (pRes.value) {
+              const p = JSON.parse(pRes.value);
               callerDisplayName = pickHumanName(p?.display_name, p?.username, callerDisplayName);
             }
           } catch (_) {}
+        }
+        if (env.MEDIA_BUCKET && (callerDisplayName === senderId || !resolvedCaller)) {
+          const r2Caller = (await lookupUserInR2OrMemory(env, { id: String(senderId), username: auth?.username || "" })).user;
+          if (r2Caller) {
+            callerDisplayName = pickHumanName(body.caller_name, r2Caller.display_name, r2Caller.username, callerDisplayName);
+          }
         }
         const senderName = callerDisplayName;
         let receiverId = String(body.receiver_id || "").trim().toLowerCase();
@@ -12238,13 +12388,14 @@ export default {
                 }
               } catch (_) {}
             }
-            if (env.SESSIONS) {
+            if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
               for (const sk of sKeys) {
                 for (const prefix of [`friends_store:${sk}`, `friends_cache:${sk}`]) {
                   try {
-                    const rawArr = await env.SESSIONS.get(prefix);
-                    if (!rawArr) continue;
-                    const parsedArr = JSON.parse(rawArr);
+                    const res = await safeKvGet(env, prefix);
+                    if (res.quotaError) break;
+                    if (!res.value) continue;
+                    const parsedArr = JSON.parse(res.value);
                     if (Array.isArray(parsedArr)) {
                       const hit = parsedArr.find((f: any) =>
                         rKeys.includes(String(f?.id || "").toLowerCase()) ||
@@ -12256,6 +12407,20 @@ export default {
                       }
                     }
                   } catch (_) {}
+                }
+              }
+            }
+            // R2 Social Graph Shield so accepted friends can keep calling during D1 & KV quota exhaustion
+            if (env.MEDIA_BUCKET) {
+              for (const sk of sKeys) {
+                const soc = await readR2SocialUser(env, sk).catch(() => ({ friends: [], incoming: [], outgoing: [] }));
+                const hit = soc.friends.find((f: any) =>
+                  rKeys.includes(String(f?.id || "").toLowerCase()) ||
+                  rKeys.includes(String(f?.username || "").toLowerCase())
+                );
+                if (hit) {
+                  if (Number(hit.is_blocked || 0) === 1) return { allowed: false, reason: "لا يمكنك الاتصال بسبب الحظر" };
+                  return { allowed: true };
                 }
               }
             }
@@ -12311,6 +12476,14 @@ export default {
           }
         }
 
+        // Check R2 call status guard so ended/declined calls never re-ring when D1 & KV are over quota
+        if (signalType === "call_init" && env.MEDIA_BUCKET && roomId) {
+          const r2St = await readR2CallStatus(env, roomId).catch(() => null);
+          if (r2St && (r2St.status === "ended" || r2St.status === "declined" || r2St.status === "connected")) {
+            return json({ success: true, room_id: roomId, skipped: true });
+          }
+        }
+
         const mappedStatus = signalType === "call_init"
           ? "calling"
           : (signalType === "call_ringing"
@@ -12332,9 +12505,53 @@ export default {
           created_at: now
         };
 
+        // Always persist call signaling in R2 State Shield (_state/calls/) so incoming calls ring live even when D1 & KV hit daily limits
+        if (env.MEDIA_BUCKET && roomId) {
+          try {
+            const r2StatusPayload = {
+              room_id: roomId,
+              caller_id: senderId,
+              caller_name: senderName,
+              caller_avatar: callRecord.caller_avatar,
+              receiver_id: receiverId,
+              is_video: isVideo,
+              status: mappedStatus,
+              duration: extra || "",
+              created_at: now,
+              updated_at: now
+            };
+            const targetAliases = new Set<string>(receiverAliases);
+            if (signalType === "call_init") {
+              for (const ca of callerAliasSet) targetAliases.delete(ca);
+              await Promise.all([
+                writeR2CallStatus(env, roomId, r2StatusPayload),
+                ...Array.from(targetAliases).slice(0, 4).map((a) => writeR2IncomingCall(env, a, callRecord))
+              ]);
+            } else if (signalType === "call_ringing") {
+              const prevSt = await readR2CallStatus(env, roomId).catch(() => null);
+              if (!prevSt || prevSt.status === "calling") {
+                await writeR2CallStatus(env, roomId, { ...(prevSt || r2StatusPayload), status: "ringing", updated_at: now });
+              }
+            } else {
+              const prevSt = await readR2CallStatus(env, roomId).catch(() => null);
+              if (prevSt?.caller_id) {
+                for (const a of await getExpandedPresenceAliases(env, String(prevSt.caller_id))) targetAliases.add(a);
+              }
+              if (prevSt?.receiver_id) {
+                for (const a of await getExpandedPresenceAliases(env, String(prevSt.receiver_id))) targetAliases.add(a);
+              }
+              for (const a of callerAliases) targetAliases.add(a);
+              await Promise.all([
+                writeR2CallStatus(env, roomId, { ...(prevSt || r2StatusPayload), status: mappedStatus, duration: extra || prevSt?.duration || "", updated_at: now }),
+                ...Array.from(targetAliases).slice(0, 6).map((a) => deleteR2IncomingCall(env, a))
+              ]);
+            }
+          } catch (_) {}
+        }
+
         if (env.SESSIONS) {
           try {
-            if (roomId) {
+            if (roomId && Date.now() >= isolateKvPutQuotaExceededUntil) {
               if (signalType === "call_declined" || signalType === "call_ended") {
                 await safeKvPut(env, `ended_call:${roomId}`, signalType, { expirationTtl: 180 }).catch(() => {});
               }
@@ -12353,7 +12570,7 @@ export default {
               }
             } else if (signalType === "call_accepted" || signalType === "call_declined" || signalType === "call_ended") {
               await addAliases(String(senderId), senderName);
-              if (env.DB && roomId) {
+              if (env.DB && roomId && Date.now() >= isolateD1CooldownUntil) {
                 try {
                   const row: any = await env.DB.prepare("SELECT caller_id, receiver_id FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
                   if (row) {
@@ -12430,23 +12647,24 @@ export default {
           return c.length > 0 && myIdSet.has(c);
         };
 
-        // 1. Check KV FIRST while validating against ended_call / active_call_status / self-caller
-        if (myIdentifiers.length > 0 && env.SESSIONS) {
+        // 1. Check KV FIRST (only when KV get() quota is healthy)
+        if (myIdentifiers.length > 0 && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           for (const ident of myIdentifiers) {
             try {
-              const kvCallRaw = await env.SESSIONS.get(`incoming_call:${ident}`);
-              if (kvCallRaw) {
-                const kvCall = JSON.parse(kvCallRaw);
+              const kvRes = await safeKvGet(env, `incoming_call:${ident}`);
+              if (kvRes.quotaError) break;
+              if (kvRes.value) {
+                const kvCall = JSON.parse(kvRes.value);
                 if (kvCall && isSelfCallerId(kvCall.caller_id)) {
                   await env.SESSIONS.delete(`incoming_call:${ident}`).catch(() => {});
                   continue;
                 }
                 if (kvCall && kvCall.room_id) {
-                  const [endedFlag, liveSt] = await Promise.all([
-                    env.SESSIONS.get(`ended_call:${kvCall.room_id}`).catch(() => null),
-                    env.SESSIONS.get(`active_call_status:${kvCall.room_id}`).catch(() => null)
+                  const [endedRes, liveRes] = await Promise.all([
+                    safeKvGet(env, `ended_call:${kvCall.room_id}`),
+                    safeKvGet(env, `active_call_status:${kvCall.room_id}`)
                   ]);
-                  if (endedFlag || liveSt === "ended" || liveSt === "declined" || liveSt === "connected") {
+                  if (endedRes.value || liveRes.value === "ended" || liveRes.value === "declined" || liveRes.value === "connected") {
                     await env.SESSIONS.delete(`incoming_call:${ident}`).catch(() => {});
                     continue;
                   }
@@ -12459,10 +12677,33 @@ export default {
           }
         }
 
-        // 2. Fallback to D1 cleanly (3.5s throttle per user when KV misses across POPs)
+        // 2. Check R2 State Shield (_state/calls/incoming_*.json) — strongly consistent & instant even when D1 & KV are over daily quota!
+        if (myIdentifiers.length > 0 && env.MEDIA_BUCKET) {
+          for (const ident of myIdentifiers.slice(0, 4)) {
+            try {
+              const r2Call = await readR2IncomingCall(env, ident);
+              if (!r2Call || !r2Call.room_id) continue;
+              const ageMs = now - Number(r2Call.created_at || 0);
+              if (isSelfCallerId(r2Call.caller_id) || ageMs >= 55000) {
+                await deleteR2IncomingCall(env, ident);
+                continue;
+              }
+              const r2St = await readR2CallStatus(env, String(r2Call.room_id));
+              if (r2St && (r2St.status === "ended" || r2St.status === "declined" || r2St.status === "connected")) {
+                await deleteR2IncomingCall(env, ident);
+                continue;
+              }
+              if (r2Call.status === "calling" || r2Call.status === "ringing") {
+                return json({ has_incoming_call: true, call: r2Call });
+              }
+            } catch (_) {}
+          }
+        }
+
+        // 3. Fallback to D1 cleanly (3.5s throttle per user when KV/R2 miss)
         const throttleKey = myIdentifiers[0] || "anon";
         const lastD1Check = isolateIncomingCallD1Check.get(throttleKey) || 0;
-        if (myIdentifiers.length > 0 && env.DB && (now - lastD1Check > 3_500)) {
+        if (myIdentifiers.length > 0 && env.DB && Date.now() >= isolateD1CooldownUntil && (now - lastD1Check > 3_500)) {
           isolateIncomingCallD1Check.set(throttleKey, now);
           try {
             const recvClause = myIdentifiers.map(() => 'receiver_id = ? COLLATE NOCASE').join(' OR ');
@@ -12477,13 +12718,8 @@ export default {
             ).bind(...myIdentifiers, ...myIdentifiers, now - 55000).first<any>();
 
             if (res && !isSelfCallerId(res.caller_id)) {
-              const [endedFlag, liveSt] = env.SESSIONS
-                ? await Promise.all([
-                    env.SESSIONS.get(`ended_call:${res.room_id}`).catch(() => null),
-                    env.SESSIONS.get(`active_call_status:${res.room_id}`).catch(() => null)
-                  ])
-                : [null, null];
-              if (!endedFlag && liveSt !== "ended" && liveSt !== "declined" && liveSt !== "connected") {
+              const r2St = env.MEDIA_BUCKET ? await readR2CallStatus(env, String(res.room_id)).catch(() => null) : null;
+              if (!r2St || (r2St.status !== "ended" && r2St.status !== "declined" && r2St.status !== "connected")) {
                 const callObj = {
                   room_id: res.room_id,
                   caller_id: res.caller_id,
@@ -12496,18 +12732,25 @@ export default {
                 return json({ has_incoming_call: true, call: callObj });
               }
             }
-          } catch (_) {}
+          } catch (e: any) {
+            if (isD1HardQuotaError(e)) {
+              isolateLastD1Error = String(e?.message || e).slice(0, 180);
+              isolateD1CooldownUntil = Date.now() + 600_000;
+            }
+          }
         }
         return json({ has_incoming_call: false });
       }
 
       if (url.pathname === "/calls/status" && method === "GET") {
         const roomId = url.searchParams.get("room_id") || "";
-        if (env.SESSIONS && roomId) {
-          const [endedFlag, liveSt] = await Promise.all([
-            env.SESSIONS.get(`ended_call:${roomId}`).catch(() => null),
-            env.SESSIONS.get(`active_call_status:${roomId}`).catch(() => null)
+        if (env.SESSIONS && roomId && Date.now() >= isolateKvGetQuotaExceededUntil) {
+          const [endedRes, liveRes] = await Promise.all([
+            safeKvGet(env, `ended_call:${roomId}`),
+            safeKvGet(env, `active_call_status:${roomId}`)
           ]);
+          const endedFlag = endedRes.value;
+          const liveSt = liveRes.value;
           if (endedFlag === "call_declined" || endedFlag === "decline" || liveSt === "declined") {
             return json({ success: true, status: "declined" });
           }
@@ -12521,7 +12764,13 @@ export default {
             return json({ success: true, status: "ringing" });
           }
         }
-        if (env.DB && roomId) {
+        if (env.MEDIA_BUCKET && roomId) {
+          const r2St = await readR2CallStatus(env, roomId).catch(() => null);
+          if (r2St?.status) {
+            return json({ success: true, status: String(r2St.status), call: r2St });
+          }
+        }
+        if (env.DB && roomId && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res: any = await env.DB.prepare("SELECT * FROM active_calls WHERE room_id = ? LIMIT 1").bind(roomId).first();
             if (res) {
@@ -12546,16 +12795,41 @@ export default {
         const reqUid = String(auth?.id || request.headers.get("x-user-id") || "").trim();
         const reqUname = String(auth?.username || request.headers.get("x-user-name") || "").trim();
         let callRow: any = null;
-        if (env.DB && room_id) {
+        if (env.DB && room_id && Date.now() >= isolateD1CooldownUntil) {
           try {
             callRow = await env.DB.prepare("SELECT caller_id, receiver_id, status FROM active_calls WHERE room_id = ? LIMIT 1").bind(room_id).first();
           } catch (_) {}
         }
 
-        if (env.SESSIONS && room_id) {
+        // Always update R2 State Shield (_state/calls/) so call status & ring dismissal work cleanly during D1 & KV quota limits
+        if (env.MEDIA_BUCKET && room_id) {
+          try {
+            const prevR2 = await readR2CallStatus(env, String(room_id)).catch(() => null);
+            if (!callRow && prevR2) callRow = prevR2;
+            if (action === "ringing") {
+              if (!prevR2 || prevR2.status === "calling") {
+                await writeR2CallStatus(env, String(room_id), { ...(prevR2 || { room_id }), status: "ringing", updated_at: now });
+              }
+            } else {
+              await writeR2CallStatus(env, String(room_id), { ...(prevR2 || { room_id }), status: newStatus, duration, updated_at: now });
+              const delAliases = new Set<string>();
+              const addR2Del = async (uid: string, uname = "", email = "") => {
+                if (!uid && !uname && !email) return;
+                const list = await getExpandedPresenceAliases(env, uid, uname, email);
+                for (const a of list) delAliases.add(a);
+              };
+              await addR2Del(reqUid, reqUname, auth?.email || "");
+              if (callRow?.caller_id) await addR2Del(String(callRow.caller_id));
+              if (callRow?.receiver_id) await addR2Del(String(callRow.receiver_id));
+              await Promise.all(Array.from(delAliases).slice(0, 6).map((a) => deleteR2IncomingCall(env, a)));
+            }
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS && room_id && Date.now() >= isolateKvPutQuotaExceededUntil) {
           if (action === "ringing") {
-            const curSt = await env.SESSIONS.get(`active_call_status:${room_id}`).catch(() => null);
-            if (!curSt || curSt === "calling") {
+            const curStRes = await safeKvGet(env, `active_call_status:${room_id}`);
+            if (!curStRes.value || curStRes.value === "calling") {
               await safeKvPut(env, `active_call_status:${room_id}`, "ringing", { expirationTtl: 180 }).catch(() => {});
             }
           } else {
@@ -12579,7 +12853,7 @@ export default {
           await Promise.all(Array.from(delKeys).map((k) => env.SESSIONS!.delete(k).catch(() => {})));
         }
 
-        if (env.DB && room_id) {
+        if (env.DB && room_id && Date.now() >= isolateD1CooldownUntil) {
           try {
             if (action === "ringing") {
               await env.DB.prepare("UPDATE active_calls SET status=?, updated_at=? WHERE room_id=? AND status='calling'").bind(newStatus, now, room_id).run();
@@ -12674,6 +12948,33 @@ export default {
                   if (!existing || Number(c.last_message_at || 0) > Number(existing.last_message_at || 0)) {
                     mergedConvsMap.set(oid.toLowerCase(), c);
                   }
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
+        // Load R2 State Shield conversation summaries (_state/convs/) + users_directory.json so inbox & notifications work even when D1 & KV are over daily limits
+        if (env.MEDIA_BUCKET) {
+          try {
+            if (dirMap.size === 0) {
+              const r2Dir = await readR2JsonState<any[]>(env, "_state/users_directory.json", 60_000).catch(() => null);
+              if (Array.isArray(r2Dir)) {
+                for (const u of r2Dir) {
+                  if (u?.id) dirMap.set(String(u.id).toLowerCase(), u);
+                  if (u?.username) dirMap.set(String(u.username).toLowerCase(), u);
+                  if (u?.email) dirMap.set(String(u.email).toLowerCase(), u);
+                }
+              }
+            }
+            const r2ConvLists = await Promise.all(userIds.slice(0, 3).map((uid) => readR2ConvStore(env, uid, 1_500)));
+            for (const arr of r2ConvLists) {
+              for (const c of arr) {
+                const oid = String(c?.other_user_id || "").trim();
+                if (!oid || idSet.has(oid.toLowerCase())) continue;
+                const existing = mergedConvsMap.get(oid.toLowerCase());
+                if (!existing || Number(c.last_message_at || 0) >= Number(existing.last_message_at || 0)) {
+                  mergedConvsMap.set(oid.toLowerCase(), c);
                 }
               }
             }
@@ -12921,16 +13222,12 @@ export default {
               }
               const recoveredConvs = await Promise.all(matchedPrefixes.map(async (prefix: string) => {
                 try {
-                  const objs = await env.MEDIA_BUCKET!.list({ prefix, limit: 20 });
+                  const objs = await env.MEDIA_BUCKET!.list({ prefix, limit: 500 });
                   const jsonObjs = (objs?.objects || [])
                     .filter((o: any) => String(o?.key || "").endsWith(".json"))
-                    .sort((a: any, b: any) => {
-                      const ta = a?.uploaded ? new Date(a.uploaded).getTime() : 0;
-                      const tb = b?.uploaded ? new Date(b.uploaded).getTime() : 0;
-                      return tb - ta;
-                    });
+                    .sort((a: any, b: any) => String(a?.key || "").localeCompare(String(b?.key || "")));
                   if (jsonObjs.length === 0) return null;
-                  const latestObj = await env.MEDIA_BUCKET!.get(jsonObjs[0].key);
+                  const latestObj = await env.MEDIA_BUCKET!.get(jsonObjs[jsonObjs.length - 1].key);
                   if (!latestObj) return null;
                   const msg = JSON.parse(await latestObj.text());
                   const sId = String(msg?.sender_id || "").trim();
@@ -19218,7 +19515,7 @@ function loadVideoById(vid,ap,ss){if(!vid)return;currentVideoId=vid;pendingVideo
 
         return json({
           status: "ok",
-          version: "2026-12-27-r2-shield-v3",
+          version: "2026-12-27-r2-shield-v4",
           d1_bound: d1Bound,
           d1_ok: d1Ok,
           d1_error: d1Error,
