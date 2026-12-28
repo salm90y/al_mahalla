@@ -943,26 +943,44 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
+    @Volatile private var fullscreenTransitionUntilMs: Long = 0L
+
+    fun markFullscreenTransition(windowMs: Long = 1800L) {
+        fullscreenTransitionUntilMs = System.currentTimeMillis() + windowMs
+    }
+
     fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        val inTransition = System.currentTimeMillis() < fullscreenTransitionUntilMs
         if (currentSurfaceTexture === st) {
-            try { exoPlayer?.clearVideoSurface(currentVideoSurface) } catch (_: Throwable) {}
+            if (!inTransition) {
+                try { exoPlayer?.clearVideoSurface(currentVideoSurface) } catch (_: Throwable) {}
+            }
             try { currentVideoSurface?.release() } catch (_: Throwable) {}
             currentVideoSurface = null
             currentSurfaceTexture = null
+            if (inTransition) {
+                surfaceBoundPlayer = null
+            }
         }
         return true
     }
 
     fun detachTextureView(textureView: TextureView) {
+        val inTransition = System.currentTimeMillis() < fullscreenTransitionUntilMs
         val st = try { textureView.surfaceTexture } catch (_: Throwable) { null }
         if (currentTextureView === textureView) {
             currentTextureView = null
         }
         if (st != null && currentSurfaceTexture === st) {
-            try { exoPlayer?.clearVideoSurface(currentVideoSurface) } catch (_: Throwable) {}
+            if (!inTransition) {
+                try { exoPlayer?.clearVideoSurface(currentVideoSurface) } catch (_: Throwable) {}
+            }
             try { currentVideoSurface?.release() } catch (_: Throwable) {}
             currentVideoSurface = null
             currentSurfaceTexture = null
+            if (inTransition) {
+                surfaceBoundPlayer = null
+            }
         }
     }
 
@@ -997,10 +1015,14 @@ object YouTubeRoomPlaybackHolder {
         return created
     }
 
-    fun detachRetainedWebView(webView: WebView?) {
+    fun detachRetainedWebView(webView: WebView?, expectedParent: ViewGroup? = null) {
         if (webView == null) return
         try {
-            (webView.parent as? ViewGroup)?.removeView(webView)
+            val currentParent = webView.parent as? ViewGroup
+            if (expectedParent != null && currentParent !== expectedParent) {
+                return
+            }
+            currentParent?.removeView(webView)
             (webView.context as? MutableContextWrapper)?.baseContext = appContextRef ?: webView.context.applicationContext
         } catch (_: Throwable) {}
     }

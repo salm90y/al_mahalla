@@ -1628,6 +1628,46 @@ fun MoviesRoomScreen(
                     "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
                 }
                 syncSocket.broadcastMemberAction(target.id, action)
+            },
+            searchQuery = searchQuery,
+            onSearchQueryChange = if (hasPlaybackPermission) ({ q -> searchQuery = q }) else null,
+            onSearchSubmit = if (hasPlaybackPermission) ({ q ->
+                coroutineScope.launch {
+                    isSearchingMovies = true
+                    try {
+                        val res = MoviesSearchEngine.searchMovies(context, q)
+                        if (res.isNotEmpty()) {
+                            moviesCatalog.clear()
+                            moviesCatalog.addAll(res)
+                        }
+                    } catch (_: Throwable) {}
+                    isSearchingMovies = false
+                }
+            }) else null,
+            searchPlaceholder = "بحث فيلم أو مسلسل...",
+            searchResults = remember(moviesCatalog.toList(), searchQuery, currentStreamUrl) {
+                val q = searchQuery.trim()
+                val filtered = if (q.isEmpty()) moviesCatalog.toList() else moviesCatalog.filter {
+                    it.title.contains(q, true) || it.category.contains(q, true)
+                }
+                filtered.distinctBy { it.streamUrl }.take(30).mapIndexed { idx, m ->
+                    FullscreenSearchResultItem(
+                        id = "${m.id}_$idx",
+                        title = m.title,
+                        subtitle = m.category,
+                        badge = m.duration,
+                        thumbnailUrl = m.poster,
+                        isCurrent = m.streamUrl == currentStreamUrl
+                    )
+                }
+            },
+            isSearching = isSearchingMovies,
+            onSelectSearchResult = { item ->
+                val target = moviesCatalog.firstOrNull { item.title == it.title && item.subtitle == it.category }
+                    ?: moviesCatalog.firstOrNull { it.title == item.title }
+                if (target != null) {
+                    selectMovie(target)
+                }
             }
         )
     }

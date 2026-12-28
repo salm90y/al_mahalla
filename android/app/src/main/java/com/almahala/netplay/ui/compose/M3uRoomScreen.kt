@@ -3206,6 +3206,16 @@ fun M3uRoomScreen(
                         MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
                     }
                 )
+                FullscreenIconChip(
+                    icon = Icons.Default.Public,
+                    contentDescription = "متصفح جلب البث",
+                    active = showGoogleWebBrowser,
+                    activeColor = Color(0xFF0891B2),
+                    onClick = {
+                        onInteract()
+                        showGoogleWebBrowser = true
+                    }
+                )
             },
             mediaVolume = MediaStreamPlaybackHolder.userVolume,
             isMediaMuted = isLocalVolMuted,
@@ -3245,6 +3255,33 @@ fun M3uRoomScreen(
                     "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
                 }
                 syncSocket.broadcastMemberAction(target.id, action)
+            },
+            searchQuery = channelSearchQuery,
+            onSearchQueryChange = if (hasPlaybackPermission) ({ q -> channelSearchQuery = q }) else null,
+            onSearchSubmit = if (hasPlaybackPermission) ({ q -> channelSearchQuery = q }) else null,
+            searchPlaceholder = "بحث قناة أو مقطع...",
+            searchResults = remember(parsedChannels.toList(), channelSearchQuery, currentStreamUrl) {
+                val q = channelSearchQuery.trim()
+                val filtered = if (q.isEmpty()) parsedChannels.toList() else parsedChannels.filter {
+                    it.name.contains(q, true) || it.groupTitle.contains(q, true)
+                }
+                filtered.distinctBy { it.streamUrl }.take(35).mapIndexed { idx, ch ->
+                    FullscreenSearchResultItem(
+                        id = "${ch.id}_$idx",
+                        title = ch.name,
+                        subtitle = ch.groupTitle,
+                        badge = "M3U",
+                        thumbnailUrl = ch.logoUrl,
+                        isCurrent = ch.streamUrl == currentStreamUrl
+                    )
+                }
+            },
+            onSelectSearchResult = { item ->
+                val target = parsedChannels.firstOrNull { it.name == item.title && it.groupTitle == item.subtitle }
+                    ?: parsedChannels.firstOrNull { it.name == item.title }
+                if (target != null) {
+                    selectChannel(target)
+                }
             }
         )
     }

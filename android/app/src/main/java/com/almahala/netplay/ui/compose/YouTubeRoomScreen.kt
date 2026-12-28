@@ -1916,7 +1916,10 @@ fun YouTubeRoomScreen(
     // System phone Back button / gesture handling
     BackHandler {
         when {
-            isFullscreenPlay -> isFullscreenPlay = false
+            isFullscreenPlay -> {
+                YouTubeRoomPlaybackHolder.markFullscreenTransition()
+                isFullscreenPlay = false
+            }
             isExitConfirmDialogOpen -> isExitConfirmDialogOpen = false
             selectedUserForPermissions != null -> selectedUserForPermissions = null
             isSearchModalOpen -> isSearchModalOpen = false
@@ -2706,7 +2709,7 @@ window.__almahalaEmbedLoaded=true;
                                     val wv = container.getChildAt(0) as? WebView
                                     if (wv != null) {
                                         webViewRefHolder.compareAndSet(wv, null)
-                                        YouTubeRoomPlaybackHolder.detachRetainedWebView(wv)
+                                        YouTubeRoomPlaybackHolder.detachRetainedWebView(wv, container)
                                     }
                                 },
                                 modifier = Modifier.fillMaxSize()
@@ -2740,7 +2743,10 @@ window.__almahalaEmbedLoaded=true;
                         isMuted = isLocalVolMuted,
                         isExpanded = isPlayerExpanded,
                         isDark = isDark,
-                        onFullscreenClick = { isFullscreenPlay = true },
+                        onFullscreenClick = {
+                            YouTubeRoomPlaybackHolder.markFullscreenTransition()
+                            isFullscreenPlay = true
+                        },
                         onTogglePlayPause = if (hasPlaybackPermission) ({ togglePlayback() }) else null,
                         onToggleMute = {
                             YouTubeRoomPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
@@ -6002,7 +6008,10 @@ window.__almahalaEmbedLoaded=true;
                 FullscreenHudPrefs.setFillScreen(context, next)
                 YouTubeRoomPlaybackHolder.setFullscreenFill(next)
             },
-            onExitFullscreen = { isFullscreenPlay = false },
+            onExitFullscreen = {
+                YouTubeRoomPlaybackHolder.markFullscreenTransition()
+                isFullscreenPlay = false
+            },
             mediaContent = {
                 when {
                     currentVideo.id.isBlank() -> {
@@ -6073,7 +6082,7 @@ window.__almahalaEmbedLoaded=true;
                                 val wv = container.getChildAt(0) as? WebView
                                 if (wv != null) {
                                     webViewRefHolder.compareAndSet(wv, null)
-                                    YouTubeRoomPlaybackHolder.detachRetainedWebView(wv)
+                                    YouTubeRoomPlaybackHolder.detachRetainedWebView(wv, container)
                                 }
                             },
                             modifier = Modifier.fillMaxSize()
@@ -6143,6 +6152,31 @@ window.__almahalaEmbedLoaded=true;
                     "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
                 }
                 syncSocket.broadcastMemberAction(target.id, action)
+            },
+            searchQuery = searchQuery,
+            onSearchQueryChange = if (canUseRoomSearch) ({ q -> searchQuery = q }) else null,
+            onSearchSubmit = if (canUseRoomSearch) ({ q -> executeSearch(q) }) else null,
+            searchPlaceholder = "بحث يوتيوب أو رابط...",
+            searchResults = remember(realSearchResults.toList(), videoCatalog.toList(), searchQuery, currentVideo.id) {
+                val baseList = if (realSearchResults.isNotEmpty() && searchQuery.isNotBlank()) realSearchResults else videoCatalog
+                baseList.distinctBy { it.id }.take(25).map { v ->
+                    FullscreenSearchResultItem(
+                        id = v.id,
+                        title = v.title,
+                        subtitle = v.channelTitle,
+                        badge = v.duration,
+                        thumbnailUrl = v.thumbnailUrl,
+                        isCurrent = v.id == currentVideo.id
+                    )
+                }
+            },
+            isSearching = isSearchingRealYouTube,
+            onSelectSearchResult = { item ->
+                val target = realSearchResults.firstOrNull { it.id == item.id }
+                    ?: videoCatalog.firstOrNull { it.id == item.id }
+                if (target != null) {
+                    playSelectedVideo(target)
+                }
             }
         )
     }

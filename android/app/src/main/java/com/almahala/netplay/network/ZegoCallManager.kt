@@ -838,7 +838,13 @@ object ZegoCallManager {
                 engine.enableVideo()
                 engine.enableLocalVideo(true)
                 engine.muteLocalVideoStream(false)
-                engine.setupLocalVideo(VideoCanvas(readyView, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+                engine.setupLocalVideo(
+                    VideoCanvas(
+                        readyView,
+                        if (isWatchParty) VideoCanvas.RENDER_MODE_FIT else VideoCanvas.RENDER_MODE_HIDDEN,
+                        0
+                    )
+                )
                 engine.startPreview()
                 applyNaturalCameraFraming(engine)
                 attachedLocalSurface = readyView
@@ -894,7 +900,13 @@ object ZegoCallManager {
                 if (!forceRebind && prevViewHash == viewHash && (isWatchPartyMode || attachedRemoteSurface === view)) {
                     return
                 }
-                engine.setupRemoteVideo(VideoCanvas(view, VideoCanvas.RENDER_MODE_HIDDEN, uid))
+                engine.setupRemoteVideo(
+                    VideoCanvas(
+                        view,
+                        if (isWatchPartyMode) VideoCanvas.RENDER_MODE_FIT else VideoCanvas.RENDER_MODE_HIDDEN,
+                        uid
+                    )
+                )
                 watchPartyBoundViews[uid] = viewHash
                 if (!isWatchPartyMode) {
                     attachedRemoteSurface = view
