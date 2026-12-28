@@ -2008,6 +2008,7 @@ fun Ps1GamesRoomScreen(
                                 Text(if (isGameMuted) "صامت" else "صوت", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (isDark) DarkTextPrimary else Color(0xFF0F172A), maxLines = 1)
                             }
                         }
+                        SharedDisplayEnhancementIconButton(isDark = isDark)
                         if (canControlGameRoom) {
                             Surface(
                                 onClick = { togglePauseEmbeddedGame() },
@@ -3307,13 +3308,17 @@ private fun Ps1EmbeddedStageBox(
         }
     }
 
+    DisplayEnhancementEffect()
+    val clarityNow = DisplayEnhancementPrefs.clarityState
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(height)
             .clip(RoundedCornerShape(24.dp))
             .background(Color(0xFF050A18))
-            .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
+            .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp))
+            .displayClarityFilter(clarityNow),
         contentAlignment = Alignment.Center
     ) {
         when {

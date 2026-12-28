@@ -1551,7 +1551,9 @@ fun TvChannelsRoomScreen(
                     "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
                 }
                 syncSocket.broadcastMemberAction(target.id, action)
-            }
+            },
+            previewThumbnailUrlProvider = { MediaStreamPlaybackHolder.currentPosterUrl },
+            onGrabPreviewBitmap = { sec -> MediaStreamPlaybackHolder.grabPreviewFrameAtSec(sec) }
         )
     }
 }

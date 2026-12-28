@@ -2,6 +2,7 @@ package com.almahala.netplay.ui.compose
 
 import android.content.Context
 import android.content.MutableContextWrapper
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
@@ -141,6 +142,7 @@ object YouTubeRoomPlaybackHolder {
 
     private var exoPlayer: ExoPlayer? = null
     private var retainedWebView: BackgroundKeepAliveWebView? = null
+    @Volatile var lastLoadedWebViewVideoId: String = ""
     private var currentTextureView: TextureView? = null
     private var currentSurfaceTexture: SurfaceTexture? = null
     private var currentVideoSurface: Surface? = null
@@ -981,6 +983,28 @@ object YouTubeRoomPlaybackHolder {
             if (inTransition) {
                 surfaceBoundPlayer = null
             }
+        }
+    }
+
+    fun grabCurrentBitmapPreview(): Bitmap? {
+        return try {
+            val tv = currentTextureView ?: return null
+            if (!tv.isAvailable || tv.width <= 0 || tv.height <= 0) return null
+            tv.getBitmap(160, 90)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun previewThumbUrlForSeek(targetSec: Float, durationSec: Float): String {
+        val vid = currentVideo.id.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
+        if (vid.isBlank()) return currentVideo.thumbnailUrl
+        val ratio = if (durationSec > 1f) (targetSec / durationSec).coerceIn(0f, 1f) else 0f
+        return when {
+            ratio < 0.12f -> "https://i.ytimg.com/vi/$vid/mqdefault.jpg"
+            ratio < 0.42f -> "https://i.ytimg.com/vi/$vid/hq1.jpg"
+            ratio < 0.74f -> "https://i.ytimg.com/vi/$vid/hq2.jpg"
+            else -> "https://i.ytimg.com/vi/$vid/hq3.jpg"
         }
     }
 

@@ -1668,7 +1668,9 @@ fun MoviesRoomScreen(
                 if (target != null) {
                     selectMovie(target)
                 }
-            }
+            },
+            previewThumbnailUrlProvider = { MediaStreamPlaybackHolder.currentPosterUrl },
+            onGrabPreviewBitmap = { sec -> MediaStreamPlaybackHolder.grabPreviewFrameAtSec(sec) }
         )
     }
 }

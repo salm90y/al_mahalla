@@ -3282,7 +3282,9 @@ fun M3uRoomScreen(
                 if (target != null) {
                     selectChannel(target)
                 }
-            }
+            },
+            previewThumbnailUrlProvider = { MediaStreamPlaybackHolder.currentPosterUrl },
+            onGrabPreviewBitmap = { sec -> MediaStreamPlaybackHolder.grabPreviewFrameAtSec(sec) }
         )
     }
 

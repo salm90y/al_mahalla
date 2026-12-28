@@ -10,7 +10,10 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
+import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -61,6 +64,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -216,10 +222,14 @@ internal fun SharedMediaStreamPlayerBox(
 
     var lastLoadedWebStreamUrl by remember(roomId) { mutableStateOf("") }
 
+    DisplayEnhancementEffect()
+    val clarityNow = DisplayEnhancementPrefs.clarityState
+
     val boxModifier = if (isFullscreen) {
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .displayClarityFilter(clarityNow)
     } else {
         Modifier
             .fillMaxWidth()
@@ -227,6 +237,7 @@ internal fun SharedMediaStreamPlayerBox(
             .clip(RoundedCornerShape(24.dp))
             .background(Color.Black)
             .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp))
+            .displayClarityFilter(clarityNow)
     }
 
     Box(
@@ -1667,12 +1678,283 @@ internal fun ImmersiveLandscapeFullscreenEffect(active: Boolean) {
     }
 }
 
+internal object DisplayEnhancementPrefs {
+    private const val PREF_NAME = "almahala_display_enhance_prefs"
+    private const val KEY_BRIGHTNESS = "screen_brightness" // -1f = auto system brightness, else 0.15f..1.0f
+    private const val KEY_CLARITY = "display_clarity" // 0.0f..1.0f
+
+    var brightnessState by mutableFloatStateOf(-1f)
+        private set
+    var clarityState by mutableFloatStateOf(0f)
+        private set
+    @Volatile private var loaded = false
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    fun ensureLoaded(context: Context) {
+        if (loaded) return
+        loaded = true
+        val p = prefs(context)
+        val b = p.getFloat(KEY_BRIGHTNESS, -1f)
+        brightnessState = if (b < 0f) -1f else b.coerceIn(0.15f, 1.0f)
+        clarityState = p.getFloat(KEY_CLARITY, 0f).coerceIn(0f, 1.0f)
+    }
+
+    fun setBrightness(context: Context, value: Float) {
+        loaded = true
+        val clean = if (value < 0f) -1f else value.coerceIn(0.15f, 1.0f)
+        brightnessState = clean
+        prefs(context).edit().putFloat(KEY_BRIGHTNESS, clean).apply()
+    }
+
+    fun setClarity(context: Context, value: Float) {
+        loaded = true
+        val clean = value.coerceIn(0f, 1.0f)
+        clarityState = clean
+        prefs(context).edit().putFloat(KEY_CLARITY, clean).apply()
+    }
+}
+
+@Composable
+internal fun DisplayEnhancementEffect() {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        DisplayEnhancementPrefs.ensureLoaded(context)
+    }
+    val brightness = DisplayEnhancementPrefs.brightnessState
+    DisposableEffect(context, brightness) {
+        val window = findHostActivityForFullscreen(context)?.window
+        val lp = window?.attributes
+        if (lp != null) {
+            lp.screenBrightness = if (brightness < 0f) {
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            } else {
+                brightness.coerceIn(0.15f, 1.0f)
+            }
+            try { window.attributes = lp } catch (_: Throwable) {}
+        }
+        onDispose { }
+    }
+}
+
+internal fun Modifier.displayClarityFilter(clarity: Float): Modifier {
+    val c = clarity.coerceIn(0f, 1f)
+    if (c <= 0.01f || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    return this.graphicsLayer {
+        // GPU-accelerated clarity enhancement: crisp contrast boost + natural saturation + subtle lift
+        val contrast = 1f + (c * 0.34f)
+        val translate = (-(contrast - 1f) * 128f) + (c * 7f)
+        val saturation = 1f + (c * 0.24f)
+        val contrastMatrix = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, translate,
+                0f, contrast, 0f, 0f, translate,
+                0f, 0f, contrast, 0f, translate,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        val satMatrix = ColorMatrix().apply { setSaturation(saturation) }
+        contrastMatrix.postConcat(satMatrix)
+        renderEffect = RenderEffect.createColorFilterEffect(
+            ColorMatrixColorFilter(contrastMatrix)
+        ).asComposeRenderEffect()
+    }
+}
+
+@Composable
+internal fun SharedDisplayEnhancementSliders(
+    isDark: Boolean = true,
+    onInteract: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { DisplayEnhancementPrefs.ensureLoaded(context) }
+    val brightness = DisplayEnhancementPrefs.brightnessState
+    val clarity = DisplayEnhancementPrefs.clarityState
+    val textPrimary = if (isDark) Color.White.copy(alpha = 0.90f) else Color(0xFF0F172A)
+    val trackInactive = if (isDark) Color.White.copy(alpha = 0.20f) else Color(0xFFCBD5E1)
+
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Brightness6,
+                    contentDescription = null,
+                    tint = Color(0xFFFBBF24),
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "السطوع",
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textPrimary,
+                    fontFamily = TajawalFontFamily
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = if (brightness < 0f) "تلقائي" else "${(brightness * 100).toInt()}%",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFBBF24),
+                    fontFamily = TajawalFontFamily
+                )
+                if (brightness >= 0f) {
+                    Surface(
+                        onClick = {
+                            onInteract()
+                            DisplayEnhancementPrefs.setBrightness(context, -1f)
+                        },
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isDark) Color.White.copy(alpha = 0.12f) else Color(0xFFE2E8F0)
+                    ) {
+                        Text(
+                            text = "تلقائي",
+                            fontSize = 7.8.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = textPrimary,
+                            fontFamily = TajawalFontFamily,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        )
+                    }
+                }
+            }
+        }
+        Slider(
+            value = if (brightness < 0f) 0.65f else brightness,
+            onValueChange = { v ->
+                onInteract()
+                DisplayEnhancementPrefs.setBrightness(context, v.coerceIn(0.15f, 1.0f))
+            },
+            valueRange = 0.15f..1.0f,
+            modifier = Modifier.fillMaxWidth().height(20.dp),
+            colors = SliderDefaults.colors(
+                thumbColor = Color(0xFFFBBF24),
+                activeTrackColor = Color(0xFFF59E0B),
+                inactiveTrackColor = trackInactive
+            )
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.HighQuality,
+                    contentDescription = null,
+                    tint = Color(0xFF38BDF8),
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "قوة الوضوح",
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textPrimary,
+                    fontFamily = TajawalFontFamily
+                )
+            }
+            Text(
+                text = if (clarity <= 0.01f) "طبيعي" else "+${(clarity * 100).toInt()}%",
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF38BDF8),
+                fontFamily = TajawalFontFamily
+            )
+        }
+        Slider(
+            value = clarity,
+            onValueChange = { v ->
+                onInteract()
+                DisplayEnhancementPrefs.setClarity(context, v.coerceIn(0f, 1.0f))
+            },
+            valueRange = 0f..1.0f,
+            modifier = Modifier.fillMaxWidth().height(20.dp),
+            colors = SliderDefaults.colors(
+                thumbColor = Color(0xFF38BDF8),
+                activeTrackColor = Color(0xFF0284C7),
+                inactiveTrackColor = trackInactive
+            )
+        )
+    }
+}
+
+@Composable
+internal fun SharedDisplayEnhancementIconButton(
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { DisplayEnhancementPrefs.ensureLoaded(context) }
+    var expanded by remember { mutableStateOf(false) }
+    val isEnhanced = DisplayEnhancementPrefs.brightnessState >= 0f || DisplayEnhancementPrefs.clarityState > 0.01f
+    val cardColor = if (isDark) DarkSurface else Color.White
+    val borderColor = if (isDark) DarkBorder else Color(0xFFDBEAFE)
+
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { expanded = !expanded },
+            shape = RoundedCornerShape(12.dp),
+            color = if (isEnhanced) Color(0xFF0284C7).copy(alpha = if (isDark) 0.25f else 0.12f) else cardColor,
+            border = BorderStroke(1.dp, if (isEnhanced) Color(0xFF38BDF8).copy(alpha = 0.6f) else borderColor),
+            modifier = Modifier.width(38.dp).height(30.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.Brightness6,
+                    contentDescription = "السطوع والوضوح",
+                    tint = if (isEnhanced) Color(0xFFF59E0B) else Color(0xFF2563EB),
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier
+                .width(236.dp)
+                .background(if (isDark) Color(0xFF0B1220) else Color.White)
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "السطوع وقوة الوضوح",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDark) Color.White else Color(0xFF0F172A),
+                        fontFamily = TajawalFontFamily
+                    )
+                    SharedDisplayEnhancementSliders(isDark = isDark)
+                }
+            }
+        }
+    }
+}
+
 internal object FullscreenHudPrefs {
     private const val PREF_NAME = "almahala_fullscreen_hud_prefs"
     private const val KEY_VOICE = "show_voice"
     private const val KEY_CAMERA = "show_camera"
     private const val KEY_CHAT = "show_chat"
     private const val KEY_MEMBERS = "show_members_chip"
+    private const val KEY_SEEK_BAR = "show_seek_bar"
     private const val KEY_FILL = "fill_screen"
     private const val KEY_CAMERA_ALPHA = "camera_alpha"
     private const val KEY_VOICE_ALPHA = "voice_alpha"
@@ -1691,6 +1973,9 @@ internal object FullscreenHudPrefs {
 
     fun showMembersChip(context: Context): Boolean = prefs(context).getBoolean(KEY_MEMBERS, true)
     fun setShowMembersChip(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_MEMBERS, v).apply() }
+
+    fun showSeekBar(context: Context): Boolean = prefs(context).getBoolean(KEY_SEEK_BAR, true)
+    fun setShowSeekBar(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_SEEK_BAR, v).apply() }
 
     fun fillScreen(context: Context): Boolean = prefs(context).getBoolean(KEY_FILL, true)
     fun setFillScreen(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_FILL, v).apply() }
@@ -1807,6 +2092,8 @@ internal fun SharedMediaPortraitQuickBar(
                 )
             }
         }
+
+        SharedDisplayEnhancementIconButton(isDark = isDark)
 
         Surface(
             onClick = onToggleExpand,
@@ -1933,7 +2220,7 @@ internal fun SharedLeftSideSmartSocialHud(
             val isMe = u.id.equals(currentUserId, ignoreCase = true)
             if (isMe) isLocalCameraActive
             else (u.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(u.id))
-        }.take(6)
+        }.take(8)
     }
 
     // If a member's camera is ON and displayed, do NOT show a separate floating voice pill for them
@@ -2162,7 +2449,7 @@ internal fun SharedDraggableCamerasGridBox(
             val isMe = u.id.equals(currentUserId, ignoreCase = true)
             if (isMe) isLocalCameraActive
             else (u.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(u.id))
-        }.take(6)
+        }.take(8)
     }
 
     if (activeCameraUsers.isEmpty()) return
@@ -2174,27 +2461,31 @@ internal fun SharedDraggableCamerasGridBox(
     val columns = when {
         count <= 1 -> 1
         count <= 4 -> 2
-        else -> 3
+        count <= 6 -> 3
+        else -> 4
     }
-    // Natural compact 3:4-balanced tile dimensions (no zoom/crop with RENDER_MODE_FIT)
+    // Fixed small invisible container (168x156dp) — tiles shrink automatically as count grows up to 8
     val cellWidth: Dp = when {
         count == 1 -> 74.dp
-        count == 2 -> 68.dp
-        count <= 4 -> 62.dp
-        else -> 56.dp
+        count <= 4 -> 78.dp
+        count <= 6 -> 52.dp
+        else -> 39.dp
     }
     val videoHeight: Dp = when {
-        count == 1 -> 92.dp
-        count == 2 -> 84.dp
-        count <= 4 -> 76.dp
-        else -> 68.dp
+        count == 1 -> 88.dp
+        count == 2 -> 76.dp
+        count <= 4 -> 52.dp
+        count <= 6 -> 48.dp
+        else -> 46.dp
     }
     val rows = remember(activeCameraUsers, columns) { activeCameraUsers.chunked(columns) }
     val speakingBlue = Color(0xFF3B82F6)
 
+    // Completely invisible outer draggable frame (no background, no border, no shadow, no header)
     Box(
         modifier = modifier
             .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+            .size(width = 168.dp, height = 156.dp)
             .onSizeChanged { s ->
                 boxWidthPx = s.width
                 boxHeightPx = s.height
@@ -2217,174 +2508,143 @@ internal fun SharedDraggableCamerasGridBox(
                         (offsetY + dragAmount.y).coerceIn(0f, maxY)
                     )
                 }
-            }
+            },
+        contentAlignment = Alignment.TopStart
     ) {
-        Surface(
-            shape = RoundedCornerShape(13.dp),
-            color = Color(0xCC090E1A),
-            border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.28f)),
-            shadowElevation = 8.dp
+        Column(
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            horizontalAlignment = Alignment.Start
         ) {
-            Column(
-                modifier = Modifier.padding(4.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                // Sleek mini drag handle bar
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 3.dp, vertical = 1.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DragIndicator,
-                                contentDescription = "تحريك الكاميرات",
-                                tint = Color.White.copy(alpha = 0.65f),
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "الكاميرات ($count)",
-                                fontSize = 7.6.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontFamily = TajawalFontFamily,
-                                maxLines = 1
-                            )
+            rows.forEach { rowUsers ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    rowUsers.forEach { camUser ->
+                        val isMe = camUser.id.equals(currentUserId, ignoreCase = true)
+                        val isLocallyMutedPeer = !isMe && (locallyMutedPeers[camUser.id] == true)
+                        val isMicActive = if (isMe) isLocalTalking else (!camUser.isMutedVoice && !isLocallyMutedPeer)
+                        val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice && !isLocallyMutedPeer)
+                        val borderCol = when {
+                            isSpeakingNow -> speakingBlue
+                            isMe && isLocalTalking -> Color(0xFF10B981).copy(alpha = 0.85f)
+                            else -> Color.White.copy(alpha = 0.25f)
                         }
-                    }
-                }
+                        val cornerRadius = if (count >= 7) 6.dp else 8.dp
+                        val micBtnSize = if (count >= 7) 12.dp else if (count >= 5) 13.5.dp else 15.dp
+                        val micIconSize = if (count >= 7) 7.dp else if (count >= 5) 8.dp else 9.dp
+                        val nameFontSize = when {
+                            count >= 7 -> 5.6.sp
+                            count >= 5 -> 6.2.sp
+                            else -> 7.0.sp
+                        }
 
-                // Multi-camera grid inside the single unified box
-                rows.forEach { rowUsers ->
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        rowUsers.forEach { camUser ->
-                            val isMe = camUser.id.equals(currentUserId, ignoreCase = true)
-                            val isLocallyMutedPeer = !isMe && (locallyMutedPeers[camUser.id] == true)
-                            val isMicActive = if (isMe) isLocalTalking else (!camUser.isMutedVoice && !isLocallyMutedPeer)
-                            val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice && !isLocallyMutedPeer)
-                            val borderCol = when {
-                                isSpeakingNow -> speakingBlue
-                                isMe && isLocalTalking -> Color(0xFF10B981).copy(alpha = 0.82f)
-                                else -> Color.White.copy(alpha = 0.22f)
-                            }
-
-                            key("cam_grid_${camUser.id}") {
-                                Column(
+                        key("cam_grid_${camUser.id}") {
+                            Column(
+                                modifier = Modifier
+                                    .width(cellWidth)
+                                    .clip(RoundedCornerShape(cornerRadius))
+                                    .background(Color(0xCC070B14))
+                                    .border(if (isSpeakingNow) 1.5.dp else 0.7.dp, borderCol, RoundedCornerShape(cornerRadius))
+                            ) {
+                                Box(
                                     modifier = Modifier
-                                        .width(cellWidth)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(Color(0xFF070B14))
-                                        .border(if (isSpeakingNow) 1.6.dp else 0.8.dp, borderCol, RoundedCornerShape(9.dp))
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(videoHeight)
-                                            .background(Color.Black)
-                                            .then(
-                                                if (isMe && onSwitchOwnCamera != null) {
-                                                    Modifier.pointerInput("flip_grid_${camUser.id}") {
-                                                        detectTapGestures(onDoubleTap = { onSwitchOwnCamera() })
-                                                    }
-                                                } else Modifier
-                                            )
-                                    ) {
-                                        AndroidView(
-                                            factory = { ctx ->
-                                                TextureView(ctx).also { tv ->
-                                                    if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
-                                                    else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                                        .fillMaxWidth()
+                                        .height(videoHeight)
+                                        .background(Color.Black)
+                                        .then(
+                                            if (isMe && onSwitchOwnCamera != null) {
+                                                Modifier.pointerInput("flip_grid_${camUser.id}") {
+                                                    detectTapGestures(onDoubleTap = { onSwitchOwnCamera() })
                                                 }
-                                            },
-                                            update = { tv ->
-                                                if (zegoStreamRev >= 0) {
-                                                    if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
-                                                    else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
-                                                }
-                                            },
-                                            onRelease = {
-                                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
-                                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
-                                            },
-                                            modifier = Modifier.fillMaxSize()
+                                            } else Modifier
                                         )
-                                        if (isMe && onSwitchOwnCamera != null) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .align(Alignment.TopEnd)
-                                                    .padding(2.dp)
-                                                    .size(15.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color(0x88000000)),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Cameraswitch,
-                                                    contentDescription = "تبديل الكاميرا (ضغطتان)",
-                                                    tint = Color.White.copy(alpha = 0.88f),
-                                                    modifier = Modifier.size(9.5.dp)
-                                                )
+                                ) {
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            TextureView(ctx).also { tv ->
+                                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
                                             }
+                                        },
+                                        update = { tv ->
+                                            if (zegoStreamRev >= 0) {
+                                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                                            }
+                                        },
+                                        onRelease = {
+                                            if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
+                                            else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (isMe && onSwitchOwnCamera != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(1.5.dp)
+                                                .size(if (count >= 7) 12.dp else 14.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0x88000000)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Cameraswitch,
+                                                contentDescription = "تبديل الكاميرا (ضغطتان)",
+                                                tint = Color.White.copy(alpha = 0.88f),
+                                                modifier = Modifier.size(if (count >= 7) 7.5.dp else 9.dp)
+                                            )
                                         }
                                     }
+                                }
 
-                                    // Footer BELOW video: full name + soft circular mic toggle
-                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .background(if (isSpeakingNow) Color(0xCC1E3A8A) else Color(0xCC0F172A))
-                                                .padding(horizontal = 3.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                        ) {
-                                            Text(
-                                                text = camUser.name.ifBlank { "عضو" },
-                                                fontSize = if (count >= 5) 6.6.sp else 7.2.sp,
-                                                lineHeight = 8.4.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color.White.copy(alpha = 0.94f),
-                                                fontFamily = TajawalFontFamily,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Surface(
-                                                onClick = {
-                                                    if (isMe) {
-                                                        onToggleOwnMic?.invoke()
-                                                    } else {
-                                                        val nextMuted = !isLocallyMutedPeer
-                                                        locallyMutedPeers[camUser.id] = nextMuted
-                                                        ZegoCallManager.setRemoteUserAudioMuted(camUser.id, nextMuted)
-                                                    }
-                                                },
-                                                shape = CircleShape,
-                                                color = when {
-                                                    isSpeakingNow -> Color(0xFF3B82F6)
-                                                    isMicActive -> Color(0xFF10B981).copy(alpha = 0.84f)
-                                                    else -> Color(0xFFDC2626).copy(alpha = 0.76f)
-                                                },
-                                                modifier = Modifier.size(16.dp)
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        imageVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff,
-                                                        contentDescription = if (isMe) "تشغيل/إيقاف الصوت" else "كتم صوت العضو",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(9.dp)
-                                                    )
+                                // Compact footer BELOW video: full name (up to 2 lines) + soft mic toggle
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (isSpeakingNow) Color(0xD61E3A8A) else Color(0xC20F172A))
+                                            .padding(horizontal = 2.dp, vertical = 1.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(1.5.dp)
+                                    ) {
+                                        Text(
+                                            text = camUser.name.ifBlank { "عضو" },
+                                            fontSize = nameFontSize,
+                                            lineHeight = (nameFontSize.value + 1.2f).sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color.White.copy(alpha = 0.94f),
+                                            fontFamily = TajawalFontFamily,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Surface(
+                                            onClick = {
+                                                if (isMe) {
+                                                    onToggleOwnMic?.invoke()
+                                                } else {
+                                                    val nextMuted = !isLocallyMutedPeer
+                                                    locallyMutedPeers[camUser.id] = nextMuted
+                                                    ZegoCallManager.setRemoteUserAudioMuted(camUser.id, nextMuted)
                                                 }
+                                            },
+                                            shape = CircleShape,
+                                            color = when {
+                                                isSpeakingNow -> Color(0xFF3B82F6)
+                                                isMicActive -> Color(0xFF10B981).copy(alpha = 0.86f)
+                                                else -> Color(0xFFDC2626).copy(alpha = 0.78f)
+                                            },
+                                            modifier = Modifier.size(micBtnSize)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff,
+                                                    contentDescription = if (isMe) "تشغيل/إيقاف الصوت" else "كتم صوت العضو",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(micIconSize)
+                                                )
                                             }
                                         }
                                     }
@@ -2487,7 +2747,10 @@ internal fun SharedFullscreenLandscapeShell(
     searchPlaceholder: String = "ابحث عن فيديو أو مقطع...",
     searchResults: List<FullscreenSearchResultItem> = emptyList(),
     isSearching: Boolean = false,
-    onSelectSearchResult: ((FullscreenSearchResultItem) -> Unit)? = null
+    onSelectSearchResult: ((FullscreenSearchResultItem) -> Unit)? = null,
+    // Optional seek-bar live frame/storyboard preview providers
+    previewThumbnailUrlProvider: ((Float) -> String)? = null,
+    onGrabPreviewBitmap: (suspend (Float) -> Bitmap?)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -2495,9 +2758,11 @@ internal fun SharedFullscreenLandscapeShell(
     val keyboardController = LocalSoftwareKeyboardController.current
     val hostView = LocalView.current
     ImmersiveLandscapeFullscreenEffect(active = true)
+    DisplayEnhancementEffect()
 
     LaunchedEffect(Unit) {
         ZegoCallManager.loadVoiceIsolationPref(context)
+        DisplayEnhancementPrefs.ensureLoaded(context)
     }
 
     var showTopBar by remember { mutableStateOf(true) }
@@ -2509,9 +2774,16 @@ internal fun SharedFullscreenLandscapeShell(
     var isSearchFocused by remember { mutableStateOf(false) }
     var searchTypingNonce by remember { mutableIntStateOf(0) }
     var showFloatingComposer by remember { mutableStateOf(false) }
-    var isScrubbingTopSeek by remember { mutableStateOf(false) }
-    var topSeekScrubSec by remember { mutableFloatStateOf(0f) }
     var interactionNonce by remember { mutableIntStateOf(0) }
+
+    // Bottom translucent seek bar + attached live thumb preview bubble state
+    var showSeekBarPref by remember { mutableStateOf(FullscreenHudPrefs.showSeekBar(context)) }
+    var showBottomSeekBar by remember { mutableStateOf(true) }
+    var seekBarNonce by remember { mutableIntStateOf(0) }
+    var isScrubbingBottomSeek by remember { mutableStateOf(false) }
+    var bottomSeekScrubSec by remember { mutableFloatStateOf(0f) }
+    var seekTrackWidthPx by remember { mutableIntStateOf(0) }
+    var seekPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var showVoiceHud by remember { mutableStateOf(FullscreenHudPrefs.showVoice(context)) }
     var showCameraHud by remember { mutableStateOf(FullscreenHudPrefs.showCamera(context)) }
@@ -2555,12 +2827,39 @@ internal fun SharedFullscreenLandscapeShell(
     }
 
     val resetAutoHideTimer: () -> Unit = { interactionNonce++ }
+    val resetSeekAutoHideTimer: () -> Unit = { seekBarNonce++ }
 
-    // Auto-hide the top settings bar strictly after 5 seconds of inactivity (pause while any popover/search/scrubbing active)
-    LaunchedEffect(showTopBar, showSettingsPopover, showMembersPopover, showGamesPopover, showSearchPanel, isSearchFocused, isScrubbingTopSeek, interactionNonce) {
-        if (showTopBar && !showSettingsPopover && !showMembersPopover && !showGamesPopover && !showSearchPanel && !isSearchFocused && !isScrubbingTopSeek) {
+    // Auto-hide the top settings bar strictly after 5 seconds of inactivity (pause while any popover/search active)
+    LaunchedEffect(showTopBar, showSettingsPopover, showMembersPopover, showGamesPopover, showSearchPanel, isSearchFocused, interactionNonce) {
+        if (showTopBar && !showSettingsPopover && !showMembersPopover && !showGamesPopover && !showSearchPanel && !isSearchFocused) {
             delay(5_000L)
             showTopBar = false
+        }
+    }
+
+    // Auto-hide bottom translucent seek bar strictly after 3 seconds of inactivity (pauses while scrubbing)
+    LaunchedEffect(showBottomSeekBar, isScrubbingBottomSeek, seekBarNonce, showSeekBarPref) {
+        if (showSeekBarPref && showBottomSeekBar && !isScrubbingBottomSeek) {
+            delay(3_000L)
+            showBottomSeekBar = false
+        }
+    }
+
+    val onGrabPreviewBitmapState = rememberUpdatedState(onGrabPreviewBitmap)
+    val previewThumbnailUrlProviderState = rememberUpdatedState(previewThumbnailUrlProvider)
+    LaunchedEffect(isScrubbingBottomSeek, (bottomSeekScrubSec / 3f).toInt()) {
+        if (!isScrubbingBottomSeek) {
+            seekPreviewBitmap = null
+            return@LaunchedEffect
+        }
+        val grabber = onGrabPreviewBitmapState.value
+        if (grabber != null) {
+            try {
+                val bmp = grabber(bottomSeekScrubSec)
+                if (bmp != null && !bmp.isRecycled) {
+                    seekPreviewBitmap = bmp
+                }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -2671,6 +2970,13 @@ internal fun SharedFullscreenLandscapeShell(
                                         return@detectTapGestures
                                     }
                                     dismissKeyboardNow()
+                                    // Any tap on empty screen reveals the translucent bottom seek bar for 3 seconds
+                                    if (showSeekBarPref && canSeekState.value && !isLiveStreamState.value &&
+                                        onSeekToState.value != null && durationSecState.value > 1.5f
+                                    ) {
+                                        showBottomSeekBar = true
+                                        resetSeekAutoHideTimer()
+                                    }
                                     when {
                                         showSearchPanel -> {
                                             showSearchPanel = false
@@ -2703,11 +3009,14 @@ internal fun SharedFullscreenLandscapeShell(
                             )
                         }
                 ) {
-                    // 1. True edge-to-edge media/game surface filling 100% of screen bounds
-                    mediaContentState.value(this)
-
-                    val showSeekStrip = showTopBar && canSeekState.value && !isLiveStreamState.value &&
-                        onSeekToState.value != null && durationSecState.value > 1.5f
+                    // 1. True edge-to-edge media/game surface filling 100% of screen bounds + live GPU clarity enhancement
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .displayClarityFilter(DisplayEnhancementPrefs.clarityState)
+                    ) {
+                        mediaContentState.value(this)
+                    }
 
                     // 2. Physical LEFT-side smart social HUD (active speakers ONLY + soft chat)
                     SharedLeftSideSmartSocialHud(
@@ -2726,11 +3035,7 @@ internal fun SharedFullscreenLandscapeShell(
                             .align(Alignment.TopStart)
                             .padding(
                                 start = 12.dp,
-                                top = when {
-                                    showSeekStrip -> 88.dp
-                                    showTopBar -> 50.dp
-                                    else -> 12.dp
-                                }
+                                top = if (showTopBar) 50.dp else 12.dp
                             )
                     )
 
@@ -3033,103 +3338,11 @@ internal fun SharedFullscreenLandscapeShell(
                                         }
                                     )
                                 }
-
-                                // Sleek Precise Top-Bar Seek Strip (only for VOD / YouTube videos with known duration)
-                                if (showSeekStrip) {
-                                    val safeDur = durationSecState.value.coerceAtLeast(1f)
-                                    val dispPos = (if (isScrubbingTopSeek) topSeekScrubSec else positionSecState.value).coerceIn(0f, safeDur)
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = Color(0xCC0F172A),
-                                        border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.20f)),
-                                        modifier = Modifier
-                                            .fillMaxWidth(0.86f)
-                                            .height(34.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .padding(horizontal = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            IconButton(
-                                                onClick = {
-                                                    resetAutoHideTimer()
-                                                    onSeekToState.value?.invoke((dispPos - 10f).coerceIn(0f, safeDur))
-                                                },
-                                                modifier = Modifier.size(26.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Replay10,
-                                                    contentDescription = "تأخير 10 ثوانٍ",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(17.dp)
-                                                )
-                                            }
-
-                                            Text(
-                                                text = formatFullscreenTime(dispPos),
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFF93C5FD),
-                                                fontFamily = TajawalFontFamily,
-                                                maxLines = 1
-                                            )
-
-                                            Slider(
-                                                value = dispPos,
-                                                onValueChange = { v ->
-                                                    isScrubbingTopSeek = true
-                                                    topSeekScrubSec = v
-                                                    resetAutoHideTimer()
-                                                },
-                                                onValueChangeFinished = {
-                                                    val target = topSeekScrubSec.coerceIn(0f, safeDur)
-                                                    isScrubbingTopSeek = false
-                                                    resetAutoHideTimer()
-                                                    onSeekToState.value?.invoke(target)
-                                                },
-                                                valueRange = 0f..safeDur,
-                                                modifier = Modifier.weight(1f).height(24.dp),
-                                                colors = SliderDefaults.colors(
-                                                    thumbColor = Color(0xFF60A5FA),
-                                                    activeTrackColor = Color(0xFF3B82F6),
-                                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                                                )
-                                            )
-
-                                            Text(
-                                                text = formatFullscreenTime(safeDur),
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = Color.White.copy(alpha = 0.8f),
-                                                fontFamily = TajawalFontFamily,
-                                                maxLines = 1
-                                            )
-
-                                            IconButton(
-                                                onClick = {
-                                                    resetAutoHideTimer()
-                                                    onSeekToState.value?.invoke((dispPos + 10f).coerceIn(0f, safeDur))
-                                                },
-                                                modifier = Modifier.size(26.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Forward10,
-                                                    contentDescription = "تقديم 10 ثوانٍ",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(17.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
 
-                    // 6. Sleek Settings Popover (Volume Slider + Smart Voice Isolation + Mic/Cam + HUD visibility)
+                    // 6. Sleek Settings Popover (Volume Slider + Smart Voice Isolation + Mic/Cam + HUD visibility + Display Brightness/Clarity)
                     AnimatedVisibility(
                         visible = showTopBar && showSettingsPopover,
                         enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.94f),
@@ -3137,7 +3350,7 @@ internal fun SharedFullscreenLandscapeShell(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(
-                                top = if (showSeekStrip) 86.dp else 46.dp,
+                                top = 46.dp,
                                 end = 12.dp
                             )
                     ) {
@@ -3398,6 +3611,17 @@ internal fun SharedFullscreenLandscapeShell(
                                             Triple("الأعضاء", showMembersChip) {
                                                 val next = !showMembersChip; showMembersChip = next; FullscreenHudPrefs.setShowMembersChip(context, next)
                                                 if (!next) showMembersPopover = false
+                                            },
+                                            Triple("التقديم", showSeekBarPref) {
+                                                val next = !showSeekBarPref
+                                                showSeekBarPref = next
+                                                FullscreenHudPrefs.setShowSeekBar(context, next)
+                                                if (next) {
+                                                    showBottomSeekBar = true
+                                                    resetSeekAutoHideTimer()
+                                                } else {
+                                                    showBottomSeekBar = false
+                                                }
                                             }
                                         )
                                         hudToggles.forEach { (label, active, onClick) ->
@@ -3414,7 +3638,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                 Box(contentAlignment = Alignment.Center) {
                                                     Text(
                                                         text = label,
-                                                        fontSize = 8.2.sp,
+                                                        fontSize = 7.3.sp,
                                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                                         color = Color.White,
                                                         fontFamily = TajawalFontFamily,
@@ -3499,6 +3723,12 @@ internal fun SharedFullscreenLandscapeShell(
                                                 inactiveTrackColor = Color.White.copy(alpha = 0.2f)
                                             )
                                         )
+
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        SharedDisplayEnhancementSliders(
+                                            isDark = true,
+                                            onInteract = resetAutoHideTimer
+                                        )
                                     }
                                 }
                             }
@@ -3512,7 +3742,7 @@ internal fun SharedFullscreenLandscapeShell(
                         exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 4 },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = if (showSeekStrip) 86.dp else 46.dp, start = 14.dp, end = 14.dp)
+                            .padding(top = 46.dp, start = 14.dp, end = 14.dp)
                     ) {
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                             Surface(
@@ -3750,7 +3980,7 @@ internal fun SharedFullscreenLandscapeShell(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(
-                                top = if (showSeekStrip) 86.dp else 46.dp,
+                                top = 46.dp,
                                 end = 12.dp
                             )
                     ) {
@@ -4111,6 +4341,207 @@ internal fun SharedFullscreenLandscapeShell(
                                                     showFloatingComposer = false
                                                 }
                                         )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 8. Sleek Translucent Bottom Seek Bar + Attached Live Thumbnail Preview Bubble (auto-hides after 3s)
+                    val isSeekBarAvailable = showSeekBarPref && canSeekState.value && !isLiveStreamState.value &&
+                        onSeekToState.value != null && durationSecState.value > 1.5f
+                    AnimatedVisibility(
+                        visible = isSeekBarAvailable && showBottomSeekBar,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 2 },
+                        exit = fadeOut(tween(240)) + slideOutVertically(tween(240)) { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        val safeDur = durationSecState.value.coerceAtLeast(1f)
+                        val dispPos = (if (isScrubbingBottomSeek) bottomSeekScrubSec else positionSecState.value).coerceIn(0f, safeDur)
+                        val progressFrac = (dispPos / safeDur).coerceIn(0f, 1f)
+                        val thumbPreviewWidth = 108.dp
+                        val thumbPreviewHeight = 66.dp
+
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            // Attached live preview thumbnail bubble directly above the thumb while scrubbing
+                            if (isScrubbingBottomSeek) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 2.dp)
+                                ) {
+                                    val trackWPx = seekTrackWidthPx.coerceAtLeast(1)
+                                    val bubbleWPx = with(density) { thumbPreviewWidth.toPx() }
+                                    val sideOffsetPx = with(density) { 58.dp.toPx() }
+                                    val rawCenterX = sideOffsetPx + (progressFrac * (trackWPx - 2f * sideOffsetPx).coerceAtLeast(1f))
+                                    val clampedLeftPx = (rawCenterX - bubbleWPx / 2f)
+                                        .coerceIn(0f, (trackWPx - bubbleWPx).coerceAtLeast(0f))
+                                    val fallbackThumbUrl = previewThumbnailUrlProviderState.value?.invoke(dispPos).orEmpty()
+
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.offset { IntOffset(clampedLeftPx.roundToInt(), 0) }
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xE60B1220),
+                                            border = BorderStroke(1.2.dp, Color(0xFF60A5FA).copy(alpha = 0.85f)),
+                                            shadowElevation = 10.dp,
+                                            modifier = Modifier.size(width = thumbPreviewWidth, height = thumbPreviewHeight)
+                                        ) {
+                                            Box(modifier = Modifier.fillMaxSize()) {
+                                                val bmp = seekPreviewBitmap
+                                                if (bmp != null && !bmp.isRecycled) {
+                                                    Image(
+                                                        bitmap = bmp.asImageBitmap(),
+                                                        contentDescription = null,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else if (fallbackThumbUrl.isNotBlank()) {
+                                                    AsyncImage(
+                                                        model = fallbackThumbUrl,
+                                                        contentDescription = null,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(Color(0xFF0F172A)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Movie,
+                                                            contentDescription = null,
+                                                            tint = Color(0xFF60A5FA).copy(alpha = 0.7f),
+                                                            modifier = Modifier.size(22.dp)
+                                                        )
+                                                    }
+                                                }
+
+                                                Surface(
+                                                    shape = RoundedCornerShape(50),
+                                                    color = Color(0xC8000000),
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomCenter)
+                                                        .padding(bottom = 3.dp)
+                                                ) {
+                                                    Text(
+                                                        text = formatFullscreenTime(dispPos),
+                                                        fontSize = 8.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White,
+                                                        fontFamily = TajawalFontFamily,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowDropDown,
+                                            contentDescription = null,
+                                            tint = Color(0xFF60A5FA),
+                                            modifier = Modifier.size(16.dp).offset(y = (-5).dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Slim translucent seek strip at bottom edge
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = Color(0x780B1220),
+                                    border = BorderStroke(0.7.dp, Color.White.copy(alpha = 0.16f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(28.dp)
+                                        .onSizeChanged { seekTrackWidthPx = it.width }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        IconButton(
+                                            onClick = {
+                                                resetSeekAutoHideTimer()
+                                                onSeekToState.value?.invoke((dispPos - 10f).coerceIn(0f, safeDur))
+                                            },
+                                            modifier = Modifier.size(22.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Replay10,
+                                                contentDescription = "تأخير 10 ثوانٍ",
+                                                tint = Color.White.copy(alpha = 0.90f),
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+
+                                        Text(
+                                            text = formatFullscreenTime(dispPos),
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF93C5FD),
+                                            fontFamily = TajawalFontFamily,
+                                            maxLines = 1
+                                        )
+
+                                        Slider(
+                                            value = dispPos,
+                                            onValueChange = { v ->
+                                                isScrubbingBottomSeek = true
+                                                bottomSeekScrubSec = v.coerceIn(0f, safeDur)
+                                                resetSeekAutoHideTimer()
+                                            },
+                                            onValueChangeFinished = {
+                                                val target = bottomSeekScrubSec.coerceIn(0f, safeDur)
+                                                isScrubbingBottomSeek = false
+                                                resetSeekAutoHideTimer()
+                                                onSeekToState.value?.invoke(target)
+                                            },
+                                            valueRange = 0f..safeDur,
+                                            modifier = Modifier.weight(1f).height(20.dp),
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFF60A5FA),
+                                                activeTrackColor = Color(0xFF3B82F6),
+                                                inactiveTrackColor = Color.White.copy(alpha = 0.24f)
+                                            )
+                                        )
+
+                                        Text(
+                                            text = formatFullscreenTime(safeDur),
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color.White.copy(alpha = 0.78f),
+                                            fontFamily = TajawalFontFamily,
+                                            maxLines = 1
+                                        )
+
+                                        IconButton(
+                                            onClick = {
+                                                resetSeekAutoHideTimer()
+                                                onSeekToState.value?.invoke((dispPos + 10f).coerceIn(0f, safeDur))
+                                            },
+                                            modifier = Modifier.size(22.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Forward10,
+                                                contentDescription = "تقديم 10 ثوانٍ",
+                                                tint = Color.White.copy(alpha = 0.90f),
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }

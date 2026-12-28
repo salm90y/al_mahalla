@@ -2,16 +2,19 @@ package com.almahala.netplay.ui.compose
 
 import android.content.Context
 import android.content.MutableContextWrapper
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.LruCache
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -50,6 +53,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.nio.ByteBuffer
@@ -895,6 +899,64 @@ object MediaStreamPlaybackHolder {
             currentVideoSurface = null
             currentSurfaceTexture = null
         }
+    }
+
+    private val previewFrameCache = LruCache<Int, Bitmap>(24)
+    @Volatile private var previewCacheUrl: String = ""
+
+    fun grabCurrentBitmapPreview(): Bitmap? {
+        return try {
+            val tv = currentTextureView ?: return null
+            if (!tv.isAvailable || tv.width <= 0 || tv.height <= 0) return null
+            tv.getBitmap(160, 90)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun grabPreviewFrameAtSec(targetSec: Float): Bitmap? {
+        val rawUrl = (if (currentEffectiveUrl.isNotBlank()) currentEffectiveUrl else currentStreamUrl).trim()
+        if (isLiveStream || rawUrl.isBlank() || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+            return grabCurrentBitmapPreview()
+        }
+        val lower = rawUrl.lowercase()
+        val isDirectVodFile = lower.contains(".mp4") || lower.contains(".mkv") || lower.contains(".webm") || lower.contains(".mov") || lower.contains(".m4v")
+        if (!isDirectVodFile) {
+            return grabCurrentBitmapPreview()
+        }
+        if (previewCacheUrl != rawUrl) {
+            previewCacheUrl = rawUrl
+            try { previewFrameCache.evictAll() } catch (_: Throwable) {}
+        }
+        val bucket = (targetSec.coerceAtLeast(0f) / 5f).toInt()
+        previewFrameCache.get(bucket)?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+        val extracted = withContext(Dispatchers.IO) {
+            var retriever: MediaMetadataRetriever? = null
+            try {
+                retriever = MediaMetadataRetriever()
+                val headers = hashMapOf("User-Agent" to "Mozilla/5.0 (Android) AlMahalaNetPlay")
+                retriever.setDataSource(rawUrl, headers)
+                val timeUs = (targetSec.coerceAtLeast(0f) * 1_000_000f).toLong()
+                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 90)
+                } else {
+                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
+                        Bitmap.createScaledBitmap(it, 160, 90, true)
+                    }
+                }
+                if (frame != null && previewCacheUrl == rawUrl) {
+                    previewFrameCache.put(bucket, frame)
+                }
+                frame
+            } catch (_: Throwable) {
+                null
+            } finally {
+                try { retriever?.release() } catch (_: Throwable) {}
+            }
+        }
+        return extracted ?: grabCurrentBitmapPreview()
     }
 
     fun getOrCreateRetainedWebView(

@@ -1390,6 +1390,12 @@ fun YouTubeRoomScreen(
         } catch (_: Throwable) {}
     }
 
+    LaunchedEffect(useWebViewFallback) {
+        if (useWebViewFallback && !isRoomDisposed) {
+            isWebViewMounted = true
+        }
+    }
+
     // Connect WebSocket immediately, mount WebView early, and fetch authoritative initial state
     LaunchedEffect(roomId) {
         try {
@@ -1929,6 +1935,542 @@ fun YouTubeRoomScreen(
         }
     }
 
+    DisplayEnhancementEffect()
+
+    val genuineBrowserUa = remember {
+        try {
+            WebSettings.getDefaultUserAgent(context)
+                .replace("; wv)", ")")
+                .replace("; wv;", ";")
+        } catch (_: Throwable) {
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+        }
+    }
+    var lastWebViewSyncedVideoId by remember(roomId) { mutableStateOf("") }
+    fun buildNoCookiePlayerHtml(videoId: String, autoPlay: Boolean, volPercent: Int, startSec: Int): String {
+        val cleanId = videoId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
+        val ap = if (autoPlay) 1 else 0
+        val v = volPercent.coerceIn(0, 100)
+        val safeStart = startSec.coerceAtLeast(0)
+        return """<!DOCTYPE html>
+<html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe,video{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;background:#000!important;border:none!important;overflow:hidden!important;object-fit:cover!important;pointer-events:none!important}.ytp-chrome-top,.ytp-chrome-bottom,.ytp-chrome-controls,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,.ytp-pause-overlay-container,.ytp-endscreen-content,.ytp-watermark,.ytp-youtube-button,.ytp-title,.ytp-title-text,.ytp-title-channel,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-cued-thumbnail-overlay-image,.ytp-paid-content-overlay,.ytp-bezel,.ytp-bezel-text-wrapper,.ytp-spinner,.iv-branding{display:none!important;opacity:0!important;pointer-events:none!important}</style>
+</head><body><div id="wrap"><div id="player"></div></div>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+var player=null,isPlayerReady=false,hasStartedPlaying=false,isApplyingRemoteState=false,remoteApplyTimer=null,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=${if (safeStart > 0) safeStart else "null"},pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v,lastAutoRetryAt=0,autoRetryCount=0,retryTimer=null,resetCounterTimer=null;
+function setApplyingRemote(ms){isApplyingRemoteState=true;if(remoteApplyTimer)clearTimeout(remoteApplyTimer);remoteApplyTimer=setTimeout(function(){isApplyingRemoteState=false;},ms||1000);}
+window.__setRemoteApplying=setApplyingRemote;
+function onYouTubeIframeAPIReady(){
+  try{
+    var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
+    if(!initId)return;
+    player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:pendingPlayState?1:0,controls:0,disablekb:1,fs:0,rel:0,modestbranding:1,cc_load_policy:0,showinfo:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:(pendingSeek!==null&&pendingSeek>0)?Math.floor(pendingSeek):$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
+      onReady:function(e){isPlayerReady=true;setApplyingRemote(1200);try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});if(!pendingPlayState)e.target.pauseVideo();pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){var curT=0;try{curT=e.target.getCurrentTime()||0;}catch(_){}if(Math.abs(curT-pendingSeek)>=2.5){e.target.seekTo(pendingSeek,true);}pendingSeek=null;}if(!pendingPlayState){e.target.pauseVideo();}else{var pst=-1;try{pst=e.target.getPlayerState();}catch(_){}if(pst!==1&&pst!==3){e.target.playVideo();}}}if(window.AndroidBridge&&window.AndroidBridge.onWebPlayerReady){window.AndroidBridge.onWebPlayerReady();}setTimeout(function(){try{if(pendingPlayState&&player&&isPlayerReady){var st=player.getPlayerState?player.getPlayerState():-1;if(st!==1&&st!==3){setApplyingRemote(1200);player.playVideo();}}}catch(_){}},650);}catch(err){}},
+      onStateChange:function(e){
+        if(e.data===1){hasStartedPlaying=true;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer)clearTimeout(resetCounterTimer);resetCounterTimer=setTimeout(function(){try{if(player&&player.getPlayerState&&player.getPlayerState()===1&&pendingPlayState)autoRetryCount=0;}catch(_){}},3000);}
+        if(e.data===3){if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}}
+        if(e.data===1||e.data===3){
+          if(!isApplyingRemoteState&&window.AndroidBridge&&window.AndroidBridge.reportUnbuffered){window.AndroidBridge.reportUnbuffered();}
+        }
+        if(e.data===2&&!isApplyingRemoteState&&pendingPlayState){
+          if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}
+          var now=Date.now();
+          if((now-lastAutoRetryAt)>=1800&&autoRetryCount<5){
+            lastAutoRetryAt=now;autoRetryCount++;
+            if(retryTimer)clearTimeout(retryTimer);
+            retryTimer=setTimeout(function(){try{if(player&&pendingPlayState&&!isApplyingRemoteState){var st=player.getPlayerState?player.getPlayerState():-1;if(st!==3&&st!==1){setApplyingRemote(1100);player.playVideo();}}}catch(_){}},420);
+            return;
+          }
+        }
+        if(!hasStartedPlaying&&e.data===2&&!isApplyingRemoteState&&pendingPlayState)return;
+        if(e.data===0&&!pendingPlayState)return;
+        if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);
+      },
+      onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}
+    }});
+    setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0,st=(typeof player.getPlayerState==='function')?player.getPlayerState():-1;if(window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d,st);}}catch(e){}},350);
+  }catch(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(999);}
+}
+function playVideo(){pendingPlayState=true;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.playVideo();}}catch(e){}}
+function pauseVideo(){pendingPlayState=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.pauseVideo();}}catch(e){}}
+function seekTo(sec){pendingSeek=sec;setApplyingRemote(1400);try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
+function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
+function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;setApplyingRemote(1400);try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
+window.__almahalaEmbedLoaded=true;
+</script></body></html>"""
+    }
+    fun configureAndAttachYouTubeWebView(container: FrameLayout, ctx: Context) {
+        try {
+            val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
+                newWv.apply {
+                    tag = "yt_wv_configured"
+                    try {
+                        val cookieMgr = CookieManager.getInstance()
+                        cookieMgr.setAcceptCookie(true)
+                        cookieMgr.setAcceptThirdPartyCookies(this, true)
+                        cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                        cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                        cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
+                        cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
+                        cookieMgr.flush()
+                    } catch (_: Throwable) {}
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    setBackgroundColor(AndroidColor.BLACK)
+                    settings.apply {
+                        userAgentString = genuineBrowserUa
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setSupportMultipleWindows(false)
+                        loadWithOverviewMode = true
+                        useWideViewPort = true
+                        allowContentAccess = true
+                        allowFileAccess = true
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        cacheMode = WebSettings.LOAD_DEFAULT
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun getDefaultVideoPoster(): Bitmap {
+                            return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                                eraseColor(AndroidColor.TRANSPARENT)
+                            }
+                        }
+                        override fun onPermissionRequest(request: PermissionRequest?) {
+                            if (request == null) return
+                            val res = request.resources ?: emptyArray()
+                            val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                            val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                            val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                            Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
+                            if (hasAudio && hasVideo) {
+                                request.grant(res)
+                            } else {
+                                request.deny()
+                            }
+                        }
+                    }
+                    var fallbackWatchVideoId = ""
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val rawUrl = request?.url?.toString() ?: return true
+                            val urlStr = rawUrl.lowercase()
+                            if (urlStr.startsWith("https://accounts.google.com") ||
+                                urlStr.startsWith("https://accounts.youtube.com") ||
+                                urlStr.startsWith("https://myaccount.google.com") ||
+                                urlStr.contains("/servicelogin") ||
+                                urlStr.startsWith("https://www.youtube.com/signin") ||
+                                urlStr.startsWith("https://m.youtube.com/signin")
+                            ) {
+                                return true
+                            }
+                            val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
+                                urlStr.startsWith("https://www.youtube.com/embed/") ||
+                                urlStr.startsWith("https://youtube.com/embed/") ||
+                                urlStr.startsWith("https://m.youtube.com/watch") ||
+                                urlStr.startsWith("https://www.youtube.com/watch") ||
+                                urlStr == "about:blank"
+                            return !isAllowedUrl
+                        }
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                            val lower = url?.lowercase() ?: ""
+                            if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
+                                val liveTargetSec = if (!currentIsHost && hasReceivedMasterState) {
+                                    computeExpectedMasterTime()
+                                } else {
+                                    maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)
+                                }
+                                val syncSeekOnWatch = liveTargetSec.toInt().coerceAtLeast(0)
+                                val effectiveWantPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
+                                val initialWantPlay = if (effectiveWantPlay) "true" else "false"
+                                val initialVolPct = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt().coerceIn(0, 100)
+                                val watchShimJs = """
+                                    (function(){
+                                      try {
+                                        window.__almahalaWantPlay = $initialWantPlay;
+                                        window.__almahalaTargetVolPct = $initialVolPct;
+                                        window.__almahalaTargetInitSec = $syncSeekOnWatch;
+                                        window.__almahalaRecoveryCount = 0;
+                                        window.__almahalaLastRecoveryAt = 0;
+                                        window.__almahalaApplyingRemote = false;
+                                        window.__setRemoteApplying = function(ms){
+                                          window.__almahalaApplyingRemote = true;
+                                          if (window.__almahalaRemoteTimer) clearTimeout(window.__almahalaRemoteTimer);
+                                          window.__almahalaRemoteTimer = setTimeout(function(){ window.__almahalaApplyingRemote = false; }, ms || 1000);
+                                        };
+                                        if (window.__almahalaPauseRetryTimer) {
+                                          clearTimeout(window.__almahalaPauseRetryTimer);
+                                          window.__almahalaPauseRetryTimer = null;
+                                        }
+                                        var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
+                                        s.id = 'almahala-yt-shim';
+                                        s.textContent = [
+                                          'html,body{background:#000!important;margin:0!important;padding:0!important;overflow:hidden!important;height:100%!important;width:100%!important}',
+                                          'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar,ytm-watch-metadata,ytm-watch-below-the-player,ytm-item-section-renderer,ytm-slim-video-information-renderer,ytm-companion-slot-renderer,ytm-promoted-sparkles-web-renderer,#related,#comments,.player-controls-background,.player-controls-top,.player-controls-middle,.player-controls-bottom,.player-controls-content,ytm-player-controls,.ytm-player-controls-overlay,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-show-cards-title,.ytp-pause-overlay,.ytp-pause-overlay-container,.ytp-endscreen-content,ytm-endscreen-renderer,.ytp-ce-element,.ytp-watermark,.ytp-youtube-button,.ytp-watch-later-button,.ytp-share-button,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-bezel,.ytp-bezel-text-wrapper,.ytp-spinner,.ytp-title,.ytp-title-text,.iv-branding,[class*="engagement-panel"],ytm-single-column-watch-next-results-renderer > :not(.player-container){display:none!important;opacity:0!important;pointer-events:none!important}',
+                                          '#player-container-id,.player-container,#movie_player,.html5-video-player,video{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100%!important;height:100%!important;max-height:100%!important;z-index:9999!important;background:#000!important;object-fit:cover!important;pointer-events:none!important}'
+                                        ].join('');
+                                        if (!s.parentNode) document.head.appendChild(s);
+                                        function getV(){ return document.querySelector('video'); }
+                                        function getMP(){
+                                          var mp = document.getElementById('movie_player');
+                                          return (mp && typeof mp.getPlayerState === 'function') ? mp : null;
+                                        }
+                                        function isAdActive(mp){
+                                          if (!mp) return false;
+                                          try {
+                                            if (mp.classList && mp.classList.contains('ad-showing')) return true;
+                                            if (typeof mp.getAdState === 'function' && mp.getAdState() === 1) return true;
+                                          } catch(e){}
+                                          return false;
+                                        }
+                                        function applyVol(pct){
+                                          var mp = getMP();
+                                          if (mp) {
+                                            try {
+                                              if (typeof mp.setVolume === 'function') mp.setVolume(pct);
+                                              if (pct <= 0 && typeof mp.mute === 'function') mp.mute();
+                                              else if (pct > 0 && typeof mp.unMute === 'function') mp.unMute();
+                                            } catch(e){}
+                                          }
+                                          var v = getV();
+                                          if (v) {
+                                            v.volume = Math.max(0, Math.min(1, pct/100));
+                                            v.muted = (pct <= 0);
+                                          }
+                                        }
+                                        window.playVideo = function(){
+                                          window.__almahalaWantPlay = true;
+                                          window.__almahalaRecoveryCount = 0;
+                                          window.__setRemoteApplying(1100);
+                                          if (window.__almahalaPauseRetryTimer) {
+                                            clearTimeout(window.__almahalaPauseRetryTimer);
+                                            window.__almahalaPauseRetryTimer = null;
+                                          }
+                                          var pct = typeof window.__almahalaTargetVolPct==='number' ? window.__almahalaTargetVolPct : 100;
+                                          applyVol(pct);
+                                          var mp = getMP();
+                                          if (mp && typeof mp.playVideo === 'function') {
+                                            try { mp.playVideo(); } catch(e){}
+                                          }
+                                          var v=getV();
+                                          if(v && v.paused){
+                                            v.play().catch(function(){});
+                                          }
+                                        };
+                                        window.pauseVideo = function(){
+                                          window.__almahalaWantPlay = false;
+                                          window.__almahalaRecoveryCount = 0;
+                                          window.__setRemoteApplying(1100);
+                                          if (window.__almahalaPauseRetryTimer) {
+                                            clearTimeout(window.__almahalaPauseRetryTimer);
+                                            window.__almahalaPauseRetryTimer = null;
+                                          }
+                                          var mp = getMP();
+                                          if (mp && typeof mp.pauseVideo === 'function') {
+                                            try { mp.pauseVideo(); } catch(e){}
+                                          }
+                                          var v=getV();
+                                          if(v && !v.paused) v.pause();
+                                        };
+                                        window.seekTo = function(sec){
+                                          window.__setRemoteApplying(1400);
+                                          var mp = getMP();
+                                          if (mp && typeof mp.seekTo === 'function' && !isAdActive(mp)) {
+                                            try { mp.seekTo(sec, true); return; } catch(e){}
+                                          }
+                                          var v=getV();
+                                          if(v && isFinite(sec)) v.currentTime=sec;
+                                        };
+                                        window.setPlayerVolume = function(pct){
+                                          window.__almahalaTargetVolPct = pct;
+                                          applyVol(pct);
+                                        };
+                                        window.loadVideoById = function(vid, ap, ss){
+                                          if(typeof ap === 'boolean') window.__almahalaWantPlay = ap;
+                                          if(typeof ss === 'number') window.__almahalaTargetInitSec = ss;
+                                          window.__almahalaRecoveryCount = 0;
+                                          window.__setRemoteApplying(1400);
+                                          if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m');
+                                        };
+                                        function bindWatchVideoEvents(v){
+                                          if(!v || v.__almahalaBound) return;
+                                          v.__almahalaBound = true;
+                                          v.__almahalaHasPlayedOnce = false;
+                                          v.addEventListener('play', function(){
+                                            v.__almahalaHasPlayedOnce = true;
+                                            if (window.__almahalaPauseRetryTimer) {
+                                              clearTimeout(window.__almahalaPauseRetryTimer);
+                                              window.__almahalaPauseRetryTimer = null;
+                                            }
+                                            if(!window.__almahalaWantPlay){
+                                              window.__setRemoteApplying(1000);
+                                              try{
+                                                var mp = getMP();
+                                                if (mp && typeof mp.pauseVideo === 'function') mp.pauseVideo();
+                                                v.pause();
+                                              }catch(e){}
+                                              return;
+                                            }
+                                            if(window.__almahalaResetTimer) clearTimeout(window.__almahalaResetTimer);
+                                            window.__almahalaResetTimer = setTimeout(function(){
+                                              var cur = getV();
+                                              if(cur && !cur.paused && window.__almahalaWantPlay) {
+                                                window.__almahalaRecoveryCount = 0;
+                                              }
+                                            }, 3000);
+                                            if(!window.__almahalaApplyingRemote && window.AndroidBridge && window.AndroidBridge.reportState) window.AndroidBridge.reportState(1);
+                                          });
+                                          v.addEventListener('playing', function(){
+                                            if(!window.__almahalaApplyingRemote && window.AndroidBridge && window.AndroidBridge.reportUnbuffered) window.AndroidBridge.reportUnbuffered();
+                                          });
+                                          v.addEventListener('pause', function(){
+                                            if(window.__almahalaResetTimer){
+                                              clearTimeout(window.__almahalaResetTimer);
+                                              window.__almahalaResetTimer = null;
+                                            }
+                                            if(window.__almahalaApplyingRemote) return;
+                                            if(window.__almahalaWantPlay && !v.seeking && !v.ended){
+                                              var mp = getMP();
+                                              var mpState = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
+                                              if (mpState === 3) return;
+                                              var now = Date.now();
+                                              if ((now - (window.__almahalaLastRecoveryAt || 0)) >= 1800) {
+                                                window.__almahalaLastRecoveryAt = now;
+                                                window.__almahalaRecoveryCount = (window.__almahalaRecoveryCount || 0) + 1;
+                                                if (window.__almahalaPauseRetryTimer) clearTimeout(window.__almahalaPauseRetryTimer);
+                                                window.__almahalaPauseRetryTimer = setTimeout(function(){
+                                                  if(window.__almahalaWantPlay && !window.__almahalaApplyingRemote){
+                                                    var cur = getV();
+                                                    var m = getMP();
+                                                    var mst = (m && typeof m.getPlayerState === 'function') ? m.getPlayerState() : -1;
+                                                    if (mst === 3 || (cur && cur.seeking)) return;
+                                                    if (cur && cur.paused) {
+                                                      window.__setRemoteApplying(1200);
+                                                      if (m && typeof m.playVideo === 'function') { try { m.playVideo(); } catch(e){} }
+                                                      if (cur.paused) cur.play().catch(function(){});
+                                                    }
+                                                  }
+                                                }, 420);
+                                              }
+                                              return;
+                                            }
+                                            if(v.__almahalaHasPlayedOnce && !v.seeking && !v.ended && v.readyState >= 2 && window.AndroidBridge && window.AndroidBridge.reportState){
+                                              window.AndroidBridge.reportState(2);
+                                            }
+                                          });
+                                        }
+                                        window.__almahalaInitialEnforced = false;
+                                        if(!window.__almahalaTimer){
+                                          window.__almahalaTimer = setInterval(function(){
+                                            var v = getV();
+                                            var mp = getMP();
+                                            if(v){
+                                              bindWatchVideoEvents(v);
+                                              var tSec = window.__almahalaTargetInitSec || 0;
+                                              if(tSec > 1 && v.readyState >= 1 && !isAdActive(mp)){
+                                                var curPos = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
+                                                if(Math.abs(curPos - tSec) >= 2.5){
+                                                  window.__setRemoteApplying(1400);
+                                                  if(mp && typeof mp.seekTo === 'function') mp.seekTo(tSec, true);
+                                                  else v.currentTime = tSec;
+                                                }
+                                                window.__almahalaTargetInitSec = 0;
+                                              }
+                                              if (!window.__almahalaInitialEnforced && v.readyState >= 1 && !isAdActive(mp)) {
+                                                if (!window.__almahalaNotifiedReady && window.AndroidBridge && window.AndroidBridge.onWebPlayerReady) {
+                                                  window.__almahalaNotifiedReady = true;
+                                                  window.AndroidBridge.onWebPlayerReady();
+                                                }
+                                                if (window.__almahalaWantPlay) {
+                                                  if (!v.seeking) {
+                                                    window.__almahalaInitialEnforced = true;
+                                                    if (v.paused) window.playVideo();
+                                                  }
+                                                } else {
+                                                  window.__almahalaInitialEnforced = true;
+                                                  if (!v.paused) window.pauseVideo();
+                                                }
+                                              } else if (window.__almahalaWantPlay && v.paused && !v.seeking && !v.ended && v.readyState >= 2 && !window.__almahalaApplyingRemote && !isAdActive(mp)) {
+                                                var nowTick = Date.now();
+                                                if ((nowTick - (window.__almahalaLastRecoveryAt || 0)) >= 1800) {
+                                                  window.__almahalaLastRecoveryAt = nowTick;
+                                                  window.__almahalaRecoveryCount = (window.__almahalaRecoveryCount || 0) + 1;
+                                                  window.playVideo();
+                                                }
+                                              }
+                                              if(window.AndroidBridge && window.AndroidBridge.reportTime && !isAdActive(mp)){
+                                                var c = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
+                                                var d = (mp && typeof mp.getDuration === 'function') ? (mp.getDuration()||0) : (v.duration||0);
+                                                var st = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : (v.paused ? (v.readyState < 2 ? 3 : 2) : 1);
+                                                window.AndroidBridge.reportTime(c, (d > 0 && isFinite(d)) ? d : 0, st);
+                                              }
+                                            }
+                                          }, 350);
+                                        }
+                                        var v = getV();
+                                        if(v){
+                                          bindWatchVideoEvents(v);
+                                          if (!window.__almahalaNotifiedReady && window.AndroidBridge && window.AndroidBridge.onWebPlayerReady) {
+                                            window.__almahalaNotifiedReady = true;
+                                            window.AndroidBridge.onWebPlayerReady();
+                                          }
+                                          window.__almahalaInitialEnforced = true;
+                                          if(window.__almahalaWantPlay){ window.playVideo(); } else { window.pauseVideo(); }
+                                        }
+                                      } catch(e){}
+                                    })();
+                                """.trimIndent()
+                                view?.evaluateJavascript(watchShimJs, null)
+                            }
+                        }
+                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                            if (view != null) {
+                                webViewRefHolder.compareAndSet(view, null)
+                            }
+                            YouTubeRoomPlaybackHolder.webViewCrashFallback = true
+                            return true
+                        }
+                    }
+                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                    addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun onWebPlayerReady() {
+                                mainHandler.post {
+                                    if (!isRoomDisposed) {
+                                        YouTubeRoomPlaybackHolder.onWebViewPlayerReady()
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun reportTime(curr: Float, dur: Float) {
+                                mainHandler.post {
+                                    YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur)
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun reportTime(curr: Float, dur: Float, state: Int) {
+                                mainHandler.post {
+                                    YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur, state)
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun reportState(state: Int) {
+                                mainHandler.post {
+                                    if (isRoomDisposed) return@post
+                                    YouTubeRoomPlaybackHolder.updateWebViewActualState(state)
+                                    if (YouTubeRoomPlaybackHolder.isApplyingRemoteState) return@post
+                                    if (state == 1) {
+                                        hasWebViewPlayedForCurrentVideo = true
+                                        if (!YouTubeRoomPlaybackHolder.isPlaying) {
+                                            val nowMs = System.currentTimeMillis()
+                                            if (nowMs - lastWebViewAutoEnforceAtMs >= 750L && webViewRecoveryAttempts < 4) {
+                                                lastWebViewAutoEnforceAtMs = nowMs
+                                                webViewRecoveryAttempts++
+                                                YouTubeRoomPlaybackHolder.applyRemoteState {
+                                                    safeEvaluateJs("if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } if (typeof pauseVideo === 'function') { pauseVideo(); }")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun reportUnbuffered() {
+                                mainHandler.post {
+                                    if (isRoomDisposed || YouTubeRoomPlaybackHolder.isApplyingRemoteState) return@post
+                                    YouTubeRoomPlaybackHolder.onPlayerReadyOrUnbuffered?.invoke()
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun reportEmbedError(code: Int) {
+                                mainHandler.post {
+                                    val activeId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
+                                    if (activeId.isNotBlank() && fallbackWatchVideoId != activeId) {
+                                        fallbackWatchVideoId = activeId
+                                        loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
+                                    }
+                                }
+                            }
+                        },
+                        "AndroidBridge"
+                    )
+
+                    val initialId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
+                    lastWebViewSyncedVideoId = initialId
+                    YouTubeRoomPlaybackHolder.lastLoadedWebViewVideoId = initialId
+                    val initialVolPercent = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
+                    val liveInitSec = if (!currentIsHost && hasReceivedMasterState) {
+                        computeExpectedMasterTime()
+                    } else {
+                        maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)
+                    }
+                    val initialStartSec = liveInitSec.toInt().coerceAtLeast(0)
+                    val initialAutoPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
+                    loadDataWithBaseURL(
+                        "https://www.youtube-nocookie.com",
+                        buildNoCookiePlayerHtml(initialId, initialAutoPlay, initialVolPercent, initialStartSec),
+                        "text/html",
+                        "utf-8",
+                        "https://www.youtube-nocookie.com"
+                    )
+                }
+            }
+            webViewRefHolder.set(wv)
+            container.removeAllViews()
+            container.addView(
+                wv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        } catch (_: Throwable) {}
+    }
+
+    fun syncYouTubeWebViewVideoIfNeeded(child: WebView) {
+        val latestVid = currentVideo.id.trim()
+        if (latestVid.isBlank()) return
+        if (lastWebViewSyncedVideoId != latestVid || YouTubeRoomPlaybackHolder.lastLoadedWebViewVideoId != latestVid) {
+            val seekSec = (if (!currentIsHost && hasReceivedMasterState) computeExpectedMasterTime() else maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)).toInt().coerceAtLeast(0)
+            val wantPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
+            val safeVid = latestVid.replace("'", "")
+            child.evaluateJavascript(
+                "(function(){if(typeof loadVideoById==='function'){if(typeof window.__setRemoteApplying==='function'){window.__setRemoteApplying(1400);}loadVideoById('$safeVid',$wantPlay,$seekSec);return 'OK';}return 'WAIT';})()"
+            ) { res ->
+                if (res != null && res.contains("OK")) {
+                    lastWebViewSyncedVideoId = latestVid
+                    YouTubeRoomPlaybackHolder.lastLoadedWebViewVideoId = latestVid
+                    hasWebViewPlayedForCurrentVideo = false
+                } else if (child.url.isNullOrBlank() || child.url == "about:blank") {
+                    val volPct = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
+                    lastWebViewSyncedVideoId = latestVid
+                    YouTubeRoomPlaybackHolder.lastLoadedWebViewVideoId = latestVid
+                    child.loadDataWithBaseURL(
+                        "https://www.youtube-nocookie.com",
+                        buildNoCookiePlayerHtml(latestVid, wantPlay, volPct, seekSec),
+                        "text/html",
+                        "utf-8",
+                        "https://www.youtube-nocookie.com"
+                    )
+                }
+            }
+        }
+    }
+
     // Full RTL Root Layout
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         val isDark = isAppInDarkTheme()
@@ -2037,7 +2579,8 @@ fun YouTubeRoomScreen(
                         .height(playerHeight)
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color.Black)
-                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp)),
+                        .border(1.5.dp, if (isDark) DarkBorder else Color(0xFFDBEAFE), RoundedCornerShape(24.dp))
+                        .displayClarityFilter(DisplayEnhancementPrefs.clarityState),
                     contentAlignment = Alignment.Center
                 ) {
                     if (isFullscreenPlay) {
@@ -2169,506 +2712,6 @@ fun YouTubeRoomScreen(
                             modifier = Modifier.size(28.dp)
                         )
                     } else {
-                        val genuineBrowserUa = remember {
-                            try {
-                                WebSettings.getDefaultUserAgent(context)
-                                    .replace("; wv)", ")")
-                                    .replace("; wv;", ";")
-                            } catch (_: Throwable) {
-                                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-                            }
-                        }
-                        var lastWebViewSyncedVideoId by remember(roomId) { mutableStateOf("") }
-                        fun buildNoCookiePlayerHtml(videoId: String, autoPlay: Boolean, volPercent: Int, startSec: Int): String {
-                            val cleanId = videoId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
-                            val ap = if (autoPlay) 1 else 0
-                            val v = volPercent.coerceIn(0, 100)
-                            val safeStart = startSec.coerceAtLeast(0)
-                            return """<!DOCTYPE html>
-<html lang="ar"><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<style>*{margin:0;padding:0;box-sizing:border-box}html,body,#wrap,#player,iframe,video{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;background:#000!important;border:none!important;overflow:hidden!important;object-fit:cover!important;pointer-events:none!important}.ytp-chrome-top,.ytp-chrome-bottom,.ytp-chrome-controls,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,.ytp-pause-overlay-container,.ytp-endscreen-content,.ytp-watermark,.ytp-youtube-button,.ytp-title,.ytp-title-text,.ytp-title-channel,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-cued-thumbnail-overlay-image,.ytp-paid-content-overlay,.ytp-bezel,.ytp-bezel-text-wrapper,.ytp-spinner,.iv-branding{display:none!important;opacity:0!important;pointer-events:none!important}</style>
-</head><body><div id="wrap"><div id="player"></div></div>
-<script src="https://www.youtube.com/iframe_api"></script>
-<script>
-var player=null,isPlayerReady=false,hasStartedPlaying=false,isApplyingRemoteState=false,remoteApplyTimer=null,currentVideoId='$cleanId',pendingVideoId=null,pendingSeek=${if (safeStart > 0) safeStart else "null"},pendingPlayState=${if (autoPlay) "true" else "false"},pendingVolume=$v,lastAutoRetryAt=0,autoRetryCount=0,retryTimer=null,resetCounterTimer=null;
-function setApplyingRemote(ms){isApplyingRemoteState=true;if(remoteApplyTimer)clearTimeout(remoteApplyTimer);remoteApplyTimer=setTimeout(function(){isApplyingRemoteState=false;},ms||1000);}
-window.__setRemoteApplying=setApplyingRemote;
-function onYouTubeIframeAPIReady(){
-  try{
-    var initId=pendingVideoId||currentVideoId;currentVideoId=initId;
-    if(!initId)return;
-    player=new YT.Player('player',{host:'https://www.youtube-nocookie.com',height:'100%',width:'100%',videoId:initId,playerVars:{autoplay:pendingPlayState?1:0,controls:0,disablekb:1,fs:0,rel:0,modestbranding:1,cc_load_policy:0,showinfo:0,playsinline:1,enablejsapi:1,iv_load_policy:3,start:(pendingSeek!==null&&pendingSeek>0)?Math.floor(pendingSeek):$safeStart,origin:'https://www.youtube-nocookie.com',widget_referrer:'https://www.youtube-nocookie.com'},events:{
-      onReady:function(e){isPlayerReady=true;setApplyingRemote(1200);try{e.target.setVolume(pendingVolume);if(pendingVolume>0)e.target.unMute();else e.target.mute();if(pendingVideoId&&pendingVideoId!==initId){e.target.loadVideoById({videoId:pendingVideoId,startSeconds:pendingSeek||0});if(!pendingPlayState)e.target.pauseVideo();pendingVideoId=null;pendingSeek=null;}else{if(pendingSeek!==null&&pendingSeek>0){var curT=0;try{curT=e.target.getCurrentTime()||0;}catch(_){}if(Math.abs(curT-pendingSeek)>=2.5){e.target.seekTo(pendingSeek,true);}pendingSeek=null;}if(!pendingPlayState){e.target.pauseVideo();}else{var pst=-1;try{pst=e.target.getPlayerState();}catch(_){}if(pst!==1&&pst!==3){e.target.playVideo();}}}if(window.AndroidBridge&&window.AndroidBridge.onWebPlayerReady){window.AndroidBridge.onWebPlayerReady();}setTimeout(function(){try{if(pendingPlayState&&player&&isPlayerReady){var st=player.getPlayerState?player.getPlayerState():-1;if(st!==1&&st!==3){setApplyingRemote(1200);player.playVideo();}}}catch(_){}},650);}catch(err){}},
-      onStateChange:function(e){
-        if(e.data===1){
-          hasStartedPlaying=true;
-          if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}
-          if(!pendingPlayState){try{setApplyingRemote(1100);e.target.pauseVideo();}catch(err){}return;}
-          if(resetCounterTimer)clearTimeout(resetCounterTimer);
-          resetCounterTimer=setTimeout(function(){if(pendingPlayState&&player&&isPlayerReady&&player.getPlayerState&&player.getPlayerState()===1){autoRetryCount=0;}},3000);
-          if(!isApplyingRemoteState&&window.AndroidBridge&&window.AndroidBridge.reportUnbuffered){window.AndroidBridge.reportUnbuffered();}
-        }
-        if(e.data===2||e.data===5){
-          if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}
-          if(pendingPlayState&&!isApplyingRemoteState){
-            if((Date.now()-lastAutoRetryAt)>=1800){
-              if(retryTimer)clearTimeout(retryTimer);
-              retryTimer=setTimeout(function(){
-                retryTimer=null;
-                if(!pendingPlayState||!player||!isPlayerReady||isApplyingRemoteState)return;
-                var st=player.getPlayerState?player.getPlayerState():-1;
-                if(st===2||st===5||st===-1){lastAutoRetryAt=Date.now();autoRetryCount++;try{setApplyingRemote(1100);player.playVideo();}catch(err){}}
-              },450);
-            }
-          }
-        }
-        if(window.AndroidBridge&&window.AndroidBridge.reportState)window.AndroidBridge.reportState(e.data);
-      },
-      onError:function(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(e&&e.data?e.data:0);}
-    }});
-    setInterval(function(){try{if(player&&typeof player.getCurrentTime==='function'){var c=player.getCurrentTime()||0,d=player.getDuration()||0,st=(typeof player.getPlayerState==='function')?player.getPlayerState():-1;if(window.AndroidBridge&&window.AndroidBridge.reportTime)window.AndroidBridge.reportTime(c,d,st);}}catch(e){}},350);
-  }catch(e){if(window.AndroidBridge&&window.AndroidBridge.reportEmbedError)window.AndroidBridge.reportEmbedError(999);}
-}
-function playVideo(){pendingPlayState=true;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.playVideo();}}catch(e){}}
-function pauseVideo(){pendingPlayState=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.pauseVideo();}}catch(e){}}
-function seekTo(sec){pendingSeek=sec;setApplyingRemote(1400);try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
-function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
-function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;setApplyingRemote(1400);try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
-window.__almahalaEmbedLoaded=true;
-</script></body></html>"""
-                        }
-                        fun configureAndAttachWebView(container: FrameLayout, ctx: Context) {
-                            try {
-                                val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) { newWv ->
-                                    newWv.apply {
-                                        try {
-                                            val cookieMgr = CookieManager.getInstance()
-                                            cookieMgr.setAcceptCookie(true)
-                                            cookieMgr.setAcceptThirdPartyCookies(this, true)
-                                            cookieMgr.setCookie("https://www.youtube.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
-                                            cookieMgr.setCookie("https://www.youtube.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
-                                            cookieMgr.setCookie("https://www.youtube-nocookie.com", "CONSENT=YES+cb; Path=/; Secure; SameSite=None")
-                                            cookieMgr.setCookie("https://www.youtube-nocookie.com", "PREF=hl=ar&gl=IQ; Path=/; Secure; SameSite=None")
-                                            cookieMgr.flush()
-                                        } catch (_: Throwable) {}
-                                        layoutParams = FrameLayout.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT
-                                        )
-                                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                                        setBackgroundColor(AndroidColor.BLACK)
-                                        settings.apply {
-                                            userAgentString = genuineBrowserUa
-                                            javaScriptEnabled = true
-                                            domStorageEnabled = true
-                                            databaseEnabled = true
-                                            mediaPlaybackRequiresUserGesture = false
-                                            javaScriptCanOpenWindowsAutomatically = false
-                                            setSupportMultipleWindows(false)
-                                            loadWithOverviewMode = true
-                                            useWideViewPort = true
-                                            allowContentAccess = true
-                                            allowFileAccess = true
-                                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                            cacheMode = WebSettings.LOAD_DEFAULT
-                                        }
-                                        webChromeClient = object : WebChromeClient() {
-                                            override fun getDefaultVideoPoster(): Bitmap {
-                                                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
-                                                    eraseColor(AndroidColor.TRANSPARENT)
-                                                }
-                                            }
-                                            override fun onPermissionRequest(request: PermissionRequest?) {
-                                                if (request == null) return
-                                                val res = request.resources ?: emptyArray()
-                                                val needsAudio = res.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                                                val needsVideo = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
-                                                val hasAudio = !needsAudio || ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                                val hasVideo = !needsVideo || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                                                Log.d("YouTubeRoomScreen", "[ANDROID-PERM] WebChromeClient.onPermissionRequest res=${res.joinToString()} granted=${hasAudio && hasVideo}")
-                                                if (hasAudio && hasVideo) {
-                                                    request.grant(res)
-                                                } else {
-                                                    request.deny()
-                                                }
-                                            }
-                                        }
-                                        var fallbackWatchVideoId = ""
-                                        webViewClient = object : WebViewClient() {
-                                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                                val rawUrl = request?.url?.toString() ?: return true
-                                                val urlStr = rawUrl.lowercase()
-                                                if (urlStr.startsWith("https://accounts.google.com") ||
-                                                    urlStr.startsWith("https://accounts.youtube.com") ||
-                                                    urlStr.startsWith("https://myaccount.google.com") ||
-                                                    urlStr.contains("/servicelogin") ||
-                                                    urlStr.startsWith("https://www.youtube.com/signin") ||
-                                                    urlStr.startsWith("https://m.youtube.com/signin")
-                                                ) {
-                                                    return true
-                                                }
-                                                val isAllowedUrl = urlStr.startsWith("https://www.youtube-nocookie.com") ||
-                                                    urlStr.startsWith("https://www.youtube.com/embed/") ||
-                                                    urlStr.startsWith("https://youtube.com/embed/") ||
-                                                    urlStr.startsWith("https://m.youtube.com/watch") ||
-                                                    urlStr.startsWith("https://www.youtube.com/watch") ||
-                                                    urlStr == "about:blank"
-                                                return !isAllowedUrl
-                                            }
-                                            override fun onPageFinished(view: WebView?, url: String?) {
-                                                try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
-                                                val lower = url?.lowercase() ?: ""
-                                                if (lower.contains("m.youtube.com/watch") || lower.contains("youtube.com/watch")) {
-                                                    val liveTargetSec = if (!currentIsHost && hasReceivedMasterState) {
-                                                        computeExpectedMasterTime()
-                                                    } else {
-                                                        maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)
-                                                    }
-                                                    val syncSeekOnWatch = liveTargetSec.toInt().coerceAtLeast(0)
-                                                    val effectiveWantPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
-                                                    val initialWantPlay = if (effectiveWantPlay) "true" else "false"
-                                                    val initialVolPct = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt().coerceIn(0, 100)
-                                                    val watchShimJs = """
-                                                        (function(){
-                                                          try {
-                                                            window.__almahalaWantPlay = $initialWantPlay;
-                                                            window.__almahalaTargetVolPct = $initialVolPct;
-                                                            window.__almahalaTargetInitSec = $syncSeekOnWatch;
-                                                            window.__almahalaRecoveryCount = 0;
-                                                            window.__almahalaLastRecoveryAt = 0;
-                                                            window.__almahalaApplyingRemote = false;
-                                                            window.__setRemoteApplying = function(ms){
-                                                              window.__almahalaApplyingRemote = true;
-                                                              if (window.__almahalaRemoteTimer) clearTimeout(window.__almahalaRemoteTimer);
-                                                              window.__almahalaRemoteTimer = setTimeout(function(){ window.__almahalaApplyingRemote = false; }, ms || 1000);
-                                                            };
-                                                            if (window.__almahalaPauseRetryTimer) {
-                                                              clearTimeout(window.__almahalaPauseRetryTimer);
-                                                              window.__almahalaPauseRetryTimer = null;
-                                                            }
-                                                            var s = document.getElementById('almahala-yt-shim') || document.createElement('style');
-                                                            s.id = 'almahala-yt-shim';
-                                                            s.textContent = [
-                                                              'html,body{background:#000!important;margin:0!important;padding:0!important;overflow:hidden!important;height:100%!important;width:100%!important}',
-                                                              'ytm-mobile-topbar-renderer,ytm-mealbar-promo-renderer,ytm-consent-bump-v2-renderer,.mobile-topbar-header,#header-bar,ytm-watch-metadata,ytm-watch-below-the-player,ytm-item-section-renderer,ytm-slim-video-information-renderer,ytm-companion-slot-renderer,ytm-promoted-sparkles-web-renderer,#related,#comments,.player-controls-background,.player-controls-top,.player-controls-middle,.player-controls-bottom,.player-controls-content,ytm-player-controls,.ytm-player-controls-overlay,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-show-cards-title,.ytp-pause-overlay,.ytp-pause-overlay-container,.ytp-endscreen-content,ytm-endscreen-renderer,.ytp-ce-element,.ytp-watermark,.ytp-youtube-button,.ytp-watch-later-button,.ytp-share-button,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,.ytp-bezel,.ytp-bezel-text-wrapper,.ytp-spinner,.ytp-title,.ytp-title-text,.iv-branding,[class*="engagement-panel"],ytm-single-column-watch-next-results-renderer > :not(.player-container){display:none!important;opacity:0!important;pointer-events:none!important}',
-                                                              '#player-container-id,.player-container,#movie_player,.html5-video-player,video{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100%!important;height:100%!important;max-height:100%!important;z-index:9999!important;background:#000!important;object-fit:cover!important;pointer-events:none!important}'
-                                                            ].join('');
-                                                            if (!s.parentNode) document.head.appendChild(s);
-                                                            function getV(){ return document.querySelector('video'); }
-                                                            function getMP(){
-                                                              var mp = document.getElementById('movie_player');
-                                                              return (mp && typeof mp.getPlayerState === 'function') ? mp : null;
-                                                            }
-                                                            function isAdActive(mp){
-                                                              if (!mp) return false;
-                                                              try {
-                                                                if (mp.classList && mp.classList.contains('ad-showing')) return true;
-                                                                if (typeof mp.getAdState === 'function' && mp.getAdState() === 1) return true;
-                                                              } catch(e){}
-                                                              return false;
-                                                            }
-                                                            function applyVol(pct){
-                                                              var mp = getMP();
-                                                              if (mp) {
-                                                                try {
-                                                                  if (typeof mp.setVolume === 'function') mp.setVolume(pct);
-                                                                  if (pct <= 0 && typeof mp.mute === 'function') mp.mute();
-                                                                  else if (pct > 0 && typeof mp.unMute === 'function') mp.unMute();
-                                                                } catch(e){}
-                                                              }
-                                                              var v = getV();
-                                                              if (v) {
-                                                                v.volume = Math.max(0, Math.min(1, pct/100));
-                                                                v.muted = (pct <= 0);
-                                                              }
-                                                            }
-                                                            window.playVideo = function(){
-                                                              window.__almahalaWantPlay = true;
-                                                              window.__almahalaRecoveryCount = 0;
-                                                              window.__setRemoteApplying(1100);
-                                                              if (window.__almahalaPauseRetryTimer) {
-                                                                clearTimeout(window.__almahalaPauseRetryTimer);
-                                                                window.__almahalaPauseRetryTimer = null;
-                                                              }
-                                                              var pct = typeof window.__almahalaTargetVolPct==='number' ? window.__almahalaTargetVolPct : 100;
-                                                              applyVol(pct);
-                                                              var mp = getMP();
-                                                              if (mp && typeof mp.playVideo === 'function') {
-                                                                try { mp.playVideo(); } catch(e){}
-                                                              }
-                                                              var v=getV();
-                                                              if(v && v.paused){
-                                                                v.play().catch(function(){});
-                                                              }
-                                                            };
-                                                            window.pauseVideo = function(){
-                                                              window.__almahalaWantPlay = false;
-                                                              window.__almahalaRecoveryCount = 0;
-                                                              window.__setRemoteApplying(1100);
-                                                              if (window.__almahalaPauseRetryTimer) {
-                                                                clearTimeout(window.__almahalaPauseRetryTimer);
-                                                                window.__almahalaPauseRetryTimer = null;
-                                                              }
-                                                              var mp = getMP();
-                                                              if (mp && typeof mp.pauseVideo === 'function') {
-                                                                try { mp.pauseVideo(); } catch(e){}
-                                                              }
-                                                              var v=getV();
-                                                              if(v && !v.paused) v.pause();
-                                                            };
-                                                            window.seekTo = function(sec){
-                                                              window.__setRemoteApplying(1400);
-                                                              var mp = getMP();
-                                                              if (mp && typeof mp.seekTo === 'function' && !isAdActive(mp)) {
-                                                                try { mp.seekTo(sec, true); return; } catch(e){}
-                                                              }
-                                                              var v=getV();
-                                                              if(v && isFinite(sec)) v.currentTime=sec;
-                                                            };
-                                                            window.setPlayerVolume = function(pct){
-                                                              window.__almahalaTargetVolPct = pct;
-                                                              applyVol(pct);
-                                                            };
-                                                            window.loadVideoById = function(vid, ap, ss){
-                                                              if(typeof ap === 'boolean') window.__almahalaWantPlay = ap;
-                                                              if(typeof ss === 'number') window.__almahalaTargetInitSec = ss;
-                                                              window.__almahalaRecoveryCount = 0;
-                                                              window.__setRemoteApplying(1400);
-                                                              if(vid && !location.href.includes(vid)) location.replace('https://m.youtube.com/watch?v='+encodeURIComponent(vid)+'&app=m');
-                                                            };
-                                                            function bindWatchVideoEvents(v){
-                                                              if(!v || v.__almahalaBound) return;
-                                                              v.__almahalaBound = true;
-                                                              v.__almahalaHasPlayedOnce = false;
-                                                              v.addEventListener('play', function(){
-                                                                v.__almahalaHasPlayedOnce = true;
-                                                                if (window.__almahalaPauseRetryTimer) {
-                                                                  clearTimeout(window.__almahalaPauseRetryTimer);
-                                                                  window.__almahalaPauseRetryTimer = null;
-                                                                }
-                                                                if(!window.__almahalaWantPlay){
-                                                                  window.__setRemoteApplying(1000);
-                                                                  try{
-                                                                    var mp = getMP();
-                                                                    if (mp && typeof mp.pauseVideo === 'function') mp.pauseVideo();
-                                                                    v.pause();
-                                                                  }catch(e){}
-                                                                  return;
-                                                                }
-                                                                if(window.__almahalaResetTimer) clearTimeout(window.__almahalaResetTimer);
-                                                                window.__almahalaResetTimer = setTimeout(function(){
-                                                                  var cur = getV();
-                                                                  if(cur && !cur.paused && window.__almahalaWantPlay) {
-                                                                    window.__almahalaRecoveryCount = 0;
-                                                                  }
-                                                                }, 3000);
-                                                                if(!window.__almahalaApplyingRemote && window.AndroidBridge && window.AndroidBridge.reportState) window.AndroidBridge.reportState(1);
-                                                              });
-                                                              v.addEventListener('playing', function(){
-                                                                if(!window.__almahalaApplyingRemote && window.AndroidBridge && window.AndroidBridge.reportUnbuffered) window.AndroidBridge.reportUnbuffered();
-                                                              });
-                                                              v.addEventListener('pause', function(){
-                                                                if(window.__almahalaResetTimer){
-                                                                  clearTimeout(window.__almahalaResetTimer);
-                                                                  window.__almahalaResetTimer = null;
-                                                                }
-                                                                if(window.__almahalaApplyingRemote) return;
-                                                                if(window.__almahalaWantPlay && !v.seeking && !v.ended){
-                                                                  var mp = getMP();
-                                                                  var mpState = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
-                                                                  if (mpState === 3) return;
-                                                                  var now = Date.now();
-                                                                  if ((now - (window.__almahalaLastRecoveryAt || 0)) >= 1800) {
-                                                                    window.__almahalaLastRecoveryAt = now;
-                                                                    window.__almahalaRecoveryCount = (window.__almahalaRecoveryCount || 0) + 1;
-                                                                    if (window.__almahalaPauseRetryTimer) clearTimeout(window.__almahalaPauseRetryTimer);
-                                                                    window.__almahalaPauseRetryTimer = setTimeout(function(){
-                                                                      if(window.__almahalaWantPlay && !window.__almahalaApplyingRemote){
-                                                                        var cur = getV();
-                                                                        var m = getMP();
-                                                                        var mst = (m && typeof m.getPlayerState === 'function') ? m.getPlayerState() : -1;
-                                                                        if (mst === 3 || (cur && cur.seeking)) return;
-                                                                        if (cur && cur.paused) {
-                                                                          window.__setRemoteApplying(1200);
-                                                                          if (m && typeof m.playVideo === 'function') { try { m.playVideo(); } catch(e){} }
-                                                                          if (cur.paused) cur.play().catch(function(){});
-                                                                        }
-                                                                      }
-                                                                    }, 420);
-                                                                  }
-                                                                  return;
-                                                                }
-                                                                if(v.__almahalaHasPlayedOnce && !v.seeking && !v.ended && v.readyState >= 2 && window.AndroidBridge && window.AndroidBridge.reportState){
-                                                                  window.AndroidBridge.reportState(2);
-                                                                }
-                                                              });
-                                                            }
-                                                            window.__almahalaInitialEnforced = false;
-                                                            if(!window.__almahalaTimer){
-                                                              window.__almahalaTimer = setInterval(function(){
-                                                                var v = getV();
-                                                                var mp = getMP();
-                                                                if(v){
-                                                                  bindWatchVideoEvents(v);
-                                                                  var tSec = window.__almahalaTargetInitSec || 0;
-                                                                  if(tSec > 1 && v.readyState >= 1 && !isAdActive(mp)){
-                                                                    var curPos = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
-                                                                    if(Math.abs(curPos - tSec) >= 2.5){
-                                                                      window.__setRemoteApplying(1400);
-                                                                      if(mp && typeof mp.seekTo === 'function') mp.seekTo(tSec, true);
-                                                                      else v.currentTime = tSec;
-                                                                    }
-                                                                    window.__almahalaTargetInitSec = 0;
-                                                                  }
-                                                                  if (!window.__almahalaInitialEnforced && v.readyState >= 1 && !isAdActive(mp)) {
-                                                                    if (!window.__almahalaNotifiedReady && window.AndroidBridge && window.AndroidBridge.onWebPlayerReady) {
-                                                                      window.__almahalaNotifiedReady = true;
-                                                                      window.AndroidBridge.onWebPlayerReady();
-                                                                    }
-                                                                    if (window.__almahalaWantPlay) {
-                                                                      if (!v.seeking) {
-                                                                        window.__almahalaInitialEnforced = true;
-                                                                        if (v.paused) window.playVideo();
-                                                                      }
-                                                                    } else {
-                                                                      window.__almahalaInitialEnforced = true;
-                                                                      if (!v.paused) window.pauseVideo();
-                                                                    }
-                                                                  } else if (window.__almahalaWantPlay && v.paused && !v.seeking && !v.ended && v.readyState >= 2 && !window.__almahalaApplyingRemote && !isAdActive(mp)) {
-                                                                    var nowTick = Date.now();
-                                                                    if ((nowTick - (window.__almahalaLastRecoveryAt || 0)) >= 1800) {
-                                                                      window.__almahalaLastRecoveryAt = nowTick;
-                                                                      window.__almahalaRecoveryCount = (window.__almahalaRecoveryCount || 0) + 1;
-                                                                      window.playVideo();
-                                                                    }
-                                                                  }
-                                                                  if(window.AndroidBridge && window.AndroidBridge.reportTime && !isAdActive(mp)){
-                                                                    var c = (mp && typeof mp.getCurrentTime === 'function') ? (mp.getCurrentTime()||0) : (v.currentTime||0);
-                                                                    var d = (mp && typeof mp.getDuration === 'function') ? (mp.getDuration()||0) : (v.duration||0);
-                                                                    var st = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : (v.paused ? (v.readyState < 2 ? 3 : 2) : 1);
-                                                                    window.AndroidBridge.reportTime(c, (d > 0 && isFinite(d)) ? d : 0, st);
-                                                                  }
-                                                                }
-                                                              }, 350);
-                                                            }
-                                                            var v = getV();
-                                                            if(v){
-                                                              bindWatchVideoEvents(v);
-                                                              if (!window.__almahalaNotifiedReady && window.AndroidBridge && window.AndroidBridge.onWebPlayerReady) {
-                                                                window.__almahalaNotifiedReady = true;
-                                                                window.AndroidBridge.onWebPlayerReady();
-                                                              }
-                                                              window.__almahalaInitialEnforced = true;
-                                                              if(window.__almahalaWantPlay){ window.playVideo(); } else { window.pauseVideo(); }
-                                                            }
-                                                          } catch(e){}
-                                                        })();
-                                                    """.trimIndent()
-                                                    view?.evaluateJavascript(watchShimJs, null)
-                                                }
-                                            }
-                                            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                                                if (view != null) {
-                                                    webViewRefHolder.compareAndSet(view, null)
-                                                }
-                                                YouTubeRoomPlaybackHolder.webViewCrashFallback = true
-                                                return true
-                                            }
-                                        }
-                                        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                                        addJavascriptInterface(
-                                            object {
-                                                @JavascriptInterface
-                                                fun onWebPlayerReady() {
-                                                    mainHandler.post {
-                                                        if (!isRoomDisposed) {
-                                                            YouTubeRoomPlaybackHolder.onWebViewPlayerReady()
-                                                        }
-                                                    }
-                                                }
-
-                                                @JavascriptInterface
-                                                fun reportTime(curr: Float, dur: Float) {
-                                                    mainHandler.post {
-                                                        YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur)
-                                                    }
-                                                }
-
-                                                @JavascriptInterface
-                                                fun reportTime(curr: Float, dur: Float, state: Int) {
-                                                    mainHandler.post {
-                                                        YouTubeRoomPlaybackHolder.updateWebViewReportedTime(curr, dur, state)
-                                                    }
-                                                }
-
-                                                @JavascriptInterface
-                                                fun reportState(state: Int) {
-                                                    mainHandler.post {
-                                                        if (isRoomDisposed) return@post
-                                                        YouTubeRoomPlaybackHolder.updateWebViewActualState(state)
-                                                        if (YouTubeRoomPlaybackHolder.isApplyingRemoteState) return@post
-                                                        if (state == 1) {
-                                                            hasWebViewPlayedForCurrentVideo = true
-                                                            if (!YouTubeRoomPlaybackHolder.isPlaying) {
-                                                                val nowMs = System.currentTimeMillis()
-                                                                if (nowMs - lastWebViewAutoEnforceAtMs >= 750L && webViewRecoveryAttempts < 4) {
-                                                                    lastWebViewAutoEnforceAtMs = nowMs
-                                                                    webViewRecoveryAttempts++
-                                                                    YouTubeRoomPlaybackHolder.applyRemoteState {
-                                                                        safeEvaluateJs("if (typeof window.__setRemoteApplying === 'function') { window.__setRemoteApplying(1100); } if (typeof pauseVideo === 'function') { pauseVideo(); }")
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                @JavascriptInterface
-                                                fun reportUnbuffered() {
-                                                    mainHandler.post {
-                                                        if (isRoomDisposed || YouTubeRoomPlaybackHolder.isApplyingRemoteState) return@post
-                                                        YouTubeRoomPlaybackHolder.onPlayerReadyOrUnbuffered?.invoke()
-                                                    }
-                                                }
-
-                                                @JavascriptInterface
-                                                fun reportEmbedError(code: Int) {
-                                                    mainHandler.post {
-                                                        val activeId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
-                                                        if (activeId.isNotBlank() && fallbackWatchVideoId != activeId) {
-                                                            fallbackWatchVideoId = activeId
-                                                            loadUrl("https://m.youtube.com/watch?v=${Uri.encode(activeId)}&app=m")
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            "AndroidBridge"
-                                        )
-
-                                        val initialId = YouTubeRoomPlaybackHolder.currentVideo.id.trim()
-                                        lastWebViewSyncedVideoId = initialId
-                                        val initialVolPercent = (YouTubeRoomPlaybackHolder.getEffectiveLocalVolume() * 100f).toInt()
-                                        val liveInitSec = if (!currentIsHost && hasReceivedMasterState) {
-                                            computeExpectedMasterTime()
-                                        } else {
-                                            maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)
-                                        }
-                                        val initialStartSec = liveInitSec.toInt().coerceAtLeast(0)
-                                        val initialAutoPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
-                                        loadDataWithBaseURL(
-                                            "https://www.youtube-nocookie.com",
-                                            buildNoCookiePlayerHtml(initialId, initialAutoPlay, initialVolPercent, initialStartSec),
-                                            "text/html",
-                                            "utf-8",
-                                            "https://www.youtube-nocookie.com"
-                                        )
-                                    }
-                                }
-                                webViewRefHolder.set(wv)
-                                container.removeAllViews()
-                                container.addView(wv)
-                            } catch (_: Throwable) {}
-                        }
                         Box(modifier = Modifier.fillMaxSize()) {
                             AndroidView(
                                 factory = { ctx ->
@@ -2678,30 +2721,17 @@ window.__almahalaEmbedLoaded=true;
                                             ViewGroup.LayoutParams.MATCH_PARENT
                                         )
                                         setBackgroundColor(AndroidColor.BLACK)
-                                        configureAndAttachWebView(this, ctx)
+                                        configureAndAttachYouTubeWebView(this, ctx)
                                     }
                                 },
                                 update = { container ->
                                     if (!isRoomDisposed) {
                                         val child = container.getChildAt(0) as? WebView
-                                        if (child == null || child.tag == "wv_destroyed") {
-                                            configureAndAttachWebView(container, container.context)
+                                        if (child == null || child.tag == "wv_destroyed" || child.tag != "yt_wv_configured") {
+                                            configureAndAttachYouTubeWebView(container, container.context)
                                         } else {
                                             webViewRefHolder.set(child)
-                                            val latestVid = currentVideo.id.trim()
-                                            if (latestVid.isNotBlank() && lastWebViewSyncedVideoId != latestVid) {
-                                                val seekSec = (if (!currentIsHost && hasReceivedMasterState) computeExpectedMasterTime() else maxOf(YouTubeRoomPlaybackHolder.pendingSeekSec, YouTubeRoomPlaybackHolder.currentPositionSec)).toInt().coerceAtLeast(0)
-                                                val wantPlay = if (!currentIsHost && hasReceivedMasterState) masterIsPlaying else YouTubeRoomPlaybackHolder.isPlaying
-                                                val safeVid = latestVid.replace("'", "")
-                                                child.evaluateJavascript(
-                                                    "(function(){if(typeof loadVideoById==='function'){if(typeof window.__setRemoteApplying==='function'){window.__setRemoteApplying(1400);}loadVideoById('$safeVid',$wantPlay,$seekSec);return 'OK';}return 'WAIT';})()"
-                                                ) { res ->
-                                                    if (res != null && res.contains("OK")) {
-                                                        lastWebViewSyncedVideoId = latestVid
-                                                        hasWebViewPlayedForCurrentVideo = false
-                                                    }
-                                                }
-                                            }
+                                            syncYouTubeWebViewVideoIfNeeded(child)
                                         }
                                     }
                                 },
@@ -6013,84 +6043,134 @@ window.__almahalaEmbedLoaded=true;
                 isFullscreenPlay = false
             },
             mediaContent = {
-                when {
-                    currentVideo.id.isBlank() -> {
-                        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.SmartDisplay, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(48.dp))
+                Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                    when {
+                        currentVideo.id.isBlank() -> {
+                            Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.SmartDisplay, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(48.dp))
+                            }
+                        }
+                        !useWebViewFallback && (isResolvingStream || resolvedDirectStream != null) -> {
+                            if (resolvedDirectStream != null) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        TextureView(ctx).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            textureViewRefHolder.set(this)
+                                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                                    YouTubeRoomPlaybackHolder.onSurfaceTextureAvailable(this@apply, st)
+                                                }
+                                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                                    YouTubeRoomPlaybackHolder.onSurfaceTextureSizeChanged(this@apply)
+                                                }
+                                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                                    return YouTubeRoomPlaybackHolder.onSurfaceTextureDestroyed(st)
+                                                }
+                                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                            }
+                                            YouTubeRoomPlaybackHolder.attachTextureView(this)
+                                        }
+                                    },
+                                    update = { tv ->
+                                        textureViewRefHolder.set(tv)
+                                        YouTubeRoomPlaybackHolder.attachTextureView(tv)
+                                    },
+                                    onRelease = { tv ->
+                                        textureViewRefHolder.compareAndSet(tv, null)
+                                        YouTubeRoomPlaybackHolder.detachTextureView(tv)
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                        isWebViewMounted -> {
+                            AndroidView(
+                                factory = { ctx ->
+                                    FrameLayout(ctx).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        setBackgroundColor(AndroidColor.BLACK)
+                                        configureAndAttachYouTubeWebView(this, ctx)
+                                    }
+                                },
+                                update = { container ->
+                                    if (!isRoomDisposed) {
+                                        val child = container.getChildAt(0) as? WebView
+                                        if (child == null || child.tag == "wv_destroyed" || child.tag != "yt_wv_configured") {
+                                            configureAndAttachYouTubeWebView(container, container.context)
+                                        } else {
+                                            webViewRefHolder.set(child)
+                                            try {
+                                                child.onResume()
+                                                child.resumeTimers()
+                                            } catch (_: Throwable) {}
+                                            syncYouTubeWebViewVideoIfNeeded(child)
+                                        }
+                                    }
+                                },
+                                onRelease = { container ->
+                                    val wv = container.getChildAt(0) as? WebView
+                                    if (wv != null) {
+                                        webViewRefHolder.compareAndSet(wv, null)
+                                        YouTubeRoomPlaybackHolder.detachRetainedWebView(wv, container)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
                         }
                     }
-                    !useWebViewFallback && resolvedDirectStream != null -> {
-                        AndroidView(
-                            factory = { ctx ->
-                                TextureView(ctx).apply {
-                                    layoutParams = ViewGroup.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                    textureViewRefHolder.set(this)
-                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                            YouTubeRoomPlaybackHolder.onSurfaceTextureAvailable(this@apply, st)
-                                        }
-                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                            YouTubeRoomPlaybackHolder.onSurfaceTextureSizeChanged(this@apply)
-                                        }
-                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                            return YouTubeRoomPlaybackHolder.onSurfaceTextureDestroyed(st)
-                                        }
-                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                                    }
-                                    YouTubeRoomPlaybackHolder.attachTextureView(this)
-                                }
-                            },
-                            update = { tv ->
-                                textureViewRefHolder.set(tv)
-                                YouTubeRoomPlaybackHolder.attachTextureView(tv)
-                            },
-                            onRelease = { tv ->
-                                textureViewRefHolder.compareAndSet(tv, null)
-                                YouTubeRoomPlaybackHolder.detachTextureView(tv)
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    isWebViewMounted -> {
-                        AndroidView(
-                            factory = { ctx ->
-                                FrameLayout(ctx).apply {
-                                    layoutParams = ViewGroup.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                    val wv = YouTubeRoomPlaybackHolder.getOrCreateRetainedWebView(ctx) {}
-                                    webViewRefHolder.set(wv)
-                                    removeAllViews()
-                                    addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                                }
-                            },
-                            update = { container ->
-                                val child = container.getChildAt(0) as? WebView
-                                if (child != null && child.tag != "wv_destroyed") {
-                                    webViewRefHolder.set(child)
-                                    try {
-                                        child.onResume()
-                                        child.resumeTimers()
-                                    } catch (_: Throwable) {}
-                                }
-                            },
-                            onRelease = { container ->
-                                val wv = container.getChildAt(0) as? WebView
-                                if (wv != null) {
-                                    webViewRefHolder.compareAndSet(wv, null)
-                                    YouTubeRoomPlaybackHolder.detachRetainedWebView(wv, container)
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    else -> {
-                        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = Color(0xFF3B82F6), strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+
+                    // Smooth thumbnail + spinner overlay while resolving or preparing (never show stark black screen!)
+                    val showFullscreenPosterLoading = currentVideo.id.isNotBlank() && (
+                        isResolvingStream || (!useWebViewFallback && !isMediaPrepared) || !isWebViewMounted && useWebViewFallback
+                    )
+                    if (showFullscreenPosterLoading) {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(Color.Black),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val posterUrl = currentVideo.thumbnailUrl.ifBlank {
+                                "https://i.ytimg.com/vi/${currentVideo.id.trim()}/hqdefault.jpg"
+                            }
+                            AsyncImage(
+                                model = posterUrl,
+                                contentDescription = currentVideo.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().alpha(0.38f)
+                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(horizontal = 24.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = Color(0xFF60A5FA),
+                                    strokeWidth = 2.8.dp,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                                Text(
+                                    text = currentVideo.title.ifBlank { "جاري تجهيز الفيديو..." },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    text = "جاري تجهيز البث المباشر...",
+                                    fontSize = 10.5.sp,
+                                    fontFamily = TajawalFontFamily,
+                                    color = Color(0xFFBFDBFE)
+                                )
+                            }
                         }
                     }
                 }
@@ -6177,7 +6257,9 @@ window.__almahalaEmbedLoaded=true;
                 if (target != null) {
                     playSelectedVideo(target)
                 }
-            }
+            },
+            previewThumbnailUrlProvider = { sec -> YouTubeRoomPlaybackHolder.previewThumbUrlForSeek(sec, totalDurationSec) },
+            onGrabPreviewBitmap = { YouTubeRoomPlaybackHolder.grabCurrentBitmapPreview() }
         )
     }
 }
