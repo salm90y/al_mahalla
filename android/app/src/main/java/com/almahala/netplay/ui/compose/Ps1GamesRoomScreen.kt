@@ -2870,7 +2870,323 @@ fun Ps1GamesRoomScreen(
             onToggleMic = { setTalking(!isIntercomTalking) },
             onToggleCamera = { toggleCamera() },
             onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
-            canSeek = false
+            canSeek = false,
+            onSwitchCamera = {
+                isFrontCamera = !isFrontCamera
+                if (isCameraActive) ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
+                syncSocket.broadcastCameraState(isCameraActive, isFrontCamera)
+            },
+            canManageMembers = (isHost || isAppOwner) && !isStealthMode,
+            onMemberAction = { target, action ->
+                val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
+                when (action) {
+                    "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
+                    "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
+                    "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "لاعب", canChangeVideo = false)
+                    "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)
+                    "RESTRICT_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = false)
+                    "MUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = true)
+                    "UNMUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = false)
+                    "MUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = true)
+                    "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
+                }
+                syncSocket.broadcastMemberAction(target.id, action)
+            },
+            gamesPanelContent = { onInteract ->
+                // Live summary badge
+                val curMode = VideoQualityMode.fromCode(videoQualityMode)
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = Color(0xFF4C1D95).copy(alpha = 0.45f),
+                    border = BorderStroke(0.7.dp, Color(0xFFA78BFA).copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "${curMode.shortAr} • PSP ${pspResScale}x • FS $pspFrameSkip • ${gameSpeedPercent}%",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFDDD6FE),
+                            fontFamily = TajawalFontFamily,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "أعضاء: ${roomUsers.size}",
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF93C5FD),
+                            fontFamily = TajawalFontFamily
+                        )
+                    }
+                }
+
+                // Player Assignment (P1 / P2)
+                Text(
+                    text = "تحديد اللاعبين (P1 / P2)",
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White.copy(alpha = 0.92f),
+                    fontFamily = TajawalFontFamily
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    listOf(
+                        Triple(1, p1UserName.ifBlank { "شاغر" }, p1UserId),
+                        Triple(2, p2UserName.ifBlank { "شاغر" }, p2UserId)
+                    ).forEach { (slot, label, holderId) ->
+                        val isFilled = holderId.isNotBlank()
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (isFilled) Color(0xFF1D4ED8).copy(alpha = 0.45f) else Color.White.copy(alpha = 0.08f),
+                            border = BorderStroke(0.7.dp, if (isFilled) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.16f)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "P$slot: $label",
+                                    fontSize = 8.8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    fontFamily = TajawalFontFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (canControlGameRoom && isFilled) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "إفراغ P$slot",
+                                        tint = Color(0xFFFCA5A5),
+                                        modifier = Modifier
+                                            .size(13.dp)
+                                            .clickable {
+                                                onInteract()
+                                                if (slot == 1) broadcastCurrentSlots("", "", p2UserId, p2UserName)
+                                                else broadcastCurrentSlots(p1UserId, p1UserName, "", "")
+                                            }
+                                    )
+                                } else if (!canControlGameRoom && !isStealthMode && !isFilled) {
+                                    Text(
+                                        text = "طلب",
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF93C5FD),
+                                        fontFamily = TajawalFontFamily,
+                                        modifier = Modifier.clickable {
+                                            onInteract()
+                                            syncSocket.requestNetplaySlot(slot)
+                                            Toast.makeText(context, "تم إرسال طلب اللاعب $slot", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (canControlGameRoom && roomUsers.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        roomUsers.forEach { member ->
+                            val isP1 = p1UserId.equals(member.id, true)
+                            val isP2 = p2UserId.equals(member.id, true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White.copy(alpha = 0.06f))
+                                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = member.name.ifBlank { "لاعب" },
+                                    fontSize = 8.8.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    fontFamily = TajawalFontFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    onClick = {
+                                        onInteract()
+                                        val nextP2Id = if (p2UserId.equals(member.id, true)) "" else p2UserId
+                                        val nextP2Name = if (p2UserId.equals(member.id, true)) "" else p2UserName
+                                        broadcastCurrentSlots(member.id, member.name, nextP2Id, nextP2Name)
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (isP1) Color(0xFF2563EB) else Color.White.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        text = "P1",
+                                        fontSize = 7.8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Surface(
+                                    onClick = {
+                                        onInteract()
+                                        val nextP1Id = if (p1UserId.equals(member.id, true)) "" else p1UserId
+                                        val nextP1Name = if (p1UserId.equals(member.id, true)) "" else p1UserName
+                                        broadcastCurrentSlots(nextP1Id, nextP1Name, member.id, member.name)
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (isP2) Color(0xFF059669) else Color.White.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        text = "P2",
+                                        fontSize = 7.8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Smart HD Processing / Resolution
+                Text(
+                    text = "معالجة الصورة والدقة (HD)",
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White.copy(alpha = 0.92f),
+                    fontFamily = TajawalFontFamily
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    VideoQualityMode.entries.forEach { mode ->
+                        val sel = videoQualityMode == mode.code
+                        Surface(
+                            onClick = {
+                                onInteract()
+                                videoQualityMode = mode.code
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (sel) Color(0xFF7C3AED) else Color.White.copy(alpha = 0.10f),
+                            border = BorderStroke(0.7.dp, if (sel) Color(0xFFC4B5FD) else Color.White.copy(alpha = 0.16f)),
+                            modifier = Modifier.weight(1f).height(25.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = mode.shortAr,
+                                    fontSize = 8.4.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                    color = Color.White,
+                                    fontFamily = TajawalFontFamily,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // PSP Resolution Scale & Frame Skip (FPS)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = "دقة PSP",
+                            fontSize = 8.8.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontFamily = TajawalFontFamily
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            listOf(1, 2, 3).forEach { scale ->
+                                val sel = pspResScale == scale
+                                Surface(
+                                    onClick = {
+                                        onInteract()
+                                        pspResScale = scale
+                                    },
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = if (sel) Color(0xFF2563EB) else Color.White.copy(alpha = 0.10f),
+                                    modifier = Modifier.weight(1f).height(24.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("${scale}x", fontSize = 8.2.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1.2f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = "تخطي الفريمات (FS)",
+                            fontSize = 8.8.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontFamily = TajawalFontFamily
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            listOf(0, 1, 2, 3).forEach { fs ->
+                                val sel = pspFrameSkip == fs
+                                Surface(
+                                    onClick = {
+                                        onInteract()
+                                        pspFrameSkip = fs
+                                    },
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = if (sel) Color(0xFF059669) else Color.White.copy(alpha = 0.10f),
+                                    modifier = Modifier.weight(1f).height(24.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("$fs", fontSize = 8.2.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Game Speed Control (60%–100%)
+                Text(
+                    text = "سرعة اللعبة: ${gameSpeedPercent}%",
+                    fontSize = 8.8.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontFamily = TajawalFontFamily
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    listOf(60, 75, 85, 90, 100).forEach { pct ->
+                        val sel = gameSpeedPercent == pct
+                        Surface(
+                            onClick = {
+                                onInteract()
+                                gameSpeedPercent = pct
+                            },
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (sel) Color(0xFFD97706) else Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.weight(1f).height(24.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("${pct}%", fontSize = 7.8.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
         )
     }
 

@@ -14782,12 +14782,19 @@ export default {
         }
 
         const cacheKey = `yt_resolve_v2:${videoId}`;
-        if (env.SESSIONS) {
+        const gAny: any = globalThis as any;
+        if (!gAny.__ytResolveMemCache) gAny.__ytResolveMemCache = new Map<string, { data: any; exp: number }>();
+        const memHit = gAny.__ytResolveMemCache.get(cacheKey);
+        if (memHit && memHit.exp > Date.now() && memHit.data?.directUrl) {
+          return json({ success: true, ...memHit.data, cached: true });
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const cachedRaw = await env.SESSIONS.get(cacheKey);
+            const cachedRaw = await safeKvGet(env, cacheKey);
             if (cachedRaw) {
               const cached = JSON.parse(cachedRaw);
               if (cached?.directUrl) {
+                gAny.__ytResolveMemCache.set(cacheKey, { data: cached, exp: Date.now() + 20 * 60_000 });
                 return json({ success: true, ...cached, cached: true });
               }
             }
@@ -15041,7 +15048,12 @@ export default {
           qualityLabel: picked.qualityLabel
         };
 
-        if (env.SESSIONS) {
+        gAny.__ytResolveMemCache.set(cacheKey, { data: resultPayload, exp: Date.now() + 20 * 60_000 });
+        if (gAny.__ytResolveMemCache.size > 120) {
+          const firstKey = gAny.__ytResolveMemCache.keys().next().value;
+          if (firstKey) gAny.__ytResolveMemCache.delete(firstKey);
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           await safeKvPut(env, cacheKey, JSON.stringify(resultPayload), { expirationTtl: 1500 }).catch(() => {});
         }
         return json({ success: true, ...resultPayload });

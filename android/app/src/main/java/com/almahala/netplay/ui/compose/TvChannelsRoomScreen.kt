@@ -1530,6 +1530,27 @@ fun TvChannelsRoomScreen(
                 val safeTarget = target.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
                 MediaStreamPlaybackHolder.seekTo(safeTarget)
                 syncSocket.broadcastPlaybackState(isPlaying, safeTarget)
+            },
+            onSwitchCamera = {
+                isFrontCamera = !isFrontCamera
+                if (isCameraActive) ZegoCallManager.switchWatchPartyCamera(isFrontCamera)
+                syncSocket.broadcastCameraState(isCameraActive, isFrontCamera)
+            },
+            canManageMembers = (isHost || isAppOwner) && !isStealthMode,
+            onMemberAction = { target, action ->
+                val idx = roomUsers.indexOfFirst { it.id.equals(target.id, ignoreCase = true) }
+                when (action) {
+                    "KICK" -> roomUsers.removeAll { it.id.equals(target.id, ignoreCase = true) }
+                    "SET_MODERATOR" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشرف 🛡️", canChangeVideo = true)
+                    "DEMOTE" -> if (idx >= 0) roomUsers[idx] = target.copy(role = "مشاهد", canChangeVideo = false)
+                    "ALLOW_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = true)
+                    "RESTRICT_VIDEO" -> if (idx >= 0) roomUsers[idx] = target.copy(canChangeVideo = false)
+                    "MUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = true)
+                    "UNMUTE_VOICE" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedVoice = false)
+                    "MUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = true)
+                    "UNMUTE_CHAT" -> if (idx >= 0) roomUsers[idx] = target.copy(isMutedChat = false)
+                }
+                syncSocket.broadcastMemberAction(target.id, action)
             }
         )
     }

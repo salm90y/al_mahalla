@@ -28,6 +28,11 @@ object YouTubeSearchEngine {
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    private val workerEdgeHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
+
     // 1. Live Real-time YouTube Autocomplete Suggestions (Google Suggest API)
     suspend fun getLiveSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         val q = query.trim()
@@ -497,10 +502,24 @@ object YouTubeSearchEngine {
             }
         }
 
-        // Race Tier 1 InnerTube clients + Worker Edge Resolver concurrently
+        // Launch Worker Edge resolver independently so it is NOT killed at 2.2s while still fetching
+        val workerEdgeDeferred: CompletableDeferred<ResolvedYouTubeStream?>? = if (context != null) {
+            CompletableDeferred<ResolvedYouTubeStream?>().also { edgeOut ->
+                launch {
+                    val res = try {
+                        resolveViaWorkerEdge(context, cleanId)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    edgeOut.complete(res)
+                }
+            }
+        } else null
+
+        // Race Tier 1 InnerTube clients concurrently
         val winner = CompletableDeferred<ResolvedYouTubeStream?>()
         val tasks = mutableListOf<Job>()
-        val remaining = java.util.concurrent.atomic.AtomicInteger(tier1Clients.size + if (context != null) 1 else 0)
+        val remaining = java.util.concurrent.atomic.AtomicInteger(tier1Clients.size + if (workerEdgeDeferred != null) 1 else 0)
 
         for (client in tier1Clients) {
             tasks.add(
@@ -518,14 +537,10 @@ object YouTubeSearchEngine {
                 }
             )
         }
-        if (context != null) {
+        if (workerEdgeDeferred != null) {
             tasks.add(
                 launch {
-                    val res = try {
-                        resolveViaWorkerEdge(context, cleanId)
-                    } catch (_: Throwable) {
-                        null
-                    }
+                    val res = workerEdgeDeferred.await()
                     if (res != null) {
                         winner.complete(res)
                     } else if (remaining.decrementAndGet() == 0) {
@@ -535,16 +550,16 @@ object YouTubeSearchEngine {
             )
         }
 
-        val firstWinner = withTimeoutOrNull(2200L) { winner.await() }
+        val firstWinner = withTimeoutOrNull(4500L) { winner.await() }
         tasks.forEach { it.cancel() }
         if (firstWinner != null) {
             return@coroutineScope firstWinner
         }
 
-        // Tier 2 fast parallel fallback with refreshed visitorData
+        // Tier 2 fast parallel fallback with refreshed visitorData (while Worker Edge keeps running if still in-flight!)
         val freshVisitor = getOrFetchVisitorData(forceRefresh = true)
         val tier2Winner = CompletableDeferred<ResolvedYouTubeStream?>()
-        val tier2Remaining = java.util.concurrent.atomic.AtomicInteger(tier2Clients.size)
+        val tier2Remaining = java.util.concurrent.atomic.AtomicInteger(tier2Clients.size + if (workerEdgeDeferred != null) 1 else 0)
         val tier2Tasks = tier2Clients.map { client ->
             launch {
                 val res = try {
@@ -558,10 +573,28 @@ object YouTubeSearchEngine {
                     tier2Winner.complete(null)
                 }
             }
+        }.toMutableList()
+        if (workerEdgeDeferred != null) {
+            tier2Tasks.add(
+                launch {
+                    val res = workerEdgeDeferred.await()
+                    if (res != null) {
+                        tier2Winner.complete(res)
+                    } else if (tier2Remaining.decrementAndGet() == 0) {
+                        tier2Winner.complete(null)
+                    }
+                }
+            )
         }
-        val secondWinner = withTimeoutOrNull(1800L) { tier2Winner.await() }
+        val secondWinner = withTimeoutOrNull(5500L) { tier2Winner.await() }
         tier2Tasks.forEach { it.cancel() }
-        return@coroutineScope secondWinner
+        if (secondWinner != null) {
+            return@coroutineScope secondWinner
+        }
+        // Final chance: wait briefly for Worker Edge relay which bypasses phone IP bot checks
+        return@coroutineScope if (workerEdgeDeferred != null) {
+            withTimeoutOrNull(3500L) { workerEdgeDeferred.await() }
+        } else null
     }
 
     private fun resolveViaWorkerEdge(context: Context, videoId: String): ResolvedYouTubeStream? {
@@ -571,7 +604,7 @@ object YouTubeSearchEngine {
                 .url("$baseUrl/api/youtube/resolve?v=${URLEncoder.encode(videoId, "UTF-8")}")
                 .get()
                 .build()
-            fastPlayerHttpClient.newCall(req).execute().use { resp ->
+            workerEdgeHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string() ?: return null)
                 if (!json.optBoolean("success", false)) return null
@@ -581,7 +614,9 @@ object YouTubeSearchEngine {
                 val isHls = json.optBoolean("isHls", false)
                 val qLabel = json.optString("qualityLabel", "HD")
 
-                if (directUrl.isNotBlank() && probeStreamPlayable(directUrl, ua, isHls)) {
+                // Prefer directUrl ONLY when it probes cleanly; otherwise return Worker proxyUrl immediately
+                // (Google often binds googlevideo directUrls to the Worker IP, so proxyUrl always bypasses bot/IP blocks)
+                if (directUrl.isNotBlank() && !isHls && probeStreamPlayable(directUrl, ua, isHls)) {
                     return ResolvedYouTubeStream(
                         url = directUrl,
                         userAgent = ua,
@@ -593,6 +628,15 @@ object YouTubeSearchEngine {
                 if (proxyUrl.isNotBlank()) {
                     return ResolvedYouTubeStream(
                         url = proxyUrl,
+                        userAgent = ua,
+                        isHls = isHls,
+                        qualityLabel = qLabel,
+                        fallbackProxyUrl = proxyUrl
+                    )
+                }
+                if (directUrl.isNotBlank()) {
+                    return ResolvedYouTubeStream(
+                        url = directUrl,
                         userAgent = ua,
                         isHls = isHls,
                         qualityLabel = qLabel,

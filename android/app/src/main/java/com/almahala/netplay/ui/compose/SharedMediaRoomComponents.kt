@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -56,6 +57,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -65,8 +67,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -1668,6 +1672,7 @@ internal object FullscreenHudPrefs {
     private const val KEY_VOICE = "show_voice"
     private const val KEY_CAMERA = "show_camera"
     private const val KEY_CHAT = "show_chat"
+    private const val KEY_MEMBERS = "show_members_chip"
     private const val KEY_FILL = "fill_screen"
 
     private fun prefs(context: Context) =
@@ -1681,6 +1686,9 @@ internal object FullscreenHudPrefs {
 
     fun showChat(context: Context): Boolean = prefs(context).getBoolean(KEY_CHAT, true)
     fun setShowChat(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_CHAT, v).apply() }
+
+    fun showMembersChip(context: Context): Boolean = prefs(context).getBoolean(KEY_MEMBERS, true)
+    fun setShowMembersChip(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_MEMBERS, v).apply() }
 
     fun fillScreen(context: Context): Boolean = prefs(context).getBoolean(KEY_FILL, true)
     fun setFillScreen(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_FILL, v).apply() }
@@ -1818,10 +1826,13 @@ internal fun SharedLeftSideSmartSocialHud(
     showVoice: Boolean,
     showCameras: Boolean,
     showChat: Boolean,
+    onToggleOwnMic: (() -> Unit)? = null,
+    onSwitchOwnCamera: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
+    val locallyMutedPeers = remember { mutableStateMapOf<String, Boolean>() }
 
     // Track speakers with a short 1.2s grace period so voice pills don't flicker between syllables
     val speakerHoldUntilMs = remember { mutableStateMapOf<String, Long>() }
@@ -1899,16 +1910,6 @@ internal fun SharedLeftSideSmartSocialHud(
     val speakingBlue = Color(0xFF3B82F6)
     val speakingBlueBg = Color(0xD61E3A8A)
 
-    val visibleSpeakers = remember(roomUsers.toList(), activeSpeakerIdsNow, speakerTick, showVoice) {
-        if (!showVoice) emptyList()
-        else {
-            val now = System.currentTimeMillis()
-            roomUsers.filter { u ->
-                u.id in activeSpeakerIdsNow || (speakerHoldUntilMs[u.id] ?: 0L) > now
-            }.take(4)
-        }
-    }
-
     val activeCameraUsers = remember(roomUsers.toList(), isLocalCameraActive, currentUserId, zegoStreamRev, showCameras) {
         if (!showCameras) emptyList()
         else roomUsers.filter { u ->
@@ -1916,6 +1917,22 @@ internal fun SharedLeftSideSmartSocialHud(
             if (isMe) isLocalCameraActive
             else (u.hasCameraActive || ZegoCallManager.isWatchPartyRemoteCameraOpen(u.id))
         }.take(2)
+    }
+
+    // If a member's camera is ON and displayed, do NOT show a separate floating voice pill for them
+    val activeCameraUserIds = remember(activeCameraUsers) {
+        activeCameraUsers.map { it.id.lowercase() }.toSet()
+    }
+
+    val visibleSpeakers = remember(roomUsers.toList(), activeSpeakerIdsNow, speakerTick, showVoice, activeCameraUserIds) {
+        if (!showVoice) emptyList()
+        else {
+            val now = System.currentTimeMillis()
+            roomUsers.filter { u ->
+                u.id.lowercase() !in activeCameraUserIds &&
+                    (u.id in activeSpeakerIdsNow || (speakerHoldUntilMs[u.id] ?: 0L) > now)
+            }.take(4)
+        }
     }
 
     if (visibleSpeakers.isEmpty() && activeCameraUsers.isEmpty() && (!showChat || recentHudChats.isEmpty())) {
@@ -2004,61 +2021,139 @@ internal fun SharedLeftSideSmartSocialHud(
             }
         }
 
-        // 2. Compact Live Camera Squares on the physical left
+        // 2. Unified Live Camera Cards on the physical left:
+        //    - Video on top (double-tap own camera flips front/back!)
+        //    - Full display name + soft mic/mute button neatly below the video
+        //    - Glowing blue border when speaking (no duplicate voice pill needed!)
         if (showCameras && activeCameraUsers.isNotEmpty()) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.Top
             ) {
                 activeCameraUsers.forEach { camUser ->
                     val isMe = camUser.id.equals(currentUserId, ignoreCase = true)
-                    val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice)
-                    val borderCol = if (isSpeakingNow) speakingBlue else Color.White.copy(alpha = 0.35f)
+                    val isLocallyMutedPeer = !isMe && (locallyMutedPeers[camUser.id] == true)
+                    val isMicActive = if (isMe) isLocalTalking else (!camUser.isMutedVoice && !isLocallyMutedPeer)
+                    val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice && !isLocallyMutedPeer)
+                    val borderCol = when {
+                        isSpeakingNow -> speakingBlue
+                        isMe && isLocalTalking -> Color(0xFF10B981).copy(alpha = 0.78f)
+                        else -> Color.White.copy(alpha = 0.30f)
+                    }
 
                     key("cam_${camUser.id}") {
-                        Box(
+                        Column(
                             modifier = Modifier
-                                .size(width = 62.dp, height = 78.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFF090E1A))
-                                .border(1.5.dp, borderCol, RoundedCornerShape(10.dp))
+                                .width(108.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xD90B1220))
+                                .border(if (isSpeakingNow) 2.dp else 1.dp, borderCol, RoundedCornerShape(12.dp))
                         ) {
-                            AndroidView(
-                                factory = { ctx ->
-                                    TextureView(ctx).also { tv ->
-                                        if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
-                                        else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
-                                    }
-                                },
-                                update = { tv ->
-                                    if (zegoStreamRev >= 0) {
-                                        if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
-                                        else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
-                                    }
-                                },
-                                onRelease = {
-                                    if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
-                                    else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
-                                },
-                                modifier = Modifier.fillMaxSize()
-                            )
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.BottomCenter)
                                     .fillMaxWidth()
-                                    .background(Color(0xA6000000))
-                                    .padding(horizontal = 3.dp, vertical = 1.5.dp),
-                                contentAlignment = Alignment.Center
+                                    .height(80.dp)
+                                    .background(Color(0xFF090E1A))
+                                    .then(
+                                        if (isMe && onSwitchOwnCamera != null) {
+                                            Modifier.pointerInput("flip_${camUser.id}") {
+                                                detectTapGestures(
+                                                    onDoubleTap = { onSwitchOwnCamera() }
+                                                )
+                                            }
+                                        } else Modifier
+                                    )
                             ) {
-                                Text(
-                                    text = camUser.name.substringBefore(" ").take(9),
-                                    fontSize = 8.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color.White,
-                                    fontFamily = TajawalFontFamily,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                AndroidView(
+                                    factory = { ctx ->
+                                        TextureView(ctx).also { tv ->
+                                            if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                            else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                                        }
+                                    },
+                                    update = { tv ->
+                                        if (zegoStreamRev >= 0) {
+                                            if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                            else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                                        }
+                                    },
+                                    onRelease = {
+                                        if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
+                                        else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
+                                    },
+                                    modifier = Modifier.fillMaxSize()
                                 )
+                                if (isMe && onSwitchOwnCamera != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(4.dp)
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0x88000000)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Cameraswitch,
+                                            contentDescription = "تبديل الكاميرا (ضغطتان)",
+                                            tint = Color.White.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(11.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Clean footer BELOW camera: Full display name + sleek soft voice toggle button
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isSpeakingNow) Color(0xCC1E3A8A) else Color(0xCC0F172A)
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = camUser.name.ifBlank { "عضو" },
+                                        fontSize = 8.4.sp,
+                                        lineHeight = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color.White.copy(alpha = 0.94f),
+                                        fontFamily = TajawalFontFamily,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Surface(
+                                        onClick = {
+                                            if (isMe) {
+                                                onToggleOwnMic?.invoke()
+                                            } else {
+                                                val nextMuted = !isLocallyMutedPeer
+                                                locallyMutedPeers[camUser.id] = nextMuted
+                                                ZegoCallManager.setRemoteUserAudioMuted(camUser.id, nextMuted)
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        color = when {
+                                            isSpeakingNow -> Color(0xFF3B82F6)
+                                            isMicActive -> Color(0xFF10B981).copy(alpha = 0.82f)
+                                            else -> Color(0xFFDC2626).copy(alpha = 0.72f)
+                                        },
+                                        modifier = Modifier.size(20.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff,
+                                                contentDescription = if (isMe) "تشغيل/إيقاف الصوت" else "كتم صوت العضو",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2232,10 +2327,17 @@ internal fun SharedFullscreenLandscapeShell(
     isLiveStream: Boolean = false,
     positionSec: Float = 0f,
     durationSec: Float = 0f,
-    onSeekTo: ((Float) -> Unit)? = null
+    onSeekTo: ((Float) -> Unit)? = null,
+    onSwitchCamera: (() -> Unit)? = null,
+    canManageMembers: Boolean = false,
+    onMemberAction: ((YouTubeRoomUser, String) -> Unit)? = null,
+    gamesPanelContent: (@Composable ColumnScope.(onInteract: () -> Unit) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val hostView = LocalView.current
     ImmersiveLandscapeFullscreenEffect(active = true)
 
     LaunchedEffect(Unit) {
@@ -2245,6 +2347,8 @@ internal fun SharedFullscreenLandscapeShell(
     var showTopBar by remember { mutableStateOf(true) }
     var showFloatingTrigger by remember { mutableStateOf(true) }
     var showSettingsPopover by remember { mutableStateOf(false) }
+    var showMembersPopover by remember { mutableStateOf(false) }
+    var showGamesPopover by remember { mutableStateOf(false) }
     var showFloatingComposer by remember { mutableStateOf(false) }
     var isScrubbingTopSeek by remember { mutableStateOf(false) }
     var topSeekScrubSec by remember { mutableFloatStateOf(0f) }
@@ -2253,9 +2357,12 @@ internal fun SharedFullscreenLandscapeShell(
     var showVoiceHud by remember { mutableStateOf(FullscreenHudPrefs.showVoice(context)) }
     var showCameraHud by remember { mutableStateOf(FullscreenHudPrefs.showCamera(context)) }
     var showChatHud by remember { mutableStateOf(FullscreenHudPrefs.showChat(context)) }
+    var showMembersChip by remember { mutableStateOf(FullscreenHudPrefs.showMembersChip(context)) }
 
-    // Floating draggable composer state
+    // Floating draggable composer state + keyboard auto-hide after 3 seconds idle
     var composerText by remember { mutableStateOf("") }
+    var isComposerFocused by remember { mutableStateOf(false) }
+    var composerTypingNonce by remember { mutableIntStateOf(0) }
     var rootWidthPx by remember { mutableIntStateOf(0) }
     var rootHeightPx by remember { mutableIntStateOf(0) }
     var composerWidthPx by remember { mutableIntStateOf(0) }
@@ -2264,11 +2371,29 @@ internal fun SharedFullscreenLandscapeShell(
     var composerOffsetY by remember { mutableFloatStateOf(0f) }
     var hasInitializedComposerPos by remember { mutableStateOf(false) }
 
+    val dismissKeyboardNow: () -> Unit = {
+        isComposerFocused = false
+        try { focusManager.clearFocus(force = true) } catch (_: Throwable) {}
+        try { keyboardController?.hide() } catch (_: Throwable) {}
+        try {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(hostView.windowToken, 0)
+        } catch (_: Throwable) {}
+    }
+
+    // Auto-dismiss soft keyboard cleanly after 3 seconds of inactivity
+    LaunchedEffect(isComposerFocused, composerTypingNonce, showFloatingComposer) {
+        if (isComposerFocused && showFloatingComposer) {
+            delay(3_000L)
+            dismissKeyboardNow()
+        }
+    }
+
     val resetAutoHideTimer: () -> Unit = { interactionNonce++ }
 
-    // Auto-hide the top settings bar strictly after 5 seconds of inactivity (pause while popover/scrubbing active)
-    LaunchedEffect(showTopBar, showSettingsPopover, isScrubbingTopSeek, interactionNonce) {
-        if (showTopBar && !showSettingsPopover && !isScrubbingTopSeek) {
+    // Auto-hide the top settings bar strictly after 5 seconds of inactivity (pause while any popover/scrubbing active)
+    LaunchedEffect(showTopBar, showSettingsPopover, showMembersPopover, showGamesPopover, isScrubbingTopSeek, interactionNonce) {
+        if (showTopBar && !showSettingsPopover && !showMembersPopover && !showGamesPopover && !isScrubbingTopSeek) {
             delay(5_000L)
             showTopBar = false
         }
@@ -2299,6 +2424,10 @@ internal fun SharedFullscreenLandscapeShell(
     val positionSecState = rememberUpdatedState(positionSec)
     val durationSecState = rememberUpdatedState(durationSec)
     val onSeekToState = rememberUpdatedState(onSeekTo)
+    val onSwitchCameraState = rememberUpdatedState(onSwitchCamera)
+    val canManageMembersState = rememberUpdatedState(canManageMembers)
+    val onMemberActionState = rememberUpdatedState(onMemberAction)
+    val gamesPanelContentState = rememberUpdatedState(gamesPanelContent)
 
     // Re-assert edge-to-edge immersive flags after orientation finishes rotating
     LaunchedEffect(Unit) {
@@ -2314,8 +2443,14 @@ internal fun SharedFullscreenLandscapeShell(
         FullscreenOverlayHost.ownerToken = hostToken
         FullscreenOverlayHost.onBackPressed = {
             when {
+                isComposerFocused -> dismissKeyboardNow()
                 showSettingsPopover -> showSettingsPopover = false
-                showFloatingComposer -> showFloatingComposer = false
+                showMembersPopover -> showMembersPopover = false
+                showGamesPopover -> showGamesPopover = false
+                showFloatingComposer -> {
+                    dismissKeyboardNow()
+                    showFloatingComposer = false
+                }
                 else -> onExitFullscreenState.value()
             }
         }
@@ -2350,9 +2485,22 @@ internal fun SharedFullscreenLandscapeShell(
                         .pointerInput(hostToken) {
                             detectTapGestures(
                                 onTap = {
+                                    if (isComposerFocused) {
+                                        dismissKeyboardNow()
+                                        return@detectTapGestures
+                                    }
+                                    dismissKeyboardNow()
                                     when {
                                         showSettingsPopover -> {
                                             showSettingsPopover = false
+                                            resetAutoHideTimer()
+                                        }
+                                        showMembersPopover -> {
+                                            showMembersPopover = false
+                                            resetAutoHideTimer()
+                                        }
+                                        showGamesPopover -> {
+                                            showGamesPopover = false
                                             resetAutoHideTimer()
                                         }
                                         showTopBar -> {
@@ -2376,7 +2524,7 @@ internal fun SharedFullscreenLandscapeShell(
                     val showSeekStrip = showTopBar && canSeekState.value && !isLiveStreamState.value &&
                         onSeekToState.value != null && durationSecState.value > 1.5f
 
-                    // 2. Physical LEFT-side smart social HUD (active speakers ONLY, active cameras ONLY, soft chat)
+                    // 2. Physical LEFT-side smart social HUD (active speakers ONLY, unified camera cards, soft chat)
                     SharedLeftSideSmartSocialHud(
                         roomUsers = roomUsersState.value,
                         chatMessages = chatMessagesState.value,
@@ -2386,6 +2534,8 @@ internal fun SharedFullscreenLandscapeShell(
                         showVoice = showVoiceHud,
                         showCameras = showCameraHud,
                         showChat = showChatHud,
+                        onToggleOwnMic = onToggleMicState.value,
+                        onSwitchOwnCamera = onSwitchCameraState.value,
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(
@@ -2490,6 +2640,62 @@ internal fun SharedFullscreenLandscapeShell(
                                         topBarExtraContentState.value(this, resetAutoHideTimer)
                                     }
 
+                                    // Members Count & Permissions chip (controlled by show/hide toggle in settings)
+                                    if (showMembersChip) {
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = if (showMembersPopover) Color(0xFF2563EB).copy(alpha = 0.88f) else Color(0xFF0F172A).copy(alpha = 0.72f),
+                                            border = BorderStroke(1.dp, if (showMembersPopover) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.22f)),
+                                            modifier = Modifier
+                                                .height(31.dp)
+                                                .clip(RoundedCornerShape(50))
+                                                .clickable {
+                                                    resetAutoHideTimer()
+                                                    showSettingsPopover = false
+                                                    showGamesPopover = false
+                                                    showMembersPopover = !showMembersPopover
+                                                }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Group,
+                                                    contentDescription = "الأعضاء والصلاحيات",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = "${roomUsersState.value.size}",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    fontFamily = TajawalFontFamily
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Games-ONLY Settings button (Players P1/P2 + FPS/Frames + Processing + Speed)
+                                    if (gamesPanelContentState.value != null) {
+                                        FullscreenIconChip(
+                                            icon = Icons.Default.SportsEsports,
+                                            contentDescription = "إعدادات اللاعبين والفريمات",
+                                            active = showGamesPopover,
+                                            activeColor = Color(0xFF7C3AED),
+                                            size = 31.dp,
+                                            iconSize = 16.dp,
+                                            onClick = {
+                                                resetAutoHideTimer()
+                                                showSettingsPopover = false
+                                                showMembersPopover = false
+                                                showGamesPopover = !showGamesPopover
+                                            }
+                                        )
+                                    }
+
                                     // Quick Mic toggle
                                     if (onToggleMicState.value != null) {
                                         FullscreenIconChip(
@@ -2533,6 +2739,7 @@ internal fun SharedFullscreenLandscapeShell(
                                             iconSize = 15.dp,
                                             onClick = {
                                                 resetAutoHideTimer()
+                                                if (showFloatingComposer) dismissKeyboardNow()
                                                 showFloatingComposer = !showFloatingComposer
                                             }
                                         )
@@ -2548,6 +2755,8 @@ internal fun SharedFullscreenLandscapeShell(
                                         iconSize = 16.dp,
                                         onClick = {
                                             resetAutoHideTimer()
+                                            showMembersPopover = false
+                                            showGamesPopover = false
                                             showSettingsPopover = !showSettingsPopover
                                         }
                                     )
@@ -2560,6 +2769,8 @@ internal fun SharedFullscreenLandscapeShell(
                                         iconSize = 16.dp,
                                         onClick = {
                                             showSettingsPopover = false
+                                            showMembersPopover = false
+                                            showGamesPopover = false
                                             showTopBar = false
                                             showFloatingTrigger = true
                                         }
@@ -2923,6 +3134,10 @@ internal fun SharedFullscreenLandscapeShell(
                                             },
                                             Triple("الرسائل", showChatHud) {
                                                 val next = !showChatHud; showChatHud = next; FullscreenHudPrefs.setShowChat(context, next)
+                                            },
+                                            Triple("الأعضاء", showMembersChip) {
+                                                val next = !showMembersChip; showMembersChip = next; FullscreenHudPrefs.setShowMembersChip(context, next)
+                                                if (!next) showMembersPopover = false
                                             }
                                         )
                                         hudToggles.forEach { (label, active, onClick) ->
@@ -2939,7 +3154,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                 Box(contentAlignment = Alignment.Center) {
                                                     Text(
                                                         text = label,
-                                                        fontSize = 8.8.sp,
+                                                        fontSize = 8.2.sp,
                                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                                         color = Color.White,
                                                         fontFamily = TajawalFontFamily,
@@ -2949,6 +3164,250 @@ internal fun SharedFullscreenLandscapeShell(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    // 6b. Members Count & Permissions Popover (ALL rooms)
+                    AnimatedVisibility(
+                        visible = showTopBar && showMembersPopover,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.94f),
+                        exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.94f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(
+                                top = if (showSeekStrip) 86.dp else 46.dp,
+                                end = 12.dp
+                            )
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            val members = roomUsersState.value
+                            val canManage = canManageMembersState.value && onMemberActionState.value != null
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = Color(0xEB0B1220),
+                                border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.45f)),
+                                shadowElevation = 12.dp,
+                                modifier = Modifier
+                                    .width(304.dp)
+                                    .heightIn(max = 260.dp)
+                                    .pointerInput(Unit) { detectTapGestures { resetAutoHideTimer() } }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(Icons.Default.Group, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(16.dp))
+                                            Text(
+                                                text = "الأعضاء والصلاحيات (${members.size})",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                fontFamily = TajawalFontFamily
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { showMembersPopover = false },
+                                            modifier = Modifier.size(22.dp)
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+
+                                    LazyColumn(
+                                        modifier = Modifier.fillMaxWidth().heightIn(max = 205.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        items(members, key = { it.id }) { member ->
+                                            val isMe = member.id.equals(currentUserIdState.value, ignoreCase = true)
+                                            val avatarModel = remember(member.id, member.name, member.avatarUrl) {
+                                                CloudflareClient.resolveAvatarModel(context, member.avatarUrl, member.id, member.name)
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = Color.White.copy(alpha = if (isMe) 0.11f else 0.06f),
+                                                border = BorderStroke(0.7.dp, if (member.isSpeaking) Color(0xFF3B82F6) else Color.White.copy(alpha = 0.12f)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(24.dp)
+                                                                .clip(CircleShape)
+                                                                .background(member.avatarBg.copy(alpha = 0.85f)),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Text(
+                                                                text = member.name.take(1).ifBlank { "ع" },
+                                                                fontSize = 9.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = Color.White,
+                                                                fontFamily = TajawalFontFamily
+                                                            )
+                                                            if (avatarModel.toString().isNotBlank()) {
+                                                                AsyncImage(
+                                                                    model = avatarModel,
+                                                                    contentDescription = member.name,
+                                                                    contentScale = ContentScale.Crop,
+                                                                    modifier = Modifier.fillMaxSize()
+                                                                )
+                                                            }
+                                                        }
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                text = member.name + if (isMe) " (أنت)" else "",
+                                                                fontSize = 9.8.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = Color.White,
+                                                                fontFamily = TajawalFontFamily,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                            Text(
+                                                                text = member.role.ifBlank { if (member.isHost) "مضيف" else "عضو" } +
+                                                                    if (member.canChangeVideo) " • تحكم" else "",
+                                                                fontSize = 8.sp,
+                                                                color = if (member.isHost) Color(0xFFFBBF24) else Color(0xFF93C5FD),
+                                                                fontFamily = TajawalFontFamily,
+                                                                maxLines = 1
+                                                            )
+                                                        }
+                                                        if (member.hasCameraActive) {
+                                                            Icon(Icons.Default.Videocam, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(13.dp))
+                                                        }
+                                                        if (member.isMutedVoice) {
+                                                            Icon(Icons.Default.MicOff, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(13.dp))
+                                                        } else if (member.isSpeaking) {
+                                                            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(13.dp))
+                                                        }
+                                                    }
+
+                                                    if (canManage && !isMe) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                        ) {
+                                                            val perms = listOf(
+                                                                Triple(
+                                                                    if (member.canChangeVideo) "منع" else "سماح",
+                                                                    if (member.canChangeVideo) Color(0xFFB45309) else Color(0xFF047857),
+                                                                    if (member.canChangeVideo) "RESTRICT_VIDEO" else "ALLOW_VIDEO"
+                                                                ),
+                                                                Triple(
+                                                                    if (member.isMutedVoice) "فك الصوت" else "كتم صوت",
+                                                                    if (member.isMutedVoice) Color(0xFF047857) else Color(0xFF991B1B),
+                                                                    if (member.isMutedVoice) "UNMUTE_VOICE" else "MUTE_VOICE"
+                                                                ),
+                                                                Triple(
+                                                                    if (member.role.contains("مشرف")) "إلغاء إشراف" else "مشرف",
+                                                                    if (member.role.contains("مشرف")) Color(0xFF475569) else Color(0xFF1D4ED8),
+                                                                    if (member.role.contains("مشرف")) "DEMOTE" else "SET_MODERATOR"
+                                                                ),
+                                                                Triple("طرد", Color(0xFFDC2626), "KICK")
+                                                            )
+                                                            perms.forEach { (label, bg, act) ->
+                                                                Surface(
+                                                                    onClick = {
+                                                                        resetAutoHideTimer()
+                                                                        onMemberActionState.value?.invoke(member, act)
+                                                                    },
+                                                                    shape = RoundedCornerShape(7.dp),
+                                                                    color = bg.copy(alpha = 0.85f),
+                                                                    modifier = Modifier.weight(1f).height(22.dp)
+                                                                ) {
+                                                                    Box(contentAlignment = Alignment.Center) {
+                                                                        Text(
+                                                                            text = label,
+                                                                            fontSize = 7.6.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = Color.White,
+                                                                            fontFamily = TajawalFontFamily,
+                                                                            maxLines = 1
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 6c. Games-ONLY Control Popover (Player assignment P1/P2 + FPS/Frames + Processing + Speed)
+                    AnimatedVisibility(
+                        visible = showTopBar && showGamesPopover && gamesPanelContentState.value != null,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.94f),
+                        exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.94f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 46.dp, end = 12.dp)
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = Color(0xEB0B1220),
+                                border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.50f)),
+                                shadowElevation = 12.dp,
+                                modifier = Modifier
+                                    .width(310.dp)
+                                    .heightIn(max = 268.dp)
+                                    .pointerInput(Unit) { detectTapGestures { resetAutoHideTimer() } }
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(Icons.Default.SportsEsports, contentDescription = null, tint = Color(0xFFA78BFA), modifier = Modifier.size(16.dp))
+                                            Text(
+                                                text = "اللاعبين والفريمات والمعالجة",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                fontFamily = TajawalFontFamily
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { showGamesPopover = false },
+                                            modifier = Modifier.size(22.dp)
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                    gamesPanelContentState.value?.invoke(this, resetAutoHideTimer)
                                 }
                             }
                         }
@@ -3016,7 +3475,10 @@ internal fun SharedFullscreenLandscapeShell(
                                             }
                                             BasicTextField(
                                                 value = composerText,
-                                                onValueChange = { composerText = it },
+                                                onValueChange = {
+                                                    composerText = it
+                                                    composerTypingNonce++
+                                                },
                                                 singleLine = true,
                                                 textStyle = TextStyle(
                                                     color = Color.White,
@@ -3032,9 +3494,15 @@ internal fun SharedFullscreenLandscapeShell(
                                                             onSendMessageState.value?.invoke(trimmed)
                                                             composerText = ""
                                                         }
+                                                        dismissKeyboardNow()
                                                     }
                                                 ),
-                                                modifier = Modifier.fillMaxWidth()
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .onFocusChanged { fs ->
+                                                        isComposerFocused = fs.isFocused
+                                                        if (fs.isFocused) composerTypingNonce++
+                                                    }
                                             )
                                         }
                                         Surface(
@@ -3044,6 +3512,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                     onSendMessageState.value?.invoke(trimmed)
                                                     composerText = ""
                                                 }
+                                                dismissKeyboardNow()
                                             },
                                             shape = CircleShape,
                                             color = if (composerText.isNotBlank()) Color(0xFF2563EB) else Color.White.copy(alpha = 0.16f),
@@ -3064,7 +3533,10 @@ internal fun SharedFullscreenLandscapeShell(
                                             tint = Color.White.copy(alpha = 0.65f),
                                             modifier = Modifier
                                                 .size(16.dp)
-                                                .clickable { showFloatingComposer = false }
+                                                .clickable {
+                                                    dismissKeyboardNow()
+                                                    showFloatingComposer = false
+                                                }
                                         )
                                     }
                                 }
