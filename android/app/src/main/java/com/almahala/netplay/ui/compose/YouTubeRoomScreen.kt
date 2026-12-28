@@ -6108,7 +6108,21 @@ window.__almahalaEmbedLoaded=true;
                         YouTubeRoomPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
                     }
                 )
-            }
+            },
+            mediaVolume = videoVolume,
+            isMediaMuted = isLocalVolMuted,
+            onMediaVolumeChange = { vol -> YouTubeRoomPlaybackHolder.applyUserVolume(vol) },
+            onToggleMediaMute = {
+                YouTubeRoomPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+            },
+            onToggleMic = { setIntercomTalkingState(!isIntercomTalking) },
+            onToggleCamera = { toggleCameraWithPermission() },
+            onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
+            canSeek = hasPlaybackPermission && currentVideo.id.isNotBlank() && totalDurationSec > 1.5f,
+            isLiveStream = false,
+            positionSec = currentPositionSec,
+            durationSec = totalDurationSec,
+            onSeekTo = { target -> performSeek(target) }
         )
     }
 }

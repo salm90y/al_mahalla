@@ -1512,6 +1512,24 @@ fun TvChannelsRoomScreen(
                         MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
                     }
                 )
+            },
+            mediaVolume = MediaStreamPlaybackHolder.userVolume,
+            isMediaMuted = isLocalVolMuted,
+            onMediaVolumeChange = { vol -> MediaStreamPlaybackHolder.applyUserVolume(vol) },
+            onToggleMediaMute = {
+                MediaStreamPlaybackHolder.applyUserVolume(if (isLocalVolMuted) 1.0f else 0.0f)
+            },
+            onToggleMic = { setTalking(!isIntercomTalking) },
+            onToggleCamera = { toggleCamera() },
+            onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
+            canSeek = hasPlaybackPermission && !MediaStreamPlaybackHolder.isLiveStream && totalDurationSec > 1.5f,
+            isLiveStream = MediaStreamPlaybackHolder.isLiveStream,
+            positionSec = currentPositionSec,
+            durationSec = totalDurationSec,
+            onSeekTo = { target ->
+                val safeTarget = target.coerceIn(0f, totalDurationSec.coerceAtLeast(1f))
+                MediaStreamPlaybackHolder.seekTo(safeTarget)
+                syncSocket.broadcastPlaybackState(isPlaying, safeTarget)
             }
         )
     }

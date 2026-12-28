@@ -338,10 +338,12 @@ fun Ps1GamesRoomScreen(
         gamepadManager.updateTouchMask(panelTouchMask)
     }
 
-    LaunchedEffect(gameVolume, isGameMuted, isGameRunning) {
+    val voiceDuckFactor = ZegoCallManager.mediaDuckFactorState
+    LaunchedEffect(gameVolume, isGameMuted, isGameRunning, voiceDuckFactor) {
         if (isGameRunning) {
-            audioPlayer.setVolume(if (isGameMuted) 0f else gameVolume)
-            audioPlayer.setMuted(isGameMuted)
+            val effVol = if (isGameMuted) 0f else (gameVolume * voiceDuckFactor).coerceIn(0f, 1f)
+            audioPlayer.setVolume(effVol)
+            audioPlayer.setMuted(isGameMuted || voiceDuckFactor <= 0.005f)
         }
     }
 
@@ -2857,7 +2859,18 @@ fun Ps1GamesRoomScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                     )
                 }
-            }
+            },
+            mediaVolume = gameVolume,
+            isMediaMuted = isGameMuted,
+            onMediaVolumeChange = { vol ->
+                gameVolume = vol.coerceIn(0f, 1f)
+                if (isGameMuted && vol > 0.01f) isGameMuted = false
+            },
+            onToggleMediaMute = { isGameMuted = !isGameMuted },
+            onToggleMic = { setTalking(!isIntercomTalking) },
+            onToggleCamera = { toggleCamera() },
+            onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
+            canSeek = false
         )
     }
 

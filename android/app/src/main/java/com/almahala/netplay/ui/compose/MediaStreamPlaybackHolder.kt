@@ -231,8 +231,15 @@ object MediaStreamPlaybackHolder {
         return true
     }
 
+    init {
+        ZegoCallManager.registerMediaDuckListener {
+            try { applyEffectivePlayerVolume() } catch (_: Throwable) {}
+        }
+    }
+
     fun getEffectiveLocalVolume(): Float {
-        return if (!isHostForCurrentRoom && isRemoteVideoAudioShared) 0f else userVolume.coerceIn(0f, 1f)
+        if (!isHostForCurrentRoom && isRemoteVideoAudioShared) return 0f
+        return (userVolume.coerceIn(0f, 1f) * ZegoCallManager.mediaDuckFactorState.coerceIn(0f, 1f)).coerceIn(0f, 1f)
     }
 
     fun applyUserVolume(volume: Float) {

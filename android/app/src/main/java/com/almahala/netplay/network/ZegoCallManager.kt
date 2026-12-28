@@ -5,11 +5,15 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.TextureView
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -123,6 +127,153 @@ object ZegoCallManager {
         private set
     var isRemoteVideoEnabledState by mutableStateOf(false)
         private set
+
+    // Smart Voice Isolation (Acoustic Echo & Media Leak Prevention)
+    // 0 = OFF, 1 = SMART_DUCK (default: 18% media while mic open on loudspeaker), 2 = STRICT_MUTE (0% media while mic open on loudspeaker)
+    const val VOICE_ISOLATION_OFF = 0
+    const val VOICE_ISOLATION_SMART_DUCK = 1
+    const val VOICE_ISOLATION_STRICT_MUTE = 2
+    private const val KEY_VOICE_ISOLATION_MODE = "smart_voice_isolation_mode"
+    private const val KEY_DUCK_LEVEL = "smart_voice_duck_level"
+
+    var voiceIsolationModeState by mutableIntStateOf(VOICE_ISOLATION_SMART_DUCK)
+        private set
+    var isHeadsetConnectedState by mutableStateOf(false)
+        private set
+    var mediaDuckFactorState by mutableFloatStateOf(1.0f)
+        private set
+    private val mediaDuckListeners = Collections.newSetFromMap(ConcurrentHashMap<((Float) -> Unit), Boolean>())
+
+    fun registerMediaDuckListener(listener: (Float) -> Unit) {
+        mediaDuckListeners.add(listener)
+        try { listener(mediaDuckFactorState) } catch (_: Throwable) {}
+    }
+
+    fun unregisterMediaDuckListener(listener: (Float) -> Unit) {
+        mediaDuckListeners.remove(listener)
+    }
+
+    fun loadVoiceIsolationPref(context: Context) {
+        try {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val saved = prefs.getInt(KEY_VOICE_ISOLATION_MODE, VOICE_ISOLATION_SMART_DUCK).coerceIn(0, 2)
+            voiceIsolationModeState = saved
+            appContextRef = context.applicationContext
+            refreshMediaDuckState(context.applicationContext)
+        } catch (_: Throwable) {}
+    }
+
+    fun setVoiceIsolationMode(context: Context?, mode: Int) {
+        val safeMode = mode.coerceIn(0, 2)
+        voiceIsolationModeState = safeMode
+        val ctx = context?.applicationContext ?: appContextRef
+        if (ctx != null) {
+            appContextRef = ctx
+            try {
+                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_VOICE_ISOLATION_MODE, safeMode)
+                    .apply()
+            } catch (_: Throwable) {}
+        }
+        runOnMain {
+            agoraEngine?.let { eng ->
+                applyAggressiveVoiceIsolationParams(eng)
+            }
+            refreshMediaDuckState(ctx)
+        }
+    }
+
+    fun isExternalHeadsetConnected(context: Context?): Boolean {
+        val ctx = context?.applicationContext ?: appContextRef ?: return false
+        return try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                outputs.any { d ->
+                    when (d.type) {
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_USB_HEADSET -> true
+                        else -> {
+                            // BLE headset (API 31+)
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET || d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                        }
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isWiredHeadsetOn || am.isBluetoothA2dpOn || am.isBluetoothScoOn
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun refreshMediaDuckState(context: Context? = appContextRef) {
+        val headset = isExternalHeadsetConnected(context)
+        val micLive = isWatchPartyMode && isWatchPartyAudioOn.get() && !isStealthSession
+        val mode = voiceIsolationModeState
+        val targetFactor = when {
+            !micLive -> 1.0f
+            mode == VOICE_ISOLATION_OFF -> 1.0f
+            headset -> 1.0f // Headphones eliminate speaker-to-mic acoustic leak naturally
+            mode == VOICE_ISOLATION_STRICT_MUTE -> 0.0f // Complete silence from local speaker while talking
+            else -> 0.16f // Smart Duck: quiet local speaker so mic only hears the user's voice
+        }
+        val prevHeadset = isHeadsetConnectedState
+        val prevFactor = mediaDuckFactorState
+        isHeadsetConnectedState = headset
+        mediaDuckFactorState = targetFactor
+        if (abs(prevFactor - targetFactor) > 0.005f || prevHeadset != headset) {
+            Log.d(TAG, "[VOICE-ISOLATION] mode=$mode micLive=$micLive headset=$headset duckFactor=$targetFactor")
+            runOnMain {
+                mediaDuckListeners.forEach { cb ->
+                    try { cb(targetFactor) } catch (_: Throwable) {}
+                }
+            }
+        }
+    }
+
+    private fun applyAggressiveVoiceIsolationParams(engine: RtcEngine) {
+        val isolate = voiceIsolationModeState != VOICE_ISOLATION_OFF
+        val effectiveAns = ansEnabled.get() || isolate
+        val effectiveAec = aecEnabled.get() || isolate
+        val effectiveAgc = agcEnabled.get() || isolate
+        try {
+            // Switch Watch-Party voice to Speech-Optimized Echo Cancellation scenario (no music bleed!)
+            if (isolate) {
+                engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
+                engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
+            } else if (isWatchPartyMode) {
+                engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
+                engine.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
+            } else {
+                engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
+                engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
+            }
+        } catch (_: Throwable) {}
+        try {
+            // Mode 1 = AINS_MODE_AGGRESSIVE (removes background video/TV/game noise from mic)
+            engine.setAINSMode(effectiveAns, if (isolate) 1 else 0)
+        } catch (_: Throwable) {}
+        try {
+            engine.setParameters("{\"che.audio.keep.audiosession\":true}")
+            engine.setParameters("{\"che.audio.enable.aec\":$effectiveAec}")
+            engine.setParameters("{\"che.audio.enable.ns\":$effectiveAns}")
+            engine.setParameters("{\"che.audio.enable.agc\":$effectiveAgc}")
+            if (isolate) {
+                // Aggressive NLP + AI AEC to block loudspeaker video playback from leaking into peer's ears
+                engine.setParameters("{\"che.audio.aec.nlp_aggressiveness\":3}")
+                engine.setParameters("{\"che.audio.aiaec.working_mode\":1}")
+                engine.setParameters("{\"che.audio.sf.enabled\":true}")
+                engine.setParameters("{\"che.audio.aec.split_srate_for_48k\":16000}")
+            }
+        } catch (_: Throwable) {}
+    }
 
     // Live Diagnostic Card Compose observable state
     var engineCreatedState by mutableStateOf(false)
@@ -522,17 +673,7 @@ object ZegoCallManager {
                 engine.enableAudio()
             } catch (_: Throwable) {}
             try {
-                if (watchPartyNow) {
-                    engine.setParameters("{\"che.audio.keep.audiosession\":true}")
-                    engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
-                    engine.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
-                } else {
-                    engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
-                    engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
-                }
-            } catch (_: Throwable) {}
-            try {
-                engine.setAINSMode(ansEnabled.get(), 0)
+                applyAggressiveVoiceIsolationParams(engine)
             } catch (_: Throwable) {}
         }
         try {
@@ -1031,14 +1172,7 @@ object ZegoCallManager {
                                 try {
                                     appliedWatchPartyAudioConfig = forWatchParty
                                     created.enableAudio()
-                                    if (forWatchParty) {
-                                        created.setParameters("{\"che.audio.keep.audiosession\":true}")
-                                        created.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
-                                        created.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
-                                    } else {
-                                        created.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
-                                        created.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
-                                    }
+                                    applyAggressiveVoiceIsolationParams(created)
                                     if (forVideoCall || forWatchParty) {
                                         applyNaturalCameraFraming(created)
                                     }
@@ -1046,7 +1180,6 @@ object ZegoCallManager {
                                         created.enableVideo()
                                     }
                                     created.setDefaultAudioRoutetoSpeakerphone(forWatchParty || forVideoCall)
-                                    created.setAINSMode(ansEnabled.get(), 0)
                                 } catch (amErr: Throwable) {
                                     Log.w(TAG, "[AGORA-AUDIO] initial config warning: ${amErr.message}")
                                 }
@@ -1628,6 +1761,7 @@ object ZegoCallManager {
 
             override fun onAudioRouteChanged(routing: Int) {
                 Log.d(TAG, "[AGORA-ROUTE] onAudioRouteChanged routing=$routing")
+                runOnMain { refreshMediaDuckState(appContextRef) }
             }
 
             override fun onLeaveChannel(stats: RtcStats?) {
@@ -1851,6 +1985,7 @@ object ZegoCallManager {
             pendingMicUnmute = false
             isMicMuted.set(true)
             isCameraOn.set(false)
+            refreshMediaDuckState(appCtx)
         }
 
         activeRoomType = roomType.trim().ifEmpty { "watch_party" }
@@ -1999,6 +2134,7 @@ object ZegoCallManager {
         isWatchPartyAudioOn.set(true)
         pendingMicUnmute = true
         isMicMuted.set(false)
+        refreshMediaDuckState(appCtx)
         lastPublishStateText = "STARTING_AUDIO"
         syncDiagnosticStates("startPublishingAudio requested stream=$streamId")
         pushTelemetry(forceImmediate = true)
@@ -2086,6 +2222,7 @@ object ZegoCallManager {
         isWatchPartyAudioOn.set(false)
         pendingMicUnmute = false
         isMicMuted.set(true)
+        refreshMediaDuckState(appContextRef)
         runOnMain {
             try {
                 val engine = agoraEngine ?: return@runOnMain
@@ -2586,7 +2723,7 @@ object ZegoCallManager {
         agcEnabled.set(agc)
         runOnMain {
             try {
-                agoraEngine?.setAINSMode(ans, 0)
+                agoraEngine?.let { applyAggressiveVoiceIsolationParams(it) }
             } catch (e: Throwable) {
                 Log.w(TAG, "[AGORA-ERROR] setAudioProcessingOptions error: ${e.message}")
             }
@@ -2654,6 +2791,7 @@ object ZegoCallManager {
         isWatchPartyMode = false
         lastWatchPartyRoomInit = ""
         isStealthSession = false
+        refreshMediaDuckState(appContextRef)
         isCurrentCallVideoMode = false
         isRemoteVideoOn = false
         isRemoteVideoEnabledState = false
