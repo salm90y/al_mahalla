@@ -9,6 +9,7 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -16,7 +17,9 @@ import android.graphics.Matrix
 import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.ColorDrawable
+import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.util.LruCache
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -37,8 +40,11 @@ import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -79,10 +85,13 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -103,8 +112,18 @@ import com.almahala.netplay.model.FriendItem
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 internal fun escapeStreamJs(str: String): String =
@@ -1957,7 +1976,12 @@ internal object FullscreenHudPrefs {
     private const val KEY_SEEK_BAR = "show_seek_bar"
     private const val KEY_FILL = "fill_screen"
     private const val KEY_CAMERA_ALPHA = "camera_alpha"
+    private const val KEY_CAMERA_SIZE = "camera_size_mode"
     private const val KEY_VOICE_ALPHA = "voice_alpha"
+
+    const val CAMERA_SIZE_SMALL = 0
+    const val CAMERA_SIZE_MEDIUM = 1
+    const val CAMERA_SIZE_LARGE = 2
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -1983,8 +2007,253 @@ internal object FullscreenHudPrefs {
     fun cameraAlpha(context: Context): Float = prefs(context).getFloat(KEY_CAMERA_ALPHA, 0.92f).coerceIn(0.25f, 1.0f)
     fun setCameraAlpha(context: Context, v: Float) { prefs(context).edit().putFloat(KEY_CAMERA_ALPHA, v.coerceIn(0.25f, 1.0f)).apply() }
 
+    fun cameraSizeMode(context: Context): Int = prefs(context).getInt(KEY_CAMERA_SIZE, CAMERA_SIZE_MEDIUM).coerceIn(0, 2)
+    fun setCameraSizeMode(context: Context, mode: Int) { prefs(context).edit().putInt(KEY_CAMERA_SIZE, mode.coerceIn(0, 2)).apply() }
+
     fun voiceAlpha(context: Context): Float = prefs(context).getFloat(KEY_VOICE_ALPHA, 0.88f).coerceIn(0.25f, 1.0f)
     fun setVoiceAlpha(context: Context, v: Float) { prefs(context).edit().putFloat(KEY_VOICE_ALPHA, v.coerceIn(0.25f, 1.0f)).apply() }
+}
+
+/**
+ * Shared fast timestamp-accurate frame extractor for seek-bar live preview bubbles.
+ * - Keeps ONE reusable MediaMetadataRetriever open for the active direct stream URL (no repeated TLS/open lag!)
+ * - Uses 1-second LRU caching so scrubbing back & forth is instantaneous
+ * - Supports YouTube Storyboard sprite sheets so WebView-only YouTube videos also show exact timestamp frames
+ * - NEVER returns the currently playing VideoView/TextureView frame when scrubbing to another timestamp
+ */
+internal object SeekPreviewFrameEngine {
+    private val retrieverMutex = Mutex()
+    private val frameCache = LruCache<Int, Bitmap>(48)
+    private var activeRetriever: MediaMetadataRetriever? = null
+    @Volatile private var activeStreamUrl: String = ""
+    @Volatile private var activeStreamFailed: Boolean = false
+
+    private val storyboardMutex = Mutex()
+    private var cachedStoryboardVideoId: String = ""
+    private var cachedStoryboardSpec: ParsedStoryboard? = null
+    private val storyboardSheetCache = LruCache<Int, Bitmap>(12)
+    private val storyboardTileCache = LruCache<Int, Bitmap>(64)
+
+    private data class ParsedStoryboard(
+        val baseUrl: String,
+        val width: Int,
+        val height: Int,
+        val totalFrames: Int,
+        val cols: Int,
+        val rows: Int,
+        val intervalMs: Long,
+        val sigh: String
+    )
+
+    private fun releaseRetrieverLocked() {
+        try { activeRetriever?.release() } catch (_: Throwable) {}
+        activeRetriever = null
+        activeStreamFailed = false
+    }
+
+    suspend fun getFrameFromDirectStream(
+        rawUrl: String,
+        userAgent: String,
+        targetSec: Float
+    ): Bitmap? {
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isBlank() || (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://"))) {
+            return null
+        }
+        val bucketSec = targetSec.toInt().coerceAtLeast(0)
+        if (activeStreamUrl == cleanUrl) {
+            frameCache.get(bucketSec)?.let { cached ->
+                if (!cached.isRecycled) return cached
+            }
+            if (activeStreamFailed) return null
+        }
+        return withContext(Dispatchers.IO) {
+            retrieverMutex.withLock {
+                if (activeStreamUrl != cleanUrl) {
+                    releaseRetrieverLocked()
+                    activeStreamUrl = cleanUrl
+                    try { frameCache.evictAll() } catch (_: Throwable) {}
+                }
+                frameCache.get(bucketSec)?.let { cached ->
+                    if (!cached.isRecycled) return@withLock cached
+                }
+                if (activeStreamFailed) return@withLock null
+                try {
+                    val retriever = activeRetriever ?: MediaMetadataRetriever().also { r ->
+                        val headers = hashMapOf(
+                            "User-Agent" to userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36" }
+                        )
+                        r.setDataSource(cleanUrl, headers)
+                        activeRetriever = r
+                    }
+                    val timeUs = (bucketSec.toLong() * 1_000_000L).coerceAtLeast(0L)
+                    val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 90)
+                    } else {
+                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
+                            Bitmap.createScaledBitmap(it, 160, 90, true)
+                        }
+                    }
+                    if (frame != null && activeStreamUrl == cleanUrl) {
+                        frameCache.put(bucketSec, frame)
+                    }
+                    frame
+                } catch (_: Throwable) {
+                    releaseRetrieverLocked()
+                    activeStreamFailed = true
+                    null
+                }
+            }
+        }
+    }
+
+    private fun parseYouTubeStoryboardSpec(rawSpec: String): ParsedStoryboard? {
+        return try {
+            val parts = rawSpec.split("|")
+            if (parts.size < 2) return null
+            val baseTemplate = parts[0].replace("\\/", "/")
+            // Pick highest usable storyboard level (usually L2 or L1)
+            val chosenIdx = when {
+                parts.size >= 4 -> 3 // L2 (larger clear tiles)
+                parts.size >= 3 -> 2 // L1
+                else -> 1            // L0
+            }
+            val levelParts = parts[chosenIdx].split("#")
+            if (levelParts.size < 8) return null
+            val w = levelParts[0].toIntOrNull() ?: return null
+            val h = levelParts[1].toIntOrNull() ?: return null
+            val total = levelParts[2].toIntOrNull() ?: return null
+            val cols = levelParts[3].toIntOrNull() ?: return null
+            val rows = levelParts[4].toIntOrNull() ?: return null
+            val intervalMs = levelParts[5].toLongOrNull() ?: 0L
+            val nameTpl = levelParts[6]
+            val sigh = levelParts[7]
+            if (w <= 0 || h <= 0 || cols <= 0 || rows <= 0 || total <= 0) return null
+            val levelNum = chosenIdx - 1
+            val urlPattern = baseTemplate
+                .replace("\$L", levelNum.toString())
+                .replace("\$N", nameTpl)
+            ParsedStoryboard(
+                baseUrl = urlPattern,
+                width = w,
+                height = h,
+                totalFrames = total,
+                cols = cols,
+                rows = rows,
+                intervalMs = intervalMs,
+                sigh = sigh
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun fetchYouTubeStoryboardSpec(videoId: String): ParsedStoryboard? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://www.youtube.com/watch?v=$videoId&hl=en")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4500
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                setRequestProperty("Cookie", "CONSENT=YES+cb")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val key = "\"playerStoryboardSpecRenderer\":{\"spec\":\""
+            val start = body.indexOf(key)
+            if (start < 0) return null
+            val valStart = start + key.length
+            val valEnd = body.indexOf("\"", valStart)
+            if (valEnd <= valStart) return null
+            val raw = body.substring(valStart, valEnd)
+                .replace("\\u0026", "&")
+                .replace("\\/", "/")
+            parseYouTubeStoryboardSpec(raw)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    suspend fun getYouTubeStoryboardTile(
+        videoId: String,
+        targetSec: Float,
+        durationSec: Float
+    ): Bitmap? {
+        val cleanId = videoId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
+        if (cleanId.isBlank()) return null
+        return withContext(Dispatchers.IO) {
+            val spec = storyboardMutex.withLock {
+                if (cachedStoryboardVideoId != cleanId) {
+                    cachedStoryboardVideoId = cleanId
+                    cachedStoryboardSpec = null
+                    try { storyboardSheetCache.evictAll() } catch (_: Throwable) {}
+                    try { storyboardTileCache.evictAll() } catch (_: Throwable) {}
+                }
+                cachedStoryboardSpec ?: fetchYouTubeStoryboardSpec(cleanId)?.also {
+                    cachedStoryboardSpec = it
+                }
+            } ?: return@withContext null
+
+            val frameIndex = if (spec.intervalMs > 0L) {
+                ((targetSec.coerceAtLeast(0f) * 1000f) / spec.intervalMs).toInt()
+            } else if (durationSec > 1f) {
+                ((targetSec / durationSec).coerceIn(0f, 1f) * (spec.totalFrames - 1)).toInt()
+            } else {
+                0
+            }.coerceIn(0, (spec.totalFrames - 1).coerceAtLeast(0))
+
+            storyboardTileCache.get(frameIndex)?.let { cachedTile ->
+                if (!cachedTile.isRecycled) return@withContext cachedTile
+            }
+
+            val perSheet = (spec.cols * spec.rows).coerceAtLeast(1)
+            val sheetIndex = frameIndex / perSheet
+            val indexInSheet = frameIndex % perSheet
+            val col = indexInSheet % spec.cols
+            val row = indexInSheet / spec.cols
+
+            val sheetBmp = storyboardSheetCache.get(sheetIndex)?.takeIf { !it.isRecycled } ?: run {
+                var conn: HttpURLConnection? = null
+                try {
+                    val sheetUrl = spec.baseUrl.replace("\$M", sheetIndex.toString()) +
+                        (if (spec.baseUrl.contains("?")) "&sigh=" else "?sigh=") + spec.sigh
+                    conn = (URL(sheetUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 3500
+                        readTimeout = 4000
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36")
+                    }
+                    if (conn.responseCode !in 200..299) return@run null
+                    val decoded = conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                    if (decoded != null && cachedStoryboardVideoId == cleanId) {
+                        storyboardSheetCache.put(sheetIndex, decoded)
+                    }
+                    decoded
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                }
+            } ?: return@withContext null
+
+            try {
+                val tileW = spec.width.coerceAtMost(sheetBmp.width)
+                val tileH = spec.height.coerceAtMost(sheetBmp.height)
+                val x = (col * tileW).coerceIn(0, (sheetBmp.width - tileW).coerceAtLeast(0))
+                val y = (row * tileH).coerceIn(0, (sheetBmp.height - tileH).coerceAtLeast(0))
+                val tile = Bitmap.createBitmap(sheetBmp, x, y, tileW, tileH)
+                if (cachedStoryboardVideoId == cleanId) {
+                    storyboardTileCache.put(frameIndex, tile)
+                }
+                tile
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
 }
 
 internal data class FullscreenSearchResultItem(
@@ -2432,6 +2701,7 @@ internal fun SharedDraggableCamerasGridBox(
     isLocalTalking: Boolean,
     isLocalCameraActive: Boolean,
     cameraAlpha: Float,
+    cameraSizeMode: Int,
     rootWidthPx: Int,
     rootHeightPx: Int,
     offsetX: Float,
@@ -2443,6 +2713,7 @@ internal fun SharedDraggableCamerasGridBox(
 ) {
     val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
     val locallyMutedPeers = remember { mutableStateMapOf<String, Boolean>() }
+    var expandedUserId by remember { mutableStateOf<String?>(null) }
 
     val activeCameraUsers = remember(roomUsers.toList(), isLocalCameraActive, currentUserId, zegoStreamRev) {
         roomUsers.filter { u ->
@@ -2452,10 +2723,35 @@ internal fun SharedDraggableCamerasGridBox(
         }.take(8)
     }
 
+    LaunchedEffect(activeCameraUsers) {
+        val id = expandedUserId
+        if (id != null && activeCameraUsers.none { it.id == id }) {
+            expandedUserId = null
+        }
+    }
+
     if (activeCameraUsers.isEmpty()) return
 
     var boxWidthPx by remember { mutableIntStateOf(0) }
     var boxHeightPx by remember { mutableIntStateOf(0) }
+
+    // Always read live latest bounds & offset inside non-restarting gesture coroutines!
+    val latestOffsetX by rememberUpdatedState(offsetX)
+    val latestOffsetY by rememberUpdatedState(offsetY)
+    val latestRootW by rememberUpdatedState(rootWidthPx)
+    val latestRootH by rememberUpdatedState(rootHeightPx)
+    val latestBoxW by rememberUpdatedState(boxWidthPx)
+    val latestBoxH by rememberUpdatedState(boxHeightPx)
+    val latestOnOffsetChange by rememberUpdatedState(onOffsetChange)
+    val latestOnSwitchOwnCamera by rememberUpdatedState(onSwitchOwnCamera)
+
+    val applyDragDelta: (Float, Float) -> Unit = { dx, dy ->
+        val maxX = (latestRootW - latestBoxW).coerceAtLeast(0).toFloat()
+        val maxY = (latestRootH - latestBoxH).coerceAtLeast(0).toFloat()
+        val nx = (latestOffsetX + dx).coerceIn(0f, maxX)
+        val ny = (latestOffsetY + dy).coerceIn(0f, maxY)
+        latestOnOffsetChange(nx, ny)
+    }
 
     val count = activeCameraUsers.size
     val columns = when {
@@ -2464,28 +2760,266 @@ internal fun SharedDraggableCamerasGridBox(
         count <= 6 -> 3
         else -> 4
     }
-    // Fixed small invisible container (168x156dp) — tiles shrink automatically as count grows up to 8
-    val cellWidth: Dp = when {
-        count == 1 -> 74.dp
-        count <= 4 -> 78.dp
-        count <= 6 -> 52.dp
-        else -> 39.dp
+
+    // 3 selectable camera sizes: Small (0), Medium (1), Large (2)
+    val (cellWidth: Dp, videoHeight: Dp) = when (cameraSizeMode) {
+        FullscreenHudPrefs.CAMERA_SIZE_SMALL -> when {
+            count == 1 -> 64.dp to 74.dp
+            count == 2 -> 60.dp to 60.dp
+            count <= 4 -> 58.dp to 44.dp
+            count <= 6 -> 44.dp to 40.dp
+            else -> 34.dp to 38.dp
+        }
+        FullscreenHudPrefs.CAMERA_SIZE_LARGE -> when {
+            count == 1 -> 112.dp to 134.dp
+            count == 2 -> 96.dp to 112.dp
+            count <= 4 -> 94.dp to 72.dp
+            count <= 6 -> 66.dp to 62.dp
+            else -> 50.dp to 58.dp
+        }
+        else -> when { // MEDIUM (default)
+            count == 1 -> 78.dp to 92.dp
+            count == 2 -> 78.dp to 76.dp
+            count <= 4 -> 78.dp to 54.dp
+            count <= 6 -> 52.dp to 48.dp
+            else -> 39.dp to 46.dp
+        }
     }
-    val videoHeight: Dp = when {
-        count == 1 -> 88.dp
-        count == 2 -> 76.dp
-        count <= 4 -> 52.dp
-        count <= 6 -> 48.dp
-        else -> 46.dp
+
+    val spotlightWidth: Dp = when (cameraSizeMode) {
+        FullscreenHudPrefs.CAMERA_SIZE_SMALL -> 122.dp
+        FullscreenHudPrefs.CAMERA_SIZE_LARGE -> 178.dp
+        else -> 148.dp
     }
-    val rows = remember(activeCameraUsers, columns) { activeCameraUsers.chunked(columns) }
+    val spotlightVideoHeight: Dp = when (cameraSizeMode) {
+        FullscreenHudPrefs.CAMERA_SIZE_SMALL -> 146.dp
+        FullscreenHudPrefs.CAMERA_SIZE_LARGE -> 208.dp
+        else -> 174.dp
+    }
+
+    val expandedUser = expandedUserId?.let { eid -> activeCameraUsers.firstOrNull { it.id == eid } }
+    val gridUsers = if (expandedUser != null) activeCameraUsers.filter { it.id != expandedUser.id } else activeCameraUsers
+    val gridColumns = if (expandedUser != null) {
+        when {
+            gridUsers.size <= 1 -> 1
+            gridUsers.size <= 3 -> 3
+            else -> 4
+        }
+    } else columns
+    val rows = remember(gridUsers, gridColumns) { gridUsers.chunked(gridColumns.coerceAtLeast(1)) }
     val speakingBlue = Color(0xFF3B82F6)
+
+    @Composable
+    fun CameraTile(
+        camUser: YouTubeRoomUser,
+        tileW: Dp,
+        vidH: Dp,
+        isSpotlight: Boolean
+    ) {
+        val isMe = camUser.id.equals(currentUserId, ignoreCase = true)
+        val isLocallyMutedPeer = !isMe && (locallyMutedPeers[camUser.id] == true)
+        val isMicActive = if (isMe) isLocalTalking else (!camUser.isMutedVoice && !isLocallyMutedPeer)
+        val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice && !isLocallyMutedPeer)
+        val borderCol = when {
+            isSpotlight -> Color(0xFF60A5FA)
+            isSpeakingNow -> speakingBlue
+            isMe && isLocalTalking -> Color(0xFF10B981).copy(alpha = 0.85f)
+            else -> Color.White.copy(alpha = 0.25f)
+        }
+        val cornerRadius = if (isSpotlight) 11.dp else if (count >= 7) 6.dp else 8.dp
+        val micBtnSize = if (isSpotlight) 20.dp else if (count >= 7) 12.dp else if (count >= 5) 13.5.dp else 15.dp
+        val micIconSize = if (isSpotlight) 11.dp else if (count >= 7) 7.dp else if (count >= 5) 8.dp else 9.dp
+        val nameFontSize = when {
+            isSpotlight -> 9.2.sp
+            count >= 7 -> 5.6.sp
+            count >= 5 -> 6.2.sp
+            else -> 7.0.sp
+        }
+
+        key("cam_grid_${camUser.id}_${if (isSpotlight) "sp" else "gr"}") {
+            Column(
+                modifier = Modifier
+                    .width(tileW)
+                    .clip(RoundedCornerShape(cornerRadius))
+                    .background(Color(0xCC070B14))
+                    .border(
+                        if (isSpotlight || isSpeakingNow) 1.6.dp else 0.7.dp,
+                        borderCol,
+                        RoundedCornerShape(cornerRadius)
+                    )
+                    // Unified zero-conflict gesture: drag moves the WHOLE camera group freely;
+                    // single tap zooms/unzooms this camera; double tap on own camera flips front <-> back!
+                    .pointerInput(camUser.id, isMe) {
+                        val touchSlop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            var isDragging = false
+                            var totalMove = 0f
+                            var released = false
+                            while (!released) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    released = true
+                                    break
+                                }
+                                val delta = change.positionChange()
+                                totalMove += hypot(delta.x, delta.y)
+                                if (!isDragging && totalMove > touchSlop) {
+                                    isDragging = true
+                                }
+                                if (isDragging && (abs(delta.x) > 0f || abs(delta.y) > 0f)) {
+                                    change.consume()
+                                    applyDragDelta(delta.x, delta.y)
+                                }
+                            }
+                            if (!isDragging) {
+                                if (isMe && latestOnSwitchOwnCamera != null) {
+                                    // Check for quick second tap (flip front <-> back camera)
+                                    val secondDown = withTimeoutOrNull(220L) {
+                                        awaitFirstDown(requireUnconsumed = true)
+                                    }
+                                    if (secondDown != null) {
+                                        // Drain second up cleanly
+                                        while (true) {
+                                            val ev2 = awaitPointerEvent()
+                                            val ch2 = ev2.changes.firstOrNull { it.id == secondDown.id } ?: break
+                                            if (!ch2.pressed) break
+                                        }
+                                        latestOnSwitchOwnCamera?.invoke()
+                                    } else {
+                                        expandedUserId = if (expandedUserId == camUser.id) null else camUser.id
+                                    }
+                                } else {
+                                    expandedUserId = if (expandedUserId == camUser.id) null else camUser.id
+                                }
+                            }
+                        }
+                    }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(vidH)
+                        .background(Color.Black)
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { tv ->
+                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                            }
+                        },
+                        update = { tv ->
+                            if (zegoStreamRev >= 0) {
+                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
+                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
+                            }
+                        },
+                        onRelease = {
+                            if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
+                            else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isSpotlight) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(3.dp)
+                                .size(19.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x99000000))
+                                .clickable { expandedUserId = null },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FullscreenExit,
+                                contentDescription = "تصغير الكاميرا",
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                    if (isMe && onSwitchOwnCamera != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(2.dp)
+                                .size(if (isSpotlight) 19.dp else if (count >= 7) 12.dp else 14.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x88000000)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Cameraswitch,
+                                contentDescription = "تبديل الكاميرا (ضغطتان)",
+                                tint = Color.White.copy(alpha = 0.88f),
+                                modifier = Modifier.size(if (isSpotlight) 11.dp else if (count >= 7) 7.5.dp else 9.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Compact footer BELOW video: full name (up to 2 lines) + soft mic toggle
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (isSpeakingNow) Color(0xD61E3A8A) else Color(0xC20F172A))
+                            .padding(horizontal = if (isSpotlight) 5.dp else 2.dp, vertical = if (isSpotlight) 3.dp else 1.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isSpotlight) 4.dp else 1.5.dp)
+                    ) {
+                        Text(
+                            text = camUser.name.ifBlank { "عضو" },
+                            fontSize = nameFontSize,
+                            lineHeight = (nameFontSize.value + 1.4f).sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color.White.copy(alpha = 0.94f),
+                            fontFamily = TajawalFontFamily,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            onClick = {
+                                if (isMe) {
+                                    onToggleOwnMic?.invoke()
+                                } else {
+                                    val nextMuted = !isLocallyMutedPeer
+                                    locallyMutedPeers[camUser.id] = nextMuted
+                                    ZegoCallManager.setRemoteUserAudioMuted(camUser.id, nextMuted)
+                                }
+                            },
+                            shape = CircleShape,
+                            color = when {
+                                isSpeakingNow -> Color(0xFF3B82F6)
+                                isMicActive -> Color(0xFF10B981).copy(alpha = 0.86f)
+                                else -> Color(0xFFDC2626).copy(alpha = 0.78f)
+                            },
+                            modifier = Modifier.size(micBtnSize)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff,
+                                    contentDescription = if (isMe) "تشغيل/إيقاف الصوت" else "كتم صوت العضو",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(micIconSize)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Completely invisible outer draggable frame (no background, no border, no shadow, no header)
     Box(
         modifier = modifier
             .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
-            .size(width = 168.dp, height = 156.dp)
+            .wrapContentSize()
             .onSizeChanged { s ->
                 boxWidthPx = s.width
                 boxHeightPx = s.height
@@ -2498,159 +3032,39 @@ internal fun SharedDraggableCamerasGridBox(
                 }
             }
             .alpha(cameraAlpha.coerceIn(0.25f, 1.0f))
-            .pointerInput(rootWidthPx, rootHeightPx, boxWidthPx, boxHeightPx) {
+            .pointerInput(Unit) {
                 detectDragGestures { change, dragAmount ->
                     change.consume()
-                    val maxX = (rootWidthPx - boxWidthPx).coerceAtLeast(0).toFloat()
-                    val maxY = (rootHeightPx - boxHeightPx).coerceAtLeast(0).toFloat()
-                    onOffsetChange(
-                        (offsetX + dragAmount.x).coerceIn(0f, maxX),
-                        (offsetY + dragAmount.y).coerceIn(0f, maxY)
-                    )
+                    applyDragDelta(dragAmount.x, dragAmount.y)
                 }
-            },
-        contentAlignment = Alignment.TopStart
+            }
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(3.dp),
             horizontalAlignment = Alignment.Start
         ) {
+            if (expandedUser != null) {
+                CameraTile(
+                    camUser = expandedUser,
+                    tileW = spotlightWidth,
+                    vidH = spotlightVideoHeight,
+                    isSpotlight = true
+                )
+            }
             rows.forEach { rowUsers ->
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     verticalAlignment = Alignment.Top
                 ) {
                     rowUsers.forEach { camUser ->
-                        val isMe = camUser.id.equals(currentUserId, ignoreCase = true)
-                        val isLocallyMutedPeer = !isMe && (locallyMutedPeers[camUser.id] == true)
-                        val isMicActive = if (isMe) isLocalTalking else (!camUser.isMutedVoice && !isLocallyMutedPeer)
-                        val isSpeakingNow = if (isMe) (isLocalTalking && !camUser.isMutedVoice) else (camUser.isSpeaking && !camUser.isMutedVoice && !isLocallyMutedPeer)
-                        val borderCol = when {
-                            isSpeakingNow -> speakingBlue
-                            isMe && isLocalTalking -> Color(0xFF10B981).copy(alpha = 0.85f)
-                            else -> Color.White.copy(alpha = 0.25f)
-                        }
-                        val cornerRadius = if (count >= 7) 6.dp else 8.dp
-                        val micBtnSize = if (count >= 7) 12.dp else if (count >= 5) 13.5.dp else 15.dp
-                        val micIconSize = if (count >= 7) 7.dp else if (count >= 5) 8.dp else 9.dp
-                        val nameFontSize = when {
-                            count >= 7 -> 5.6.sp
-                            count >= 5 -> 6.2.sp
-                            else -> 7.0.sp
-                        }
-
-                        key("cam_grid_${camUser.id}") {
-                            Column(
-                                modifier = Modifier
-                                    .width(cellWidth)
-                                    .clip(RoundedCornerShape(cornerRadius))
-                                    .background(Color(0xCC070B14))
-                                    .border(if (isSpeakingNow) 1.5.dp else 0.7.dp, borderCol, RoundedCornerShape(cornerRadius))
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(videoHeight)
-                                        .background(Color.Black)
-                                        .then(
-                                            if (isMe && onSwitchOwnCamera != null) {
-                                                Modifier.pointerInput("flip_grid_${camUser.id}") {
-                                                    detectTapGestures(onDoubleTap = { onSwitchOwnCamera() })
-                                                }
-                                            } else Modifier
-                                        )
-                                ) {
-                                    AndroidView(
-                                        factory = { ctx ->
-                                            TextureView(ctx).also { tv ->
-                                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
-                                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
-                                            }
-                                        },
-                                        update = { tv ->
-                                            if (zegoStreamRev >= 0) {
-                                                if (isMe) ZegoCallManager.attachWatchPartyLocalView(tv)
-                                                else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, tv)
-                                            }
-                                        },
-                                        onRelease = {
-                                            if (isMe) ZegoCallManager.attachWatchPartyLocalView(null)
-                                            else ZegoCallManager.attachWatchPartyRemoteView(camUser.id, null)
-                                        },
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                    if (isMe && onSwitchOwnCamera != null) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.TopEnd)
-                                                .padding(1.5.dp)
-                                                .size(if (count >= 7) 12.dp else 14.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0x88000000)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Cameraswitch,
-                                                contentDescription = "تبديل الكاميرا (ضغطتان)",
-                                                tint = Color.White.copy(alpha = 0.88f),
-                                                modifier = Modifier.size(if (count >= 7) 7.5.dp else 9.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // Compact footer BELOW video: full name (up to 2 lines) + soft mic toggle
-                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(if (isSpeakingNow) Color(0xD61E3A8A) else Color(0xC20F172A))
-                                            .padding(horizontal = 2.dp, vertical = 1.5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(1.5.dp)
-                                    ) {
-                                        Text(
-                                            text = camUser.name.ifBlank { "عضو" },
-                                            fontSize = nameFontSize,
-                                            lineHeight = (nameFontSize.value + 1.2f).sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (isSpeakingNow) Color(0xFFBFDBFE) else Color.White.copy(alpha = 0.94f),
-                                            fontFamily = TajawalFontFamily,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Surface(
-                                            onClick = {
-                                                if (isMe) {
-                                                    onToggleOwnMic?.invoke()
-                                                } else {
-                                                    val nextMuted = !isLocallyMutedPeer
-                                                    locallyMutedPeers[camUser.id] = nextMuted
-                                                    ZegoCallManager.setRemoteUserAudioMuted(camUser.id, nextMuted)
-                                                }
-                                            },
-                                            shape = CircleShape,
-                                            color = when {
-                                                isSpeakingNow -> Color(0xFF3B82F6)
-                                                isMicActive -> Color(0xFF10B981).copy(alpha = 0.86f)
-                                                else -> Color(0xFFDC2626).copy(alpha = 0.78f)
-                                            },
-                                            modifier = Modifier.size(micBtnSize)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff,
-                                                    contentDescription = if (isMe) "تشغيل/إيقاف الصوت" else "كتم صوت العضو",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(micIconSize)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        val miniW = if (expandedUser != null) (cellWidth * 0.78f).coerceAtLeast(32.dp) else cellWidth
+                        val miniH = if (expandedUser != null) (videoHeight * 0.78f).coerceAtLeast(34.dp) else videoHeight
+                        CameraTile(
+                            camUser = camUser,
+                            tileW = miniW,
+                            vidH = miniH,
+                            isSpotlight = false
+                        )
                     }
                 }
             }
@@ -2750,7 +3164,9 @@ internal fun SharedFullscreenLandscapeShell(
     onSelectSearchResult: ((FullscreenSearchResultItem) -> Unit)? = null,
     // Optional seek-bar live frame/storyboard preview providers
     previewThumbnailUrlProvider: ((Float) -> String)? = null,
-    onGrabPreviewBitmap: (suspend (Float) -> Bitmap?)? = null
+    onGrabPreviewBitmap: (suspend (Float) -> Bitmap?)? = null,
+    // Set false ONLY in Games Room so the emulator surface keeps direct touch input if needed
+    interceptMediaTaps: Boolean = true
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -2790,13 +3206,14 @@ internal fun SharedFullscreenLandscapeShell(
     var showChatHud by remember { mutableStateOf(FullscreenHudPrefs.showChat(context)) }
     var showMembersChip by remember { mutableStateOf(FullscreenHudPrefs.showMembersChip(context)) }
     var cameraHudAlpha by remember { mutableFloatStateOf(FullscreenHudPrefs.cameraAlpha(context)) }
+    var cameraSizeMode by remember { mutableIntStateOf(FullscreenHudPrefs.cameraSizeMode(context)) }
     var voiceHudAlpha by remember { mutableFloatStateOf(FullscreenHudPrefs.voiceAlpha(context)) }
     var camGridOffsetX by remember { mutableFloatStateOf(0f) }
     var camGridOffsetY by remember { mutableFloatStateOf(0f) }
     var hasInitializedCamGridPos by remember { mutableStateOf(false) }
 
-    // Floating draggable composer state + keyboard auto-hide after 3 seconds idle
-    var composerText by remember { mutableStateOf("") }
+    // Floating draggable composer state (TextFieldValue fixes Arabic RTL cursor jumping!)
+    var composerFieldValue by remember { mutableStateOf(TextFieldValue("")) }
     var isComposerFocused by remember { mutableStateOf(false) }
     var composerTypingNonce by remember { mutableIntStateOf(0) }
     var rootWidthPx by remember { mutableIntStateOf(0) }
@@ -2847,19 +3264,24 @@ internal fun SharedFullscreenLandscapeShell(
 
     val onGrabPreviewBitmapState = rememberUpdatedState(onGrabPreviewBitmap)
     val previewThumbnailUrlProviderState = rememberUpdatedState(previewThumbnailUrlProvider)
-    LaunchedEffect(isScrubbingBottomSeek, (bottomSeekScrubSec / 3f).toInt()) {
+    val targetPreviewBucketSec = bottomSeekScrubSec.toInt().coerceAtLeast(0)
+    LaunchedEffect(isScrubbingBottomSeek, targetPreviewBucketSec) {
         if (!isScrubbingBottomSeek) {
             seekPreviewBitmap = null
             return@LaunchedEffect
         }
+        // Short debounce so sliding rapidly cancels stale fetches & always displays the thumb's exact moment
+        delay(45L)
         val grabber = onGrabPreviewBitmapState.value
         if (grabber != null) {
             try {
-                val bmp = grabber(bottomSeekScrubSec)
-                if (bmp != null && !bmp.isRecycled) {
-                    seekPreviewBitmap = bmp
+                val bmp = grabber(targetPreviewBucketSec.toFloat())
+                if (isActive) {
+                    seekPreviewBitmap = if (bmp != null && !bmp.isRecycled) bmp else null
                 }
-            } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+                if (isActive) seekPreviewBitmap = null
+            }
         }
     }
 
@@ -3018,6 +3440,59 @@ internal fun SharedFullscreenLandscapeShell(
                         mediaContentState.value(this)
                     }
 
+                    // 1b. Passive tap-catcher right ABOVE media/WebView so YouTube WebView NEVER swallows screen taps!
+                    if (interceptMediaTaps) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(hostToken) {
+                                    detectTapGestures(
+                                        onTap = {
+                                            if (isComposerFocused || isSearchFocused) {
+                                                dismissKeyboardNow()
+                                                return@detectTapGestures
+                                            }
+                                            dismissKeyboardNow()
+                                            if (showSeekBarPref && canSeekState.value && !isLiveStreamState.value &&
+                                                onSeekToState.value != null && durationSecState.value > 1.5f
+                                            ) {
+                                                showBottomSeekBar = true
+                                                resetSeekAutoHideTimer()
+                                            }
+                                            when {
+                                                showSearchPanel -> {
+                                                    showSearchPanel = false
+                                                    resetAutoHideTimer()
+                                                }
+                                                showSettingsPopover -> {
+                                                    showSettingsPopover = false
+                                                    resetAutoHideTimer()
+                                                }
+                                                showMembersPopover -> {
+                                                    showMembersPopover = false
+                                                    resetAutoHideTimer()
+                                                }
+                                                showGamesPopover -> {
+                                                    showGamesPopover = false
+                                                    resetAutoHideTimer()
+                                                }
+                                                showTopBar -> {
+                                                    showTopBar = false
+                                                    showFloatingTrigger = false
+                                                }
+                                                showFloatingTrigger -> {
+                                                    showFloatingTrigger = false
+                                                }
+                                                else -> {
+                                                    showFloatingTrigger = true
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                        )
+                    }
+
                     // 2. Physical LEFT-side smart social HUD (active speakers ONLY + soft chat)
                     SharedLeftSideSmartSocialHud(
                         roomUsers = roomUsersState.value,
@@ -3039,7 +3514,10 @@ internal fun SharedFullscreenLandscapeShell(
                             )
                     )
 
-                    // 2b. Unified Freely-Draggable Multi-Camera Grid Box (moves all cameras together anywhere on screen!)
+                    // 3. Persistent overlay (Games Room gamepad/joystick stays visible even when top bar hides!)
+                    persistentOverlayState.value(this)
+
+                    // 3b. Unified Freely-Draggable Multi-Camera Grid Box (ABOVE touch-catcher & HUD so drag ALWAYS works!)
                     if (showCameraHud) {
                         SharedDraggableCamerasGridBox(
                             roomUsers = roomUsersState.value,
@@ -3047,6 +3525,7 @@ internal fun SharedFullscreenLandscapeShell(
                             isLocalTalking = isLocalTalkingState.value,
                             isLocalCameraActive = isLocalCameraActiveState.value,
                             cameraAlpha = cameraHudAlpha,
+                            cameraSizeMode = cameraSizeMode,
                             rootWidthPx = rootWidthPx,
                             rootHeightPx = rootHeightPx,
                             offsetX = camGridOffsetX,
@@ -3059,9 +3538,6 @@ internal fun SharedFullscreenLandscapeShell(
                             onSwitchOwnCamera = onSwitchCameraState.value
                         )
                     }
-
-                    // 3. Persistent overlay (Games Room gamepad/joystick stays visible even when top bar hides!)
-                    persistentOverlayState.value(this)
 
                     // 4. Tiny light icon-only floating trigger button (no text!) near top edge
                     AnimatedVisibility(
@@ -3687,6 +4163,51 @@ internal fun SharedFullscreenLandscapeShell(
                                                 inactiveTrackColor = Color.White.copy(alpha = 0.2f)
                                             )
                                         )
+
+                                        // Camera size mode selector (Small / Medium / Large)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "حجم الكاميرات:",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color.White.copy(alpha = 0.85f),
+                                                fontFamily = TajawalFontFamily
+                                            )
+                                            val sizeOptions = listOf(
+                                                FullscreenHudPrefs.CAMERA_SIZE_SMALL to "صغير",
+                                                FullscreenHudPrefs.CAMERA_SIZE_MEDIUM to "وسط",
+                                                FullscreenHudPrefs.CAMERA_SIZE_LARGE to "كبير"
+                                            )
+                                            sizeOptions.forEach { (mode, label) ->
+                                                val sel = cameraSizeMode == mode
+                                                Surface(
+                                                    onClick = {
+                                                        resetAutoHideTimer()
+                                                        cameraSizeMode = mode
+                                                        FullscreenHudPrefs.setCameraSizeMode(context, mode)
+                                                    },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = if (sel) Color(0xFF2563EB).copy(alpha = 0.85f) else Color.White.copy(alpha = 0.08f),
+                                                    border = BorderStroke(0.8.dp, if (sel) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.14f)),
+                                                    modifier = Modifier.weight(1f).height(23.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = label,
+                                                            fontSize = 8.2.sp,
+                                                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                            color = Color.White,
+                                                            fontFamily = TajawalFontFamily,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -3766,6 +4287,23 @@ internal fun SharedFullscreenLandscapeShell(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
+                                        // Keep full TextFieldValue locally so Arabic IME composition & cursor NEVER jump to index 0!
+                                        var searchFieldValue by remember {
+                                            mutableStateOf(
+                                                TextFieldValue(
+                                                    text = searchQueryState.value,
+                                                    selection = TextRange(searchQueryState.value.length)
+                                                )
+                                            )
+                                        }
+                                        LaunchedEffect(searchQueryState.value) {
+                                            if (searchQueryState.value != searchFieldValue.text) {
+                                                searchFieldValue = TextFieldValue(
+                                                    text = searchQueryState.value,
+                                                    selection = TextRange(searchQueryState.value.length)
+                                                )
+                                            }
+                                        }
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
@@ -3774,34 +4312,40 @@ internal fun SharedFullscreenLandscapeShell(
                                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
-                                            if (searchQueryState.value.isEmpty()) {
+                                            if (searchFieldValue.text.isEmpty()) {
                                                 Text(
                                                     text = searchPlaceholderState.value,
                                                     fontSize = 11.sp,
                                                     color = Color.White.copy(alpha = 0.50f),
                                                     fontFamily = TajawalFontFamily,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    style = TextStyle(textDirection = TextDirection.Rtl)
                                                 )
                                             }
                                             BasicTextField(
-                                                value = searchQueryState.value,
-                                                onValueChange = { q ->
+                                                value = searchFieldValue,
+                                                onValueChange = { tfv ->
+                                                    searchFieldValue = tfv
                                                     searchTypingNonce++
                                                     resetAutoHideTimer()
-                                                    onSearchQueryChangeState.value?.invoke(q)
+                                                    if (tfv.text != searchQueryState.value) {
+                                                        onSearchQueryChangeState.value?.invoke(tfv.text)
+                                                    }
                                                 },
                                                 singleLine = true,
                                                 textStyle = TextStyle(
                                                     color = Color.White,
                                                     fontSize = 11.5.sp,
-                                                    fontFamily = TajawalFontFamily
+                                                    fontFamily = TajawalFontFamily,
+                                                    textDirection = TextDirection.ContentOrRtl,
+                                                    textAlign = TextAlign.Start
                                                 ),
                                                 cursorBrush = SolidColor(Color(0xFF60A5FA)),
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                                 keyboardActions = KeyboardActions(
                                                     onSearch = {
                                                         resetAutoHideTimer()
-                                                        onSearchSubmitState.value?.invoke(searchQueryState.value)
+                                                        onSearchSubmitState.value?.invoke(searchFieldValue.text)
                                                         dismissKeyboardNow()
                                                     }
                                                 ),
@@ -4267,35 +4811,38 @@ internal fun SharedFullscreenLandscapeShell(
                                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
-                                            if (composerText.isEmpty()) {
+                                            if (composerFieldValue.text.isEmpty()) {
                                                 Text(
                                                     text = "اكتب رسالة...",
                                                     fontSize = 11.sp,
                                                     color = Color.White.copy(alpha = 0.48f),
                                                     fontFamily = TajawalFontFamily,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    style = TextStyle(textDirection = TextDirection.Rtl)
                                                 )
                                             }
                                             BasicTextField(
-                                                value = composerText,
-                                                onValueChange = {
-                                                    composerText = it
+                                                value = composerFieldValue,
+                                                onValueChange = { tfv ->
+                                                    composerFieldValue = tfv
                                                     composerTypingNonce++
                                                 },
                                                 singleLine = true,
                                                 textStyle = TextStyle(
                                                     color = Color.White,
                                                     fontSize = 11.5.sp,
-                                                    fontFamily = TajawalFontFamily
+                                                    fontFamily = TajawalFontFamily,
+                                                    textDirection = TextDirection.ContentOrRtl,
+                                                    textAlign = TextAlign.Start
                                                 ),
                                                 cursorBrush = SolidColor(Color(0xFF60A5FA)),
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                                 keyboardActions = KeyboardActions(
                                                     onSend = {
-                                                        val trimmed = composerText.trim()
+                                                        val trimmed = composerFieldValue.text.trim()
                                                         if (trimmed.isNotEmpty()) {
                                                             onSendMessageState.value?.invoke(trimmed)
-                                                            composerText = ""
+                                                            composerFieldValue = TextFieldValue("")
                                                         }
                                                         dismissKeyboardNow()
                                                     }
@@ -4310,15 +4857,15 @@ internal fun SharedFullscreenLandscapeShell(
                                         }
                                         Surface(
                                             onClick = {
-                                                val trimmed = composerText.trim()
+                                                val trimmed = composerFieldValue.text.trim()
                                                 if (trimmed.isNotEmpty()) {
                                                     onSendMessageState.value?.invoke(trimmed)
-                                                    composerText = ""
+                                                    composerFieldValue = TextFieldValue("")
                                                 }
                                                 dismissKeyboardNow()
                                             },
                                             shape = CircleShape,
-                                            color = if (composerText.isNotBlank()) Color(0xFF2563EB) else Color.White.copy(alpha = 0.16f),
+                                            color = if (composerFieldValue.text.isNotBlank()) Color(0xFF2563EB) else Color.White.copy(alpha = 0.16f),
                                             modifier = Modifier.size(30.dp)
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {

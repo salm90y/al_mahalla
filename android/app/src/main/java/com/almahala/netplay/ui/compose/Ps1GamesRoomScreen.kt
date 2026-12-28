@@ -2757,6 +2757,7 @@ fun Ps1GamesRoomScreen(
                 NativeCoreBridge.safeSetFillScreenMode(next)
             },
             onExitFullscreen = exitGameFullscreen,
+            interceptMediaTaps = false,
             mediaContent = {
                 val mirrorSnap = if (!isHost && !hasExactStateSync) mirrorFrameBitmap else null
                 if (mirrorSnap != null) {

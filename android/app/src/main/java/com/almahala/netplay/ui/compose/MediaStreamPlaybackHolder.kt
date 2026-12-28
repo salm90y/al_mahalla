@@ -917,46 +917,18 @@ object MediaStreamPlaybackHolder {
     suspend fun grabPreviewFrameAtSec(targetSec: Float): Bitmap? {
         val rawUrl = (if (currentEffectiveUrl.isNotBlank()) currentEffectiveUrl else currentStreamUrl).trim()
         if (isLiveStream || rawUrl.isBlank() || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
-            return grabCurrentBitmapPreview()
+            return null
         }
         val lower = rawUrl.lowercase()
-        val isDirectVodFile = lower.contains(".mp4") || lower.contains(".mkv") || lower.contains(".webm") || lower.contains(".mov") || lower.contains(".m4v")
-        if (!isDirectVodFile) {
-            return grabCurrentBitmapPreview()
+        val isHlsManifest = lower.contains(".m3u8") || lower.contains("format=m3u8") || lower.contains("/hls/")
+        if (isHlsManifest) {
+            return null
         }
-        if (previewCacheUrl != rawUrl) {
-            previewCacheUrl = rawUrl
-            try { previewFrameCache.evictAll() } catch (_: Throwable) {}
-        }
-        val bucket = (targetSec.coerceAtLeast(0f) / 5f).toInt()
-        previewFrameCache.get(bucket)?.let { cached ->
-            if (!cached.isRecycled) return cached
-        }
-        val extracted = withContext(Dispatchers.IO) {
-            var retriever: MediaMetadataRetriever? = null
-            try {
-                retriever = MediaMetadataRetriever()
-                val headers = hashMapOf("User-Agent" to "Mozilla/5.0 (Android) AlMahalaNetPlay")
-                retriever.setDataSource(rawUrl, headers)
-                val timeUs = (targetSec.coerceAtLeast(0f) * 1_000_000f).toLong()
-                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 90)
-                } else {
-                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
-                        Bitmap.createScaledBitmap(it, 160, 90, true)
-                    }
-                }
-                if (frame != null && previewCacheUrl == rawUrl) {
-                    previewFrameCache.put(bucket, frame)
-                }
-                frame
-            } catch (_: Throwable) {
-                null
-            } finally {
-                try { retriever?.release() } catch (_: Throwable) {}
-            }
-        }
-        return extracted ?: grabCurrentBitmapPreview()
+        return SeekPreviewFrameEngine.getFrameFromDirectStream(
+            rawUrl = rawUrl,
+            userAgent = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
+            targetSec = targetSec
+        )
     }
 
     fun getOrCreateRetainedWebView(

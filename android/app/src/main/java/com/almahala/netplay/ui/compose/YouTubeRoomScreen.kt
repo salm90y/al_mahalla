@@ -6259,7 +6259,7 @@ window.__almahalaEmbedLoaded=true;
                 }
             },
             previewThumbnailUrlProvider = { sec -> YouTubeRoomPlaybackHolder.previewThumbUrlForSeek(sec, totalDurationSec) },
-            onGrabPreviewBitmap = { YouTubeRoomPlaybackHolder.grabCurrentBitmapPreview() }
+            onGrabPreviewBitmap = { sec -> YouTubeRoomPlaybackHolder.grabPreviewFrameAtSec(sec) }
         )
     }
 }

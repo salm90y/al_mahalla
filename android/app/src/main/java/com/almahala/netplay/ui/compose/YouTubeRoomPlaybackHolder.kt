@@ -1008,6 +1008,28 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
+    suspend fun grabPreviewFrameAtSec(targetSec: Float): Bitmap? {
+        val stream = resolvedDirectStream
+        if (stream != null && !stream.isHls && stream.url.isNotBlank()) {
+            val directFrame = SeekPreviewFrameEngine.getFrameFromDirectStream(
+                rawUrl = stream.url,
+                userAgent = stream.userAgent,
+                targetSec = targetSec
+            )
+            if (directFrame != null && !directFrame.isRecycled) return directFrame
+        }
+        val vid = currentVideo.id.trim()
+        if (vid.isNotBlank()) {
+            val spriteTile = SeekPreviewFrameEngine.getYouTubeStoryboardTile(
+                videoId = vid,
+                targetSec = targetSec,
+                durationSec = totalDurationSec
+            )
+            if (spriteTile != null && !spriteTile.isRecycled) return spriteTile
+        }
+        return null
+    }
+
     fun getOrCreateRetainedWebView(
         context: Context,
         configureAndLoad: (BackgroundKeepAliveWebView) -> Unit
