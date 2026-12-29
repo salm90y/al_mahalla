@@ -956,7 +956,9 @@ object MediaStreamPlaybackHolder {
     suspend fun grabPreviewFrameAtSec(targetSec: Float): Bitmap? {
         val effUrl = currentEffectiveUrl.trim()
         val origUrl = currentStreamUrl.trim()
-        val hasVodDuration = currentDurationSec > 1.5f
+        val hasVodDuration = withContext(Dispatchers.Main.immediate) {
+            runCatching { (exoPlayer?.duration ?: 0L) > 1_500L }.getOrDefault(false)
+        }
         if ((isLiveStream && !hasVodDuration) || (effUrl.isBlank() && origUrl.isBlank())) {
             return null
         }
