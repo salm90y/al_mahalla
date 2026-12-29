@@ -3154,6 +3154,7 @@ fun M3uRoomScreen(
             roomUsers = roomUsers,
             chatMessages = chatMessages,
             currentUserId = currentUserId,
+            roomTitle = roomTitle,
             isLocalTalking = isIntercomTalking,
             isLocalCameraActive = isCameraActive,
             isFillScreen = isFullscreenFillScreen,

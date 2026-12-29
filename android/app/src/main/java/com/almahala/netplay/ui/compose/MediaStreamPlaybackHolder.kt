@@ -919,12 +919,8 @@ object MediaStreamPlaybackHolder {
         if (isLiveStream || rawUrl.isBlank() || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
             return null
         }
-        val lower = rawUrl.lowercase()
-        val isHlsManifest = lower.contains(".m3u8") || lower.contains("format=m3u8") || lower.contains("/hls/")
-        if (isHlsManifest) {
-            return null
-        }
-        return SeekPreviewFrameEngine.getFrameFromDirectStream(
+        return SeekPreviewFrameEngine.getFrameFromStream(
+            context = appContextRef,
             rawUrl = rawUrl,
             userAgent = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
             targetSec = targetSec

@@ -877,11 +877,19 @@ object YouTubeRoomPlaybackHolder {
     }
 
     fun setFullscreenFill(enabled: Boolean) {
-        if (fullscreenFillMode == enabled) return
+        val changed = fullscreenFillMode != enabled
         fullscreenFillMode = enabled
         currentTextureView?.let { tv ->
-            if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
-                applyTextureAspectRatio(tv, lastVideoSizeWidth, lastVideoSizeHeight)
+            val applyNow = {
+                if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
+                    applyTextureAspectRatio(tv, lastVideoSizeWidth, lastVideoSizeHeight)
+                } else {
+                    tv.setTransform(Matrix())
+                }
+            }
+            applyNow()
+            if (changed) {
+                tv.post { applyNow() }
             }
         }
     }
@@ -890,7 +898,10 @@ object YouTubeRoomPlaybackHolder {
         if (videoWidth <= 0 || videoHeight <= 0) return
         val viewWidth = tv.width.toFloat()
         val viewHeight = tv.height.toFloat()
-        if (viewWidth <= 0f || viewHeight <= 0f) return
+        if (viewWidth <= 0f || viewHeight <= 0f) {
+            tv.post { applyTextureAspectRatio(tv, videoWidth, videoHeight) }
+            return
+        }
         val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
         val viewAspect = viewWidth / viewHeight
         val scaleX: Float

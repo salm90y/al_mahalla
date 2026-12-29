@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -6029,6 +6030,7 @@ window.__almahalaEmbedLoaded=true;
             roomUsers = roomUsers,
             chatMessages = chatMessages,
             currentUserId = currentUserId,
+            roomTitle = roomTitle,
             isLocalTalking = isIntercomTalking,
             isLocalCameraActive = isCameraActive,
             isFillScreen = isFullscreenFillScreen,
@@ -6043,7 +6045,36 @@ window.__almahalaEmbedLoaded=true;
                 isFullscreenPlay = false
             },
             mediaContent = {
-                Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                val applyWebViewFillScale: (View, Boolean) -> Unit = { view, fill ->
+                    val applyNow = {
+                        if (!fill) {
+                            view.scaleX = 1f
+                            view.scaleY = 1f
+                        } else {
+                            val w = view.width.toFloat()
+                            val h = view.height.toFloat()
+                            if (w > 0f && h > 0f) {
+                                val videoAspect = 16f / 9f
+                                val viewAspect = w / h
+                                val s = if (viewAspect > videoAspect) {
+                                    (viewAspect / videoAspect)
+                                } else {
+                                    (videoAspect / viewAspect)
+                                }.coerceIn(1f, 2.6f)
+                                view.scaleX = s
+                                view.scaleY = s
+                            }
+                        }
+                    }
+                    applyNow()
+                    view.post { applyNow() }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .clipToBounds()
+                ) {
                     when {
                         currentVideo.id.isBlank() -> {
                             Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
@@ -6077,7 +6108,17 @@ window.__almahalaEmbedLoaded=true;
                                     },
                                     update = { tv ->
                                         textureViewRefHolder.set(tv)
+                                        YouTubeRoomPlaybackHolder.setFullscreenFill(isFullscreenFillScreen)
                                         YouTubeRoomPlaybackHolder.attachTextureView(tv)
+                                        tv.post {
+                                            if (YouTubeRoomPlaybackHolder.lastVideoSizeWidth > 0 && YouTubeRoomPlaybackHolder.lastVideoSizeHeight > 0) {
+                                                YouTubeRoomPlaybackHolder.applyTextureAspectRatio(
+                                                    tv,
+                                                    YouTubeRoomPlaybackHolder.lastVideoSizeWidth,
+                                                    YouTubeRoomPlaybackHolder.lastVideoSizeHeight
+                                                )
+                                            }
+                                        }
                                     },
                                     onRelease = { tv ->
                                         textureViewRefHolder.compareAndSet(tv, null)
@@ -6095,8 +6136,16 @@ window.__almahalaEmbedLoaded=true;
                                             ViewGroup.LayoutParams.MATCH_PARENT,
                                             ViewGroup.LayoutParams.MATCH_PARENT
                                         )
+                                        clipChildren = true
+                                        clipToPadding = true
                                         setBackgroundColor(AndroidColor.BLACK)
                                         configureAndAttachYouTubeWebView(this, ctx)
+                                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                                            (v as? ViewGroup)?.getChildAt(0)?.let { wv ->
+                                                applyWebViewFillScale(wv, isFullscreenFillScreen)
+                                            }
+                                        }
+                                        getChildAt(0)?.let { applyWebViewFillScale(it, isFullscreenFillScreen) }
                                     }
                                 },
                                 update = { container ->
@@ -6104,6 +6153,7 @@ window.__almahalaEmbedLoaded=true;
                                         val child = container.getChildAt(0) as? WebView
                                         if (child == null || child.tag == "wv_destroyed" || child.tag != "yt_wv_configured") {
                                             configureAndAttachYouTubeWebView(container, container.context)
+                                            container.getChildAt(0)?.let { applyWebViewFillScale(it, isFullscreenFillScreen) }
                                         } else {
                                             webViewRefHolder.set(child)
                                             try {
@@ -6111,12 +6161,15 @@ window.__almahalaEmbedLoaded=true;
                                                 child.resumeTimers()
                                             } catch (_: Throwable) {}
                                             syncYouTubeWebViewVideoIfNeeded(child)
+                                            applyWebViewFillScale(child, isFullscreenFillScreen)
                                         }
                                     }
                                 },
                                 onRelease = { container ->
                                     val wv = container.getChildAt(0) as? WebView
                                     if (wv != null) {
+                                        wv.scaleX = 1f
+                                        wv.scaleY = 1f
                                         webViewRefHolder.compareAndSet(wv, null)
                                         YouTubeRoomPlaybackHolder.detachRetainedWebView(wv, container)
                                     }

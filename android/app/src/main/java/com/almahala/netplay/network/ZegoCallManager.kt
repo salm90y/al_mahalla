@@ -841,7 +841,7 @@ object ZegoCallManager {
                 engine.setupLocalVideo(
                     VideoCanvas(
                         readyView,
-                        if (isWatchParty) VideoCanvas.RENDER_MODE_FIT else VideoCanvas.RENDER_MODE_HIDDEN,
+                        VideoCanvas.RENDER_MODE_HIDDEN,
                         0
                     )
                 )
@@ -903,7 +903,7 @@ object ZegoCallManager {
                 engine.setupRemoteVideo(
                     VideoCanvas(
                         view,
-                        if (isWatchPartyMode) VideoCanvas.RENDER_MODE_FIT else VideoCanvas.RENDER_MODE_HIDDEN,
+                        VideoCanvas.RENDER_MODE_HIDDEN,
                         uid
                     )
                 )
