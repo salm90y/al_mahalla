@@ -29,6 +29,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -131,6 +132,53 @@ object YouTubeRoomPlaybackHolder {
         private set
     var fullscreenFillMode by mutableStateOf(true)
         private set
+    var availableVideoHeights by mutableStateOf<List<Int>>(emptyList())
+        private set
+    var selectedQualityHeight by mutableIntStateOf(0)
+        private set
+
+    fun getEffectiveQualityOptions(): List<Int> {
+        return if (availableVideoHeights.isNotEmpty()) {
+            availableVideoHeights
+        } else if (useWebViewFallback || currentVideo.id.isNotBlank()) {
+            listOf(1080, 720, 480, 360, 240)
+        } else {
+            emptyList()
+        }
+    }
+
+    fun selectVideoQuality(heightPx: Int) {
+        val safeH = heightPx.coerceAtLeast(0)
+        selectedQualityHeight = safeH
+        try {
+            val player = exoPlayer
+            if (player != null) {
+                val builder = player.trackSelectionParameters.buildUpon()
+                if (safeH <= 0) {
+                    builder.clearVideoSizeConstraints()
+                    builder.setForceHighestSupportedBitrate(false)
+                } else {
+                    builder.setMaxVideoSize(Int.MAX_VALUE, safeH)
+                    builder.setMinVideoSize(0, (safeH * 0.65f).toInt().coerceAtLeast(0))
+                    builder.setForceHighestSupportedBitrate(true)
+                }
+                player.trackSelectionParameters = builder.build()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "selectVideoQuality exo warning: ${t.message}")
+        }
+        val ytLevel = when {
+            safeH >= 2160 -> "hd2160"
+            safeH >= 1440 -> "hd1440"
+            safeH >= 1080 -> "hd1080"
+            safeH >= 720 -> "hd720"
+            safeH >= 480 -> "large"
+            safeH >= 360 -> "medium"
+            safeH > 0 -> "small"
+            else -> "default"
+        }
+        evaluateJsInRetainedWebView("if (typeof setQualityLevel === 'function') { setQualityLevel('$ytLevel'); }")
+    }
 
     // Room video audio sharing states
     var shareVideoAudioEnabled by mutableStateOf(false)
@@ -695,6 +743,20 @@ object YouTubeRoomPlaybackHolder {
                             applyTextureAspectRatio(tv, videoSize.width, videoSize.height)
                         }
                     }
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    if (exoPlayer !== player) return
+                    val heights = sortedSetOf<Int>(compareByDescending { it })
+                    for (group in tracks.groups) {
+                        if (group.type == C.TRACK_TYPE_VIDEO && group.isSupported) {
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                if (fmt.height >= 144) heights.add(fmt.height)
+                            }
+                        }
+                    }
+                    availableVideoHeights = heights.toList()
                 }
 
                 override fun onPlayerError(error: PlaybackException) {

@@ -17,6 +17,7 @@ import android.graphics.Matrix
 import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.ColorDrawable
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.LruCache
@@ -68,8 +69,10 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
@@ -85,6 +88,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -3100,26 +3104,7 @@ internal fun FlushLiveCameraTile(
             }
         }
 
-        // Front/Back camera flip indicator on own camera
-        if (isMe && onSwitchOwnCamera != null) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(3.dp)
-                    .size(if (isSpotlight) 20.dp else if (compactMode) 13.dp else 16.dp)
-                    .clip(CircleShape)
-                    .background(Color(0x88000000))
-                    .clickable { onSwitchOwnCamera() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Cameraswitch,
-                    contentDescription = "تبديل الكاميرا",
-                    tint = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier.size(if (isSpotlight) 11.5.dp else if (compactMode) 7.5.dp else 9.5.dp)
-                )
-            }
-        }
+        // Camera-switch icon intentionally removed per user request (double-tap own camera to flip front/back)
 
         // Seamless bottom gradient scrim INSIDE the camera bounds (zero gap below frame!)
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -3645,7 +3630,11 @@ internal fun SharedFullscreenLandscapeShell(
     interceptMediaTaps: Boolean = true,
     // Optional metadata for Portrait Live-Broadcast header (host name auto-detected from roomUsers if blank)
     roomTitle: String = "",
-    hostName: String = ""
+    hostName: String = "",
+    // Optional dynamic video resolution selector (Auto / 4K / 1440p / 1080p / 720p / 480p / 360p / 240p)
+    availableQualities: List<Int> = emptyList(),
+    selectedQuality: Int = 0,
+    onSelectQuality: ((Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -3809,6 +3798,9 @@ internal fun SharedFullscreenLandscapeShell(
     val onSelectSearchResultState = rememberUpdatedState(onSelectSearchResult)
     val roomTitleState = rememberUpdatedState(roomTitle)
     val hostNameState = rememberUpdatedState(hostName)
+    val availableQualitiesState = rememberUpdatedState(availableQualities)
+    val selectedQualityState = rememberUpdatedState(selectedQuality)
+    val onSelectQualityState = rememberUpdatedState(onSelectQuality)
 
     // Re-assert edge-to-edge immersive flags after orientation finishes rotating
     LaunchedEffect(isPortraitLiveMode) {
@@ -3908,7 +3900,13 @@ internal fun SharedFullscreenLandscapeShell(
                     previewThumbnailUrlProvider = previewThumbnailUrlProviderState.value,
                     onGrabPreviewBitmap = onGrabPreviewBitmapState.value,
                     canManageMembers = canManageMembersState.value,
-                    onMemberAction = onMemberActionState.value
+                    onMemberAction = onMemberActionState.value,
+                    availableQualities = availableQualitiesState.value,
+                    selectedQuality = selectedQualityState.value,
+                    onSelectQuality = onSelectQualityState.value,
+                    gamesPanelContent = gamesPanelContentState.value,
+                    persistentOverlay = persistentOverlayState.value,
+                    interceptMediaTaps = interceptMediaTaps
                 )
             } else {
             // Physical LTR outer frame so the Social HUD is guaranteed on the PHYSICAL LEFT side
@@ -4051,6 +4049,20 @@ internal fun SharedFullscreenLandscapeShell(
                                 }
                         )
                     }
+
+                    // 1c. Smooth vertical edge drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek)
+                    FullscreenEdgeGestureOverlay(
+                        mediaVolume = mediaVolumeState.value,
+                        onMediaVolumeChange = onMediaVolumeChangeState.value,
+                        enabled = true,
+                        edgeOnly = !interceptMediaTaps,
+                        canDoubleTapSeek = interceptMediaTaps && canSeekState.value && !isLiveStreamState.value &&
+                            onSeekToState.value != null && durationSecState.value > 1.5f,
+                        currentPositionSec = positionSecState.value,
+                        durationSec = durationSecState.value,
+                        onSeekTo = onSeekToState.value,
+                        modifier = Modifier.fillMaxSize()
+                    )
 
                     // 2. Physical LEFT-side smart social HUD (active speakers ONLY + soft chat)
                     SharedLeftSideSmartSocialHud(
@@ -4715,6 +4727,20 @@ internal fun SharedFullscreenLandscapeShell(
                                                 }
                                             }
                                         }
+                                    }
+
+                                    // Dynamic Video Resolution / Quality Selector (YouTube, M3U, Movies, TV)
+                                    val qualityOpts = availableQualitiesState.value
+                                    val qualitySetter = onSelectQualityState.value
+                                    if (qualitySetter != null && qualityOpts.isNotEmpty()) {
+                                        SharedQualitySelectorRow(
+                                            availableQualities = qualityOpts,
+                                            selectedQuality = selectedQualityState.value,
+                                            onSelectQuality = { q ->
+                                                resetAutoHideTimer()
+                                                qualitySetter(q)
+                                            }
+                                        )
                                     }
 
                                     // Transparency / Opacity sliders for Cameras Box & Voice Box
@@ -5753,17 +5779,521 @@ internal fun SharedFullscreenLandscapeShell(
 }
 
 
+internal fun formatVideoQualityLabel(heightPx: Int): String {
+    return when {
+        heightPx <= 0 -> "تلقائي"
+        heightPx >= 2160 -> "4K"
+        heightPx >= 1440 -> "2K"
+        heightPx >= 1080 -> "1080p HD"
+        heightPx >= 720 -> "720p HD"
+        else -> "${heightPx}p"
+    }
+}
+
+@Composable
+internal fun SharedQualitySelectorRow(
+    availableQualities: List<Int>,
+    selectedQuality: Int,
+    onSelectQuality: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val ordered = remember(availableQualities) {
+        buildList {
+            add(0)
+            availableQualities.filter { it > 0 }.distinct().sortedDescending().forEach { add(it) }
+        }
+    }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.HighQuality,
+                contentDescription = null,
+                tint = Color(0xFF93C5FD),
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = "جودة العرض:",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White.copy(alpha = 0.90f),
+                fontFamily = TajawalFontFamily
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = formatVideoQualityLabel(selectedQuality),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF60A5FA),
+                fontFamily = TajawalFontFamily
+            )
+        }
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            items(ordered, key = { "quality_opt_$it" }) { h ->
+                val isSelected = selectedQuality == h
+                Surface(
+                    onClick = { onSelectQuality(h) },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (isSelected) Color(0xFF2563EB).copy(alpha = 0.92f) else Color.White.copy(alpha = 0.08f),
+                    border = BorderStroke(
+                        0.9.dp,
+                        if (isSelected) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.16f)
+                    )
+                ) {
+                    Text(
+                        text = formatVideoQualityLabel(h),
+                        fontSize = 9.5.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = Color.White,
+                        fontFamily = TajawalFontFamily,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Smooth vertical drag gesture overlay for ALL rooms & fullscreen orientations:
+ * - Physical RIGHT side drag up/down: Volume (0–100%, via room callback or system AudioManager fallback)
+ * - Physical LEFT side drag up/down: Screen brightness (15–100%, via DisplayEnhancementPrefs)
+ * - Optional double-tap left/right thirds: skip -10s / +10s with animated ripple pill
+ */
+@Composable
+internal fun FullscreenEdgeGestureOverlay(
+    mediaVolume: Float,
+    onMediaVolumeChange: ((Float) -> Unit)?,
+    enabled: Boolean = true,
+    edgeOnly: Boolean = false,
+    canDoubleTapSeek: Boolean = false,
+    currentPositionSec: Float = 0f,
+    durationSec: Float = 0f,
+    onSeekTo: ((Float) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val viewConfig = LocalViewConfiguration.current
+    val audioManager = remember(context) {
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    val mediaVolumeState = rememberUpdatedState(mediaVolume)
+    val onMediaVolumeChangeState = rememberUpdatedState(onMediaVolumeChange)
+    val enabledState = rememberUpdatedState(enabled)
+    val edgeOnlyState = rememberUpdatedState(edgeOnly)
+    val canDoubleTapSeekState = rememberUpdatedState(canDoubleTapSeek)
+    val currentPosState = rememberUpdatedState(currentPositionSec)
+    val durationState = rememberUpdatedState(durationSec)
+    val onSeekToState = rememberUpdatedState(onSeekTo)
+
+    var overlayKind by remember { mutableStateOf<String?>(null) } // "VOLUME" | "BRIGHTNESS"
+    var overlayValue by remember { mutableFloatStateOf(0.5f) }
+    var dismissNonce by remember { mutableIntStateOf(0) }
+    var isDraggingNow by remember { mutableStateOf(false) }
+
+    var skipFeedbackDir by remember { mutableStateOf<Int?>(null) } // -1 or +1
+    var skipFeedbackNonce by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(dismissNonce, isDraggingNow, overlayKind) {
+        if (overlayKind != null && !isDraggingNow) {
+            delay(850L)
+            overlayKind = null
+        }
+    }
+
+    LaunchedEffect(skipFeedbackNonce, skipFeedbackDir) {
+        if (skipFeedbackDir != null) {
+            delay(650L)
+            skipFeedbackDir = null
+        }
+    }
+
+    fun readCurrentVolumeFraction(): Float {
+        return if (onMediaVolumeChangeState.value != null) {
+            mediaVolumeState.value.coerceIn(0f, 1f)
+        } else {
+            val am = audioManager ?: return mediaVolumeState.value.coerceIn(0f, 1f)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, max)
+            cur.toFloat() / max.toFloat()
+        }
+    }
+
+    fun applyVolumeFraction(v: Float) {
+        val clamped = v.coerceIn(0f, 1f)
+        val cb = onMediaVolumeChangeState.value
+        if (cb != null) {
+            cb(clamped)
+        } else {
+            audioManager?.let { am ->
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val target = (clamped * max).roundToInt().coerceIn(0, max)
+                runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
+            }
+        }
+    }
+
+    fun readCurrentBrightnessFraction(): Float {
+        val stored = DisplayEnhancementPrefs.brightnessState
+        if (stored >= 0f) return stored.coerceIn(0.15f, 1f)
+        val winVal = findHostActivityForFullscreen(context)?.window?.attributes?.screenBrightness ?: -1f
+        return if (winVal in 0.15f..1f) winVal else 0.55f
+    }
+
+    var lastTapTimeMs by remember { mutableLongStateOf(0L) }
+    var lastTapSide by remember { mutableIntStateOf(0) } // -1 left, +1 right
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Box(
+            modifier = modifier
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        if (!enabledState.value) return@awaitEachGesture
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                        val heightPx = size.height.toFloat().coerceAtLeast(1f)
+                        val x = down.position.x
+                        val isInLeftStrip = if (edgeOnlyState.value) x < widthPx * 0.22f else x < widthPx * 0.5f
+                        val isInRightStrip = if (edgeOnlyState.value) x > widthPx * 0.78f else x >= widthPx * 0.5f
+                        if (!isInLeftStrip && !isInRightStrip) return@awaitEachGesture
+
+                        val touchSlop = viewConfig.touchSlop * 1.15f
+                        val dragRangePx = (heightPx * 0.62f).coerceAtLeast(180f)
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var activeDrag = false
+                        var startVal = 0f
+                        var draggedKind = if (isInRightStrip) "VOLUME" else "BRIGHTNESS"
+                        var lastEventUp = false
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                lastEventUp = true
+                                break
+                            }
+                            if (change.isConsumed && !activeDrag) break
+                            val delta = change.positionChange()
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (!activeDrag) {
+                                if (abs(totalDy) > touchSlop && abs(totalDy) > abs(totalDx) * 1.35f) {
+                                    activeDrag = true
+                                    isDraggingNow = true
+                                    draggedKind = if (isInRightStrip) "VOLUME" else "BRIGHTNESS"
+                                    startVal = if (draggedKind == "VOLUME") {
+                                        readCurrentVolumeFraction()
+                                    } else {
+                                        readCurrentBrightnessFraction()
+                                    }
+                                    overlayKind = draggedKind
+                                    overlayValue = startVal
+                                    change.consume()
+                                } else if (abs(totalDx) > touchSlop * 1.4f && abs(totalDx) > abs(totalDy)) {
+                                    break
+                                }
+                            } else {
+                                change.consume()
+                                val fracDelta = -totalDy / dragRangePx
+                                if (draggedKind == "VOLUME") {
+                                    val nextVol = (startVal + fracDelta).coerceIn(0f, 1f)
+                                    overlayValue = nextVol
+                                    applyVolumeFraction(nextVol)
+                                } else {
+                                    val nextBri = (startVal + fracDelta).coerceIn(0.15f, 1f)
+                                    overlayValue = nextBri
+                                    DisplayEnhancementPrefs.setBrightness(context, nextBri)
+                                }
+                            }
+                        }
+
+                        if (activeDrag) {
+                            isDraggingNow = false
+                            dismissNonce++
+                        } else if (lastEventUp && canDoubleTapSeekState.value && onSeekToState.value != null && durationState.value > 1.5f) {
+                            val tapSide = when {
+                                x < widthPx * 0.34f -> -1
+                                x > widthPx * 0.66f -> 1
+                                else -> 0
+                            }
+                            if (tapSide != 0 && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) {
+                                val now = System.currentTimeMillis()
+                                if (tapSide == lastTapSide && (now - lastTapTimeMs) in 40L..320L) {
+                                    val deltaSec = if (tapSide > 0) 10f else -10f
+                                    val targetSec = (currentPosState.value + deltaSec).coerceIn(0f, durationState.value)
+                                    onSeekToState.value?.invoke(targetSec)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    skipFeedbackDir = tapSide
+                                    skipFeedbackNonce++
+                                    lastTapTimeMs = 0L
+                                    lastTapSide = 0
+                                } else {
+                                    lastTapTimeMs = now
+                                    lastTapSide = tapSide
+                                }
+                            }
+                        }
+                    }
+                }
+        ) {
+            // Sleek animated glass Volume / Brightness HUD pill
+            AnimatedVisibility(
+                visible = overlayKind != null,
+                enter = fadeIn(tween(120)) + scaleIn(tween(120), initialScale = 0.92f),
+                exit = fadeOut(tween(220)),
+                modifier = Modifier
+                    .align(if (overlayKind == "VOLUME") Alignment.CenterEnd else Alignment.CenterStart)
+                    .padding(horizontal = 24.dp)
+            ) {
+                val isVolume = overlayKind == "VOLUME"
+                val pct = (overlayValue * 100f).roundToInt().coerceIn(0, 100)
+                val accentColor = if (isVolume) Color(0xFF60A5FA) else Color(0xFFFBBF24)
+                val iconVec = if (isVolume) {
+                    when {
+                        pct <= 0 -> Icons.Default.VolumeOff
+                        pct < 50 -> Icons.Default.VolumeDown
+                        else -> Icons.Default.VolumeUp
+                    }
+                } else {
+                    when {
+                        pct < 35 -> Icons.Default.BrightnessLow
+                        pct < 70 -> Icons.Default.BrightnessMedium
+                        else -> Icons.Default.BrightnessHigh
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xCC090F1E),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                    shadowElevation = 14.dp
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = iconVec,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(6.dp)
+                                .height(112.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.20f))
+                        ) {
+                            val barFill = if (isVolume) {
+                                overlayValue.coerceIn(0f, 1f)
+                            } else {
+                                ((overlayValue - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .fillMaxHeight(barFill)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(accentColor)
+                            )
+                        }
+                        Text(
+                            text = "$pct%",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            fontFamily = TajawalFontFamily
+                        )
+                    }
+                }
+            }
+
+            // Double-tap -10s / +10s ripple feedback pill
+            AnimatedVisibility(
+                visible = skipFeedbackDir != null,
+                enter = fadeIn(tween(110)) + scaleIn(tween(110), initialScale = 0.86f),
+                exit = fadeOut(tween(240)),
+                modifier = Modifier
+                    .align(if ((skipFeedbackDir ?: 1) > 0) Alignment.CenterEnd else Alignment.CenterStart)
+                    .padding(horizontal = 36.dp)
+            ) {
+                val isForward = (skipFeedbackDir ?: 1) > 0
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0xBB090F1E),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isForward) Icons.Default.FastForward else Icons.Default.FastRewind,
+                            contentDescription = null,
+                            tint = Color(0xFF93C5FD),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (isForward) "+10 ث" else "-10 ث",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            fontFamily = TajawalFontFamily
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FramelessTopIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    tint: Color = Color.White,
+    size: Dp = 32.dp,
+    iconSize: Dp = 20.dp,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.Black.copy(alpha = 0.55f),
+            modifier = Modifier
+                .size(iconSize + 1.dp)
+                .offset(x = 0.dp, y = 1.dp)
+        )
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(iconSize)
+        )
+    }
+}
+
+@Composable
+private fun PortraitLiveChatBubble(
+    senderName: String,
+    senderAvatarModel: Any?,
+    avatarColor: Color,
+    text: String,
+    isTypingPreview: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val hasAvatar = senderAvatarModel != null && senderAvatarModel.toString().isNotBlank()
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (isTypingPreview) Color(0xB81E3A8A) else Color(0x9408101E),
+        border = BorderStroke(
+            width = if (isTypingPreview) 0.9.dp else 0.55.dp,
+            color = if (isTypingPreview) Color(0xFF93C5FD).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.14f)
+        ),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(avatarColor.copy(alpha = 0.85f))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.55f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = senderName.ifBlank { "ع" }.take(1).uppercase(),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White,
+                    fontFamily = TajawalFontFamily
+                )
+                if (hasAvatar) {
+                    AsyncImage(
+                        model = senderAvatarModel,
+                        contentDescription = senderName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = if (isTypingPreview) "$senderName (يكتب الآن...)" else senderName,
+                        fontSize = 9.8.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isTypingPreview) Color(0xFFBFDBFE) else Color(0xFF93C5FD),
+                        fontFamily = TajawalFontFamily,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = text,
+                    fontSize = 11.sp,
+                    lineHeight = 14.5.sp,
+                    color = Color.White.copy(alpha = 0.96f),
+                    fontFamily = TajawalFontFamily,
+                    style = TextStyle(
+                        textDirection = TextDirection.ContentOrRtl,
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            offset = Offset(0f, 1f),
+                            blurRadius = 3f
+                        )
+                    )
+                )
+            }
+        }
+    }
+}
+
 /**
  * TikTok / Bigo-style Vertical Fullscreen Live-Broadcast Mode.
  * Triggered directly from the Landscape Fullscreen top bar without restarting playback, Agora cameras, or Socket.IO.
  * Features:
- * - Portrait-proportioned live header (Host avatar + Host name + Room name + Viewer count + Live dot)
- * - 6 switchable pro portrait layouts (Split, Full-Height Hero Host + Side Video PiP, Dual Vertical,
- *   Live Chat Overlay, Multi-Guest Group Grid, Cinema Camera Stage + Filmstrip)
- * - Tap ANY camera to promote/pin it as the Hero camera!
- * - Portrait-fitted Settings sheet (layouts, camera sizes, clarity/brightness, volume, mic, camera, members)
- * - Live Arabic RTL quick message bar (TextFieldValue + TextDirection.ContentOrRtl)
- * - Bottom translucent seek bar with timestamp-accurate preview bubble (YouTube, M3U HLS/VOD, Movies, TV)
+ * - Frameless/borderless top action icons & clean room name (NO red "مباشر" badge!)
+ * - Auto-hides top bar controls after 5s leaving only ONE tiny Tune trigger button below the center camera cutout
+ *   (Close & Viewer count remain gently visible at corners)
+ * - Video starts flush at top = 0.dp behind the translucent top bar overlay
+ * - Live on-screen typing preview + avatar chat bubbles (photo + name + text) across ALL portrait layouts
+ * - Smooth imePadding() keyboard resize so users see both what they type and the live video above it
+ * - Edge vertical drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek)
+ * - Dynamic video quality selector + Games Room controller button/settings & touch gamepad deck
  */
 @Composable
 internal fun SharedPortraitLiveBroadcastContent(
@@ -5807,7 +6337,13 @@ internal fun SharedPortraitLiveBroadcastContent(
     previewThumbnailUrlProvider: ((Float) -> String)?,
     onGrabPreviewBitmap: (suspend (Float) -> Bitmap?)?,
     canManageMembers: Boolean,
-    onMemberAction: ((YouTubeRoomUser, String) -> Unit)?
+    onMemberAction: ((YouTubeRoomUser, String) -> Unit)?,
+    availableQualities: List<Int> = emptyList(),
+    selectedQuality: Int = 0,
+    onSelectQuality: ((Int) -> Unit)? = null,
+    gamesPanelContent: (@Composable ColumnScope.(onInteract: () -> Unit) -> Unit)? = null,
+    persistentOverlay: (@Composable BoxScope.() -> Unit)? = null,
+    interceptMediaTaps: Boolean = true
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -5815,14 +6351,37 @@ internal fun SharedPortraitLiveBroadcastContent(
     val keyboardController = LocalSoftwareKeyboardController.current
     val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
 
-    var showLayoutStrip by remember { mutableStateOf(true) }
+    val topCutoutDp = maxOf(
+        WindowInsets.displayCutout.asPaddingValues().calculateTopPadding(),
+        WindowInsets.statusBars.asPaddingValues().calculateTopPadding(),
+        24.dp
+    )
+
+    var showPortraitTopBar by remember { mutableStateOf(true) }
+    var topBarHideNonce by remember { mutableIntStateOf(0) }
+    var showLayoutStrip by remember { mutableStateOf(false) }
     var showPortraitSettings by remember { mutableStateOf(false) }
     var showPortraitMembers by remember { mutableStateOf(false) }
+    var showPortraitGames by remember { mutableStateOf(false) }
     var composerFieldValue by remember { mutableStateOf(TextFieldValue("")) }
+    var isComposerFocused by remember { mutableStateOf(false) }
     var isScrubbingSeek by remember { mutableStateOf(false) }
     var scrubSec by remember { mutableFloatStateOf(0f) }
     var seekPreviewBmp by remember { mutableStateOf<Bitmap?>(null) }
     var seekTrackW by remember { mutableIntStateOf(0) }
+
+    fun resetPortraitTopBarTimer() {
+        showPortraitTopBar = true
+        topBarHideNonce++
+    }
+
+    LaunchedEffect(showPortraitTopBar, topBarHideNonce, showPortraitSettings, showPortraitMembers, showPortraitGames, isComposerFocused) {
+        if (showPortraitTopBar && !showPortraitSettings && !showPortraitMembers && !showPortraitGames && !isComposerFocused) {
+            delay(5000L)
+            showPortraitTopBar = false
+            showLayoutStrip = false
+        }
+    }
 
     // Draggable Video PiP offsets inside HERO_HOST_PIP layout
     var rootW by remember { mutableIntStateOf(0) }
@@ -5845,8 +6404,11 @@ internal fun SharedPortraitLiveBroadcastContent(
     val hostUser = remember(roomUsers, hostNameOverride) {
         detectRoomHostUser(roomUsers, hostNameOverride)
     }
-    val displayHostName = hostNameOverride.ifBlank { hostUser?.name.orEmpty() }.ifBlank { "صاحب الغرفة" }
-    val displayRoomTitle = roomTitle.ifBlank { "بث مباشر" }
+    val meUser = remember(roomUsers, currentUserId) {
+        roomUsers.firstOrNull { it.id.equals(currentUserId, ignoreCase = true) }
+    }
+    val displayHostName = hostNameOverride.ifBlank { hostUser?.name.orEmpty() }
+    val displayRoomTitle = roomTitle.ifBlank { displayHostName }.ifBlank { "الغرفة" }
 
     val heroCamUser = remember(activeCameraUsers, selectedHeroUserId, hostUser) {
         selectedHeroUserId?.let { sid -> activeCameraUsers.firstOrNull { it.id == sid } }
@@ -5925,6 +6487,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                         detectTapGestures(
                             onTap = {
                                 onSelectHeroUserId(user.id)
+                                resetPortraitTopBarTimer()
                             },
                             onDoubleTap = {
                                 if (isMe) onSwitchOwnCamera?.invoke()
@@ -5949,11 +6512,18 @@ internal fun SharedPortraitLiveBroadcastContent(
         }
     }
 
+    val hasSeekBarVisible = showSeekBarPref && canSeek && !isLiveStream && onSeekTo != null && durationSec > 1.5f
+    val bottomChromeOffsetDp = if (onSendMessage != null) 54.dp else 8.dp
+    val chatOverlayBottomDp = if (hasSeekBarVisible) bottomChromeOffsetDp + 40.dp else bottomChromeOffsetDp + 6.dp
+    val showAnySheet = showPortraitSettings || showPortraitMembers || showPortraitGames
+    val textShadow = Shadow(color = Color.Black.copy(alpha = 0.72f), offset = Offset(0f, 1f), blurRadius = 4f)
+
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xFF05080F))
+                .imePadding()
                 .onSizeChanged { s ->
                     rootW = s.width
                     rootH = s.height
@@ -5961,14 +6531,32 @@ internal fun SharedPortraitLiveBroadcastContent(
                         hasInitPipPos = true
                         val marginPx = with(density) { 10.dp.toPx() }
                         pipOffsetX = marginPx
-                        pipOffsetY = with(density) { 104.dp.toPx() }
+                        pipOffsetY = with(density) { (topCutoutDp + 58.dp).toPx() }
                     }
                 }
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            if (isComposerFocused) {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                            } else if (showPortraitSettings || showPortraitMembers || showPortraitGames) {
+                                showPortraitSettings = false
+                                showPortraitMembers = false
+                                showPortraitGames = false
+                            } else if (showPortraitTopBar) {
+                                showPortraitTopBar = false
+                                showLayoutStrip = false
+                            } else {
+                                resetPortraitTopBarTimer()
+                            }
+                        }
+                    )
+                }
         ) {
-            // 1. Main Layout Body (6 Switchable Pro Portrait Broadcast Layouts)
+            // 1. Main Layout Body — video starts FLUSH at top = 0.dp behind the frameless overlaid top bar!
             when (portraitLayoutMode) {
                 FullscreenHudPrefs.PORTRAIT_LAYOUT_HERO_HOST_PIP -> {
-                    // Full-height vertical Hero Camera (TikTok Live style) + freely draggable Video PiP on side!
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (heroCamUser != null) {
                             PortraitCamCard(
@@ -5981,7 +6569,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                             PortraitMediaStage(modifier = Modifier.fillMaxSize())
                         }
 
-                        // Floating draggable Video box on the side
                         if (heroCamUser != null) {
                             Box(
                                 modifier = Modifier
@@ -6023,13 +6610,12 @@ internal fun SharedPortraitLiveBroadcastContent(
                             }
                         }
 
-                        // Compact guest camera strip floating above bottom controls
                         if (otherCamUsers.isNotEmpty()) {
                             LazyRow(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .fillMaxWidth()
-                                    .padding(bottom = if (onSendMessage != null) 104.dp else 64.dp, start = 8.dp, end = 8.dp),
+                                    .padding(bottom = chatOverlayBottomDp + 6.dp, start = 8.dp, end = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 items(otherCamUsers, key = { it.id }) { u ->
@@ -6047,26 +6633,25 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
 
                 FullscreenHudPrefs.PORTRAIT_LAYOUT_DUAL_VERTICAL -> {
-                    // Dual 50/50 Vertical Stage: Video + Selected Hero Camera side-by-side + Guests below
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 62.dp, bottom = if (onSendMessage != null) 58.dp else 12.dp, start = 6.dp, end = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(top = 0.dp, bottom = bottomChromeOffsetDp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().weight(1.25f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             PortraitMediaStage(
                                 modifier = Modifier.weight(1f).fillMaxHeight(),
-                                cornerRadius = 14.dp
+                                cornerRadius = 0.dp
                             )
                             if (heroCamUser != null) {
                                 PortraitCamCard(
                                     user = heroCamUser,
                                     isHero = true,
-                                    cornerRadius = 14.dp,
+                                    cornerRadius = 0.dp,
                                     modifier = Modifier.weight(1f).fillMaxHeight()
                                 )
                             } else {
@@ -6074,7 +6659,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
-                                        .clip(RoundedCornerShape(14.dp))
                                         .background(Color(0xFF0F172A)),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -6085,20 +6669,20 @@ internal fun SharedPortraitLiveBroadcastContent(
                         if (otherCamUsers.isNotEmpty()) {
                             val cols = if (otherCamUsers.size <= 2) 2 else if (otherCamUsers.size <= 4) 2 else 3
                             Column(
-                                modifier = Modifier.fillMaxWidth().weight(0.9f),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth().weight(0.9f).padding(horizontal = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 otherCamUsers.chunked(cols).forEach { row ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth().weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         row.forEach { u ->
                                             PortraitCamCard(
                                                 user = u,
                                                 isHero = false,
                                                 compact = cols >= 3,
-                                                cornerRadius = 12.dp,
+                                                cornerRadius = 10.dp,
                                                 modifier = Modifier.weight(1f).fillMaxHeight()
                                             )
                                         }
@@ -6113,20 +6697,19 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
 
                 FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT -> {
-                    // Video top + compact camera row + TikTok-style translucent scrolling chat feed
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 62.dp, bottom = if (onSendMessage != null) 58.dp else 12.dp, start = 8.dp, end = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(top = 0.dp, bottom = bottomChromeOffsetDp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         PortraitMediaStage(
                             modifier = Modifier.fillMaxWidth().weight(1.05f),
-                            cornerRadius = 14.dp
+                            cornerRadius = 0.dp
                         )
                         if (activeCameraUsers.isNotEmpty()) {
                             LazyRow(
-                                modifier = Modifier.fillMaxWidth().height(104.dp),
+                                modifier = Modifier.fillMaxWidth().height(102.dp).padding(horizontal = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 items(activeCameraUsers, key = { it.id }) { u ->
@@ -6135,78 +6718,67 @@ internal fun SharedPortraitLiveBroadcastContent(
                                         isHero = heroCamUser?.id == u.id,
                                         compact = true,
                                         cornerRadius = 10.dp,
-                                        modifier = Modifier.size(width = 78.dp, height = 104.dp)
+                                        modifier = Modifier.size(width = 76.dp, height = 102.dp)
                                     )
                                 }
                             }
                         }
-                        // Translucent live chat stream
+                        // Translucent live chat stream with Avatar + Name + Message Text
                         LazyColumn(
-                            modifier = Modifier.fillMaxWidth().weight(0.95f),
+                            modifier = Modifier.fillMaxWidth().weight(0.95f).padding(horizontal = 8.dp),
                             reverseLayout = true,
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            val recent = chatMessages.takeLast(30).reversed()
+                            val recent = chatMessages.takeLast(36).reversed()
                             items(recent, key = { it.id }) { msg ->
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = Color(0x990F172A),
-                                    border = BorderStroke(0.6.dp, Color.White.copy(alpha = 0.14f))
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.Top
-                                    ) {
-                                        Text(
-                                            text = "${msg.sender}:",
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color(0xFF93C5FD),
-                                            fontFamily = TajawalFontFamily
-                                        )
-                                        Text(
-                                            text = msg.text,
-                                            fontSize = 10.5.sp,
-                                            color = Color.White.copy(alpha = 0.94f),
-                                            fontFamily = TajawalFontFamily,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
+                                val senderRec = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
+                                val avatarModel = remember(senderRec?.id, senderRec?.avatarUrl, msg.sender) {
+                                    CloudflareClient.resolveAvatarModel(
+                                        context,
+                                        senderRec?.avatarUrl.orEmpty(),
+                                        senderRec?.id ?: msg.sender,
+                                        msg.sender
+                                    )
                                 }
+                                PortraitLiveChatBubble(
+                                    senderName = msg.sender,
+                                    senderAvatarModel = avatarModel,
+                                    avatarColor = msg.avatarColor,
+                                    text = msg.text,
+                                    modifier = Modifier.widthIn(max = 310.dp)
+                                )
                             }
                         }
                     }
                 }
 
                 FullscreenHudPrefs.PORTRAIT_LAYOUT_GROUP_GRID -> {
-                    // Compact featured Video banner top + High-res 2xN Multi-Guest Camera Grid below
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 62.dp, bottom = if (onSendMessage != null) 58.dp else 12.dp, start = 6.dp, end = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(top = 0.dp, bottom = bottomChromeOffsetDp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         PortraitMediaStage(
-                            modifier = Modifier.fillMaxWidth().height(178.dp),
-                            cornerRadius = 14.dp
+                            modifier = Modifier.fillMaxWidth().height(198.dp),
+                            cornerRadius = 0.dp
                         )
                         if (activeCameraUsers.isNotEmpty()) {
                             val cols = if (activeCameraUsers.size == 1) 1 else 2
                             Column(
-                                modifier = Modifier.fillMaxWidth().weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 activeCameraUsers.chunked(cols).forEach { row ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth().weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         row.forEach { u ->
                                             PortraitCamCard(
                                                 user = u,
                                                 isHero = heroCamUser?.id == u.id,
-                                                cornerRadius = 12.dp,
+                                                cornerRadius = 10.dp,
                                                 modifier = Modifier.weight(1f).fillMaxHeight()
                                             )
                                         }
@@ -6218,7 +6790,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                             }
                         } else {
                             Box(
-                                modifier = Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(14.dp)).background(Color(0xFF0F172A)),
+                                modifier = Modifier.fillMaxWidth().weight(1f).background(Color(0xFF0F172A)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("شغّل الكاميرا للمشاركة في الشبكة الجماعية", color = Color.White.copy(0.65f), fontSize = 12.sp, fontFamily = TajawalFontFamily)
@@ -6228,7 +6800,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
 
                 FullscreenHudPrefs.PORTRAIT_LAYOUT_CINEMA_STAGE -> {
-                    // Full-height selected Hero Camera stage + Horizontal filmstrip below (Video card + all cameras)
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (heroCamUser != null) {
                             PortraitCamCard(
@@ -6244,7 +6815,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .padding(bottom = if (onSendMessage != null) 62.dp else 18.dp, start = 8.dp, end = 8.dp),
+                                .padding(bottom = chatOverlayBottomDp + 4.dp, start = 8.dp, end = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.Bottom
                         ) {
@@ -6271,21 +6842,19 @@ internal fun SharedPortraitLiveBroadcastContent(
                     }
                 }
 
-                else -> { // PORTRAIT_LAYOUT_SPLIT (default: clean 2-section top Video / bottom Cameras!)
+                else -> { // PORTRAIT_LAYOUT_SPLIT (video starts flush at top = 0.dp!)
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 62.dp, bottom = if (onSendMessage != null) 58.dp else 12.dp, start = 6.dp, end = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(top = 0.dp, bottom = bottomChromeOffsetDp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        // Top section: full-width Video box
                         PortraitMediaStage(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(if (activeCameraUsers.isEmpty()) 1f else 0.92f),
-                            cornerRadius = 14.dp
+                                .weight(if (activeCameraUsers.isEmpty()) 1f else 0.96f),
+                            cornerRadius = 0.dp
                         )
-                        // Bottom section: divided multi-camera grid
                         if (activeCameraUsers.isNotEmpty()) {
                             val cols = when {
                                 activeCameraUsers.size <= 1 -> 1
@@ -6293,20 +6862,20 @@ internal fun SharedPortraitLiveBroadcastContent(
                                 else -> 3
                             }
                             Column(
-                                modifier = Modifier.fillMaxWidth().weight(1.08f),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth().weight(1.04f).padding(horizontal = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 activeCameraUsers.chunked(cols).forEach { row ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth().weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         row.forEach { u ->
                                             PortraitCamCard(
                                                 user = u,
                                                 isHero = heroCamUser?.id == u.id,
                                                 compact = cols >= 3,
-                                                cornerRadius = 12.dp,
+                                                cornerRadius = 10.dp,
                                                 modifier = Modifier.weight(1f).fillMaxHeight()
                                             )
                                         }
@@ -6321,199 +6890,308 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
             }
 
-            // 2. TikTok / Pro Live Top Bar (Host Name + Room Name + Viewers + Layout + Settings + Rotate + Exit)
-            Column(
+            // 1b. Passive edge vertical drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek)
+            FullscreenEdgeGestureOverlay(
+                mediaVolume = mediaVolume,
+                onMediaVolumeChange = onMediaVolumeChange,
+                enabled = !showAnySheet,
+                edgeOnly = !interceptMediaTaps,
+                canDoubleTapSeek = interceptMediaTaps && canSeek && !isLiveStream && onSeekTo != null && durationSec > 1.5f,
+                currentPositionSec = positionSec,
+                durationSec = durationSec,
+                onSeekTo = onSeekTo,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // 1c. Persistent Games Room touch gamepad / controller overlay
+            persistentOverlay?.invoke(this)
+
+            // 2. Always-visible corner anchors (Viewer Count + Close X) — FRAMELESS, respecting punch-hole camera cutout!
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color(0xD8000000), Color(0x66000000), Color.Transparent)
+                            colors = if (showPortraitTopBar) {
+                                listOf(Color(0xC8000000), Color(0x52000000), Color.Transparent)
+                            } else {
+                                listOf(Color(0x70000000), Color.Transparent)
+                            }
                         )
                     )
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(top = topCutoutDp, start = 10.dp, end = 10.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                // Start corner (RTL Right): Viewer count + (when expanded: Room Name ONLY, NO "مباشر" badge!)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
-                    // Host Pill: Avatar + Host Name + Room Name + LIVE badge
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xB80F172A),
-                        border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.22f)),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        Brush.linearGradient(listOf(Color(0xFFEC4899), Color(0xFF3B82F6)))
-                                    )
-                                    .border(1.2.dp, Color.White.copy(0.7f), CircleShape),
-                                contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
                             ) {
-                                Text(
-                                    text = displayHostName.take(1).uppercase(),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = Color.White,
-                                    fontFamily = TajawalFontFamily
-                                )
+                                showPortraitSettings = false
+                                showPortraitGames = false
+                                showPortraitMembers = !showPortraitMembers
+                                resetPortraitTopBarTimer()
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text(
-                                        text = displayHostName,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White,
-                                        fontFamily = TajawalFontFamily,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = Color(0xFFDC2626)
-                                    ) {
-                                        Text(
-                                            text = "مباشر",
-                                            fontSize = 7.2.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White,
-                                            fontFamily = TajawalFontFamily,
-                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = displayRoomTitle,
-                                    fontSize = 9.sp,
-                                    color = Color.White.copy(alpha = 0.78f),
-                                    fontFamily = TajawalFontFamily,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Visibility,
+                            contentDescription = "المشاهدون",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "${roomUsers.size}",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            fontFamily = TajawalFontFamily,
+                            style = TextStyle(shadow = textShadow)
+                        )
                     }
 
-                    // Viewer count pill
-                    Surface(
-                        onClick = {
-                            showPortraitSettings = false
-                            showPortraitMembers = !showPortraitMembers
-                        },
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xB80F172A),
-                        border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.22f))
+                    AnimatedVisibility(
+                        visible = showPortraitTopBar,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(180)),
+                        modifier = Modifier.weight(1f, fill = false)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Visibility,
-                                contentDescription = "المشاهدون",
-                                tint = Color(0xFF93C5FD),
-                                modifier = Modifier.size(13.dp)
-                            )
+                        Column(modifier = Modifier.padding(end = 6.dp)) {
                             Text(
-                                text = "${roomUsers.size}",
-                                fontSize = 10.sp,
+                                text = displayRoomTitle,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
-                                fontFamily = TajawalFontFamily
+                                fontFamily = TajawalFontFamily,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(shadow = textShadow)
+                            )
+                            if (displayHostName.isNotBlank() && displayHostName != displayRoomTitle) {
+                                Text(
+                                    text = displayHostName,
+                                    fontSize = 9.2.sp,
+                                    color = Color.White.copy(alpha = 0.80f),
+                                    fontFamily = TajawalFontFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = TextStyle(shadow = textShadow)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // End corner (RTL Left): Frameless actions when visible + ALWAYS-visible frameless Close (X)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    AnimatedVisibility(
+                        visible = showPortraitTopBar,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(180))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (gamesPanelContent != null) {
+                                FramelessTopIconButton(
+                                    icon = Icons.Default.SportsEsports,
+                                    contentDescription = "أدوات التحكم والألعاب",
+                                    tint = if (showPortraitGames) Color(0xFF60A5FA) else Color.White,
+                                    size = 30.dp,
+                                    iconSize = 19.dp,
+                                    onClick = {
+                                        showPortraitSettings = false
+                                        showPortraitMembers = false
+                                        showPortraitGames = !showPortraitGames
+                                        resetPortraitTopBarTimer()
+                                    }
+                                )
+                            }
+                            FramelessTopIconButton(
+                                icon = Icons.Default.GridView,
+                                contentDescription = "تقسيمات العرض",
+                                tint = if (showLayoutStrip) Color(0xFFF472B6) else Color.White,
+                                size = 30.dp,
+                                iconSize = 19.dp,
+                                onClick = {
+                                    showLayoutStrip = !showLayoutStrip
+                                    resetPortraitTopBarTimer()
+                                }
+                            )
+                            FramelessTopIconButton(
+                                icon = Icons.Default.Tune,
+                                contentDescription = "إعدادات البث",
+                                tint = if (showPortraitSettings) Color(0xFF60A5FA) else Color.White,
+                                size = 30.dp,
+                                iconSize = 19.dp,
+                                onClick = {
+                                    showPortraitMembers = false
+                                    showPortraitGames = false
+                                    showPortraitSettings = !showPortraitSettings
+                                    resetPortraitTopBarTimer()
+                                }
+                            )
+                            FramelessTopIconButton(
+                                icon = Icons.Default.ScreenRotation,
+                                contentDescription = "الوضع الأفقي",
+                                tint = Color.White,
+                                size = 30.dp,
+                                iconSize = 19.dp,
+                                onClick = onRotateToLandscape
                             )
                         }
                     }
-
-                    FullscreenIconChip(
-                        icon = Icons.Default.GridView,
-                        contentDescription = "تقسيمات العرض",
-                        active = showLayoutStrip,
-                        activeColor = Color(0xFF7C3AED),
-                        size = 31.dp,
-                        iconSize = 16.dp,
-                        onClick = { showLayoutStrip = !showLayoutStrip }
-                    )
-
-                    FullscreenIconChip(
-                        icon = Icons.Default.Tune,
-                        contentDescription = "إعدادات البث",
-                        active = showPortraitSettings,
-                        activeColor = Color(0xFF2563EB),
-                        size = 31.dp,
-                        iconSize = 16.dp,
-                        onClick = {
-                            showPortraitMembers = false
-                            showPortraitSettings = !showPortraitSettings
-                        }
-                    )
-
-                    FullscreenIconChip(
-                        icon = Icons.Default.ScreenRotation,
-                        contentDescription = "العودة للوضع الأفقي",
-                        active = false,
-                        size = 31.dp,
-                        iconSize = 16.dp,
-                        onClick = onRotateToLandscape
-                    )
-
-                    FullscreenIconChip(
+                    FramelessTopIconButton(
                         icon = Icons.Default.Close,
                         contentDescription = "خروج من ملء الشاشة",
-                        active = false,
-                        activeColor = Color(0xFFDC2626),
-                        size = 31.dp,
-                        iconSize = 16.dp,
+                        tint = Color.White,
+                        size = 30.dp,
+                        iconSize = 20.dp,
                         onClick = onExitFullscreen
                     )
                 }
+            }
 
-                // Switchable 6 Portrait Live-Broadcast Layout Pills
-                AnimatedVisibility(visible = showLayoutStrip) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        items(portraitLayouts) { (mode, label) ->
-                            val sel = portraitLayoutMode == mode
-                            Surface(
-                                onClick = { onPortraitLayoutChange(mode) },
-                                shape = RoundedCornerShape(50),
-                                color = if (sel) Color(0xFFEC4899).copy(alpha = 0.90f) else Color(0xB30F172A),
-                                border = BorderStroke(0.9.dp, if (sel) Color(0xFFF9A8D4) else Color.White.copy(alpha = 0.22f))
-                            ) {
-                                Text(
-                                    text = label,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                    color = Color.White,
-                                    fontFamily = TajawalFontFamily,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
+            // 2b. Single tiny light Tune trigger button when top bar auto-hides (positioned safely below center punch-hole camera!)
+            AnimatedVisibility(
+                visible = !showPortraitTopBar && !showAnySheet,
+                enter = fadeIn(tween(220)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topCutoutDp + 4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 34.dp, height = 24.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x55000000))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { resetPortraitTopBarTimer() }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "إظهار الأدوات",
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            // 2c. Switchable 6 Portrait Layout Pills (auto-hides along with top bar!)
+            AnimatedVisibility(
+                visible = showPortraitTopBar && showLayoutStrip && !showAnySheet,
+                enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { -it / 2 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(top = topCutoutDp + 38.dp, start = 10.dp, end = 10.dp)
+            ) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    items(portraitLayouts) { (mode, label) ->
+                        val sel = portraitLayoutMode == mode
+                        Surface(
+                            onClick = {
+                                onPortraitLayoutChange(mode)
+                                resetPortraitTopBarTimer()
+                            },
+                            shape = RoundedCornerShape(50),
+                            color = if (sel) Color(0xFFEC4899).copy(alpha = 0.90f) else Color(0x990F172A),
+                            border = BorderStroke(0.8.dp, if (sel) Color(0xFFF9A8D4) else Color.White.copy(alpha = 0.22f))
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 9.5.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                color = Color.White,
+                                fontFamily = TajawalFontFamily,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
                         }
                     }
                 }
             }
 
+            // 2d. Floating live chat bubbles (Avatar + Name + Text) in ALL non-LIVE_CHAT portrait layouts
+            //     + Live On-Screen Typing Preview bubble above composer in ALL layouts!
+            val showFloatingChatBubbles = portraitLayoutMode != FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT &&
+                !showAnySheet && chatMessages.isNotEmpty()
+            val showLiveTypingBubble = composerFieldValue.text.isNotBlank() && !showAnySheet
+            if (showFloatingChatBubbles || showLiveTypingBubble) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth(0.86f)
+                        .padding(start = 10.dp, end = 10.dp, bottom = chatOverlayBottomDp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (showFloatingChatBubbles) {
+                        chatMessages.takeLast(if (showLiveTypingBubble) 3 else 4).forEach { msg ->
+                            key("portrait_float_msg_${msg.id}") {
+                                val senderRec = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
+                                val avatarModel = remember(senderRec?.id, senderRec?.avatarUrl, msg.sender) {
+                                    CloudflareClient.resolveAvatarModel(
+                                        context,
+                                        senderRec?.avatarUrl.orEmpty(),
+                                        senderRec?.id ?: msg.sender,
+                                        msg.sender
+                                    )
+                                }
+                                PortraitLiveChatBubble(
+                                    senderName = msg.sender,
+                                    senderAvatarModel = avatarModel,
+                                    avatarColor = msg.avatarColor,
+                                    text = msg.text
+                                )
+                            }
+                        }
+                    }
+                    if (showLiveTypingBubble) {
+                        val myName = meUser?.name?.ifBlank { "أنا" } ?: "أنا"
+                        val myAvatarModel = remember(meUser?.id, meUser?.avatarUrl, myName) {
+                            CloudflareClient.resolveAvatarModel(
+                                context,
+                                meUser?.avatarUrl.orEmpty(),
+                                meUser?.id ?: currentUserId,
+                                myName
+                            )
+                        }
+                        PortraitLiveChatBubble(
+                            senderName = myName,
+                            senderAvatarModel = myAvatarModel,
+                            avatarColor = Color(0xFF2563EB),
+                            text = composerFieldValue.text,
+                            isTypingPreview = true
+                        )
+                    }
+                }
+            }
+
             // 3. Bottom Translucent Seek Bar + Live Timestamp Preview (when seekable & not live)
-            if (showSeekBarPref && canSeek && !isLiveStream && onSeekTo != null && durationSec > 1.5f) {
+            if (hasSeekBarVisible && onSeekTo != null) {
                 val safeDur = durationSec.coerceAtLeast(1f)
                 val dispPos = if (isScrubbingSeek) scrubSec.coerceIn(0f, safeDur) else positionSec.coerceIn(0f, safeDur)
                 val frac = (dispPos / safeDur).coerceIn(0f, 1f)
@@ -6522,7 +7200,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp)
-                        .padding(bottom = if (onSendMessage != null) 56.dp else 10.dp),
+                        .padding(bottom = bottomChromeOffsetDp + 2.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     if (isScrubbingSeek) {
@@ -6569,8 +7247,8 @@ internal fun SharedPortraitLiveBroadcastContent(
                     }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = Color(0x880B1220),
-                        border = BorderStroke(0.8.dp, Color.White.copy(0.18f)),
+                        color = Color(0x780B1220),
+                        border = BorderStroke(0.7.dp, Color.White.copy(0.16f)),
                         modifier = Modifier.fillMaxWidth().onSizeChanged { seekTrackW = it.width }
                     ) {
                         Row(
@@ -6661,7 +7339,12 @@ internal fun SharedPortraitLiveBroadcastContent(
                                             }
                                         }
                                     ),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { st ->
+                                            isComposerFocused = st.isFocused
+                                            if (st.isFocused) resetPortraitTopBarTimer()
+                                        }
                                 )
                             }
                             if (composerFieldValue.text.isNotBlank()) {
@@ -6721,7 +7404,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
             }
 
-            // 5. Portrait-Fitted Settings Panel (tailored cleanly for vertical phone width!)
+            // 5. Portrait-Fitted Settings Panel (includes Dynamic Video Quality Selector!)
             AnimatedVisibility(
                 visible = showPortraitSettings,
                 enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 2 },
@@ -6736,7 +7419,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                     color = Color(0xF00B1220),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
                     shadowElevation = 18.dp,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 470.dp)
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 490.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -6789,6 +7472,15 @@ internal fun SharedPortraitLiveBroadcastContent(
                                     Text(if (showSeekBarPref) "شريط التقديم ظاهر" else "شريط التقديم مخفي", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
                                 }
                             }
+                        }
+
+                        // Dynamic Video Quality Selector (YouTube, M3U, Movies, TV)
+                        if (onSelectQuality != null && availableQualities.isNotEmpty()) {
+                            SharedQualitySelectorRow(
+                                availableQualities = availableQualities,
+                                selectedQuality = selectedQuality,
+                                onSelectQuality = onSelectQuality
+                            )
                         }
 
                         // Volume Slider
@@ -6878,7 +7570,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                         // Clarity & Brightness Sliders
                         SharedDisplayEnhancementSliders(isDark = true, onInteract = {})
 
-                        // Landscape camera layout shortcut so user can pre-select before rotating back
+                        // Landscape camera layout shortcut
                         Text("تقسيم الكاميرات في الوضع الأفقي:", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             items(
@@ -6902,6 +7594,53 @@ internal fun SharedPortraitLiveBroadcastContent(
                                     Text(label, fontSize = 9.sp, color = Color.White, fontFamily = TajawalFontFamily, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // 5b. Portrait Games Room Controls & Controller Types/Styles Sheet
+            if (gamesPanelContent != null) {
+                AnimatedVisibility(
+                    visible = showPortraitGames,
+                    enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 2 },
+                    exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color(0xF00B1220),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                        shadowElevation = 18.dp,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "إعدادات اللعبة وأداة التحكم",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    fontFamily = TajawalFontFamily
+                                )
+                                IconButton(onClick = { showPortraitGames = false }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White.copy(0.8f), modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            gamesPanelContent { resetPortraitTopBarTimer() }
                         }
                     }
                 }

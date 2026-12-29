@@ -1997,6 +1997,7 @@ function playVideo(){pendingPlayState=true;autoRetryCount=0;if(retryTimer){clear
 function pauseVideo(){pendingPlayState=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}if(resetCounterTimer){clearTimeout(resetCounterTimer);resetCounterTimer=null;}setApplyingRemote(1100);try{if(player&&isPlayerReady){player.pauseVideo();}}catch(e){}}
 function seekTo(sec){pendingSeek=sec;setApplyingRemote(1400);try{if(player&&isPlayerReady){player.seekTo(sec,true);pendingSeek=null;}}catch(e){}}
 function setPlayerVolume(v){pendingVolume=v;try{if(player){player.setVolume(v);if(v<=0)player.mute();else player.unMute();}}catch(e){}}
+function setQualityLevel(q){try{if(player&&typeof player.setPlaybackQuality==='function'){player.setPlaybackQuality(q||'default');}if(player&&typeof player.setPlaybackQualityRange==='function'){player.setPlaybackQualityRange(q||'default',q||'default');}}catch(e){}}
 function loadVideoById(vid,ap,ss){if(!vid)return;hasStartedPlaying=false;autoRetryCount=0;if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}currentVideoId=vid;pendingVideoId=vid;if(typeof ap==='boolean')pendingPlayState=ap;if(typeof ss==='number')pendingSeek=ss;setApplyingRemote(1400);try{if(!player&&typeof YT!=='undefined'&&YT.Player){onYouTubeIframeAPIReady();return;}if(player&&isPlayerReady&&typeof player.loadVideoById==='function'){player.loadVideoById({videoId:vid,startSeconds:ss||0});if(pendingPlayState)player.playVideo();else player.pauseVideo();pendingVideoId=null;pendingSeek=null;}}catch(e){}}
 window.__almahalaEmbedLoaded=true;
 </script></body></html>"""
@@ -6312,7 +6313,10 @@ window.__almahalaEmbedLoaded=true;
                 }
             },
             previewThumbnailUrlProvider = { sec -> YouTubeRoomPlaybackHolder.previewThumbUrlForSeek(sec, totalDurationSec) },
-            onGrabPreviewBitmap = { sec -> YouTubeRoomPlaybackHolder.grabPreviewFrameAtSec(sec) }
+            onGrabPreviewBitmap = { sec -> YouTubeRoomPlaybackHolder.grabPreviewFrameAtSec(sec) },
+            availableQualities = YouTubeRoomPlaybackHolder.getEffectiveQualityOptions(),
+            selectedQuality = YouTubeRoomPlaybackHolder.selectedQualityHeight,
+            onSelectQuality = { h -> YouTubeRoomPlaybackHolder.selectVideoQuality(h) }
         )
     }
 }

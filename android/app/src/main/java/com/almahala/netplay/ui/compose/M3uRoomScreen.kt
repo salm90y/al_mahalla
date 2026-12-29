@@ -3285,7 +3285,10 @@ fun M3uRoomScreen(
                 }
             },
             previewThumbnailUrlProvider = { MediaStreamPlaybackHolder.currentPosterUrl },
-            onGrabPreviewBitmap = { sec -> MediaStreamPlaybackHolder.grabPreviewFrameAtSec(sec) }
+            onGrabPreviewBitmap = { sec -> MediaStreamPlaybackHolder.grabPreviewFrameAtSec(sec) },
+            availableQualities = MediaStreamPlaybackHolder.availableVideoHeights,
+            selectedQuality = MediaStreamPlaybackHolder.selectedQualityHeight,
+            onSelectQuality = { h -> MediaStreamPlaybackHolder.selectVideoQuality(h) }
         )
     }
 

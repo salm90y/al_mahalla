@@ -31,6 +31,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -129,6 +130,30 @@ object MediaStreamPlaybackHolder {
         private set
     var fullscreenFillMode by mutableStateOf(false)
         private set
+    var availableVideoHeights by mutableStateOf<List<Int>>(emptyList())
+        private set
+    var selectedQualityHeight by mutableIntStateOf(0)
+        private set
+
+    fun selectVideoQuality(heightPx: Int) {
+        val safeH = heightPx.coerceAtLeast(0)
+        selectedQualityHeight = safeH
+        try {
+            val player = exoPlayer ?: return
+            val builder = player.trackSelectionParameters.buildUpon()
+            if (safeH <= 0) {
+                builder.clearVideoSizeConstraints()
+                builder.setForceHighestSupportedBitrate(false)
+            } else {
+                builder.setMaxVideoSize(Int.MAX_VALUE, safeH)
+                builder.setMinVideoSize(0, (safeH * 0.65f).toInt().coerceAtLeast(0))
+                builder.setForceHighestSupportedBitrate(true)
+            }
+            player.trackSelectionParameters = builder.build()
+        } catch (t: Throwable) {
+            Log.w(TAG, "selectVideoQuality warning: ${t.message}")
+        }
+    }
 
     private fun bumpPlaybackClock() {
         playbackClockRevision = playbackClockRevision + 1
@@ -649,6 +674,20 @@ object MediaStreamPlaybackHolder {
                             applyTextureAspectRatio(tv, videoSize.width, videoSize.height)
                         }
                     }
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    if (exoPlayer !== player) return
+                    val heights = sortedSetOf<Int>(compareByDescending { it })
+                    for (group in tracks.groups) {
+                        if (group.type == C.TRACK_TYPE_VIDEO && group.isSupported) {
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                if (fmt.height >= 144) heights.add(fmt.height)
+                            }
+                        }
+                    }
+                    availableVideoHeights = heights.toList()
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
