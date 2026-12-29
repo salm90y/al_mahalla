@@ -954,16 +954,27 @@ object MediaStreamPlaybackHolder {
     }
 
     suspend fun grabPreviewFrameAtSec(targetSec: Float): Bitmap? {
-        val rawUrl = (if (currentEffectiveUrl.isNotBlank()) currentEffectiveUrl else currentStreamUrl).trim()
-        if (isLiveStream || rawUrl.isBlank() || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+        val effUrl = currentEffectiveUrl.trim()
+        val origUrl = currentStreamUrl.trim()
+        val hasVodDuration = currentDurationSec > 1.5f
+        if ((isLiveStream && !hasVodDuration) || (effUrl.isBlank() && origUrl.isBlank())) {
             return null
         }
-        return SeekPreviewFrameEngine.getFrameFromStream(
-            context = appContextRef,
-            rawUrl = rawUrl,
-            userAgent = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
-            targetSec = targetSec
-        )
+        val ua = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36"
+        val candidates = buildList {
+            if (effUrl.startsWith("http://") || effUrl.startsWith("https://")) add(effUrl)
+            if (origUrl != effUrl && (origUrl.startsWith("http://") || origUrl.startsWith("https://"))) add(origUrl)
+        }
+        for (url in candidates) {
+            val bmp = SeekPreviewFrameEngine.getFrameFromStream(
+                context = appContextRef,
+                rawUrl = url,
+                userAgent = ua,
+                targetSec = targetSec
+            )
+            if (bmp != null && !bmp.isRecycled) return bmp
+        }
+        return null
     }
 
     fun getOrCreateRetainedWebView(

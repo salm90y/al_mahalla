@@ -6260,7 +6260,13 @@ window.__almahalaEmbedLoaded=true;
             },
             onToggleMic = { setIntercomTalkingState(!isIntercomTalking) },
             onToggleCamera = { toggleCameraWithPermission() },
-            onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
+            onSendMessage = { msg ->
+                val clean = msg.trim()
+                if (clean.isNotEmpty()) {
+                    chatMessages.add(YouTubeChatMessage("ytm_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}", currentUserName, clean, "الآن", true))
+                    syncSocket.broadcastChatMessage(clean)
+                }
+            },
             canSeek = hasPlaybackPermission && currentVideo.id.isNotBlank() && totalDurationSec > 1.5f,
             isLiveStream = false,
             positionSec = currentPositionSec,

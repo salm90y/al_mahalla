@@ -125,14 +125,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 internal fun escapeStreamJs(str: String): String =
     str.replace("\\", "\\\\")
@@ -2081,12 +2086,18 @@ internal object SeekPreviewFrameEngine {
     @Volatile private var cachedHlsPlaylistUrl: String = ""
     @Volatile private var cachedHlsSegments: List<HlsPreviewSegment> = emptyList()
     @Volatile private var cachedHlsInitUrl: String = ""
+    @Volatile private var cachedLastSegUrl: String = ""
+    @Volatile private var cachedLastSegBytes: ByteArray? = null
     private val hlsInitBytesCache = mutableMapOf<String, ByteArray>()
+    private val hlsKeyBytesCache = mutableMapOf<String, ByteArray>()
 
     private data class HlsPreviewSegment(
         val url: String,
         val startSec: Float,
-        val durationSec: Float
+        val durationSec: Float,
+        val keyUrl: String = "",
+        val keyIvHex: String = "",
+        val mediaSeq: Long = 0L
     )
 
     private val storyboardMutex = Mutex()
@@ -2121,16 +2132,29 @@ internal object SeekPreviewFrameEngine {
         }
     }
 
+    private fun buildOriginHeader(urlStr: String): String? {
+        return try {
+            val u = URI(urlStr)
+            val scheme = u.scheme ?: return null
+            val host = u.host ?: return null
+            val port = if (u.port > 0) ":${u.port}" else ""
+            "$scheme://$host$port"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun fetchUrlBytes(
         urlStr: String,
         userAgent: String,
-        maxBytes: Int = 6 * 1024 * 1024,
-        connectTimeoutMs: Int = 4000,
-        readTimeoutMs: Int = 5500
+        maxBytes: Int = 16 * 1024 * 1024,
+        connectTimeoutMs: Int = 4500,
+        readTimeoutMs: Int = 6500
     ): Pair<String, ByteArray>? {
         var current = urlStr.trim()
         val ua = userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36" }
-        for (hop in 0 until 5) {
+        val origin = buildOriginHeader(current)
+        for (hop in 0 until 6) {
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(current).openConnection() as HttpURLConnection).apply {
@@ -2139,6 +2163,12 @@ internal object SeekPreviewFrameEngine {
                     readTimeout = readTimeoutMs
                     setRequestProperty("User-Agent", ua)
                     setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    setRequestProperty("Connection", "close")
+                    if (!origin.isNullOrBlank()) {
+                        setRequestProperty("Referer", "$origin/")
+                        setRequestProperty("Origin", origin)
+                    }
                 }
                 val code = conn.responseCode
                 if (code in 301..308) {
@@ -2149,7 +2179,7 @@ internal object SeekPreviewFrameEngine {
                 }
                 if (code !in 200..299) return null
                 val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
+                val buf = ByteArray(24 * 1024)
                 var total = 0
                 conn.inputStream.use { ins ->
                     while (true) {
@@ -2170,9 +2200,30 @@ internal object SeekPreviewFrameEngine {
         return null
     }
 
+    private fun decryptAes128Segment(bytes: ByteArray, keyBytes: ByteArray, ivHex: String, mediaSeq: Long): ByteArray? {
+        return runCatching {
+            val iv = ByteArray(16)
+            val cleanHex = ivHex.removePrefix("0x").removePrefix("0X").trim()
+            if (cleanHex.length == 32) {
+                for (k in 0 until 16) {
+                    iv[k] = cleanHex.substring(k * 2, k * 2 + 2).toInt(16).toByte()
+                }
+            } else {
+                var s = mediaSeq
+                for (k in 15 downTo 8) {
+                    iv[k] = (s and 0xFFL).toByte()
+                    s = s shr 8
+                }
+            }
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+            cipher.doFinal(bytes)
+        }.getOrNull()
+    }
+
     private fun loadHlsSegmentsLocked(manifestUrl: String, userAgent: String, depth: Int = 0): Pair<String, List<HlsPreviewSegment>> {
-        if (depth > 2) return "" to emptyList()
-        val fetched = fetchUrlBytes(manifestUrl, userAgent, maxBytes = 2 * 1024 * 1024) ?: return "" to emptyList()
+        if (depth > 3) return "" to emptyList()
+        val fetched = fetchUrlBytes(manifestUrl, userAgent, maxBytes = 3 * 1024 * 1024) ?: return "" to emptyList()
         val finalUrl = fetched.first
         val text = fetched.second.toString(Charsets.UTF_8)
         if (!text.contains("#EXTM3U")) return "" to emptyList()
@@ -2188,11 +2239,14 @@ internal object SeekPreviewFrameEngine {
                 if (ln.startsWith("#EXT-X-STREAM-INF:")) {
                     val bwMatch = Regex("BANDWIDTH=(\\d+)").find(ln)
                     val bw = bwMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 500_000L
-                    val nextUri = lines.getOrNull(i + 1).orEmpty()
+                    var j = i + 1
+                    while (j < lines.size && lines[j].startsWith("#")) j++
+                    val nextUri = lines.getOrNull(j).orEmpty()
                     if (nextUri.isNotBlank() && !nextUri.startsWith("#") && bw < bestBw) {
                         bestBw = bw
                         bestUri = resolveRelativeUrl(finalUrl, nextUri)
                     }
+                    i = j
                 }
                 i++
             }
@@ -2202,16 +2256,33 @@ internal object SeekPreviewFrameEngine {
             return "" to emptyList()
         }
 
-        // Media playlist: parse #EXT-X-MAP (optional fMP4 init segment) + #EXTINF durations
+        // Media playlist: parse #EXT-X-MAP, #EXT-X-KEY (AES-128), #EXT-X-MEDIA-SEQUENCE, and #EXTINF durations
         var initUrl = ""
-        val segments = ArrayList<HlsPreviewSegment>(256)
+        var activeKeyUrl = ""
+        var activeKeyIv = ""
+        var mediaSeq = 0L
+        val segments = ArrayList<HlsPreviewSegment>(512)
         var accSec = 0f
         var pendingDur = -1f
         for (ln in lines) {
             when {
+                ln.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    mediaSeq = ln.removePrefix("#EXT-X-MEDIA-SEQUENCE:").trim().toLongOrNull() ?: 0L
+                }
                 ln.startsWith("#EXT-X-MAP:") -> {
                     val m = Regex("URI=\"([^\"]+)\"").find(ln)
                     if (m != null) initUrl = resolveRelativeUrl(finalUrl, m.groupValues[1])
+                }
+                ln.startsWith("#EXT-X-KEY:") -> {
+                    if (ln.contains("METHOD=NONE", ignoreCase = true)) {
+                        activeKeyUrl = ""
+                        activeKeyIv = ""
+                    } else if (ln.contains("METHOD=AES-128", ignoreCase = true)) {
+                        val uMatch = Regex("URI=\"([^\"]+)\"").find(ln)
+                        val ivMatch = Regex("IV=(0x[0-9a-fA-F]+)").find(ln)
+                        activeKeyUrl = uMatch?.groupValues?.getOrNull(1)?.let { resolveRelativeUrl(finalUrl, it) }.orEmpty()
+                        activeKeyIv = ivMatch?.groupValues?.getOrNull(1).orEmpty()
+                    }
                 }
                 ln.startsWith("#EXTINF:") -> {
                     val dStr = ln.removePrefix("#EXTINF:").substringBefore(",").trim()
@@ -2219,13 +2290,49 @@ internal object SeekPreviewFrameEngine {
                 }
                 !ln.startsWith("#") && pendingDur > 0f -> {
                     val segUrl = resolveRelativeUrl(finalUrl, ln)
-                    segments.add(HlsPreviewSegment(segUrl, accSec, pendingDur))
+                    segments.add(
+                        HlsPreviewSegment(
+                            url = segUrl,
+                            startSec = accSec,
+                            durationSec = pendingDur,
+                            keyUrl = activeKeyUrl,
+                            keyIvHex = activeKeyIv,
+                            mediaSeq = mediaSeq
+                        )
+                    )
                     accSec += pendingDur
                     pendingDur = -1f
+                    mediaSeq++
                 }
             }
         }
         return initUrl to segments
+    }
+
+    private fun extractFrameWithRetriever(mmr: MediaMetadataRetriever, localOffsetUs: Long): Bitmap? {
+        val candidates = listOf(
+            {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    mmr.getScaledFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 90)
+                } else {
+                    mmr.getFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+            },
+            { mmr.getFrameAtTime(-1L) },
+            { mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_NEXT_SYNC) },
+            { mmr.getFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST) }
+        )
+        for (attempt in candidates) {
+            val raw = runCatching { attempt() }.getOrNull() ?: continue
+            if (!raw.isRecycled && raw.width > 0 && raw.height > 0) {
+                return if (raw.width > 192 || raw.height > 128) {
+                    runCatching { Bitmap.createScaledBitmap(raw, 160, 90, true) }.getOrDefault(raw)
+                } else {
+                    raw
+                }
+            }
+        }
+        return null
     }
 
     private suspend fun getFrameFromHlsPlaylist(
@@ -2245,7 +2352,10 @@ internal object SeekPreviewFrameEngine {
                 cachedHlsPlaylistUrl = playlistUrl
                 cachedHlsSegments = emptyList()
                 cachedHlsInitUrl = ""
+                cachedLastSegUrl = ""
+                cachedLastSegBytes = null
                 hlsInitBytesCache.clear()
+                hlsKeyBytesCache.clear()
                 if (activeStreamUrl != playlistUrl) {
                     activeStreamUrl = playlistUrl
                     try { frameCache.evictAll() } catch (_: Throwable) {}
@@ -2265,18 +2375,41 @@ internal object SeekPreviewFrameEngine {
             ?: segs.last()
         val localOffsetUs = ((safeSec - seg.startSec).coerceIn(0f, seg.durationSec) * 1_000_000f).toLong()
 
-        val segBytes = fetchUrlBytes(seg.url, userAgent, maxBytes = 8 * 1024 * 1024)?.second
-            ?: return@withContext null
+        var segBytes = hlsMutex.withLock {
+            if (cachedLastSegUrl == seg.url) cachedLastSegBytes else null
+        } ?: fetchUrlBytes(seg.url, userAgent, maxBytes = 16 * 1024 * 1024)?.second?.also { raw ->
+            hlsMutex.withLock {
+                cachedLastSegUrl = seg.url
+                cachedLastSegBytes = raw
+            }
+        } ?: return@withContext null
+
+        if (seg.keyUrl.isNotBlank()) {
+            val keyBytes = hlsMutex.withLock {
+                hlsKeyBytesCache[seg.keyUrl] ?: fetchUrlBytes(seg.keyUrl, userAgent, maxBytes = 4096)?.second?.also {
+                    hlsKeyBytesCache[seg.keyUrl] = it
+                }
+            }
+            if (keyBytes != null && keyBytes.size == 16) {
+                decryptAes128Segment(segBytes, keyBytes, seg.keyIvHex, seg.mediaSeq)?.let { dec ->
+                    segBytes = dec
+                }
+            }
+        }
+
         val initBytes = if (initUrl.isNotBlank()) {
             hlsMutex.withLock {
-                hlsInitBytesCache[initUrl] ?: fetchUrlBytes(initUrl, userAgent, maxBytes = 1024 * 1024)?.second?.also {
+                hlsInitBytesCache[initUrl] ?: fetchUrlBytes(initUrl, userAgent, maxBytes = 2 * 1024 * 1024)?.second?.also {
                     hlsInitBytesCache[initUrl] = it
                 }
             }
         } else null
 
         val cacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: ".")
-        val ext = if (initBytes != null) ".mp4" else ".ts"
+        val looksLikeMp4 = initBytes != null || seg.url.lowercase().substringBefore('?').let {
+            it.endsWith(".m4s") || it.endsWith(".mp4")
+        }
+        val ext = if (looksLikeMp4) ".mp4" else ".ts"
         val tmpFile = File(cacheDir, "seek_prev_${System.nanoTime()}$ext")
         var mmr: MediaMetadataRetriever? = null
         try {
@@ -2284,21 +2417,29 @@ internal object SeekPreviewFrameEngine {
                 if (initBytes != null) fos.write(initBytes)
                 fos.write(segBytes)
             }
-            mmr = MediaMetadataRetriever()
-            mmr.setDataSource(tmpFile.absolutePath)
-            val rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                mmr.getScaledFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 90)
-            } else {
-                mmr.getFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
-                    Bitmap.createScaledBitmap(it, 160, 90, true)
+            val retriever1 = MediaMetadataRetriever()
+            mmr = retriever1
+            val openedByPath = runCatching { retriever1.setDataSource(tmpFile.absolutePath); true }.getOrDefault(false)
+            if (!openedByPath) {
+                FileInputStream(tmpFile).use { fis ->
+                    retriever1.setDataSource(fis.fd)
                 }
-            } ?: mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
-                Bitmap.createScaledBitmap(it, 160, 90, true)
             }
-            if (rawFrame != null && activeStreamUrl == playlistUrl) {
-                frameCache.put(bucketSec, rawFrame)
+            var rawFrame: Bitmap? = extractFrameWithRetriever(retriever1, localOffsetUs)
+            if (rawFrame == null && openedByPath) {
+                runCatching { retriever1.release() }
+                val retriever2 = MediaMetadataRetriever()
+                mmr = retriever2
+                FileInputStream(tmpFile).use { fis ->
+                    retriever2.setDataSource(fis.fd)
+                    rawFrame = extractFrameWithRetriever(retriever2, localOffsetUs)
+                }
             }
-            rawFrame
+            val finalFrame = rawFrame
+            if (finalFrame != null && activeStreamUrl == playlistUrl) {
+                frameCache.put(bucketSec, finalFrame)
+            }
+            finalFrame
         } catch (_: Throwable) {
             null
         } finally {
@@ -2309,7 +2450,7 @@ internal object SeekPreviewFrameEngine {
 
     /**
      * Unified entry point for M3U, Movies, and TV seek-bar live previews:
-     * handles HLS (.m3u8) VOD playlists AND direct HTTP VOD streams seamlessly.
+     * handles HLS (.m3u8) VOD playlists (incl. master/fMP4/TS/AES-128) AND direct HTTP VOD streams seamlessly.
      */
     suspend fun getFrameFromStream(
         context: Context?,
@@ -2322,12 +2463,18 @@ internal object SeekPreviewFrameEngine {
             return null
         }
         val lower = cleanUrl.lowercase()
-        val looksLikeHls = lower.contains(".m3u8") || lower.contains("format=m3u8") || lower.contains("/hls/")
+        val looksLikeHls = lower.contains(".m3u8") || lower.contains("m3u8") || lower.contains("/hls/")
         if (looksLikeHls) {
             val hlsFrame = getFrameFromHlsPlaylist(context, cleanUrl, userAgent, targetSec)
             if (hlsFrame != null && !hlsFrame.isRecycled) return hlsFrame
         }
-        return getFrameFromDirectStream(cleanUrl, userAgent, targetSec)
+        val direct = getFrameFromDirectStream(cleanUrl, userAgent, targetSec)
+        if (direct != null && !direct.isRecycled) return direct
+        // If URL lacked .m3u8 suffix (common in IPTV/Xtream proxy URLs), probe it as an HLS playlist once!
+        if (!looksLikeHls && !lower.substringBefore('?').endsWith(".mp4") && !lower.substringBefore('?').endsWith(".mkv")) {
+            return getFrameFromHlsPlaylist(context, cleanUrl, userAgent, targetSec)
+        }
+        return null
     }
 
     suspend fun getFrameFromDirectStream(
@@ -2364,29 +2511,25 @@ internal object SeekPreviewFrameEngine {
                         val headers = hashMapOf(
                             "User-Agent" to userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36" }
                         )
+                        buildOriginHeader(cleanUrl)?.let { origin ->
+                            headers["Referer"] = "$origin/"
+                        }
                         try {
                             r.setDataSource(cleanUrl, headers)
                         } catch (_: Throwable) {
-                            // Some IPTV/VOD servers reject custom UA header: retry with empty headers
                             r.setDataSource(cleanUrl, emptyMap<String, String>())
                         }
                         activeRetriever = r
                     }
                     val timeUs = (bucketSec.toLong() * 1_000_000L).coerceAtLeast(0L)
-                    val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 90)
-                    } else {
-                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
-                            Bitmap.createScaledBitmap(it, 160, 90, true)
-                        }
-                    }
+                    val frame = extractFrameWithRetriever(retriever, timeUs)
                     if (frame != null && activeStreamUrl == cleanUrl) {
                         frameCache.put(bucketSec, frame)
                     }
                     frame
                 } catch (_: Throwable) {
                     releaseRetrieverLocked()
-                    activeStreamFailedUntilMs = System.currentTimeMillis() + 6_000L
+                    activeStreamFailedUntilMs = System.currentTimeMillis() + 1_800L
                     null
                 }
             }
@@ -2716,25 +2859,30 @@ internal fun SharedLeftSideSmartSocialHud(
     // Track recent incoming non-system chat messages (auto-fade after 6s)
     val recentHudChats = remember { mutableStateListOf<SharedHudChatItem>() }
     val seenMessageIds = remember { mutableSetOf<String>() }
+    var hasSeededInitialChats by remember { mutableStateOf(false) }
     val latestMsgId = chatMessages.lastOrNull()?.id
 
     LaunchedEffect(chatMessages.size, latestMsgId) {
         val now = System.currentTimeMillis()
-        if (seenMessageIds.isEmpty()) {
-            chatMessages.forEach { seenMessageIds.add(it.id) }
-            return@LaunchedEffect
+        if (!hasSeededInitialChats) {
+            hasSeededInitialChats = true
+            // Seed existing history except if the room only has a freshly sent user message
+            if (chatMessages.size > 1 || chatMessages.firstOrNull()?.sender == "النظام") {
+                chatMessages.forEach { seenMessageIds.add(it.id) }
+                return@LaunchedEffect
+            }
         }
         var addedAny = false
         for (m in chatMessages.takeLast(6)) {
             if (seenMessageIds.add(m.id)) {
                 if (!m.id.startsWith("sys_") && m.sender != "النظام" && m.text.isNotBlank()) {
-                    recentHudChats.add(SharedHudChatItem(msg = m, expiresAtMs = now + 6_000L))
+                    recentHudChats.add(SharedHudChatItem(msg = m, expiresAtMs = now + 7_500L))
                     addedAny = true
                 }
             }
         }
         if (addedAny) {
-            while (recentHudChats.size > 3) {
+            while (recentHudChats.size > 4) {
                 recentHudChats.removeAt(0)
             }
         }
@@ -3737,25 +3885,56 @@ internal fun SharedFullscreenLandscapeShell(
         }
     }
 
+    // Shared Room Heart reactions state (persists seamlessly across Portrait <-> Landscape rotation!)
+    var roomHeartCount by remember { mutableIntStateOf(0) }
+    val roomHeartParticles = remember { mutableStateListOf<RoomHeartParticle>() }
+    val emitRoomHeart: (Float, Float, Int) -> Unit = { xFrac, yFrac, burst ->
+        val safeBurst = burst.coerceIn(1, 4)
+        roomHeartCount += safeBurst
+        val palette = listOf(Color(0xFFEF4444), Color(0xFFFB7185), Color(0xFFEC4899), Color(0xFFF43F5E))
+        repeat(safeBurst) { idx ->
+            val id = System.nanoTime() + idx
+            val jitterX = ((idx - (safeBurst - 1) / 2f) * 0.025f) + ((kotlin.random.Random.nextFloat() - 0.5f) * 0.03f)
+            roomHeartParticles.add(
+                RoomHeartParticle(
+                    id = id,
+                    startXFrac = (xFrac + jitterX).coerceIn(0.08f, 0.92f),
+                    startYFrac = yFrac.coerceIn(0.18f, 0.88f),
+                    color = palette[kotlin.random.Random.nextInt(palette.size)],
+                    sizeDp = 22f + kotlin.random.Random.nextFloat() * 14f,
+                    driftSign = if (kotlin.random.Random.nextBoolean()) 1f else -1f
+                )
+            )
+        }
+        while (roomHeartParticles.size > 26) {
+            roomHeartParticles.removeAt(0)
+        }
+    }
+
     val onGrabPreviewBitmapState = rememberUpdatedState(onGrabPreviewBitmap)
     val previewThumbnailUrlProviderState = rememberUpdatedState(previewThumbnailUrlProvider)
-    val targetPreviewBucketSec = bottomSeekScrubSec.toInt().coerceAtLeast(0)
+    val seekPreviewStepSec = when {
+        durationSec > 180f -> 4
+        durationSec > 60f -> 2
+        else -> 1
+    }
+    val targetPreviewBucketSec = ((bottomSeekScrubSec.toInt().coerceAtLeast(0)) / seekPreviewStepSec) * seekPreviewStepSec
     LaunchedEffect(isScrubbingBottomSeek, targetPreviewBucketSec) {
         if (!isScrubbingBottomSeek) {
             seekPreviewBitmap = null
             return@LaunchedEffect
         }
-        // Short debounce so sliding rapidly cancels stale fetches & always displays the thumb's exact moment
-        delay(45L)
+        delay(35L)
         val grabber = onGrabPreviewBitmapState.value
         if (grabber != null) {
             try {
                 val bmp = grabber(targetPreviewBucketSec.toFloat())
-                if (isActive) {
-                    seekPreviewBitmap = if (bmp != null && !bmp.isRecycled) bmp else null
+                // Keep showing last valid preview frame while scrubbing instead of flashing blank!
+                if (isActive && bmp != null && !bmp.isRecycled) {
+                    seekPreviewBitmap = bmp
                 }
             } catch (_: Throwable) {
-                if (isActive) seekPreviewBitmap = null
+                // keep previous frame safely
             }
         }
     }
@@ -3906,7 +4085,11 @@ internal fun SharedFullscreenLandscapeShell(
                     onSelectQuality = onSelectQualityState.value,
                     gamesPanelContent = gamesPanelContentState.value,
                     persistentOverlay = persistentOverlayState.value,
-                    interceptMediaTaps = interceptMediaTaps
+                    interceptMediaTaps = interceptMediaTaps,
+                    heartCount = roomHeartCount,
+                    heartParticles = roomHeartParticles,
+                    onEmitHeart = emitRoomHeart,
+                    onRemoveHeartParticle = { pid -> roomHeartParticles.removeAll { it.id == pid } }
                 )
             } else {
             // Physical LTR outer frame so the Social HUD is guaranteed on the PHYSICAL LEFT side
@@ -4050,7 +4233,7 @@ internal fun SharedFullscreenLandscapeShell(
                         )
                     }
 
-                    // 1c. Smooth vertical edge drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek)
+                    // 1c. Smooth vertical edge drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek / center hearts)
                     FullscreenEdgeGestureOverlay(
                         mediaVolume = mediaVolumeState.value,
                         onMediaVolumeChange = onMediaVolumeChangeState.value,
@@ -4061,6 +4244,16 @@ internal fun SharedFullscreenLandscapeShell(
                         currentPositionSec = positionSecState.value,
                         durationSec = durationSecState.value,
                         onSeekTo = onSeekToState.value,
+                        onDoubleTapCenter = if (interceptMediaTaps) { xFrac, yFrac ->
+                            emitRoomHeart(xFrac, yFrac, 2)
+                        } else null,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    // 1d. Floating animated Red Heart reactions overlay in Landscape
+                    FloatingHeartsOverlay(
+                        particles = roomHeartParticles,
+                        onParticleFinished = { pid -> roomHeartParticles.removeAll { it.id == pid } },
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -4274,6 +4467,40 @@ internal fun SharedFullscreenLandscapeShell(
                                                     )
                                                 }
                                             }
+                                        }
+                                    }
+
+                                    // Sleek Heart Counter & quick Red Heart reaction button in Landscape Top Bar
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = Color(0xFF0F172A).copy(alpha = 0.72f),
+                                        border = BorderStroke(1.dp, Color(0xFFFB7185).copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .height(31.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable {
+                                                resetAutoHideTimer()
+                                                emitRoomHeart(0.5f, 0.74f, 1)
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Favorite,
+                                                contentDescription = "إعجاب بالقلب",
+                                                tint = Color(0xFFFB7185),
+                                                modifier = Modifier.size(13.5.dp)
+                                            )
+                                            Text(
+                                                text = formatHeartCount(roomHeartCount),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                fontFamily = TajawalFontFamily
+                                            )
                                         }
                                     }
 
@@ -5879,6 +6106,7 @@ internal fun FullscreenEdgeGestureOverlay(
     currentPositionSec: Float = 0f,
     durationSec: Float = 0f,
     onSeekTo: ((Float) -> Unit)? = null,
+    onDoubleTapCenter: ((xFrac: Float, yFrac: Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -5896,6 +6124,7 @@ internal fun FullscreenEdgeGestureOverlay(
     val currentPosState = rememberUpdatedState(currentPositionSec)
     val durationState = rememberUpdatedState(durationSec)
     val onSeekToState = rememberUpdatedState(onSeekTo)
+    val onDoubleTapCenterState = rememberUpdatedState(onDoubleTapCenter)
 
     var overlayKind by remember { mutableStateOf<String?>(null) } // "VOLUME" | "BRIGHTNESS"
     var overlayValue by remember { mutableFloatStateOf(0.5f) }
@@ -5952,7 +6181,7 @@ internal fun FullscreenEdgeGestureOverlay(
     }
 
     var lastTapTimeMs by remember { mutableLongStateOf(0L) }
-    var lastTapSide by remember { mutableIntStateOf(0) } // -1 left, +1 right
+    var lastTapSide by remember { mutableIntStateOf(0) } // -1 left, 0 center, +1 right
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Box(
@@ -5964,6 +6193,7 @@ internal fun FullscreenEdgeGestureOverlay(
                         val widthPx = size.width.toFloat().coerceAtLeast(1f)
                         val heightPx = size.height.toFloat().coerceAtLeast(1f)
                         val x = down.position.x
+                        val y = down.position.y
                         val isInLeftStrip = if (edgeOnlyState.value) x < widthPx * 0.22f else x < widthPx * 0.5f
                         val isInRightStrip = if (edgeOnlyState.value) x > widthPx * 0.78f else x >= widthPx * 0.5f
                         if (!isInLeftStrip && !isInRightStrip) return@awaitEachGesture
@@ -6023,27 +6253,34 @@ internal fun FullscreenEdgeGestureOverlay(
                         if (activeDrag) {
                             isDraggingNow = false
                             dismissNonce++
-                        } else if (lastEventUp && canDoubleTapSeekState.value && onSeekToState.value != null && durationState.value > 1.5f) {
+                        } else if (lastEventUp && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) {
+                            val canSeekNow = canDoubleTapSeekState.value && onSeekToState.value != null && durationState.value > 1.5f
                             val tapSide = when {
-                                x < widthPx * 0.34f -> -1
-                                x > widthPx * 0.66f -> 1
+                                canSeekNow && x < widthPx * 0.34f -> -1
+                                canSeekNow && x > widthPx * 0.66f -> 1
                                 else -> 0
                             }
-                            if (tapSide != 0 && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) {
-                                val now = System.currentTimeMillis()
-                                if (tapSide == lastTapSide && (now - lastTapTimeMs) in 40L..320L) {
+                            val now = System.currentTimeMillis()
+                            if (tapSide == lastTapSide && (now - lastTapTimeMs) in 40L..320L) {
+                                if (tapSide != 0 && canSeekNow) {
                                     val deltaSec = if (tapSide > 0) 10f else -10f
                                     val targetSec = (currentPosState.value + deltaSec).coerceIn(0f, durationState.value)
                                     onSeekToState.value?.invoke(targetSec)
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     skipFeedbackDir = tapSide
                                     skipFeedbackNonce++
-                                    lastTapTimeMs = 0L
-                                    lastTapSide = 0
-                                } else {
-                                    lastTapTimeMs = now
-                                    lastTapSide = tapSide
+                                } else if (onDoubleTapCenterState.value != null) {
+                                    onDoubleTapCenterState.value?.invoke(
+                                        (x / widthPx).coerceIn(0.08f, 0.92f),
+                                        (y / heightPx).coerceIn(0.18f, 0.88f)
+                                    )
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
+                                lastTapTimeMs = 0L
+                                lastTapSide = 0
+                            } else {
+                                lastTapTimeMs = now
+                                lastTapSide = tapSide
                             }
                         }
                     }
@@ -6157,6 +6394,76 @@ internal fun FullscreenEdgeGestureOverlay(
                             fontFamily = TajawalFontFamily
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+internal data class RoomHeartParticle(
+    val id: Long,
+    val startXFrac: Float,
+    val startYFrac: Float,
+    val color: Color,
+    val sizeDp: Float,
+    val driftSign: Float
+)
+
+internal fun formatHeartCount(count: Int): String {
+    return when {
+        count >= 1_000_000 -> String.format("%.1fM", count / 1_000_000f)
+        count >= 1_000 -> String.format("%.1fK", count / 1_000f)
+        else -> count.toString()
+    }
+}
+
+@Composable
+internal fun FloatingHeartsOverlay(
+    particles: List<RoomHeartParticle>,
+    onParticleFinished: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        BoxWithConstraints(modifier = modifier) {
+            val maxW = maxWidth
+            val maxH = maxHeight
+            particles.forEach { p ->
+                key("heart_p_${p.id}") {
+                    val progress = remember { Animatable(0f) }
+                    LaunchedEffect(p.id) {
+                        progress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 1450, easing = FastOutSlowInEasing)
+                        )
+                        onParticleFinished(p.id)
+                    }
+                    val t = progress.value
+                    val scale = when {
+                        t < 0.16f -> 0.35f + (t / 0.16f) * 0.90f
+                        t < 0.30f -> 1.25f - ((t - 0.16f) / 0.14f) * 0.25f
+                        else -> 1.0f - (t - 0.30f) * 0.22f
+                    }
+                    val alpha = if (t < 0.65f) 1f else ((1f - t) / 0.35f).coerceIn(0f, 1f)
+                    val swayDp = (sin(t * 9.0) * 18.0 * p.driftSign).toFloat().dp
+                    val riseDp = (t * 230f).dp
+                    val baseX = maxW * p.startXFrac
+                    val baseY = maxH * p.startYFrac
+
+                    Icon(
+                        imageVector = Icons.Default.Favorite,
+                        contentDescription = null,
+                        tint = p.color.copy(alpha = alpha),
+                        modifier = Modifier
+                            .offset(
+                                x = baseX + swayDp - (p.sizeDp / 2f).dp,
+                                y = baseY - riseDp - (p.sizeDp / 2f).dp
+                            )
+                            .size(p.sizeDp.dp)
+                            .scale(scale)
+                            .graphicsLayer {
+                                rotationZ = (sin(t * 6.0) * 14.0 * p.driftSign).toFloat()
+                            }
+                    )
                 }
             }
         }
@@ -6343,12 +6650,17 @@ internal fun SharedPortraitLiveBroadcastContent(
     onSelectQuality: ((Int) -> Unit)? = null,
     gamesPanelContent: (@Composable ColumnScope.(onInteract: () -> Unit) -> Unit)? = null,
     persistentOverlay: (@Composable BoxScope.() -> Unit)? = null,
-    interceptMediaTaps: Boolean = true
+    interceptMediaTaps: Boolean = true,
+    heartCount: Int = 0,
+    heartParticles: List<RoomHeartParticle> = emptyList(),
+    onEmitHeart: (xFrac: Float, yFrac: Float, burst: Int) -> Unit = { _, _, _ -> },
+    onRemoveHeartParticle: (Long) -> Unit = {}
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val haptic = LocalHapticFeedback.current
     val zegoStreamRev = ZegoCallManager.watchPartyStreamRevision
 
     val topCutoutDp = maxOf(
@@ -6370,13 +6682,13 @@ internal fun SharedPortraitLiveBroadcastContent(
     var seekPreviewBmp by remember { mutableStateOf<Bitmap?>(null) }
     var seekTrackW by remember { mutableIntStateOf(0) }
 
-    fun resetPortraitTopBarTimer() {
+    fun openPortraitTopBarBriefly() {
         showPortraitTopBar = true
         topBarHideNonce++
     }
 
-    LaunchedEffect(showPortraitTopBar, topBarHideNonce, showPortraitSettings, showPortraitMembers, showPortraitGames, isComposerFocused) {
-        if (showPortraitTopBar && !showPortraitSettings && !showPortraitMembers && !showPortraitGames && !isComposerFocused) {
+    LaunchedEffect(showPortraitTopBar, topBarHideNonce, showPortraitSettings, showPortraitMembers, showPortraitGames) {
+        if (showPortraitTopBar && !showPortraitSettings && !showPortraitMembers && !showPortraitGames) {
             delay(5000L)
             showPortraitTopBar = false
             showLayoutStrip = false
@@ -6419,22 +6731,28 @@ internal fun SharedPortraitLiveBroadcastContent(
         if (heroCamUser == null) emptyList() else activeCameraUsers.filter { it.id != heroCamUser.id }
     }
 
-    val targetPreviewBucket = scrubSec.toInt().coerceAtLeast(0)
+    val previewStepSec = when {
+        durationSec > 180f -> 4
+        durationSec > 60f -> 2
+        else -> 1
+    }
+    val targetPreviewBucket = ((scrubSec.toInt().coerceAtLeast(0)) / previewStepSec) * previewStepSec
     LaunchedEffect(isScrubbingSeek, targetPreviewBucket) {
         if (!isScrubbingSeek) {
             seekPreviewBmp = null
             return@LaunchedEffect
         }
-        delay(45L)
+        delay(35L)
         val grabber = onGrabPreviewBitmap
         if (grabber != null) {
             try {
                 val bmp = grabber(targetPreviewBucket.toFloat())
-                if (isActive) {
-                    seekPreviewBmp = if (bmp != null && !bmp.isRecycled) bmp else null
+                // Keep previous preview bitmap visible while next segment loads so it never flashes blank
+                if (isActive && bmp != null && !bmp.isRecycled) {
+                    seekPreviewBmp = bmp
                 }
             } catch (_: Throwable) {
-                if (isActive) seekPreviewBmp = null
+                // retain previous frame safely
             }
         }
     }
@@ -6487,7 +6805,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                         detectTapGestures(
                             onTap = {
                                 onSelectHeroUserId(user.id)
-                                resetPortraitTopBarTimer()
                             },
                             onDoubleTap = {
                                 if (isMe) onSwitchOwnCamera?.invoke()
@@ -6537,18 +6854,20 @@ internal fun SharedPortraitLiveBroadcastContent(
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onTap = {
-                            if (isComposerFocused) {
-                                focusManager.clearFocus(force = true)
-                                keyboardController?.hide()
-                            } else if (showPortraitSettings || showPortraitMembers || showPortraitGames) {
-                                showPortraitSettings = false
-                                showPortraitMembers = false
-                                showPortraitGames = false
-                            } else if (showPortraitTopBar) {
-                                showPortraitTopBar = false
-                                showLayoutStrip = false
-                            } else {
-                                resetPortraitTopBarTimer()
+                            when {
+                                isComposerFocused -> {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                }
+                                showPortraitSettings || showPortraitMembers || showPortraitGames -> {
+                                    showPortraitSettings = false
+                                    showPortraitMembers = false
+                                    showPortraitGames = false
+                                }
+                                showPortraitTopBar -> {
+                                    showPortraitTopBar = false
+                                    showLayoutStrip = false
+                                }
                             }
                         }
                     )
@@ -6900,13 +7219,32 @@ internal fun SharedPortraitLiveBroadcastContent(
                 currentPositionSec = positionSec,
                 durationSec = durationSec,
                 onSeekTo = onSeekTo,
+                onDoubleTapCenter = if (interceptMediaTaps) { xFrac, yFrac ->
+                    onEmitHeart(xFrac, yFrac, 2)
+                } else null,
                 modifier = Modifier.fillMaxSize()
             )
 
-            // 1c. Persistent Games Room touch gamepad / controller overlay
-            persistentOverlay?.invoke(this)
+            // 1c. Persistent Games Room touch gamepad / controller overlay — lifted cleanly ABOVE the portrait chat composer bar!
+            if (persistentOverlay != null && !showAnySheet) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = bottomChromeOffsetDp + 8.dp)
+                ) {
+                    persistentOverlay.invoke(this)
+                }
+            }
 
-            // 2. Always-visible corner anchors (Viewer Count + Close X) — FRAMELESS, respecting punch-hole camera cutout!
+            // 1d. Floating animated Red Heart reactions overlay
+            FloatingHeartsOverlay(
+                particles = heartParticles,
+                onParticleFinished = onRemoveHeartParticle,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // 2. Always-visible Frameless Portrait Top Header: Room Name + Viewer Count + Heart Counter + Close (X)
+            //    Respects center punch-hole camera cutout cleanly! Clicking other buttons NEVER pops open hidden top bar!
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -6914,9 +7252,9 @@ internal fun SharedPortraitLiveBroadcastContent(
                     .background(
                         Brush.verticalGradient(
                             colors = if (showPortraitTopBar) {
-                                listOf(Color(0xC8000000), Color(0x52000000), Color.Transparent)
+                                listOf(Color(0xD0000000), Color(0x55000000), Color.Transparent)
                             } else {
-                                listOf(Color(0x70000000), Color.Transparent)
+                                listOf(Color(0x8A000000), Color.Transparent)
                             }
                         )
                     )
@@ -6924,12 +7262,23 @@ internal fun SharedPortraitLiveBroadcastContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Start corner (RTL Right): Viewer count + (when expanded: Room Name ONLY, NO "مباشر" badge!)
+                // Start corner (RTL Right): ALWAYS-visible Room Name + Viewer Count + Heart Counter (NO "مباشر" badge!)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f, fill = false)
                 ) {
+                    Text(
+                        text = displayRoomTitle,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        fontFamily = TajawalFontFamily,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(shadow = textShadow),
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     Row(
                         modifier = Modifier
                             .clickable(
@@ -6939,61 +7288,57 @@ internal fun SharedPortraitLiveBroadcastContent(
                                 showPortraitSettings = false
                                 showPortraitGames = false
                                 showPortraitMembers = !showPortraitMembers
-                                resetPortraitTopBarTimer()
                             }
-                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                            .padding(horizontal = 2.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Visibility,
                             contentDescription = "المشاهدون",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
+                            tint = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier.size(14.5.dp)
                         )
                         Text(
                             text = "${roomUsers.size}",
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                             fontFamily = TajawalFontFamily,
                             style = TextStyle(shadow = textShadow)
                         )
                     }
-
-                    AnimatedVisibility(
-                        visible = showPortraitTopBar,
-                        enter = fadeIn(tween(180)),
-                        exit = fadeOut(tween(180)),
-                        modifier = Modifier.weight(1f, fill = false)
-                    ) {
-                        Column(modifier = Modifier.padding(end = 6.dp)) {
-                            Text(
-                                text = displayRoomTitle,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                fontFamily = TajawalFontFamily,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(shadow = textShadow)
-                            )
-                            if (displayHostName.isNotBlank() && displayHostName != displayRoomTitle) {
-                                Text(
-                                    text = displayHostName,
-                                    fontSize = 9.2.sp,
-                                    color = Color.White.copy(alpha = 0.80f),
-                                    fontFamily = TajawalFontFamily,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = TextStyle(shadow = textShadow)
-                                )
+                    Row(
+                        modifier = Modifier
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                onEmitHeart(0.22f, 0.78f, 1)
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
-                        }
+                            .padding(horizontal = 2.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Favorite,
+                            contentDescription = "القلوب",
+                            tint = Color(0xFFFB7185),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = formatHeartCount(heartCount),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFE4E6),
+                            fontFamily = TajawalFontFamily,
+                            style = TextStyle(shadow = textShadow)
+                        )
                     }
                 }
 
-                // End corner (RTL Left): Frameless actions when visible + ALWAYS-visible frameless Close (X)
+                // End corner (RTL Left): Expandable frameless action icons + ALWAYS-visible frameless Close (X)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -7018,7 +7363,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                                         showPortraitSettings = false
                                         showPortraitMembers = false
                                         showPortraitGames = !showPortraitGames
-                                        resetPortraitTopBarTimer()
                                     }
                                 )
                             }
@@ -7030,7 +7374,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                                 iconSize = 19.dp,
                                 onClick = {
                                     showLayoutStrip = !showLayoutStrip
-                                    resetPortraitTopBarTimer()
+                                    openPortraitTopBarBriefly()
                                 }
                             )
                             FramelessTopIconButton(
@@ -7043,7 +7387,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                                     showPortraitMembers = false
                                     showPortraitGames = false
                                     showPortraitSettings = !showPortraitSettings
-                                    resetPortraitTopBarTimer()
                                 }
                             )
                             FramelessTopIconButton(
@@ -7067,32 +7410,32 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
             }
 
-            // 2b. Single tiny light Tune trigger button when top bar auto-hides (positioned safely below center punch-hole camera!)
+            // 2b. Single tiny light reveal button when top bar auto-hides (positioned safely below center punch-hole camera!)
             AnimatedVisibility(
                 visible = !showPortraitTopBar && !showAnySheet,
                 enter = fadeIn(tween(220)),
                 exit = fadeOut(tween(150)),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = topCutoutDp + 4.dp)
+                    .padding(top = topCutoutDp + 30.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(width = 34.dp, height = 24.dp)
+                        .size(width = 34.dp, height = 22.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Color(0x55000000))
+                        .background(Color(0x5A000000))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = { resetPortraitTopBarTimer() }
+                            onClick = { openPortraitTopBarBriefly() }
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Tune,
                         contentDescription = "إظهار الأدوات",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(15.dp)
+                        tint = Color.White.copy(alpha = 0.88f),
+                        modifier = Modifier.size(14.dp)
                     )
                 }
             }
@@ -7116,7 +7459,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                         Surface(
                             onClick = {
                                 onPortraitLayoutChange(mode)
-                                resetPortraitTopBarTimer()
+                                openPortraitTopBarBriefly()
                             },
                             shape = RoundedCornerShape(50),
                             color = if (sel) Color(0xFFEC4899).copy(alpha = 0.90f) else Color(0x990F172A),
@@ -7135,57 +7478,37 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
             }
 
-            // 2d. Floating live chat bubbles (Avatar + Name + Text) in ALL non-LIVE_CHAT portrait layouts
-            //     + Live On-Screen Typing Preview bubble above composer in ALL layouts!
+            // 2d. Clean Floating Live Chat Bubbles (Avatar + Name + Text) — NO duplicate typing preview bubble!
+            //     In Games Room, anchored clearly above the touch gamepad deck so nothing overlaps.
             val showFloatingChatBubbles = portraitLayoutMode != FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT &&
                 !showAnySheet && chatMessages.isNotEmpty()
-            val showLiveTypingBubble = composerFieldValue.text.isNotBlank() && !showAnySheet
-            if (showFloatingChatBubbles || showLiveTypingBubble) {
+            val floatingChatBottomDp = if (persistentOverlay != null) bottomChromeOffsetDp + 188.dp else chatOverlayBottomDp
+            if (showFloatingChatBubbles) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .fillMaxWidth(0.86f)
-                        .padding(start = 10.dp, end = 10.dp, bottom = chatOverlayBottomDp),
+                        .fillMaxWidth(0.84f)
+                        .padding(start = 10.dp, end = 10.dp, bottom = floatingChatBottomDp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (showFloatingChatBubbles) {
-                        chatMessages.takeLast(if (showLiveTypingBubble) 3 else 4).forEach { msg ->
-                            key("portrait_float_msg_${msg.id}") {
-                                val senderRec = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
-                                val avatarModel = remember(senderRec?.id, senderRec?.avatarUrl, msg.sender) {
-                                    CloudflareClient.resolveAvatarModel(
-                                        context,
-                                        senderRec?.avatarUrl.orEmpty(),
-                                        senderRec?.id ?: msg.sender,
-                                        msg.sender
-                                    )
-                                }
-                                PortraitLiveChatBubble(
-                                    senderName = msg.sender,
-                                    senderAvatarModel = avatarModel,
-                                    avatarColor = msg.avatarColor,
-                                    text = msg.text
+                    chatMessages.takeLast(if (persistentOverlay != null) 3 else 4).forEach { msg ->
+                        key("portrait_float_msg_${msg.id}") {
+                            val senderRec = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
+                            val avatarModel = remember(senderRec?.id, senderRec?.avatarUrl, msg.sender) {
+                                CloudflareClient.resolveAvatarModel(
+                                    context,
+                                    senderRec?.avatarUrl.orEmpty(),
+                                    senderRec?.id ?: msg.sender,
+                                    msg.sender
                                 )
                             }
-                        }
-                    }
-                    if (showLiveTypingBubble) {
-                        val myName = meUser?.name?.ifBlank { "أنا" } ?: "أنا"
-                        val myAvatarModel = remember(meUser?.id, meUser?.avatarUrl, myName) {
-                            CloudflareClient.resolveAvatarModel(
-                                context,
-                                meUser?.avatarUrl.orEmpty(),
-                                meUser?.id ?: currentUserId,
-                                myName
+                            PortraitLiveChatBubble(
+                                senderName = msg.sender,
+                                senderAvatarModel = avatarModel,
+                                avatarColor = msg.avatarColor,
+                                text = msg.text
                             )
                         }
-                        PortraitLiveChatBubble(
-                            senderName = myName,
-                            senderAvatarModel = myAvatarModel,
-                            avatarColor = Color(0xFF2563EB),
-                            text = composerFieldValue.text,
-                            isTypingPreview = true
-                        )
                     }
                 }
             }
@@ -7343,7 +7666,6 @@ internal fun SharedPortraitLiveBroadcastContent(
                                         .fillMaxWidth()
                                         .onFocusChanged { st ->
                                             isComposerFocused = st.isFocused
-                                            if (st.isFocused) resetPortraitTopBarTimer()
                                         }
                                 )
                             }
@@ -7369,6 +7691,19 @@ internal fun SharedPortraitLiveBroadcastContent(
                     Spacer(modifier = Modifier.weight(1f))
                 }
 
+                // Quick floating Red Heart reaction button
+                FullscreenIconChip(
+                    icon = Icons.Default.Favorite,
+                    contentDescription = "إرسال قلب",
+                    active = true,
+                    activeColor = Color(0xFFE11D48),
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    onClick = {
+                        onEmitHeart(0.14f, 0.84f, 1)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                )
                 if (onToggleMediaMute != null) {
                     FullscreenIconChip(
                         icon = if (isMediaMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
@@ -7640,7 +7975,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                                     Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White.copy(0.8f), modifier = Modifier.size(18.dp))
                                 }
                             }
-                            gamesPanelContent { resetPortraitTopBarTimer() }
+                            gamesPanelContent { }
                         }
                     }
                 }

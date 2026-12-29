@@ -1522,7 +1522,13 @@ fun TvChannelsRoomScreen(
             },
             onToggleMic = { setTalking(!isIntercomTalking) },
             onToggleCamera = { toggleCamera() },
-            onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
+            onSendMessage = { msg ->
+                val clean = msg.trim()
+                if (clean.isNotEmpty()) {
+                    chatMessages.add(YouTubeChatMessage("tc_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(5)}", currentUserName, clean, "الآن", true))
+                    syncSocket.broadcastChatMessage(clean)
+                }
+            },
             canSeek = hasPlaybackPermission && !MediaStreamPlaybackHolder.isLiveStream && totalDurationSec > 1.5f,
             isLiveStream = MediaStreamPlaybackHolder.isLiveStream,
             positionSec = currentPositionSec,

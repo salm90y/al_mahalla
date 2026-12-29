@@ -2872,7 +2872,13 @@ fun Ps1GamesRoomScreen(
             onToggleMediaMute = { isGameMuted = !isGameMuted },
             onToggleMic = { setTalking(!isIntercomTalking) },
             onToggleCamera = { toggleCamera() },
-            onSendMessage = { msg -> syncSocket.broadcastChatMessage(msg) },
+            onSendMessage = { msg ->
+                val clean = msg.trim()
+                if (clean.isNotEmpty()) {
+                    chatMessages.add(YouTubeChatMessage("pc_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(5)}", currentUserName, clean, "الآن", true))
+                    syncSocket.broadcastChatMessage(clean)
+                }
+            },
             canSeek = false,
             onSwitchCamera = {
                 isFrontCamera = !isFrontCamera
