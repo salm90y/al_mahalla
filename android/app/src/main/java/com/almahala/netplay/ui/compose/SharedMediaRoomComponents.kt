@@ -2018,7 +2018,7 @@ internal object FullscreenHudPrefs {
     private const val KEY_CAMERA_ALPHA = "camera_alpha"
     private const val KEY_CAMERA_SIZE = "camera_size_mode"
     private const val KEY_CAMERA_LAYOUT = "camera_layout_mode"
-    private const val KEY_PORTRAIT_LAYOUT = "portrait_live_layout_mode"
+    private const val KEY_PORTRAIT_LAYOUT = "portrait_live_layout_mode_v2"
     private const val KEY_VOICE_ALPHA = "voice_alpha"
 
     const val CAMERA_SIZE_SMALL = 0
@@ -2038,45 +2038,80 @@ internal object FullscreenHudPrefs {
     const val PORTRAIT_LAYOUT_SPLIT = 0        // مقسوم: الفيديو فوق والكاميرات أسفل
     const val PORTRAIT_LAYOUT_HERO_HOST_PIP = 1 // كاميرا المضيف/المختار طولي كامل + الفيديو بالجانب
     const val PORTRAIT_LAYOUT_DUAL_VERTICAL = 2 // ثنائي عمودي: الفيديو + الكاميرا المختارة + ضيوف أسفل
-    const val PORTRAIT_LAYOUT_LIVE_CHAT = 3    // بث مع تعليقات عائمة أسفل الشاشة مثل تيك توك
+    const val PORTRAIT_LAYOUT_LIVE_CHAT = 3    // بث وتعليقات (الوضع الافتراضي العمودي)
     const val PORTRAIT_LAYOUT_GROUP_GRID = 4   // شبكة ضيوف جماعية 2×N + فيديو مدمج أعلى
     const val PORTRAIT_LAYOUT_CINEMA_STAGE = 5 // مسرح الكاميرا الكامل + شريط سفلي للتبديل السريع
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
-    fun showVoice(context: Context): Boolean = prefs(context).getBoolean(KEY_VOICE, true)
-    fun setShowVoice(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_VOICE, v).apply() }
+    private fun keyFor(base: String, isPortrait: Boolean): String = if (isPortrait) "${base}_p" else base
 
-    fun showCamera(context: Context): Boolean = prefs(context).getBoolean(KEY_CAMERA, true)
-    fun setShowCamera(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_CAMERA, v).apply() }
+    fun showVoice(context: Context, isPortrait: Boolean = false): Boolean =
+        prefs(context).getBoolean(keyFor(KEY_VOICE, isPortrait), true)
+    fun setShowVoice(context: Context, v: Boolean, isPortrait: Boolean = false) {
+        prefs(context).edit().putBoolean(keyFor(KEY_VOICE, isPortrait), v).apply()
+    }
 
-    fun showChat(context: Context): Boolean = prefs(context).getBoolean(KEY_CHAT, true)
-    fun setShowChat(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_CHAT, v).apply() }
+    fun showCamera(context: Context, isPortrait: Boolean = false): Boolean =
+        prefs(context).getBoolean(keyFor(KEY_CAMERA, isPortrait), true)
+    fun setShowCamera(context: Context, v: Boolean, isPortrait: Boolean = false) {
+        prefs(context).edit().putBoolean(keyFor(KEY_CAMERA, isPortrait), v).apply()
+    }
 
-    fun showMembersChip(context: Context): Boolean = prefs(context).getBoolean(KEY_MEMBERS, true)
-    fun setShowMembersChip(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_MEMBERS, v).apply() }
+    fun showChat(context: Context, isPortrait: Boolean = false): Boolean =
+        prefs(context).getBoolean(keyFor(KEY_CHAT, isPortrait), true)
+    fun setShowChat(context: Context, v: Boolean, isPortrait: Boolean = false) {
+        prefs(context).edit().putBoolean(keyFor(KEY_CHAT, isPortrait), v).apply()
+    }
 
-    fun showSeekBar(context: Context): Boolean = prefs(context).getBoolean(KEY_SEEK_BAR, true)
-    fun setShowSeekBar(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_SEEK_BAR, v).apply() }
+    fun showMembersChip(context: Context, isPortrait: Boolean = false): Boolean =
+        prefs(context).getBoolean(keyFor(KEY_MEMBERS, isPortrait), true)
+    fun setShowMembersChip(context: Context, v: Boolean, isPortrait: Boolean = false) {
+        prefs(context).edit().putBoolean(keyFor(KEY_MEMBERS, isPortrait), v).apply()
+    }
 
-    fun fillScreen(context: Context): Boolean = prefs(context).getBoolean(KEY_FILL, true)
-    fun setFillScreen(context: Context, v: Boolean) { prefs(context).edit().putBoolean(KEY_FILL, v).apply() }
+    fun showSeekBar(context: Context, isPortrait: Boolean = false): Boolean =
+        prefs(context).getBoolean(keyFor(KEY_SEEK_BAR, isPortrait), true)
+    fun setShowSeekBar(context: Context, v: Boolean, isPortrait: Boolean = false) {
+        prefs(context).edit().putBoolean(keyFor(KEY_SEEK_BAR, isPortrait), v).apply()
+    }
 
-    fun cameraAlpha(context: Context): Float = prefs(context).getFloat(KEY_CAMERA_ALPHA, 0.94f).coerceIn(0.25f, 1.0f)
-    fun setCameraAlpha(context: Context, v: Float) { prefs(context).edit().putFloat(KEY_CAMERA_ALPHA, v.coerceIn(0.25f, 1.0f)).apply() }
+    fun fillScreen(context: Context, isPortrait: Boolean = false): Boolean =
+        prefs(context).getBoolean(keyFor(KEY_FILL, isPortrait), true)
+    fun setFillScreen(context: Context, v: Boolean, isPortrait: Boolean = false) {
+        prefs(context).edit().putBoolean(keyFor(KEY_FILL, isPortrait), v).apply()
+    }
 
-    fun cameraSizeMode(context: Context): Int = prefs(context).getInt(KEY_CAMERA_SIZE, CAMERA_SIZE_MEDIUM).coerceIn(0, 2)
-    fun setCameraSizeMode(context: Context, mode: Int) { prefs(context).edit().putInt(KEY_CAMERA_SIZE, mode.coerceIn(0, 2)).apply() }
+    fun cameraAlpha(context: Context, isPortrait: Boolean = false): Float =
+        prefs(context).getFloat(keyFor(KEY_CAMERA_ALPHA, isPortrait), 0.94f).coerceIn(0.25f, 1.0f)
+    fun setCameraAlpha(context: Context, v: Float, isPortrait: Boolean = false) {
+        prefs(context).edit().putFloat(keyFor(KEY_CAMERA_ALPHA, isPortrait), v.coerceIn(0.25f, 1.0f)).apply()
+    }
 
-    fun cameraLayoutMode(context: Context): Int = prefs(context).getInt(KEY_CAMERA_LAYOUT, CAM_LAYOUT_GRID).coerceIn(0, 6)
-    fun setCameraLayoutMode(context: Context, mode: Int) { prefs(context).edit().putInt(KEY_CAMERA_LAYOUT, mode.coerceIn(0, 6)).apply() }
+    fun cameraSizeMode(context: Context, isPortrait: Boolean = false): Int =
+        prefs(context).getInt(keyFor(KEY_CAMERA_SIZE, isPortrait), CAMERA_SIZE_MEDIUM).coerceIn(0, 2)
+    fun setCameraSizeMode(context: Context, mode: Int, isPortrait: Boolean = false) {
+        prefs(context).edit().putInt(keyFor(KEY_CAMERA_SIZE, isPortrait), mode.coerceIn(0, 2)).apply()
+    }
 
-    fun portraitLayoutMode(context: Context): Int = prefs(context).getInt(KEY_PORTRAIT_LAYOUT, PORTRAIT_LAYOUT_SPLIT).coerceIn(0, 5)
-    fun setPortraitLayoutMode(context: Context, mode: Int) { prefs(context).edit().putInt(KEY_PORTRAIT_LAYOUT, mode.coerceIn(0, 5)).apply() }
+    fun cameraLayoutMode(context: Context, isPortrait: Boolean = false): Int =
+        prefs(context).getInt(keyFor(KEY_CAMERA_LAYOUT, isPortrait), CAM_LAYOUT_GRID).coerceIn(0, 6)
+    fun setCameraLayoutMode(context: Context, mode: Int, isPortrait: Boolean = false) {
+        prefs(context).edit().putInt(keyFor(KEY_CAMERA_LAYOUT, isPortrait), mode.coerceIn(0, 6)).apply()
+    }
 
-    fun voiceAlpha(context: Context): Float = prefs(context).getFloat(KEY_VOICE_ALPHA, 0.88f).coerceIn(0.25f, 1.0f)
-    fun setVoiceAlpha(context: Context, v: Float) { prefs(context).edit().putFloat(KEY_VOICE_ALPHA, v.coerceIn(0.25f, 1.0f)).apply() }
+    fun portraitLayoutMode(context: Context): Int =
+        prefs(context).getInt(KEY_PORTRAIT_LAYOUT, PORTRAIT_LAYOUT_LIVE_CHAT).coerceIn(0, 5)
+    fun setPortraitLayoutMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PORTRAIT_LAYOUT, mode.coerceIn(0, 5)).apply()
+    }
+
+    fun voiceAlpha(context: Context, isPortrait: Boolean = false): Float =
+        prefs(context).getFloat(keyFor(KEY_VOICE_ALPHA, isPortrait), 0.88f).coerceIn(0.25f, 1.0f)
+    fun setVoiceAlpha(context: Context, v: Float, isPortrait: Boolean = false) {
+        prefs(context).edit().putFloat(keyFor(KEY_VOICE_ALPHA, isPortrait), v.coerceIn(0.25f, 1.0f)).apply()
+    }
 }
 
 /**
@@ -3036,10 +3071,9 @@ internal data class LiveChatStyleConfig(
     val autoHideAfter3s: Boolean = true,
     val showAvatars: Boolean = true,
     val boxWidthDp: Float = 248f,
-    val portraitOffsetX: Float = -1f, // -1f = smart default position
-    val portraitOffsetY: Float = -1f,
-    val landscapeOffsetX: Float = -1f,
-    val landscapeOffsetY: Float = -1f
+    val boxHeightDp: Float = 148f,
+    val offsetX: Float = -1f, // -1f = smart default position
+    val offsetY: Float = -1f
 ) {
     fun resolveFontWeight(): FontWeight = when (fontWeightLevel.coerceIn(0, 4)) {
         0 -> FontWeight.Light
@@ -3051,7 +3085,9 @@ internal data class LiveChatStyleConfig(
 }
 
 internal object LiveChatStylePrefs {
-    private const val PREF_NAME = "almahala_live_chat_style_v1"
+    private const val PREF_NAME = "almahala_live_chat_style_v2"
+    private const val LEGACY_PREF_NAME = "almahala_live_chat_style_v1"
+
     private const val KEY_FONT = "font_id"
     private const val KEY_SIZE = "font_size_sp"
     private const val KEY_WEIGHT = "font_weight_lvl"
@@ -3062,12 +3098,23 @@ internal object LiveChatStylePrefs {
     private const val KEY_AUTO_HIDE_3S = "auto_hide_3s"
     private const val KEY_SHOW_AVATARS = "show_avatars"
     private const val KEY_BOX_WIDTH = "box_width_dp"
-    private const val KEY_PX = "portrait_off_x"
-    private const val KEY_PY = "portrait_off_y"
-    private const val KEY_LX = "landscape_off_x"
-    private const val KEY_LY = "landscape_off_y"
+    private const val KEY_BOX_HEIGHT = "box_height_dp"
+    private const val KEY_OFF_X = "off_x"
+    private const val KEY_OFF_Y = "off_y"
 
-    var configState by mutableStateOf(LiveChatStyleConfig())
+    private const val DEFAULT_LANDSCAPE_W = 248f
+    private const val DEFAULT_LANDSCAPE_H = 145f
+    private const val DEFAULT_PORTRAIT_W = 292f
+    private const val DEFAULT_PORTRAIT_H = 212f
+
+    var landscapeConfigState by mutableStateOf(
+        LiveChatStyleConfig(boxWidthDp = DEFAULT_LANDSCAPE_W, boxHeightDp = DEFAULT_LANDSCAPE_H)
+    )
+        private set
+
+    var portraitConfigState by mutableStateOf(
+        LiveChatStyleConfig(boxWidthDp = DEFAULT_PORTRAIT_W, boxHeightDp = DEFAULT_PORTRAIT_H, autoHideAfter3s = false)
+    )
         private set
 
     @Volatile private var loaded = false
@@ -3075,65 +3122,143 @@ internal object LiveChatStylePrefs {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
+    private fun legacyPrefs(context: Context) =
+        context.applicationContext.getSharedPreferences(LEGACY_PREF_NAME, Context.MODE_PRIVATE)
+
+    private fun prefix(isLandscape: Boolean): String = if (isLandscape) "l_" else "p_"
+
+    private fun readFromPrefs(
+        p: android.content.SharedPreferences,
+        pfx: String,
+        defaultW: Float,
+        defaultH: Float,
+        defaultAutoHide: Boolean
+    ): LiveChatStyleConfig = LiveChatStyleConfig(
+        fontOption = LiveChatFontOption.fromId(p.getString(pfx + KEY_FONT, LiveChatFontOption.TAJAWAL_MEDIUM.id)),
+        fontSizeSp = p.getFloat(pfx + KEY_SIZE, 11.5f).coerceIn(9f, 20f),
+        fontWeightLevel = p.getInt(pfx + KEY_WEIGHT, 2).coerceIn(0, 4),
+        textColorArgb = p.getLong(pfx + KEY_TEXT_COLOR, 0xFFFFFFFFL),
+        textOpacity = p.getFloat(pfx + KEY_TEXT_ALPHA, 0.96f).coerceIn(0.35f, 1.0f),
+        bgColorArgb = p.getLong(pfx + KEY_BG_COLOR, 0xFF060B18L),
+        bgOpacity = p.getFloat(pfx + KEY_BG_ALPHA, 0.34f).coerceIn(0.0f, 0.90f),
+        autoHideAfter3s = p.getBoolean(pfx + KEY_AUTO_HIDE_3S, defaultAutoHide),
+        showAvatars = p.getBoolean(pfx + KEY_SHOW_AVATARS, true),
+        boxWidthDp = p.getFloat(pfx + KEY_BOX_WIDTH, defaultW).coerceIn(150f, 440f),
+        boxHeightDp = p.getFloat(pfx + KEY_BOX_HEIGHT, defaultH).coerceIn(88f, 480f),
+        offsetX = p.getFloat(pfx + KEY_OFF_X, -1f),
+        offsetY = p.getFloat(pfx + KEY_OFF_Y, -1f)
+    )
+
+    private fun writeToPrefs(
+        p: android.content.SharedPreferences,
+        pfx: String,
+        next: LiveChatStyleConfig
+    ) {
+        p.edit()
+            .putString(pfx + KEY_FONT, next.fontOption.id)
+            .putFloat(pfx + KEY_SIZE, next.fontSizeSp.coerceIn(9f, 20f))
+            .putInt(pfx + KEY_WEIGHT, next.fontWeightLevel.coerceIn(0, 4))
+            .putLong(pfx + KEY_TEXT_COLOR, next.textColorArgb)
+            .putFloat(pfx + KEY_TEXT_ALPHA, next.textOpacity.coerceIn(0.35f, 1.0f))
+            .putLong(pfx + KEY_BG_COLOR, next.bgColorArgb)
+            .putFloat(pfx + KEY_BG_ALPHA, next.bgOpacity.coerceIn(0.0f, 0.90f))
+            .putBoolean(pfx + KEY_AUTO_HIDE_3S, next.autoHideAfter3s)
+            .putBoolean(pfx + KEY_SHOW_AVATARS, next.showAvatars)
+            .putFloat(pfx + KEY_BOX_WIDTH, next.boxWidthDp.coerceIn(150f, 440f))
+            .putFloat(pfx + KEY_BOX_HEIGHT, next.boxHeightDp.coerceIn(88f, 480f))
+            .putFloat(pfx + KEY_OFF_X, next.offsetX)
+            .putFloat(pfx + KEY_OFF_Y, next.offsetY)
+            .apply()
+    }
+
     fun ensureLoaded(context: Context) {
         if (loaded) return
         loaded = true
         val p = prefs(context)
-        configState = LiveChatStyleConfig(
-            fontOption = LiveChatFontOption.fromId(p.getString(KEY_FONT, LiveChatFontOption.TAJAWAL_MEDIUM.id)),
-            fontSizeSp = p.getFloat(KEY_SIZE, 11.5f).coerceIn(9f, 20f),
-            fontWeightLevel = p.getInt(KEY_WEIGHT, 2).coerceIn(0, 4),
-            textColorArgb = p.getLong(KEY_TEXT_COLOR, 0xFFFFFFFFL),
-            textOpacity = p.getFloat(KEY_TEXT_ALPHA, 0.96f).coerceIn(0.35f, 1.0f),
-            bgColorArgb = p.getLong(KEY_BG_COLOR, 0xFF060B18L),
-            bgOpacity = p.getFloat(KEY_BG_ALPHA, 0.34f).coerceIn(0.0f, 0.90f),
-            autoHideAfter3s = p.getBoolean(KEY_AUTO_HIDE_3S, true),
-            showAvatars = p.getBoolean(KEY_SHOW_AVATARS, true),
-            boxWidthDp = p.getFloat(KEY_BOX_WIDTH, 248f).coerceIn(170f, 340f),
-            portraitOffsetX = p.getFloat(KEY_PX, -1f),
-            portraitOffsetY = p.getFloat(KEY_PY, -1f),
-            landscapeOffsetX = p.getFloat(KEY_LX, -1f),
-            landscapeOffsetY = p.getFloat(KEY_LY, -1f)
-        )
+        val hasV2 = p.contains("l_$KEY_FONT") || p.contains("p_$KEY_FONT")
+        if (!hasV2) {
+            // Migrate existing v1 style cleanly into Landscape; give Portrait clean independent defaults
+            val lp = legacyPrefs(context)
+            if (lp.contains(KEY_FONT)) {
+                val base = readFromPrefs(lp, "", DEFAULT_LANDSCAPE_W, DEFAULT_LANDSCAPE_H, true)
+                val migratedLandscape = base.copy(
+                    offsetX = lp.getFloat("landscape_off_x", -1f),
+                    offsetY = lp.getFloat("landscape_off_y", -1f)
+                )
+                val migratedPortrait = base.copy(
+                    boxWidthDp = DEFAULT_PORTRAIT_W,
+                    boxHeightDp = DEFAULT_PORTRAIT_H,
+                    autoHideAfter3s = false,
+                    offsetX = lp.getFloat("portrait_off_x", -1f),
+                    offsetY = lp.getFloat("portrait_off_y", -1f)
+                )
+                landscapeConfigState = migratedLandscape
+                portraitConfigState = migratedPortrait
+                writeToPrefs(p, prefix(true), migratedLandscape)
+                writeToPrefs(p, prefix(false), migratedPortrait)
+                return
+            }
+        }
+        landscapeConfigState = readFromPrefs(p, prefix(true), DEFAULT_LANDSCAPE_W, DEFAULT_LANDSCAPE_H, true)
+        portraitConfigState = readFromPrefs(p, prefix(false), DEFAULT_PORTRAIT_W, DEFAULT_PORTRAIT_H, false)
     }
 
-    fun update(context: Context, transform: (LiveChatStyleConfig) -> LiveChatStyleConfig) {
+    fun configFor(isLandscape: Boolean): LiveChatStyleConfig =
+        if (isLandscape) landscapeConfigState else portraitConfigState
+
+    fun update(context: Context, isLandscape: Boolean, transform: (LiveChatStyleConfig) -> LiveChatStyleConfig) {
         ensureLoaded(context)
-        val next = transform(configState)
-        configState = next
-        prefs(context).edit()
-            .putString(KEY_FONT, next.fontOption.id)
-            .putFloat(KEY_SIZE, next.fontSizeSp.coerceIn(9f, 20f))
-            .putInt(KEY_WEIGHT, next.fontWeightLevel.coerceIn(0, 4))
-            .putLong(KEY_TEXT_COLOR, next.textColorArgb)
-            .putFloat(KEY_TEXT_ALPHA, next.textOpacity.coerceIn(0.35f, 1.0f))
-            .putLong(KEY_BG_COLOR, next.bgColorArgb)
-            .putFloat(KEY_BG_ALPHA, next.bgOpacity.coerceIn(0.0f, 0.90f))
-            .putBoolean(KEY_AUTO_HIDE_3S, next.autoHideAfter3s)
-            .putBoolean(KEY_SHOW_AVATARS, next.showAvatars)
-            .putFloat(KEY_BOX_WIDTH, next.boxWidthDp.coerceIn(170f, 340f))
-            .putFloat(KEY_PX, next.portraitOffsetX)
-            .putFloat(KEY_PY, next.portraitOffsetY)
-            .putFloat(KEY_LX, next.landscapeOffsetX)
-            .putFloat(KEY_LY, next.landscapeOffsetY)
-            .apply()
+        val cur = configFor(isLandscape)
+        val next = transform(cur).let {
+            it.copy(
+                fontSizeSp = it.fontSizeSp.coerceIn(9f, 20f),
+                fontWeightLevel = it.fontWeightLevel.coerceIn(0, 4),
+                textOpacity = it.textOpacity.coerceIn(0.35f, 1.0f),
+                bgOpacity = it.bgOpacity.coerceIn(0.0f, 0.90f),
+                boxWidthDp = it.boxWidthDp.coerceIn(150f, 440f),
+                boxHeightDp = it.boxHeightDp.coerceIn(88f, 480f)
+            )
+        }
+        if (isLandscape) landscapeConfigState = next else portraitConfigState = next
+        writeToPrefs(prefs(context), prefix(isLandscape), next)
     }
 
     fun resetPosition(context: Context, isLandscape: Boolean) {
-        update(context) { cur ->
-            if (isLandscape) cur.copy(landscapeOffsetX = -1f, landscapeOffsetY = -1f)
-            else cur.copy(portraitOffsetX = -1f, portraitOffsetY = -1f)
+        update(context, isLandscape) { cur -> cur.copy(offsetX = -1f, offsetY = -1f) }
+    }
+
+    fun resetSizeAndPosition(context: Context, isLandscape: Boolean) {
+        val defW = if (isLandscape) DEFAULT_LANDSCAPE_W else DEFAULT_PORTRAIT_W
+        val defH = if (isLandscape) DEFAULT_LANDSCAPE_H else DEFAULT_PORTRAIT_H
+        update(context, isLandscape) { cur ->
+            cur.copy(boxWidthDp = defW, boxHeightDp = defH, offsetX = -1f, offsetY = -1f)
         }
     }
 
-    fun resetDefaults(context: Context) {
-        val cur = configState
-        update(context) {
+    fun copyFromOtherOrientation(context: Context, targetIsLandscape: Boolean) {
+        ensureLoaded(context)
+        val source = configFor(!targetIsLandscape)
+        update(context, targetIsLandscape) { target ->
+            source.copy(
+                boxWidthDp = target.boxWidthDp,
+                boxHeightDp = target.boxHeightDp,
+                offsetX = target.offsetX,
+                offsetY = target.offsetY
+            )
+        }
+    }
+
+    fun resetDefaults(context: Context, isLandscape: Boolean) {
+        val cur = configFor(isLandscape)
+        val defW = if (isLandscape) DEFAULT_LANDSCAPE_W else DEFAULT_PORTRAIT_W
+        val defH = if (isLandscape) DEFAULT_LANDSCAPE_H else DEFAULT_PORTRAIT_H
+        update(context, isLandscape) {
             LiveChatStyleConfig(
-                portraitOffsetX = cur.portraitOffsetX,
-                portraitOffsetY = cur.portraitOffsetY,
-                landscapeOffsetX = cur.landscapeOffsetX,
-                landscapeOffsetY = cur.landscapeOffsetY
+                boxWidthDp = defW,
+                boxHeightDp = defH,
+                autoHideAfter3s = isLandscape,
+                offsetX = cur.offsetX,
+                offsetY = cur.offsetY
             )
         }
     }
@@ -3154,13 +3279,15 @@ internal fun SharedDraggableLiveChatBox(
     rootHeightPx: Int,
     defaultBottomReserveDp: Dp = 64.dp,
     defaultTopReserveDp: Dp = 54.dp,
+    showEmptyHint: Boolean = false,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     LaunchedEffect(Unit) { LiveChatStylePrefs.ensureLoaded(context) }
-    val cfg = LiveChatStylePrefs.configState
+    val cfg = LiveChatStylePrefs.configFor(isLandscape)
 
     val visibleTimedItems = remember { mutableStateListOf<SharedHudChatItem>() }
     val seenIds = remember { mutableSetOf<String>() }
@@ -3186,7 +3313,7 @@ internal fun SharedDraggableLiveChatBox(
             }
         }
         if (added) {
-            while (visibleTimedItems.size > 5) {
+            while (visibleTimedItems.size > 6) {
                 visibleTimedItems.removeAt(0)
             }
         }
@@ -3210,27 +3337,55 @@ internal fun SharedDraggableLiveChatBox(
     }
 
     val permanentMsgs = remember(chatMessages.size, latestMsgId) {
-        chatMessages.filter { !it.id.startsWith("sys_") && it.sender != "النظام" && it.text.isNotBlank() }.takeLast(45)
+        chatMessages.filter { !it.id.startsWith("sys_") && it.sender != "النظام" && it.text.isNotBlank() }.takeLast(60)
     }
 
-    val hasMessagesToShow = if (cfg.autoHideAfter3s) visibleTimedItems.isNotEmpty() else permanentMsgs.isNotEmpty()
+    val hasMessagesToShow = if (cfg.autoHideAfter3s) {
+        visibleTimedItems.isNotEmpty()
+    } else {
+        permanentMsgs.isNotEmpty() || showEmptyHint
+    }
     if (!hasMessagesToShow) return
 
     var boxW by remember { mutableIntStateOf(0) }
     var boxH by remember { mutableIntStateOf(0) }
     var isDragging by remember { mutableStateOf(false) }
+    var activeResizeEdge by remember { mutableStateOf<String?>(null) } // "LEFT" | "RIGHT" | "BOTTOM"
 
-    val savedX = if (isLandscape) cfg.landscapeOffsetX else cfg.portraitOffsetX
-    val savedY = if (isLandscape) cfg.landscapeOffsetY else cfg.portraitOffsetY
+    val rootWdp = if (rootWidthPx > 0) with(density) { rootWidthPx.toDp().value } else (if (isLandscape) 780f else 390f)
+    val rootHdp = if (rootHeightPx > 0) with(density) { rootHeightPx.toDp().value } else (if (isLandscape) 380f else 780f)
+    val topReserveDpF = defaultTopReserveDp.value
+    val bottomReserveDpF = defaultBottomReserveDp.value
+
+    val minWidthDp = 150f
+    val maxWidthDp = (rootWdp - 12f).coerceIn(minWidthDp, 440f)
+    val minHeightDp = 88f
+    val maxHeightDp = (rootHdp - topReserveDpF - (if (avoidBottomGamepad) bottomReserveDpF else 16f)).coerceIn(minHeightDp, 480f)
+
+    // Local live size during active drag for butter-smooth 60fps resizing, persisted on release
+    var liveWidthDp by remember(isLandscape, cfg.boxWidthDp) { mutableFloatStateOf(cfg.boxWidthDp.coerceIn(minWidthDp, maxWidthDp)) }
+    var liveHeightDp by remember(isLandscape, cfg.boxHeightDp) { mutableFloatStateOf(cfg.boxHeightDp.coerceIn(minHeightDp, maxHeightDp)) }
+    LaunchedEffect(cfg.boxWidthDp, maxWidthDp, activeResizeEdge) {
+        if (activeResizeEdge == null) liveWidthDp = cfg.boxWidthDp.coerceIn(minWidthDp, maxWidthDp)
+    }
+    LaunchedEffect(cfg.boxHeightDp, maxHeightDp, activeResizeEdge) {
+        if (activeResizeEdge == null) liveHeightDp = cfg.boxHeightDp.coerceIn(minHeightDp, maxHeightDp)
+    }
+
+    val savedX = cfg.offsetX
+    val savedY = cfg.offsetY
     val hasSavedPos = savedX >= 0f && savedY >= 0f
 
-    val boxWidthPx = with(density) { cfg.boxWidthDp.dp.toPx() }
-    val estHeightPx = if (boxH > 0) boxH.toFloat() else with(density) { (if (cfg.autoHideAfter3s) 128.dp else 172.dp).toPx() }
-    val marginPx = with(density) { 10.dp.toPx() }
+    val boxWidthPx = with(density) { liveWidthDp.dp.toPx() }
+    val estHeightPx = if (boxH > 0) boxH.toFloat() else with(density) { liveHeightDp.dp.toPx() }
+    val marginPx = with(density) { 8.dp.toPx() }
     val topReservePx = with(density) { defaultTopReserveDp.toPx() }
     val bottomReservePx = with(density) { defaultBottomReserveDp.toPx() }
 
-    val defaultX = marginPx
+    val defaultX = when {
+        isLandscape -> marginPx
+        else -> ((rootWidthPx - boxWidthPx) / 2f).coerceAtLeast(marginPx)
+    }
     val defaultY = when {
         // Keep strictly clear of Games Room D-Pad / action buttons in both Landscape & Portrait!
         avoidBottomGamepad && isLandscape -> topReservePx
@@ -3239,19 +3394,26 @@ internal fun SharedDraggableLiveChatBox(
         else -> (rootHeightPx - estHeightPx - bottomReservePx).coerceAtLeast(topReservePx)
     }
 
-    var dragX by remember(hasSavedPos, savedX) { mutableFloatStateOf(if (hasSavedPos) savedX else defaultX) }
-    var dragY by remember(hasSavedPos, savedY) { mutableFloatStateOf(if (hasSavedPos) savedY else defaultY) }
+    var dragX by remember(isLandscape, hasSavedPos, savedX) { mutableFloatStateOf(if (hasSavedPos) savedX else defaultX) }
+    var dragY by remember(isLandscape, hasSavedPos, savedY) { mutableFloatStateOf(if (hasSavedPos) savedY else defaultY) }
 
-    LaunchedEffect(rootWidthPx, rootHeightPx, boxW, boxH, hasSavedPos, defaultX, defaultY) {
-        if (rootWidthPx <= 0 || rootHeightPx <= 0 || isDragging) return@LaunchedEffect
-        val maxX = (rootWidthPx - (if (boxW > 0) boxW.toFloat() else boxWidthPx)).coerceAtLeast(0f)
-        val maxY = (rootHeightPx - (if (boxH > 0) boxH.toFloat() else estHeightPx)).coerceAtLeast(0f)
+    LaunchedEffect(rootWidthPx, rootHeightPx, boxW, boxH, hasSavedPos, savedX, savedY, defaultX, defaultY, avoidBottomGamepad, bottomReservePx, topReservePx) {
+        if (rootWidthPx <= 0 || rootHeightPx <= 0 || isDragging || activeResizeEdge != null) return@LaunchedEffect
+        val curW = if (boxW > 0) boxW.toFloat() else boxWidthPx
+        val curH = if (boxH > 0) boxH.toFloat() else estHeightPx
+        val maxX = (rootWidthPx - curW).coerceAtLeast(0f)
+        val safeMaxY = if (avoidBottomGamepad) {
+            (rootHeightPx - curH - bottomReservePx).coerceAtLeast(topReservePx.coerceAtMost((rootHeightPx - curH).coerceAtLeast(0f)))
+        } else {
+            (rootHeightPx - curH).coerceAtLeast(0f)
+        }
+        val minY = topReservePx.coerceAtMost(safeMaxY)
         if (!hasSavedPos) {
             dragX = defaultX.coerceIn(0f, maxX)
-            dragY = defaultY.coerceIn(0f, maxY)
+            dragY = defaultY.coerceIn(minY, safeMaxY)
         } else {
             dragX = savedX.coerceIn(0f, maxX)
-            dragY = savedY.coerceIn(0f, maxY)
+            dragY = savedY.coerceIn(minY, safeMaxY)
         }
     }
 
@@ -3276,6 +3438,31 @@ internal fun SharedDraggableLiveChatBox(
     val latestRootW by rememberUpdatedState(rootWidthPx)
     val latestRootH by rememberUpdatedState(rootHeightPx)
     val latestIsLandscape by rememberUpdatedState(isLandscape)
+    val latestAvoidGamepad by rememberUpdatedState(avoidBottomGamepad)
+    val latestTopReservePx by rememberUpdatedState(topReservePx)
+    val latestBottomReservePx by rememberUpdatedState(bottomReservePx)
+    val latestMinW by rememberUpdatedState(minWidthDp)
+    val latestMaxW by rememberUpdatedState(maxWidthDp)
+    val latestMinH by rememberUpdatedState(minHeightDp)
+    val latestMaxH by rememberUpdatedState(maxHeightDp)
+    val isInteracting = isDragging || activeResizeEdge != null
+
+    val saveCurrentGeometry: () -> Unit = {
+        LiveChatStylePrefs.update(context, latestIsLandscape) { cur ->
+            cur.copy(
+                boxWidthDp = liveWidthDp.coerceIn(latestMinW, latestMaxW),
+                boxHeightDp = liveHeightDp.coerceIn(latestMinH, latestMaxH),
+                offsetX = dragX,
+                offsetY = dragY
+            )
+        }
+    }
+
+    val heightModifier = if (cfg.autoHideAfter3s) {
+        Modifier.heightIn(min = 48.dp, max = liveHeightDp.dp)
+    } else {
+        Modifier.height(liveHeightDp.dp)
+    }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -3283,199 +3470,392 @@ internal fun SharedDraggableLiveChatBox(
                 modifier = modifier
                     .align(Alignment.TopStart)
                     .absoluteOffset { IntOffset(dragX.roundToInt(), dragY.roundToInt()) }
-                    .width(cfg.boxWidthDp.dp)
+                    .width(liveWidthDp.dp)
+                    .then(heightModifier)
                     .onSizeChanged { s ->
                         boxW = s.width
                         boxH = s.height
                     }
                     .clip(RoundedCornerShape(14.dp))
                     .background(bgColor) // Borderless + soft light shading!
-                    .pointerInput(Unit) {
+                    .then(
+                        if (isInteracting) {
+                            Modifier.border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                        } else Modifier
+                    )
+                    .pointerInput(isLandscape) {
                         detectDragGestures(
-                            onDragStart = { isDragging = true },
+                            onDragStart = {
+                                isDragging = true
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
                             onDragCancel = {
                                 isDragging = false
-                                LiveChatStylePrefs.update(context) { cur ->
-                                    if (latestIsLandscape) cur.copy(landscapeOffsetX = dragX, landscapeOffsetY = dragY)
-                                    else cur.copy(portraitOffsetX = dragX, portraitOffsetY = dragY)
-                                }
+                                saveCurrentGeometry()
                             },
                             onDragEnd = {
                                 isDragging = false
-                                LiveChatStylePrefs.update(context) { cur ->
-                                    if (latestIsLandscape) cur.copy(landscapeOffsetX = dragX, landscapeOffsetY = dragY)
-                                    else cur.copy(portraitOffsetX = dragX, portraitOffsetY = dragY)
-                                }
+                                saveCurrentGeometry()
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
                                 val maxX = (latestRootW - (if (boxW > 0) boxW else 1)).coerceAtLeast(0).toFloat()
-                                val maxY = (latestRootH - (if (boxH > 0) boxH else 1)).coerceAtLeast(0).toFloat()
+                                val curH = (if (boxH > 0) boxH else 1).toFloat()
+                                val safeMaxY = if (latestAvoidGamepad) {
+                                    (latestRootH - curH - latestBottomReservePx).coerceAtLeast(latestTopReservePx.coerceAtMost((latestRootH - curH).coerceAtLeast(0f)))
+                                } else {
+                                    (latestRootH - curH).coerceAtLeast(0f)
+                                }
+                                val minY = if (latestAvoidGamepad) latestTopReservePx.coerceAtMost(safeMaxY) else 0f
                                 dragX = (dragX + dragAmount.x).coerceIn(0f, maxX)
-                                dragY = (dragY + dragAmount.y).coerceIn(0f, maxY)
+                                dragY = (dragY + dragAmount.y).coerceIn(minY, safeMaxY)
                             }
                         )
                     }
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
             ) {
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                // Discreet minimal header row: drag indicator + quick chat-style settings gear
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.alpha(if (isDragging) 0.95f else 0.50f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DragIndicator,
-                            contentDescription = "اسحب الدردشة",
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        if (isDragging) {
-                            Text(
-                                text = "تحريك حر",
-                                fontSize = 8.sp,
-                                color = Color.White,
-                                fontFamily = TajawalFontFamily
-                            )
-                        }
-                    }
-                    Box(
+                // Main RTL chat content (leaves slight clean clearance for resize edge strips)
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(
                         modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = if (isDragging) 0.45f else 0.22f))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onOpenSettings
-                            ),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .then(if (cfg.autoHideAfter3s) Modifier else Modifier.fillMaxHeight())
+                            .padding(start = 10.dp, end = 10.dp, top = 5.dp, bottom = 11.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "إعدادات الدردشة والخط",
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(11.dp)
-                        )
-                    }
-                }
-
-                @Composable
-                fun ChatLineRow(msg: YouTubeChatMessage) {
-                    val senderRecord = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
-                    val senderAvatarModel = remember(senderRecord?.id, msg.sender, senderRecord?.avatarUrl) {
-                        CloudflareClient.resolveAvatarModel(
-                            context,
-                            senderRecord?.avatarUrl.orEmpty(),
-                            senderRecord?.id ?: msg.sender,
-                            msg.sender
-                        )
-                    }
-                    val hasSenderAvatar = senderAvatarModel.toString().isNotBlank()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        if (cfg.showAvatars) {
+                        // Discreet minimal header row: drag indicator + double-tap compact/expand + settings gear
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pointerInput(isLandscape) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            val compactH = if (latestIsLandscape) 116f else 138f
+                                            val expandedH = if (latestIsLandscape) 215f else 300f
+                                            val targetH = if (liveHeightDp > (compactH + expandedH) / 2f) compactH else expandedH
+                                            val clampedH = targetH.coerceIn(latestMinH, latestMaxH)
+                                            liveHeightDp = clampedH
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            LiveChatStylePrefs.update(context, latestIsLandscape) { cur ->
+                                                cur.copy(boxHeightDp = clampedH)
+                                            }
+                                        }
+                                    )
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.alpha(if (isInteracting) 0.96f else 0.52f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DragIndicator,
+                                    contentDescription = "اسحب الدردشة",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                if (activeResizeEdge != null) {
+                                    Text(
+                                        text = "${liveWidthDp.roundToInt()}×${liveHeightDp.roundToInt()}",
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF93C5FD),
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                } else if (isDragging) {
+                                    Text(
+                                        text = "تحريك حر",
+                                        fontSize = 8.sp,
+                                        color = Color.White,
+                                        fontFamily = TajawalFontFamily
+                                    )
+                                }
+                            }
                             Box(
                                 modifier = Modifier
-                                    .padding(top = 1.dp)
-                                    .size(17.dp)
+                                    .size(19.dp)
                                     .clip(CircleShape)
-                                    .background(msg.avatarColor.copy(alpha = 0.85f)),
+                                    .background(Color.Black.copy(alpha = if (isInteracting) 0.50f else 0.24f))
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = onOpenSettings
+                                    ),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = msg.sender.take(1).ifBlank { "ع" },
-                                    fontSize = 7.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    fontFamily = TajawalFontFamily
+                                Icon(
+                                    imageVector = Icons.Default.Settings,
+                                    contentDescription = "إعدادات الدردشة والخط",
+                                    tint = Color.White.copy(alpha = 0.88f),
+                                    modifier = Modifier.size(11.dp)
                                 )
-                                if (hasSenderAvatar) {
-                                    AsyncImage(
-                                        model = senderAvatarModel,
-                                        contentDescription = msg.sender,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
+                            }
+                        }
+
+                        @Composable
+                        fun ChatLineRow(msg: YouTubeChatMessage) {
+                            val senderRecord = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
+                            val senderAvatarModel = remember(senderRecord?.id, msg.sender, senderRecord?.avatarUrl) {
+                                CloudflareClient.resolveAvatarModel(
+                                    context,
+                                    senderRecord?.avatarUrl.orEmpty(),
+                                    senderRecord?.id ?: msg.sender,
+                                    msg.sender
+                                )
+                            }
+                            val hasSenderAvatar = senderAvatarModel.toString().isNotBlank()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (cfg.showAvatars) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 1.dp)
+                                            .size(17.dp)
+                                            .clip(CircleShape)
+                                            .background(msg.avatarColor.copy(alpha = 0.85f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = msg.sender.take(1).ifBlank { "ع" },
+                                            fontSize = 7.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            fontFamily = TajawalFontFamily
+                                        )
+                                        if (hasSenderAvatar) {
+                                            AsyncImage(
+                                                model = senderAvatarModel,
+                                                contentDescription = msg.sender,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.5.dp)) {
+                                    Text(
+                                        text = msg.sender.substringBefore(" ").take(14),
+                                        fontSize = (cfg.fontSizeSp - 2.2f).coerceAtLeast(7.8f).sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF93C5FD).copy(alpha = cfg.textOpacity.coerceIn(0.45f, 1.0f)),
+                                        fontFamily = fontFamily,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = TextStyle(shadow = textShadow)
+                                    )
+                                    Text(
+                                        text = msg.text,
+                                        fontSize = cfg.fontSizeSp.sp,
+                                        lineHeight = (cfg.fontSizeSp * 1.28f).sp,
+                                        fontWeight = fontWeight,
+                                        color = textColor,
+                                        fontFamily = fontFamily,
+                                        style = TextStyle(
+                                            textDirection = TextDirection.ContentOrRtl,
+                                            shadow = textShadow
+                                        )
                                     )
                                 }
                             }
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.5.dp)) {
-                            Text(
-                                text = msg.sender.substringBefore(" ").take(14),
-                                fontSize = (cfg.fontSizeSp - 2.2f).coerceAtLeast(7.8f).sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF93C5FD).copy(alpha = cfg.textOpacity.coerceIn(0.45f, 1.0f)),
-                                fontFamily = fontFamily,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = TextStyle(shadow = textShadow)
-                            )
-                            Text(
-                                text = msg.text,
-                                fontSize = cfg.fontSizeSp.sp,
-                                lineHeight = (cfg.fontSizeSp * 1.28f).sp,
-                                fontWeight = fontWeight,
-                                color = textColor,
-                                fontFamily = fontFamily,
-                                style = TextStyle(
-                                    textDirection = TextDirection.ContentOrRtl,
-                                    shadow = textShadow
+
+                        if (cfg.autoHideAfter3s) {
+                            visibleTimedItems.forEach { entry ->
+                                key("drag_chat_timed_${entry.msg.id}") {
+                                    val visState = remember { MutableTransitionState(false) }
+                                    LaunchedEffect(entry.fadingOut) {
+                                        visState.targetState = !entry.fadingOut
+                                    }
+                                    AnimatedVisibility(
+                                        visibleState = visState,
+                                        enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                                        exit = fadeOut(tween(300)) + shrinkVertically(tween(260))
+                                    ) {
+                                        ChatLineRow(entry.msg)
+                                    }
+                                }
+                            }
+                        } else if (permanentMsgs.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "اكتب أول رسالة • اسحب لتحريك أو تغيير الحجم",
+                                    fontSize = 9.5.sp,
+                                    color = Color.White.copy(alpha = 0.52f),
+                                    fontFamily = TajawalFontFamily,
+                                    style = TextStyle(shadow = textShadow)
                                 )
-                            )
+                            }
+                        } else {
+                            // Permanent mode: swipe up/down freely with finger inside the exact resized box height!
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                items(permanentMsgs, key = { "drag_chat_perm_${it.id}" }) { msg ->
+                                    ChatLineRow(msg)
+                                }
+                            }
                         }
                     }
                 }
 
-                if (cfg.autoHideAfter3s) {
-                    visibleTimedItems.forEach { entry ->
-                        key("drag_chat_timed_${entry.msg.id}") {
-                            val visState = remember { MutableTransitionState(false) }
-                            LaunchedEffect(entry.fadingOut) {
-                                visState.targetState = !entry.fadingOut
-                            }
-                            AnimatedVisibility(
-                                visibleState = visState,
-                                enter = fadeIn(tween(180)) + expandVertically(tween(180)),
-                                exit = fadeOut(tween(300)) + shrinkVertically(tween(260))
-                            ) {
-                                ChatLineRow(entry.msg)
-                            }
-                        }
-                    }
-                } else {
-                    // Permanent mode: swipe up/down freely with finger!
-                    LazyColumn(
-                        state = listState,
+                // LEFT resize handle (anchored right edge!)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxHeight(0.65f)
+                        .width(12.dp)
+                        .pointerInput(isLandscape) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    activeResizeEdge = "LEFT"
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                },
+                                onDragCancel = {
+                                    activeResizeEdge = null
+                                    saveCurrentGeometry()
+                                },
+                                onDragEnd = {
+                                    activeResizeEdge = null
+                                    saveCurrentGeometry()
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val dxDp = with(density) { dragAmount.x.toDp().value }
+                                    val currentRightEdgePx = dragX + with(density) { liveWidthDp.dp.toPx() }
+                                    val maxWByEdge = with(density) { currentRightEdgePx.toDp().value }.coerceIn(latestMinW, latestMaxW)
+                                    val nextW = (liveWidthDp - dxDp).coerceIn(latestMinW, maxWByEdge)
+                                    liveWidthDp = nextW
+                                    dragX = (currentRightEdgePx - with(density) { nextW.dp.toPx() }).coerceAtLeast(0f)
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = if (isLandscape) 138.dp else 185.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        items(permanentMsgs, key = { "drag_chat_perm_${it.id}" }) { msg ->
-                            ChatLineRow(msg)
-                        }
-                    }
+                            .padding(start = 2.dp)
+                            .width(2.5.dp)
+                            .height(if (activeResizeEdge == "LEFT") 34.dp else 20.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (activeResizeEdge == "LEFT") Color(0xFF60A5FA)
+                                else Color.White.copy(alpha = 0.24f)
+                            )
+                    )
                 }
-            }
-        }
+
+                // RIGHT resize handle (anchored left edge!)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight(0.65f)
+                        .width(12.dp)
+                        .pointerInput(isLandscape) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    activeResizeEdge = "RIGHT"
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                },
+                                onDragCancel = {
+                                    activeResizeEdge = null
+                                    saveCurrentGeometry()
+                                },
+                                onDragEnd = {
+                                    activeResizeEdge = null
+                                    saveCurrentGeometry()
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val dxDp = with(density) { dragAmount.x.toDp().value }
+                                    val maxWByEdge = with(density) { (latestRootW - dragX).coerceAtLeast(0f).toDp().value }
+                                        .coerceIn(latestMinW, latestMaxW)
+                                    liveWidthDp = (liveWidthDp + dxDp).coerceIn(latestMinW, maxWByEdge)
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 2.dp)
+                            .width(2.5.dp)
+                            .height(if (activeResizeEdge == "RIGHT") 34.dp else 20.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (activeResizeEdge == "RIGHT") Color(0xFF60A5FA)
+                                else Color.White.copy(alpha = 0.24f)
+                            )
+                    )
+                }
+
+                // BOTTOM resize handle (adjusts height cleanly above gamepad/bottom bounds!)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(0.75f)
+                        .height(14.dp)
+                        .pointerInput(isLandscape) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    activeResizeEdge = "BOTTOM"
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                },
+                                onDragCancel = {
+                                    activeResizeEdge = null
+                                    saveCurrentGeometry()
+                                },
+                                onDragEnd = {
+                                    activeResizeEdge = null
+                                    saveCurrentGeometry()
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val dyDp = with(density) { dragAmount.y.toDp().value }
+                                    val safeBottomLimitPx = if (latestAvoidGamepad) {
+                                        (latestRootH - latestBottomReservePx).coerceAtLeast(dragY + with(density) { latestMinH.dp.toPx() })
+                                    } else {
+                                        latestRootH.toFloat()
+                                    }
+                                    val maxHByEdge = with(density) { (safeBottomLimitPx - dragY).coerceAtLeast(0f).toDp().value }
+                                        .coerceIn(latestMinH, latestMaxH)
+                                    liveHeightDp = (liveHeightDp + dyDp).coerceIn(latestMinH, maxHByEdge)
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(bottom = 3.dp)
+                            .width(if (activeResizeEdge == "BOTTOM") 52.dp else 32.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (activeResizeEdge == "BOTTOM") Color(0xFF60A5FA)
+                                else Color.White.copy(alpha = 0.30f)
+                            )
+                    )
+                }
             }
         }
     }
 }
 
 /**
- * Full Arabic Typography & Behavior Studio Sheet for Live Chat (Portrait & Landscape).
+ * Full Arabic Typography, Sizing & Behavior Studio Sheet for Live Chat (Independent per Portrait & Landscape!).
  */
 @Composable
 internal fun SharedLiveChatStyleSheet(
@@ -3484,7 +3864,7 @@ internal fun SharedLiveChatStyleSheet(
 ) {
     val context = LocalContext.current
     LaunchedEffect(Unit) { LiveChatStylePrefs.ensureLoaded(context) }
-    val cfg = LiveChatStylePrefs.configState
+    val cfg = LiveChatStylePrefs.configFor(isLandscape)
 
     val textColors = remember {
         listOf(
@@ -3530,7 +3910,7 @@ internal fun SharedLiveChatStyleSheet(
                 modifier = Modifier
                     .fillMaxWidth(if (isLandscape) 0.72f else 1f)
                     .padding(bottom = if (isLandscape) 10.dp else 0.dp)
-                    .heightIn(max = if (isLandscape) 310.dp else 520.dp)
+                    .heightIn(max = if (isLandscape) 315.dp else 560.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -3544,7 +3924,7 @@ internal fun SharedLiveChatStyleSheet(
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    // Header
+                    // Header showing independent orientation scope
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -3556,8 +3936,8 @@ internal fun SharedLiveChatStyleSheet(
                         ) {
                             Icon(Icons.Default.TextFormat, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(19.dp))
                             Text(
-                                text = "إعدادات الدردشة والخط",
-                                fontSize = 13.sp,
+                                text = if (isLandscape) "إعدادات الدردشة • الوضع الأفقي" else "إعدادات الدردشة • الوضع العمودي",
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 fontFamily = TajawalFontFamily
@@ -3600,7 +3980,7 @@ internal fun SharedLiveChatStyleSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Surface(
-                            onClick = { LiveChatStylePrefs.update(context) { it.copy(autoHideAfter3s = true) } },
+                            onClick = { LiveChatStylePrefs.update(context, isLandscape) { it.copy(autoHideAfter3s = true) } },
                             shape = RoundedCornerShape(10.dp),
                             color = if (cfg.autoHideAfter3s) Color(0xFF2563EB) else Color.White.copy(0.08f),
                             border = BorderStroke(0.8.dp, if (cfg.autoHideAfter3s) Color(0xFF93C5FD) else Color.White.copy(0.14f)),
@@ -3611,7 +3991,7 @@ internal fun SharedLiveChatStyleSheet(
                             }
                         }
                         Surface(
-                            onClick = { LiveChatStylePrefs.update(context) { it.copy(autoHideAfter3s = false) } },
+                            onClick = { LiveChatStylePrefs.update(context, isLandscape) { it.copy(autoHideAfter3s = false) } },
                             shape = RoundedCornerShape(10.dp),
                             color = if (!cfg.autoHideAfter3s) Color(0xFF10B981) else Color.White.copy(0.08f),
                             border = BorderStroke(0.8.dp, if (!cfg.autoHideAfter3s) Color(0xFF6EE7B7) else Color.White.copy(0.14f)),
@@ -3629,7 +4009,7 @@ internal fun SharedLiveChatStyleSheet(
                         items(LiveChatFontOption.entries) { opt ->
                             val sel = cfg.fontOption == opt
                             Surface(
-                                onClick = { LiveChatStylePrefs.update(context) { it.copy(fontOption = opt) } },
+                                onClick = { LiveChatStylePrefs.update(context, isLandscape) { it.copy(fontOption = opt) } },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (sel) Color(0xFF2563EB) else Color.White.copy(0.08f),
                                 border = BorderStroke(0.8.dp, if (sel) Color(0xFF93C5FD) else Color.White.copy(0.16f))
@@ -3655,7 +4035,7 @@ internal fun SharedLiveChatStyleSheet(
                         weightLabels.forEachIndexed { idx, lbl ->
                             val sel = cfg.fontWeightLevel == idx
                             Surface(
-                                onClick = { LiveChatStylePrefs.update(context) { it.copy(fontWeightLevel = idx) } },
+                                onClick = { LiveChatStylePrefs.update(context, isLandscape) { it.copy(fontWeightLevel = idx) } },
                                 shape = RoundedCornerShape(9.dp),
                                 color = if (sel) Color(0xFF7C3AED) else Color.White.copy(0.08f),
                                 border = BorderStroke(0.8.dp, if (sel) Color(0xFFC4B5FD) else Color.White.copy(0.14f)),
@@ -3668,7 +4048,7 @@ internal fun SharedLiveChatStyleSheet(
                         }
                     }
 
-                    // Font size + Box width sliders
+                    // Font size slider
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("حجم الخط", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
@@ -3676,7 +4056,7 @@ internal fun SharedLiveChatStyleSheet(
                         }
                         Slider(
                             value = cfg.fontSizeSp,
-                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(fontSizeSp = v) } },
+                            onValueChange = { v -> LiveChatStylePrefs.update(context, isLandscape) { it.copy(fontSizeSp = v) } },
                             valueRange = 9f..20f,
                             modifier = Modifier.fillMaxWidth().height(22.dp),
                             colors = SliderDefaults.colors(thumbColor = Color(0xFF60A5FA), activeTrackColor = Color(0xFF3B82F6), inactiveTrackColor = Color.White.copy(0.2f))
@@ -3694,7 +4074,7 @@ internal fun SharedLiveChatStyleSheet(
                                     .clip(CircleShape)
                                     .background(Color(argb.toInt()))
                                     .border(if (sel) 2.2.dp else 1.dp, if (sel) Color(0xFF60A5FA) else Color.White.copy(0.35f), CircleShape)
-                                    .clickable { LiveChatStylePrefs.update(context) { it.copy(textColorArgb = argb) } }
+                                    .clickable { LiveChatStylePrefs.update(context, isLandscape) { it.copy(textColorArgb = argb) } }
                             )
                         }
                     }
@@ -3705,7 +4085,7 @@ internal fun SharedLiveChatStyleSheet(
                         }
                         Slider(
                             value = cfg.textOpacity,
-                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(textOpacity = v) } },
+                            onValueChange = { v -> LiveChatStylePrefs.update(context, isLandscape) { it.copy(textOpacity = v) } },
                             valueRange = 0.35f..1.0f,
                             modifier = Modifier.fillMaxWidth().height(22.dp),
                             colors = SliderDefaults.colors(thumbColor = Color(0xFF60A5FA), activeTrackColor = Color(0xFF3B82F6), inactiveTrackColor = Color.White.copy(0.2f))
@@ -3723,7 +4103,7 @@ internal fun SharedLiveChatStyleSheet(
                                     .clip(CircleShape)
                                     .background(Color(argb.toInt()))
                                     .border(if (sel) 2.2.dp else 1.dp, if (sel) Color(0xFF60A5FA) else Color.White.copy(0.35f), CircleShape)
-                                    .clickable { LiveChatStylePrefs.update(context) { it.copy(bgColorArgb = argb) } }
+                                    .clickable { LiveChatStylePrefs.update(context, isLandscape) { it.copy(bgColorArgb = argb) } }
                             )
                         }
                     }
@@ -3734,34 +4114,48 @@ internal fun SharedLiveChatStyleSheet(
                         }
                         Slider(
                             value = cfg.bgOpacity,
-                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(bgOpacity = v) } },
+                            onValueChange = { v -> LiveChatStylePrefs.update(context, isLandscape) { it.copy(bgOpacity = v) } },
                             valueRange = 0.0f..0.90f,
                             modifier = Modifier.fillMaxWidth().height(22.dp),
                             colors = SliderDefaults.colors(thumbColor = Color(0xFF34D399), activeTrackColor = Color(0xFF10B981), inactiveTrackColor = Color.White.copy(0.2f))
                         )
                     }
 
-                    // Box width slider + Avatars toggle
+                    // Box width & height sliders (also resizable via direct drag on bottom & sides!)
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("عرض مربع الدردشة", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
                             Text("${cfg.boxWidthDp.roundToInt()} dp", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF93C5FD), fontFamily = TajawalFontFamily)
                         }
                         Slider(
-                            value = cfg.boxWidthDp,
-                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(boxWidthDp = v) } },
-                            valueRange = 170f..340f,
+                            value = cfg.boxWidthDp.coerceIn(150f, 440f),
+                            onValueChange = { v -> LiveChatStylePrefs.update(context, isLandscape) { it.copy(boxWidthDp = v) } },
+                            valueRange = 150f..440f,
                             modifier = Modifier.fillMaxWidth().height(22.dp),
                             colors = SliderDefaults.colors(thumbColor = Color(0xFF60A5FA), activeTrackColor = Color(0xFF3B82F6), inactiveTrackColor = Color.White.copy(0.2f))
                         )
                     }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("ارتفاع مربع الدردشة", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
+                            Text("${cfg.boxHeightDp.roundToInt()} dp", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF34D399), fontFamily = TajawalFontFamily)
+                        }
+                        Slider(
+                            value = cfg.boxHeightDp.coerceIn(88f, 420f),
+                            onValueChange = { v -> LiveChatStylePrefs.update(context, isLandscape) { it.copy(boxHeightDp = v) } },
+                            valueRange = 88f..420f,
+                            modifier = Modifier.fillMaxWidth().height(22.dp),
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFF34D399), activeTrackColor = Color(0xFF10B981), inactiveTrackColor = Color.White.copy(0.2f))
+                        )
+                    }
 
+                    // Toggle avatars + Copy from other orientation
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Surface(
-                            onClick = { LiveChatStylePrefs.update(context) { it.copy(showAvatars = !it.showAvatars) } },
+                            onClick = { LiveChatStylePrefs.update(context, isLandscape) { it.copy(showAvatars = !it.showAvatars) } },
                             shape = RoundedCornerShape(9.dp),
                             color = if (cfg.showAvatars) Color(0xFF2563EB).copy(0.75f) else Color.White.copy(0.08f),
                             modifier = Modifier.weight(1f).height(30.dp)
@@ -3771,17 +4165,40 @@ internal fun SharedLiveChatStyleSheet(
                             }
                         }
                         Surface(
-                            onClick = { LiveChatStylePrefs.resetPosition(context, isLandscape) },
+                            onClick = { LiveChatStylePrefs.copyFromOtherOrientation(context, targetIsLandscape = isLandscape) },
                             shape = RoundedCornerShape(9.dp),
-                            color = Color.White.copy(0.10f),
-                            modifier = Modifier.weight(1f).height(30.dp)
+                            color = Color(0xFF7C3AED).copy(0.45f),
+                            modifier = Modifier.weight(1.25f).height(30.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text("إعادة موقع المربع", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
+                                Text(
+                                    text = if (isLandscape) "نسخ تنسيق العمودي" else "نسخ تنسيق الأفقي",
+                                    fontSize = 8.8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    fontFamily = TajawalFontFamily
+                                )
+                            }
+                        }
+                    }
+
+                    // Reset Size & Position + Reset Defaults (for THIS orientation only!)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            onClick = { LiveChatStylePrefs.resetSizeAndPosition(context, isLandscape) },
+                            shape = RoundedCornerShape(9.dp),
+                            color = Color.White.copy(0.11f),
+                            modifier = Modifier.weight(1.3f).height(30.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("إعادة الحجم والموقع", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
                             }
                         }
                         Surface(
-                            onClick = { LiveChatStylePrefs.resetDefaults(context) },
+                            onClick = { LiveChatStylePrefs.resetDefaults(context, isLandscape) },
                             shape = RoundedCornerShape(9.dp),
                             color = Color(0xFFDC2626).copy(0.35f),
                             modifier = Modifier.weight(0.9f).height(30.dp)
@@ -4995,8 +5412,18 @@ internal fun SharedFullscreenLandscapeShell(
     val selectedQualityState = rememberUpdatedState(selectedQuality)
     val onSelectQualityState = rememberUpdatedState(onSelectQuality)
 
-    // Re-assert edge-to-edge immersive flags after orientation finishes rotating
+    // Reload independent HUD preferences & re-assert edge-to-edge immersive flags when rotating Portrait <-> Landscape
     LaunchedEffect(isPortraitLiveMode) {
+        showSeekBarPref = FullscreenHudPrefs.showSeekBar(context, isPortrait = isPortraitLiveMode)
+        showVoiceHud = FullscreenHudPrefs.showVoice(context, isPortrait = isPortraitLiveMode)
+        showCameraHud = FullscreenHudPrefs.showCamera(context, isPortrait = isPortraitLiveMode)
+        showChatHud = FullscreenHudPrefs.showChat(context, isPortrait = isPortraitLiveMode)
+        showMembersChip = FullscreenHudPrefs.showMembersChip(context, isPortrait = isPortraitLiveMode)
+        cameraHudAlpha = FullscreenHudPrefs.cameraAlpha(context, isPortrait = isPortraitLiveMode)
+        cameraSizeMode = FullscreenHudPrefs.cameraSizeMode(context, isPortrait = isPortraitLiveMode)
+        cameraLayoutMode = FullscreenHudPrefs.cameraLayoutMode(context, isPortrait = isPortraitLiveMode)
+        voiceHudAlpha = FullscreenHudPrefs.voiceAlpha(context, isPortrait = isPortraitLiveMode)
+
         val activity = findHostActivityForFullscreen(context)
         delay(150L)
         configureImmersiveFullscreenWindow(activity?.window, enable = true, isDialogWindow = false)
@@ -5049,23 +5476,23 @@ internal fun SharedFullscreenLandscapeShell(
                     cameraSizeMode = cameraSizeMode,
                     onCameraSizeChange = { m ->
                         cameraSizeMode = m
-                        FullscreenHudPrefs.setCameraSizeMode(context, m)
+                        FullscreenHudPrefs.setCameraSizeMode(context, m, isPortrait = true)
                     },
                     cameraLayoutMode = cameraLayoutMode,
                     onCameraLayoutChange = { m ->
                         cameraLayoutMode = m
-                        FullscreenHudPrefs.setCameraLayoutMode(context, m)
+                        FullscreenHudPrefs.setCameraLayoutMode(context, m, isPortrait = true)
                     },
                     cameraHudAlpha = cameraHudAlpha,
                     onCameraAlphaChange = { a ->
                         cameraHudAlpha = a
-                        FullscreenHudPrefs.setCameraAlpha(context, a)
+                        FullscreenHudPrefs.setCameraAlpha(context, a, isPortrait = true)
                     },
                     showSeekBarPref = showSeekBarPref,
                     onToggleSeekBarPref = {
                         val next = !showSeekBarPref
                         showSeekBarPref = next
-                        FullscreenHudPrefs.setShowSeekBar(context, next)
+                        FullscreenHudPrefs.setShowSeekBar(context, next, isPortrait = true)
                     },
                     onToggleFillScreen = { onToggleFillScreenState.value() },
                     onRotateToLandscape = {
@@ -5247,7 +5674,7 @@ internal fun SharedFullscreenLandscapeShell(
                         )
                     }
 
-                    // 1c. Smooth vertical edge drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek / center hearts)
+                    // 1c. Smooth vertical edge drag gestures: RIGHT = Volume, LEFT = Brightness (+ double-tap -10s/+10s seek / center hearts / long-press message composer)
                     FullscreenEdgeGestureOverlay(
                         mediaVolume = mediaVolumeState.value,
                         onMediaVolumeChange = onMediaVolumeChangeState.value,
@@ -5260,6 +5687,16 @@ internal fun SharedFullscreenLandscapeShell(
                         onSeekTo = onSeekToState.value,
                         onDoubleTapCenter = if (interceptMediaTaps) { xFrac, yFrac ->
                             emitRoomHeart(xFrac, yFrac, 2)
+                        } else null,
+                        onLongPress = if (interceptMediaTaps && onSendMessageState.value != null) {
+                            {
+                                showSettingsPopover = false
+                                showMembersPopover = false
+                                showGamesPopover = false
+                                showSearchPanel = false
+                                showChatStyleSheet = false
+                                showFloatingComposer = true
+                            }
                         } else null,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -5960,22 +6397,22 @@ internal fun SharedFullscreenLandscapeShell(
                                     ) {
                                         val hudToggles = listOf(
                                             Triple("المتكلمين", showVoiceHud) {
-                                                val next = !showVoiceHud; showVoiceHud = next; FullscreenHudPrefs.setShowVoice(context, next)
+                                                val next = !showVoiceHud; showVoiceHud = next; FullscreenHudPrefs.setShowVoice(context, next, isPortrait = false)
                                             },
                                             Triple("الكاميرات", showCameraHud) {
-                                                val next = !showCameraHud; showCameraHud = next; FullscreenHudPrefs.setShowCamera(context, next)
+                                                val next = !showCameraHud; showCameraHud = next; FullscreenHudPrefs.setShowCamera(context, next, isPortrait = false)
                                             },
                                             Triple("الرسائل", showChatHud) {
-                                                val next = !showChatHud; showChatHud = next; FullscreenHudPrefs.setShowChat(context, next)
+                                                val next = !showChatHud; showChatHud = next; FullscreenHudPrefs.setShowChat(context, next, isPortrait = false)
                                             },
                                             Triple("الأعضاء", showMembersChip) {
-                                                val next = !showMembersChip; showMembersChip = next; FullscreenHudPrefs.setShowMembersChip(context, next)
+                                                val next = !showMembersChip; showMembersChip = next; FullscreenHudPrefs.setShowMembersChip(context, next, isPortrait = false)
                                                 if (!next) showMembersPopover = false
                                             },
                                             Triple("التقديم", showSeekBarPref) {
                                                 val next = !showSeekBarPref
                                                 showSeekBarPref = next
-                                                FullscreenHudPrefs.setShowSeekBar(context, next)
+                                                FullscreenHudPrefs.setShowSeekBar(context, next, isPortrait = false)
                                                 if (next) {
                                                     showBottomSeekBar = true
                                                     resetSeekAutoHideTimer()
@@ -6051,7 +6488,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                 resetAutoHideTimer()
                                                 val c = v.coerceIn(0.25f, 1.0f)
                                                 cameraHudAlpha = c
-                                                FullscreenHudPrefs.setCameraAlpha(context, c)
+                                                FullscreenHudPrefs.setCameraAlpha(context, c, isPortrait = false)
                                             },
                                             valueRange = 0.25f..1.0f,
                                             modifier = Modifier.fillMaxWidth().height(20.dp),
@@ -6086,7 +6523,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                     onClick = {
                                                         resetAutoHideTimer()
                                                         cameraSizeMode = mode
-                                                        FullscreenHudPrefs.setCameraSizeMode(context, mode)
+                                                        FullscreenHudPrefs.setCameraSizeMode(context, mode, isPortrait = false)
                                                     },
                                                     shape = RoundedCornerShape(8.dp),
                                                     color = if (sel) Color(0xFF2563EB).copy(alpha = 0.85f) else Color.White.copy(alpha = 0.08f),
@@ -6135,7 +6572,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                     onClick = {
                                                         resetAutoHideTimer()
                                                         cameraLayoutMode = mode
-                                                        FullscreenHudPrefs.setCameraLayoutMode(context, mode)
+                                                        FullscreenHudPrefs.setCameraLayoutMode(context, mode, isPortrait = false)
                                                     },
                                                     shape = RoundedCornerShape(8.dp),
                                                     color = if (sel) Color(0xFF7C3AED).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.08f),
@@ -6184,7 +6621,7 @@ internal fun SharedFullscreenLandscapeShell(
                                                 resetAutoHideTimer()
                                                 val c = v.coerceIn(0.25f, 1.0f)
                                                 voiceHudAlpha = c
-                                                FullscreenHudPrefs.setVoiceAlpha(context, c)
+                                                FullscreenHudPrefs.setVoiceAlpha(context, c, isPortrait = false)
                                             },
                                             valueRange = 0.25f..1.0f,
                                             modifier = Modifier.fillMaxWidth().height(20.dp),
@@ -7195,6 +7632,7 @@ internal fun FullscreenEdgeGestureOverlay(
     durationSec: Float = 0f,
     onSeekTo: ((Float) -> Unit)? = null,
     onDoubleTapCenter: ((xFrac: Float, yFrac: Float) -> Unit)? = null,
+    onLongPress: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -7213,6 +7651,7 @@ internal fun FullscreenEdgeGestureOverlay(
     val durationState = rememberUpdatedState(durationSec)
     val onSeekToState = rememberUpdatedState(onSeekTo)
     val onDoubleTapCenterState = rememberUpdatedState(onDoubleTapCenter)
+    val onLongPressState = rememberUpdatedState(onLongPress)
 
     var overlayKind by remember { mutableStateOf<String?>(null) } // "VOLUME" | "BRIGHTNESS"
     var overlayValue by remember { mutableFloatStateOf(0.5f) }
@@ -7288,19 +7727,42 @@ internal fun FullscreenEdgeGestureOverlay(
 
                         val touchSlop = viewConfig.touchSlop * 1.15f
                         val dragRangePx = (heightPx * 0.62f).coerceAtLeast(180f)
+                        val downAtMs = System.currentTimeMillis()
+                        val lpTimeoutMs = viewConfig.longPressTimeoutMillis.coerceIn(380L, 680L)
                         var totalDx = 0f
                         var totalDy = 0f
                         var activeDrag = false
+                        var longPressFired = false
                         var startVal = 0f
                         var draggedKind = if (isInRightStrip) "VOLUME" else "BRIGHTNESS"
                         var lastEventUp = false
 
                         while (true) {
-                            val event = awaitPointerEvent()
+                            val canWaitLongPress = !activeDrag && !longPressFired &&
+                                onLongPressState.value != null && !edgeOnlyState.value &&
+                                abs(totalDx) < touchSlop && abs(totalDy) < touchSlop
+                            val event = if (canWaitLongPress) {
+                                val remainMs = (lpTimeoutMs - (System.currentTimeMillis() - downAtMs)).coerceAtLeast(1L)
+                                val nextEv = withTimeoutOrNull(remainMs) { awaitPointerEvent() }
+                                if (nextEv == null) {
+                                    longPressFired = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onLongPressState.value?.invoke()
+                                    continue
+                                }
+                                nextEv
+                            } else {
+                                awaitPointerEvent()
+                            }
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) {
+                                if (longPressFired) change.consume()
                                 lastEventUp = true
                                 break
+                            }
+                            if (longPressFired) {
+                                change.consume()
+                                continue
                             }
                             if (change.isConsumed && !activeDrag) break
                             val delta = change.positionChange()
@@ -7341,7 +7803,7 @@ internal fun FullscreenEdgeGestureOverlay(
                         if (activeDrag) {
                             isDraggingNow = false
                             dismissNonce++
-                        } else if (lastEventUp && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) {
+                        } else if (!longPressFired && lastEventUp && abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) {
                             val canSeekNow = canDoubleTapSeekState.value && onSeekToState.value != null && durationState.value > 1.5f
                             val tapSide = when {
                                 canSeekNow && x < widthPx * 0.34f -> -1
@@ -8108,56 +8570,42 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
 
                 FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(top = 0.dp, bottom = bottomChromeOffsetDp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        PortraitMediaStage(
-                            modifier = Modifier.fillMaxWidth().weight(1.05f),
-                            cornerRadius = 0.dp
-                        )
-                        if (activeCameraUsers.isNotEmpty()) {
-                            LazyRow(
-                                modifier = Modifier.fillMaxWidth().height(102.dp).padding(horizontal = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                items(activeCameraUsers, key = { it.id }) { u ->
+                    // Default Portrait Live-Broadcast Mode:
+                    // Video fills upper stage cleanly; cameras sit INSIDE bottom edge of video (4 comfortably -> shrink for 5..8+);
+                    // Chat is rendered in SharedDraggableLiveChatBox below (movable + bottom/side resizable, safely above gamepad!).
+                    var videoBoxW by remember { mutableIntStateOf(0) }
+                    var videoBoxH by remember { mutableIntStateOf(0) }
+                    val videoHeightFraction = if (persistentOverlay != null) 0.42f else 0.56f
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .fillMaxHeight(videoHeightFraction)
+                                .onSizeChanged { s ->
+                                    videoBoxW = s.width
+                                    videoBoxH = s.height
+                                }
+                        ) {
+                            PortraitMediaStage(
+                                modifier = Modifier.fillMaxSize(),
+                                cornerRadius = 0.dp
+                            )
+                            if (activeCameraUsers.isNotEmpty() && !showAnySheet) {
+                                SharedPortraitDraggableCameraTray(
+                                    activeCameraUsers = activeCameraUsers,
+                                    rootWidthPx = if (videoBoxW > 0) videoBoxW else rootW,
+                                    rootHeightPx = if (videoBoxH > 0) videoBoxH else (rootH * videoHeightFraction).roundToInt(),
+                                    defaultBottomOffsetDp = 10.dp
+                                ) { u, isCompact, tileW, tileH ->
                                     PortraitCamCard(
                                         user = u,
                                         isHero = heroCamUser?.id == u.id,
-                                        compact = true,
-                                        cornerRadius = 10.dp,
-                                        modifier = Modifier.size(width = 76.dp, height = 102.dp)
+                                        compact = isCompact,
+                                        cornerRadius = 9.dp,
+                                        modifier = Modifier.size(width = tileW, height = tileH)
                                     )
                                 }
-                            }
-                        }
-                        // Translucent live chat stream with Avatar + Name + Message Text
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth().weight(0.95f).padding(horizontal = 8.dp),
-                            reverseLayout = true,
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            val recent = chatMessages.takeLast(36).reversed()
-                            items(recent, key = { it.id }) { msg ->
-                                val senderRec = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
-                                val avatarModel = remember(senderRec?.id, senderRec?.avatarUrl, msg.sender) {
-                                    CloudflareClient.resolveAvatarModel(
-                                        context,
-                                        senderRec?.avatarUrl.orEmpty(),
-                                        senderRec?.id ?: msg.sender,
-                                        msg.sender
-                                    )
-                                }
-                                PortraitLiveChatBubble(
-                                    senderName = msg.sender,
-                                    senderAvatarModel = avatarModel,
-                                    avatarColor = msg.avatarColor,
-                                    text = msg.text,
-                                    modifier = Modifier.widthIn(max = 310.dp)
-                                )
                             }
                         }
                     }
@@ -8564,8 +9012,8 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
             }
 
-            // 2d. Borderless, lightly-shaded, freely draggable live chat box (always clear of gamepad buttons!)
-            val showFloatingChatBubbles = portraitLayoutMode != FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT && !showAnySheet
+            // 2d. Borderless, lightly-shaded, freely movable & resizable live chat box across ALL Portrait modes (always clear of gamepad buttons!)
+            val showFloatingChatBubbles = !showAnySheet
             val floatingChatBottomDp = if (persistentOverlay != null) bottomChromeOffsetDp + 206.dp else chatOverlayBottomDp
             if (showFloatingChatBubbles) {
                 SharedDraggableLiveChatBox(
@@ -8577,6 +9025,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                     rootHeightPx = rootH,
                     defaultTopReserveDp = topCutoutDp + 44.dp,
                     defaultBottomReserveDp = floatingChatBottomDp,
+                    showEmptyHint = portraitLayoutMode == FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT,
                     onOpenSettings = {
                         showPortraitSettings = false
                         showPortraitMembers = false
