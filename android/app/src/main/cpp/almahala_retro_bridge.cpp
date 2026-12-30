@@ -87,6 +87,7 @@ static bool g_game_loaded = false;
 static std::string g_system_directory;
 static std::string g_save_directory;
 static std::string g_last_error;
+static void set_error(const std::string &message);
 
 static retro_init_t g_retro_init = nullptr;
 static retro_deinit_t g_retro_deinit = nullptr;
@@ -101,6 +102,7 @@ static retro_unserialize_t g_retro_unserialize = nullptr;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 static bool g_is_genesis_core = false;
 static bool g_is_psp_core = false;
+static bool g_is_play_ps2_core = false;
 static float g_core_aspect_ratio = 0.0f;
 static unsigned g_hw_expected_w = 0;
 static unsigned g_hw_expected_h = 0;
@@ -118,6 +120,11 @@ static int resolve_effective_psp_scale() {
     if (explicitScale >= 1 && explicitScale <= 4) return explicitScale;
     const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
     return (qm >= 2) ? 3 : ((qm == 1) ? 2 : 1);
+}
+
+static int resolve_effective_play_scale() {
+    const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
+    return (qm >= 1) ? 2 : 1;
 }
 
 static const char *psp_resolution_str(int scale) {
@@ -348,6 +355,10 @@ static void hw_compute_desired_fbo_size(unsigned reqW, unsigned reqH, unsigned &
         const unsigned pspH = (qm >= 2) ? 816u : ((qm == 1) ? 544u : 272u);
         targetW = std::max(targetW, pspW);
         targetH = std::max(targetH, pspH);
+    } else if (g_is_play_ps2_core) {
+        const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
+        targetW = std::max(targetW, 640u * playScale);
+        targetH = std::max(targetH, 512u * playScale); // Fits both NTSC 640x448 and PAL 640x512 (PES 2010)
     }
     GLint maxTex = 2048;
     GLint maxRb = 2048;
@@ -576,12 +587,15 @@ static bool hw_ensure_egl_context() {
         EGLint ctxClientVer = wantGles3 ? 3 : 2;
         EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, ctxClientVer, EGL_NONE };
         g_egl_context = eglCreateContext(g_egl_display, g_egl_config, EGL_NO_CONTEXT, ctxAttribs);
-        if (g_egl_context == EGL_NO_CONTEXT && ctxClientVer == 3) {
+        if (g_egl_context == EGL_NO_CONTEXT && ctxClientVer == 3 && !g_is_play_ps2_core) {
             ctxAttribs[1] = 2;
             g_egl_context = eglCreateContext(g_egl_display, g_egl_config, EGL_NO_CONTEXT, ctxAttribs);
         }
         if (g_egl_context == EGL_NO_CONTEXT) {
-            LOGE("eglCreateContext failed: 0x%x", eglGetError());
+            if (g_is_play_ps2_core && ctxClientVer == 3) {
+                set_error("محاكي PS2 (Play!) يتطلب دعم OpenGL ES 3.0 على هذا الجهاز");
+            }
+            LOGE("eglCreateContext failed: 0x%x (wantVer=%d play=%d)", eglGetError(), ctxClientVer, g_is_play_ps2_core ? 1 : 0);
             return false;
         }
         g_egl_context_version = ctxAttribs[1];
@@ -1527,10 +1541,9 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "auto";
                 return true;
             }
-            // Play! PS2 options (HLE BIOS-free PS2)
+            // Play! PS2 options (HLE BIOS-free PS2 — cap at 2x to keep heavy titles like PES 2010 responsive)
             if (strcmp(var->key, "play_res_multi") == 0) {
-                const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
-                var->value = (qm >= 2) ? "3" : ((qm == 1) ? "2" : "1");
+                var->value = (resolve_effective_play_scale() >= 2) ? "2" : "1";
                 return true;
             }
             if (strcmp(var->key, "play_bilinear_filtering") == 0) {
@@ -1861,11 +1874,16 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_core_initialized = true;
     g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
     g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
+    g_is_play_ps2_core = (cp.find("play_libretro") != std::string::npos);
     g_core_aspect_ratio = g_is_psp_core ? (480.0f / 272.0f) : 0.0f;
     if (g_is_psp_core) {
         const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
         g_hw_expected_w = 480u * pScale;
         g_hw_expected_h = 272u * pScale;
+    } else if (g_is_play_ps2_core) {
+        const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
+        g_hw_expected_w = 640u * playScale;
+        g_hw_expected_h = 512u * playScale;
     } else {
         g_hw_expected_w = 0u;
         g_hw_expected_h = 0u;
@@ -1885,7 +1903,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         g_mirror_h = 0;
     }
     g_last_error.clear();
-    LOGI("Core initialized: %s (genesis=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0);
+    LOGI("Core initialized: %s (genesis=%d psp=%d play_ps2=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0, g_is_psp_core ? 1 : 0, g_is_play_ps2_core ? 1 : 0);
     (void)g_get_av_info;
     return JNI_TRUE;
 }
@@ -1997,6 +2015,7 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_core_initialized = false;
         g_is_genesis_core = false;
         g_is_psp_core = false;
+        g_is_play_ps2_core = false;
         g_core_fps.store(60.0, std::memory_order_relaxed);
         g_core_aspect_ratio = 0.0f;
         g_hw_expected_w = 0;
@@ -2174,6 +2193,10 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
         const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
         g_hw_expected_w = 480u * pScale;
         g_hw_expected_h = 272u * pScale;
+    } else if (g_is_play_ps2_core) {
+        const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
+        g_hw_expected_w = 640u * playScale;
+        g_hw_expected_h = 512u * playScale;
     }
     g_core_vars_updated.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_window_mutex);

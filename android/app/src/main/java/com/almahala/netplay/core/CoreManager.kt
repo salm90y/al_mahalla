@@ -117,26 +117,81 @@ class CoreManager(private val context: Context) {
                         return@use "ps1"
                     }
 
-                    // Check ISO-9660 Primary Volume Descriptor for PS1 / PS2 / PSP / Dreamcast
-                    for (off in longArrayOf(0x8008L, 0x9320L)) {
-                        if (len > off + 32L) {
-                            raf.seek(off)
-                            val pvd = ByteArray(32)
-                            raf.readFully(pvd)
-                            val pvdStr = String(pvd, Charsets.ISO_8859_1).uppercase()
-                            if (pvdStr.contains("PLAYSTATION 2") || pvdStr.contains("BOOT2")) {
-                                return@use "ps2"
+                    // Inspect ISO-9660 Primary Volume Descriptor + Root Directory SYSTEM.CNF
+                    // Note: Retail PS2 DVDs ALSO put "PLAYSTATION" (without "2") at 0x8008!
+                    // The reliable discriminator is SYSTEM.CNF: BOOT2 -> PS2, BOOT -> PS1.
+                    var sawPlaystationPvd = false
+                    if (len > 0x8800L) {
+                        val pvd = ByteArray(2048)
+                        raf.seek(0x8000L)
+                        raf.readFully(pvd)
+                        val isIso9660 = pvd[0].toInt() == 1 &&
+                            pvd[1] == 'C'.code.toByte() && pvd[2] == 'D'.code.toByte() &&
+                            pvd[3] == '0'.code.toByte() && pvd[4] == '0'.code.toByte() &&
+                            pvd[5] == '1'.code.toByte() && pvd[6].toInt() == 1
+                        if (isIso9660) {
+                            val sysId = String(pvd, 8, 32, Charsets.ISO_8859_1).uppercase()
+                            if (sysId.contains("PLAYSTATION 2")) return@use "ps2"
+                            if (sysId.contains("PSP GAME")) return@use "psp"
+                            if (sysId.contains("SEGA SEGAKATANA") || sysId.contains("DREAMCAST")) return@use "dreamcast"
+                            if (sysId.contains("PLAYSTATION")) sawPlaystationPvd = true
+
+                            fun le32(buf: ByteArray, off: Int): Long {
+                                return (buf[off].toLong() and 0xFFL) or
+                                    ((buf[off + 1].toLong() and 0xFFL) shl 8) or
+                                    ((buf[off + 2].toLong() and 0xFFL) shl 16) or
+                                    ((buf[off + 3].toLong() and 0xFFL) shl 24)
                             }
-                            if (pvdStr.contains("PSP GAME")) {
-                                return@use "psp"
-                            }
-                            if (pvdStr.contains("SEGA SEGAKATANA") || pvdStr.contains("DREAMCAST")) {
-                                return@use "dreamcast"
-                            }
-                            if (pvdStr.contains("PLAYSTATION")) {
-                                return@use "ps1"
+                            val rootLba = le32(pvd, 156 + 2)
+                            val rootSize = le32(pvd, 156 + 10).coerceIn(0L, 256L * 1024L)
+                            if (rootLba > 0L && rootSize >= 34L && rootLba * 2048L + rootSize <= len) {
+                                val rootBuf = ByteArray(rootSize.toInt())
+                                raf.seek(rootLba * 2048L)
+                                raf.readFully(rootBuf)
+                                var pos = 0
+                                while (pos + 33 < rootBuf.size) {
+                                    val recLen = rootBuf[pos].toInt() and 0xFF
+                                    if (recLen == 0) {
+                                        // Advance to next 2048-byte sector boundary
+                                        val nextSector = ((pos / 2048) + 1) * 2048
+                                        if (nextSector <= pos || nextSector >= rootBuf.size) break
+                                        pos = nextSector
+                                        continue
+                                    }
+                                    if (pos + recLen > rootBuf.size) break
+                                    val nameLen = rootBuf[pos + 32].toInt() and 0xFF
+                                    if (nameLen > 0 && pos + 33 + nameLen <= rootBuf.size) {
+                                        val name = String(rootBuf, pos + 33, nameLen, Charsets.ISO_8859_1).uppercase()
+                                        if (name.startsWith("SYSTEM.CNF")) {
+                                            val cnfLba = le32(rootBuf, pos + 2)
+                                            val cnfSize = le32(rootBuf, pos + 10).coerceIn(1L, 4096L)
+                                            if (cnfLba > 0L && cnfLba * 2048L + cnfSize <= len) {
+                                                val cnfBytes = ByteArray(cnfSize.toInt())
+                                                raf.seek(cnfLba * 2048L)
+                                                raf.readFully(cnfBytes)
+                                                val cnfStr = String(cnfBytes, Charsets.ISO_8859_1).uppercase()
+                                                if (cnfStr.contains("BOOT2")) return@use "ps2"
+                                                if (cnfStr.contains("BOOT") && cnfStr.contains("CDROM")) return@use "ps1"
+                                            }
+                                            break
+                                        }
+                                    }
+                                    pos += recLen
+                                }
                             }
                         }
+                    }
+
+                    // Fallback raw-sector PVD check (e.g. Mode2/2352 images)
+                    if (!sawPlaystationPvd && len > 0x9320L + 32L) {
+                        raf.seek(0x9320L)
+                        val pvd = ByteArray(32)
+                        raf.readFully(pvd)
+                        val pvdStr = String(pvd, Charsets.ISO_8859_1).uppercase()
+                        if (pvdStr.contains("PLAYSTATION 2") || pvdStr.contains("BOOT2")) return@use "ps2"
+                        if (pvdStr.contains("PSP GAME")) return@use "psp"
+                        if (pvdStr.contains("SEGA SEGAKATANA") || pvdStr.contains("DREAMCAST")) return@use "dreamcast"
+                        if (pvdStr.contains("PLAYSTATION")) sawPlaystationPvd = true
                     }
 
                     // ELF executable magic (\x7FELF) is commonly a PS2 homebrew/game image
@@ -146,9 +201,13 @@ class CoreManager(private val context: Context) {
                         return@use "ps2"
                     }
 
-                    // Large PS2 DVD ISO (> 800 MB) without PS1/PSP header
-                    if (ext == "iso" && len > 800L * 1024L * 1024L) {
+                    // Large PS2 DVD ISO (> 730 MB) — exceeds physical PS1 CD capacity
+                    if (ext == "iso" && len > 730L * 1024L * 1024L) {
                         return@use "ps2"
+                    }
+
+                    if (sawPlaystationPvd) {
+                        return@use if (len > 730L * 1024L * 1024L) "ps2" else "ps1"
                     }
 
                     // Ambiguous .bin <= 16 MB without CD sync pattern is almost certainly a cartridge ROM (Sega Genesis)
@@ -209,6 +268,10 @@ class CoreManager(private val context: Context) {
         }
         prepareEmulatorAccessories(cleanEmuId, systemDir, saveDir, onStatus)
         val abi = selectSupportedAbi()
+        if ((cleanEmuId == "ps2" || cleanEmuId == "play") && abi != "arm64-v8a" && abi != "x86_64") {
+            lastUserError = "محاكي PS2 (Play!) يتطلب هاتفاً بنظام 64-بت (arm64-v8a)"
+            return false
+        }
         val coreDir = File(context.filesDir, "cores")
         if (!coreDir.exists() && !coreDir.mkdirs()) {
             lastUserError = "تعذر إنشاء مجلد المحركات"
@@ -440,14 +503,16 @@ private fun selectSupportedAbi(): String {
         val file = File(romPath)
         val ext = file.extension.lowercase()
         val detectedEmuId = if (file.isFile && file.length() >= 512L) detectRomPlatformFromHeader(file) else null
-        val shouldSwitchCore = detectedEmuId != null && detectedEmuId != requestedEmuId &&
+        // Never silently downgrade an explicitly declared PS2 game to PS1 unless file is genuinely small CD-sized (<730MB)
+        val allowAutoSwitch = !(requestedEmuId == "ps2" && detectedEmuId == "ps1" && file.length() > 730L * 1024L * 1024L)
+        val shouldSwitchCore = allowAutoSwitch && detectedEmuId != null && detectedEmuId != requestedEmuId &&
             (ext == "bin" || ext == "img" || ext == "iso" || ext == "elf" ||
                 ext in GENESIS_EXTS || ext in SNES_EXTS || ext in NES_EXTS ||
                 ext in GBA_EXTS || ext in GBC_EXTS || ext in N64_EXTS ||
                 ext in NDS_EXTS || ext in DREAMCAST_EXTS || ext in PS2_EXTS)
-        val cleanEmuId = if (shouldSwitchCore) detectedEmuId!! else requestedEmuId
-        val effectiveCoreUrl = if (cleanEmuId == requestedEmuId) customCoreUrl else ""
-        val effectiveCoreFileName = if (cleanEmuId == requestedEmuId && coreFileName.isNotBlank()) coreFileName else defaultCoreFileFor(cleanEmuId)
+        var cleanEmuId = if (shouldSwitchCore) detectedEmuId!! else requestedEmuId
+        var effectiveCoreUrl = if (cleanEmuId == requestedEmuId) customCoreUrl else ""
+        var effectiveCoreFileName = if (cleanEmuId == requestedEmuId && coreFileName.isNotBlank()) coreFileName else defaultCoreFileFor(cleanEmuId)
 
         if (shouldSwitchCore) {
             Log.i(tag, "Auto-switched ROM platform: $requestedEmuId -> $cleanEmuId for ${file.name}")
@@ -459,33 +524,28 @@ private fun selectSupportedAbi(): String {
             onStatus?.invoke("جاري تهيئة المحرك...")
         }
 
-        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(effectiveCoreUrl, cleanEmuId, effectiveCoreFileName, onStatus)) {
-            return false
-        }
-        val minBytes = if (cleanEmuId == "ps1") 2048L else 512L
+        val minBytes = if (cleanEmuId == "ps1" || cleanEmuId == "ps2") 2048L else 512L
         if (!file.isFile || file.length() < minBytes) {
             lastUserError = "ملف اللعبة غير صالح أو ناقص"
             return false
         }
-        val actualPath = if (cleanEmuId == "ps1") {
-            when (ext) {
-                "zip" -> {
-                    resolvePlayablePs1PathFromZip(file, onStatus) ?: run {
-                        if (lastUserError.isBlank()) lastUserError = "لم يتم العثور على ملف تشغيل PS1 صالح داخل الأرشيف المضغوط"
-                        return false
-                    }
+
+        // Resolve playable disc path BEFORE loading core so extracted ZIP contents can confirm PS1 vs PS2 accurately!
+        var actualPath = when (cleanEmuId) {
+            "ps1" -> when (ext) {
+                "zip" -> resolvePlayableDiscPathFromZip(
+                    file,
+                    priorityExts = listOf("m3u", "cue", "ccd", "chd", "pbp", "iso"),
+                    onStatus = onStatus
+                ) ?: run {
+                    if (lastUserError.isBlank()) lastUserError = "لم يتم العثور على ملف تشغيل PS1 صالح داخل الأرشيف المضغوط"
+                    return false
                 }
                 "img", "bin" -> {
                     val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
                     if (!cue.isFile || cue.length() == 0L) {
-                        if (createCueForRawPs1Image(file, cue)) {
-                            cue.absolutePath
-                        } else {
-                            file.absolutePath
-                        }
-                    } else {
-                        cue.absolutePath
-                    }
+                        if (createCueForRawPs1Image(file, cue)) cue.absolutePath else file.absolutePath
+                    } else cue.absolutePath
                 }
                 "cue", "ccd", "iso", "chd", "pbp", "m3u" -> file.absolutePath
                 else -> {
@@ -493,8 +553,56 @@ private fun selectSupportedAbi(): String {
                     return false
                 }
             }
-        } else {
-            file.absolutePath
+            "ps2" -> when (ext) {
+                "zip" -> resolvePlayableDiscPathFromZip(
+                    file,
+                    priorityExts = listOf("iso", "chd", "cso", "isz", "cue", "elf"),
+                    onStatus = onStatus
+                ) ?: run {
+                    if (lastUserError.isBlank()) lastUserError = "لم يتم العثور على ملف تشغيل PS2 صالح (ISO / CHD / CSO / ISZ / CUE / ELF) داخل الأرشيف المضغوط"
+                    return false
+                }
+                "bin", "img" -> {
+                    val cue = File(file.parentFile, file.nameWithoutExtension + ".cue")
+                    if (!cue.isFile || cue.length() == 0L) {
+                        if (createCueForRawPs1Image(file, cue)) {
+                            cue.absolutePath
+                        } else {
+                            lastUserError = "ملف BIN/IMG بدون ملف CUE غير مدعوم مباشرة في محاكي PS2 — يُنصح بصيغة ISO أو CHD أو CSO"
+                            return false
+                        }
+                    } else cue.absolutePath
+                }
+                "zso" -> {
+                    lastUserError = "صيغة ZSO غير مدعومة في محاكي Play! — حوّل اللعبة إلى ISO أو CHD أو CSO"
+                    return false
+                }
+                "elf", "iso", "cso", "isz", "cue", "chd" -> file.absolutePath
+                else -> {
+                    lastUserError = "صيغة PS2 غير مدعومة في محاكي Play!: .$ext (المدعوم: ISO, CHD, CSO, ISZ, CUE, ELF)"
+                    return false
+                }
+            }
+            else -> file.absolutePath
+        }
+
+        // Re-check platform after ZIP extraction (e.g. a PS2 ISO uploaded inside a .zip labeled ps1!)
+        if (ext == "zip" && (cleanEmuId == "ps1" || cleanEmuId == "ps2")) {
+            val extractedFile = File(actualPath)
+            val extractedPlatform = detectRomPlatformFromHeader(extractedFile)
+            if (extractedPlatform != null && extractedPlatform != cleanEmuId &&
+                (extractedPlatform == "ps2" || extractedPlatform == "psp" || extractedPlatform == "ps1")
+            ) {
+                Log.i(tag, "Post-extract platform switch: $cleanEmuId -> $extractedPlatform for ${extractedFile.name}")
+                cleanEmuId = extractedPlatform
+                effectiveCoreUrl = ""
+                effectiveCoreFileName = defaultCoreFileFor(cleanEmuId)
+                onStatus?.invoke("تم التعرف على لعبة ${cleanEmuId.uppercase()} بعد فك الضغط — جاري التجهيز...")
+            }
+        }
+
+        if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(effectiveCoreUrl, cleanEmuId, effectiveCoreFileName, onStatus)) {
+            return false
         }
         onStatus?.invoke("جاري تشغيل اللعبة...")
         isGameLoaded = NativeCoreBridge.safeLoadGame(actualPath)
@@ -644,6 +752,7 @@ private fun selectSupportedAbi(): String {
                 File(systemDir, "pcsx2/bios").mkdirs()
                 File(systemDir, "pcsx2/resources").mkdirs()
                 File(saveDir, "Play Data Files").mkdirs()
+                File(saveDir, "Play Data Files/bios").mkdirs()
                 extractBundledSystemPack(
                     assetZipPath = "system_packs/lrps2_resources.zip",
                     targetRoot = systemDir,
@@ -800,15 +909,16 @@ private fun selectSupportedAbi(): String {
         file.writeText(sb.toString(), Charsets.UTF_8)
     }
 
-    private fun resolvePlayablePs1PathFromZip(
+    private fun resolvePlayableDiscPathFromZip(
         zipFile: File,
+        priorityExts: List<String>,
         onStatus: ((String) -> Unit)? = null
     ): String? {
         return try {
             val safeFolderName = zipFile.nameWithoutExtension
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 .take(80)
-                .ifBlank { "ps1_zip" }
+                .ifBlank { "disc_zip" }
             val extractDir = File(context.filesDir, "roms/extracted/${safeFolderName}_${zipFile.length()}")
             val doneMarker = File(extractDir, ".extracted_ok")
 
@@ -860,8 +970,7 @@ private fun selectSupportedAbi(): String {
             }
 
             val allExtracted = extractDir.walkTopDown().filter { it.isFile && it.length() > 0L }.toList()
-            val byPriority = listOf("m3u", "cue", "ccd", "chd", "pbp", "iso")
-            for (targetExt in byPriority) {
+            for (targetExt in priorityExts) {
                 val hit = allExtracted.firstOrNull { it.extension.equals(targetExt, ignoreCase = true) }
                 if (hit != null) return hit.absolutePath
             }

@@ -752,25 +752,30 @@ object Ps1GamesManager {
             val fbneoDir = File(sysDir, "fbneo").apply { if (!exists()) mkdirs() }
             File(fbneoDir, safeName).writeBytes(bytes)
         }
-        // PS2 (Play! / optional LRPS2) stores optional retail BIOS inside system/pcsx2/bios/
+        // PS2 (Play! / optional LRPS2) stores optional retail BIOS inside system/pcsx2/bios/ AND saves/Play Data Files/bios/
         if (emulatorId.equals("ps2", true) || emulatorId.equals("play", true) || emulatorId.equals("pcsx2", true)) {
-            val ps2BiosDir = File(sysDir, "pcsx2/bios").apply { if (!exists()) mkdirs() }
-            File(ps2BiosDir, safeName).writeBytes(bytes)
-            if (safeName.endsWith(".zip", true)) {
-                val canonical = ps2BiosDir.canonicalPath + File.separator
-                runCatching {
-                    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            if (!entry.isDirectory) {
-                                val entryName = File(entry.name).name
-                                val outFile = File(ps2BiosDir, entryName)
-                                if (entryName.isNotBlank() && outFile.canonicalPath.startsWith(canonical)) {
-                                    outFile.outputStream().use { zis.copyTo(it) }
+            val ps2BiosDirs = listOf(
+                File(sysDir, "pcsx2/bios").apply { if (!exists()) mkdirs() },
+                File(context.filesDir, "saves/Play Data Files/bios").apply { if (!exists()) mkdirs() }
+            )
+            ps2BiosDirs.forEach { ps2BiosDir ->
+                File(ps2BiosDir, safeName).writeBytes(bytes)
+                if (safeName.endsWith(".zip", true)) {
+                    val canonical = ps2BiosDir.canonicalPath + File.separator
+                    runCatching {
+                        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                if (!entry.isDirectory) {
+                                    val entryName = File(entry.name).name
+                                    val outFile = File(ps2BiosDir, entryName)
+                                    if (entryName.isNotBlank() && outFile.canonicalPath.startsWith(canonical)) {
+                                        outFile.outputStream().use { zis.copyTo(it) }
+                                    }
                                 }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
                             }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
                         }
                     }
                 }
