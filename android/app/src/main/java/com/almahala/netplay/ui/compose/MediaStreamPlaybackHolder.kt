@@ -630,6 +630,17 @@ object MediaStreamPlaybackHolder {
                                 currentPositionSec = pendingSeekSec
                                 pendingSeekSec = 0f
                             }
+                            if (!isLiveStream && durMs > 4_000L && durMs != C.TIME_UNSET) {
+                                val prefetchUrl = currentEffectiveUrl.ifBlank { currentStreamUrl }.trim()
+                                if (prefetchUrl.startsWith("http://") || prefetchUrl.startsWith("https://")) {
+                                    SeekPreviewFrameEngine.prefetchTimelineStoryboards(
+                                        context = appContextRef,
+                                        rawUrl = prefetchUrl,
+                                        userAgent = resolveUserAgentForStream(prefetchUrl),
+                                        durationSec = durMs / 1000f
+                                    )
+                                }
+                            }
                             bumpPlaybackClock()
                         }
                         Player.STATE_BUFFERING -> {
@@ -953,6 +964,18 @@ object MediaStreamPlaybackHolder {
         }
     }
 
+    fun getCachedNearestPreviewFrameAtSec(targetSec: Float): Bitmap? {
+        val effUrl = currentEffectiveUrl.trim()
+        val origUrl = currentStreamUrl.trim()
+        if (effUrl.startsWith("http://") || effUrl.startsWith("https://")) {
+            SeekPreviewFrameEngine.findNearestCachedFrame(effUrl, targetSec, maxDeltaSec = 180)?.let { return it }
+        }
+        if (origUrl != effUrl && (origUrl.startsWith("http://") || origUrl.startsWith("https://"))) {
+            SeekPreviewFrameEngine.findNearestCachedFrame(origUrl, targetSec, maxDeltaSec = 180)?.let { return it }
+        }
+        return null
+    }
+
     suspend fun grabPreviewFrameAtSec(targetSec: Float): Bitmap? {
         val effUrl = currentEffectiveUrl.trim()
         val origUrl = currentStreamUrl.trim()
@@ -962,7 +985,7 @@ object MediaStreamPlaybackHolder {
         if ((isLiveStream && !hasVodDuration) || (effUrl.isBlank() && origUrl.isBlank())) {
             return null
         }
-        val ua = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36"
+        val ua = resolveUserAgentForStream(effUrl.ifBlank { origUrl })
         val candidates = buildList {
             if (effUrl.startsWith("http://") || effUrl.startsWith("https://")) add(effUrl)
             if (origUrl != effUrl && (origUrl.startsWith("http://") || origUrl.startsWith("https://"))) add(origUrl)

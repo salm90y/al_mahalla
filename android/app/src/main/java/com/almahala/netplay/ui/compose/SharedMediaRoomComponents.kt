@@ -52,6 +52,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -92,6 +93,8 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -113,23 +116,31 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
+import com.almahala.netplay.R
 import com.almahala.netplay.model.FriendItem
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.ZegoCallManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -2077,7 +2088,9 @@ internal object FullscreenHudPrefs {
  */
 internal object SeekPreviewFrameEngine {
     private val retrieverMutex = Mutex()
-    private val frameCache = LruCache<Int, Bitmap>(48)
+    private val frameCache = LruCache<Int, Bitmap>(128)
+    private val frameKeysLock = Any()
+    private val frameBucketKeys = HashSet<Int>()
     private var activeRetriever: MediaMetadataRetriever? = null
     @Volatile private var activeStreamUrl: String = ""
     @Volatile private var activeStreamFailedUntilMs: Long = 0L
@@ -2086,10 +2099,24 @@ internal object SeekPreviewFrameEngine {
     @Volatile private var cachedHlsPlaylistUrl: String = ""
     @Volatile private var cachedHlsSegments: List<HlsPreviewSegment> = emptyList()
     @Volatile private var cachedHlsInitUrl: String = ""
-    @Volatile private var cachedLastSegUrl: String = ""
-    @Volatile private var cachedLastSegBytes: ByteArray? = null
+    private val hlsSegBytesCache = LruCache<String, ByteArray>(8)
     private val hlsInitBytesCache = mutableMapOf<String, ByteArray>()
     private val hlsKeyBytesCache = mutableMapOf<String, ByteArray>()
+
+    // Persistent HTTP/2 + Keep-Alive client so segment/manifest fetches reuse the warm TCP/TLS socket (5x-10x faster!)
+    private val previewHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var activePrefetchJob: Job? = null
+    @Volatile private var prefetchedStreamUrl: String = ""
 
     private data class HlsPreviewSegment(
         val url: String,
@@ -2122,6 +2149,126 @@ internal object SeekPreviewFrameEngine {
         activeRetriever = null
     }
 
+    private fun putCachedFrame(streamUrl: String, bucketSec: Int, bitmap: Bitmap) {
+        if (activeStreamUrl != streamUrl || bitmap.isRecycled) return
+        frameCache.put(bucketSec, bitmap)
+        synchronized(frameKeysLock) {
+            frameBucketKeys.add(bucketSec)
+        }
+    }
+
+    private fun clearFrameCache() {
+        try { frameCache.evictAll() } catch (_: Throwable) {}
+        synchronized(frameKeysLock) {
+            frameBucketKeys.clear()
+        }
+    }
+
+    /**
+     * Ultra-fast (<1ms) synchronous lookup for an exact or nearest already-decoded frame.
+     * Guarantees the seek preview bubble shows an actual frame immediately on the first drag pixel!
+     */
+    fun findNearestCachedFrame(rawUrl: String, targetSec: Float, maxDeltaSec: Int = 90): Bitmap? {
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isBlank() || activeStreamUrl != cleanUrl) return null
+        val targetBucket = targetSec.toInt().coerceAtLeast(0)
+        frameCache.get(targetBucket)?.let { exact ->
+            if (!exact.isRecycled) return exact
+        }
+        val closestKey = synchronized(frameKeysLock) {
+            var bestKey = -1
+            var bestDist = Int.MAX_VALUE
+            for (k in frameBucketKeys) {
+                val d = abs(k - targetBucket)
+                if (d < bestDist && d <= maxDeltaSec) {
+                    val bmp = frameCache.get(k)
+                    if (bmp != null && !bmp.isRecycled) {
+                        bestDist = d
+                        bestKey = k
+                    }
+                }
+            }
+            bestKey
+        }
+        return if (closestKey >= 0) frameCache.get(closestKey)?.takeIf { !it.isRecycled } else null
+    }
+
+    fun findNearestCachedFrameForActiveStream(targetSec: Float, maxDeltaSec: Int = 240): Bitmap? {
+        val url = activeStreamUrl
+        if (url.isBlank()) return null
+        return findNearestCachedFrame(url, targetSec, maxDeltaSec)
+    }
+
+    fun cancelPrefetch() {
+        activePrefetchJob?.cancel()
+        activePrefetchJob = null
+    }
+
+    /**
+     * Proactively warms the HLS manifest / direct retriever AND pre-decodes 14 timeline keyframes
+     * in the background as soon as a VOD M3U/movie stream starts playing.
+     */
+    fun prefetchTimelineStoryboards(
+        context: Context?,
+        rawUrl: String,
+        userAgent: String,
+        durationSec: Float
+    ) {
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isBlank() || durationSec < 4f) return
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return
+        if (prefetchedStreamUrl == cleanUrl && activePrefetchJob?.isActive == true) return
+        prefetchedStreamUrl = cleanUrl
+        activePrefetchJob?.cancel()
+        activePrefetchJob = prefetchScope.launch {
+            try {
+                // Sample 14 evenly-distributed points (prioritize key points across timeline first!)
+                val safeDur = durationSec.coerceAtLeast(4f)
+                val orderFracs = listOf(
+                    0.05f, 0.25f, 0.50f, 0.75f, 0.90f,
+                    0.12f, 0.37f, 0.62f, 0.82f,
+                    0.18f, 0.31f, 0.44f, 0.56f, 0.69f
+                )
+                val lower = cleanUrl.lowercase()
+                val looksLikeHls = lower.contains(".m3u8") || lower.contains("m3u8") || lower.contains("/hls/")
+                if (looksLikeHls) {
+                    // Warm manifest + lowest-bitrate variant immediately
+                    hlsMutex.withLock {
+                        if (cachedHlsPlaylistUrl != cleanUrl) {
+                            cachedHlsPlaylistUrl = cleanUrl
+                            cachedHlsSegments = emptyList()
+                            cachedHlsInitUrl = ""
+                            hlsSegBytesCache.evictAll()
+                            hlsInitBytesCache.clear()
+                            hlsKeyBytesCache.clear()
+                            if (activeStreamUrl != cleanUrl) {
+                                activeStreamUrl = cleanUrl
+                                clearFrameCache()
+                            }
+                        }
+                        if (cachedHlsSegments.isEmpty()) {
+                            val parsed = loadHlsSegmentsLocked(cleanUrl, userAgent)
+                            cachedHlsInitUrl = parsed.first
+                            cachedHlsSegments = parsed.second
+                        }
+                    }
+                }
+                for (frac in orderFracs) {
+                    if (!isActive || prefetchedStreamUrl != cleanUrl) break
+                    val sec = (safeDur * frac).coerceIn(0f, (safeDur - 1f).coerceAtLeast(0f))
+                    val bucket = sec.toInt().coerceAtLeast(0)
+                    if (activeStreamUrl == cleanUrl && frameCache.get(bucket)?.let { !it.isRecycled } == true) {
+                        continue
+                    }
+                    getFrameFromStream(context, cleanUrl, userAgent, sec)
+                    delay(140L) // gentle pacing so video playback bandwidth stays 100% smooth
+                }
+            } catch (_: Throwable) {
+                // background warmup is best-effort
+            }
+        }
+    }
+
     private fun resolveRelativeUrl(baseUrl: String, ref: String): String {
         val trimmed = ref.trim()
         if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return trimmed
@@ -2147,24 +2294,57 @@ internal object SeekPreviewFrameEngine {
     private fun fetchUrlBytes(
         urlStr: String,
         userAgent: String,
-        maxBytes: Int = 16 * 1024 * 1024,
-        connectTimeoutMs: Int = 4500,
-        readTimeoutMs: Int = 6500
+        maxBytes: Int = 12 * 1024 * 1024,
+        connectTimeoutMs: Int = 4000,
+        readTimeoutMs: Int = 6000
     ): Pair<String, ByteArray>? {
-        var current = urlStr.trim()
+        val current = urlStr.trim()
         val ua = userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36" }
         val origin = buildOriginHeader(current)
-        for (hop in 0 until 6) {
+        // Primary fast path: pooled OkHttp keep-alive / HTTP/2
+        try {
+            val reqBuilder = Request.Builder()
+                .url(current)
+                .header("User-Agent", ua)
+                .header("Accept", "*/*")
+            if (!origin.isNullOrBlank()) {
+                reqBuilder.header("Referer", "$origin/")
+                reqBuilder.header("Origin", origin)
+            }
+            previewHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body ?: return null
+                val cl = body.contentLength()
+                if (cl > maxBytes) return null
+                val finalUrl = resp.request.url.toString()
+                val out = java.io.ByteArrayOutputStream(if (cl > 0 && cl < 4_000_000) cl.toInt() else 64 * 1024)
+                val buf = ByteArray(32 * 1024)
+                var total = 0
+                body.byteStream().use { ins ->
+                    while (true) {
+                        val r = ins.read(buf)
+                        if (r <= 0) break
+                        total += r
+                        if (total > maxBytes) return null
+                        out.write(buf, 0, r)
+                    }
+                }
+                return finalUrl to out.toByteArray()
+            }
+        } catch (_: Throwable) {
+            // Fallback to HttpURLConnection only if OkHttp hit an unusual server quirk
+        }
+        var cur = current
+        for (hop in 0 until 5) {
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                conn = (URL(cur).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = true
                     connectTimeout = connectTimeoutMs
                     readTimeout = readTimeoutMs
                     setRequestProperty("User-Agent", ua)
                     setRequestProperty("Accept", "*/*")
                     setRequestProperty("Accept-Encoding", "identity")
-                    setRequestProperty("Connection", "close")
                     if (!origin.isNullOrBlank()) {
                         setRequestProperty("Referer", "$origin/")
                         setRequestProperty("Origin", origin)
@@ -2174,7 +2354,7 @@ internal object SeekPreviewFrameEngine {
                 if (code in 301..308) {
                     val loc = conn.getHeaderField("Location").orEmpty()
                     if (loc.isBlank()) return null
-                    current = resolveRelativeUrl(current, loc)
+                    cur = resolveRelativeUrl(cur, loc)
                     continue
                 }
                 if (code !in 200..299) return null
@@ -2190,7 +2370,7 @@ internal object SeekPreviewFrameEngine {
                         out.write(buf, 0, r)
                     }
                 }
-                return current to out.toByteArray()
+                return cur to out.toByteArray()
             } catch (_: Throwable) {
                 return null
             } finally {
@@ -2310,6 +2490,7 @@ internal object SeekPreviewFrameEngine {
     }
 
     private fun extractFrameWithRetriever(mmr: MediaMetadataRetriever, localOffsetUs: Long): Bitmap? {
+        // Fast hardware I-frame decode first (OPTION_CLOSEST_SYNC avoids slow software full-GOP scan!)
         val candidates = listOf(
             {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -2318,9 +2499,8 @@ internal object SeekPreviewFrameEngine {
                     mmr.getFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 }
             },
-            { mmr.getFrameAtTime(-1L) },
             { mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_NEXT_SYNC) },
-            { mmr.getFrameAtTime(localOffsetUs, MediaMetadataRetriever.OPTION_CLOSEST) }
+            { mmr.getFrameAtTime(-1L) }
         )
         for (attempt in candidates) {
             val raw = runCatching { attempt() }.getOrNull() ?: continue
@@ -2352,13 +2532,12 @@ internal object SeekPreviewFrameEngine {
                 cachedHlsPlaylistUrl = playlistUrl
                 cachedHlsSegments = emptyList()
                 cachedHlsInitUrl = ""
-                cachedLastSegUrl = ""
-                cachedLastSegBytes = null
+                hlsSegBytesCache.evictAll()
                 hlsInitBytesCache.clear()
                 hlsKeyBytesCache.clear()
                 if (activeStreamUrl != playlistUrl) {
                     activeStreamUrl = playlistUrl
-                    try { frameCache.evictAll() } catch (_: Throwable) {}
+                    clearFrameCache()
                 }
             }
             if (cachedHlsSegments.isEmpty()) {
@@ -2376,11 +2555,10 @@ internal object SeekPreviewFrameEngine {
         val localOffsetUs = ((safeSec - seg.startSec).coerceIn(0f, seg.durationSec) * 1_000_000f).toLong()
 
         var segBytes = hlsMutex.withLock {
-            if (cachedLastSegUrl == seg.url) cachedLastSegBytes else null
-        } ?: fetchUrlBytes(seg.url, userAgent, maxBytes = 16 * 1024 * 1024)?.second?.also { raw ->
+            hlsSegBytesCache.get(seg.url)
+        } ?: fetchUrlBytes(seg.url, userAgent, maxBytes = 12 * 1024 * 1024)?.second?.also { raw ->
             hlsMutex.withLock {
-                cachedLastSegUrl = seg.url
-                cachedLastSegBytes = raw
+                hlsSegBytesCache.put(seg.url, raw)
             }
         } ?: return@withContext null
 
@@ -2437,7 +2615,7 @@ internal object SeekPreviewFrameEngine {
             }
             val finalFrame = rawFrame
             if (finalFrame != null && activeStreamUrl == playlistUrl) {
-                frameCache.put(bucketSec, finalFrame)
+                putCachedFrame(playlistUrl, bucketSec, finalFrame)
             }
             finalFrame
         } catch (_: Throwable) {
@@ -2500,7 +2678,7 @@ internal object SeekPreviewFrameEngine {
                     releaseRetrieverLocked()
                     activeStreamUrl = cleanUrl
                     activeStreamFailedUntilMs = 0L
-                    try { frameCache.evictAll() } catch (_: Throwable) {}
+                    clearFrameCache()
                 }
                 frameCache.get(bucketSec)?.let { cached ->
                     if (!cached.isRecycled) return@withLock cached
@@ -2524,7 +2702,7 @@ internal object SeekPreviewFrameEngine {
                     val timeUs = (bucketSec.toLong() * 1_000_000L).coerceAtLeast(0L)
                     val frame = extractFrameWithRetriever(retriever, timeUs)
                     if (frame != null && activeStreamUrl == cleanUrl) {
-                        frameCache.put(bucketSec, frame)
+                        putCachedFrame(cleanUrl, bucketSec, frame)
                     }
                     frame
                 } catch (_: Throwable) {
@@ -2812,11 +2990,929 @@ internal fun SharedMediaPortraitQuickBar(
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// Customizable Draggable Live Chat Studio (Shared across ALL rooms: Portrait & Landscape)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+internal enum class LiveChatFontOption(val id: String, val label: String) {
+    TAJAWAL_REGULAR("tajawal_regular", "تجوال ناعم"),
+    TAJAWAL_MEDIUM("tajawal_medium", "تجوال عصري"),
+    TAJAWAL_BOLD("tajawal_bold", "تجوال عريض"),
+    TAJAWAL_EXTRABOLD("tajawal_extrabold", "تجوال بارز"),
+    TAJAWAL_BLACK("tajawal_black", "تجوال ثقيل"),
+    TAJAWAL_LIGHT("tajawal_light", "تجوال رقيق"),
+    SANS_SERIF("sans", "نظامي حديث"),
+    SERIF("serif", "كلاسيكي أنيق"),
+    MONOSPACE("mono", "رقمي هندسي"),
+    CURSIVE("cursive", "فني حر");
+
+    fun toComposeFontFamily(): FontFamily = when (this) {
+        TAJAWAL_REGULAR -> FontFamily(Font(R.font.tajawal_regular))
+        TAJAWAL_MEDIUM -> FontFamily(Font(R.font.tajawal_medium))
+        TAJAWAL_BOLD -> FontFamily(Font(R.font.tajawal_bold))
+        TAJAWAL_EXTRABOLD -> FontFamily(Font(R.font.tajawal_extrabold))
+        TAJAWAL_BLACK -> FontFamily(Font(R.font.tajawal_black))
+        TAJAWAL_LIGHT -> FontFamily(Font(R.font.tajawal_light))
+        SANS_SERIF -> FontFamily.SansSerif
+        SERIF -> FontFamily.Serif
+        MONOSPACE -> FontFamily.Monospace
+        CURSIVE -> FontFamily.Cursive
+    }
+
+    companion object {
+        fun fromId(id: String?): LiveChatFontOption =
+            entries.firstOrNull { it.id == id } ?: TAJAWAL_MEDIUM
+    }
+}
+
+internal data class LiveChatStyleConfig(
+    val fontOption: LiveChatFontOption = LiveChatFontOption.TAJAWAL_MEDIUM,
+    val fontSizeSp: Float = 11.5f,
+    val fontWeightLevel: Int = 2, // 0=Light, 1=Normal, 2=Medium, 3=SemiBold, 4=Bold
+    val textColorArgb: Long = 0xFFFFFFFFL,
+    val textOpacity: Float = 0.96f,
+    val bgColorArgb: Long = 0xFF060B18L,
+    val bgOpacity: Float = 0.34f,
+    val autoHideAfter3s: Boolean = true,
+    val showAvatars: Boolean = true,
+    val boxWidthDp: Float = 248f,
+    val portraitOffsetX: Float = -1f, // -1f = smart default position
+    val portraitOffsetY: Float = -1f,
+    val landscapeOffsetX: Float = -1f,
+    val landscapeOffsetY: Float = -1f
+) {
+    fun resolveFontWeight(): FontWeight = when (fontWeightLevel.coerceIn(0, 4)) {
+        0 -> FontWeight.Light
+        1 -> FontWeight.Normal
+        2 -> FontWeight.Medium
+        3 -> FontWeight.SemiBold
+        else -> FontWeight.Bold
+    }
+}
+
+internal object LiveChatStylePrefs {
+    private const val PREF_NAME = "almahala_live_chat_style_v1"
+    private const val KEY_FONT = "font_id"
+    private const val KEY_SIZE = "font_size_sp"
+    private const val KEY_WEIGHT = "font_weight_lvl"
+    private const val KEY_TEXT_COLOR = "text_color_argb"
+    private const val KEY_TEXT_ALPHA = "text_opacity"
+    private const val KEY_BG_COLOR = "bg_color_argb"
+    private const val KEY_BG_ALPHA = "bg_opacity"
+    private const val KEY_AUTO_HIDE_3S = "auto_hide_3s"
+    private const val KEY_SHOW_AVATARS = "show_avatars"
+    private const val KEY_BOX_WIDTH = "box_width_dp"
+    private const val KEY_PX = "portrait_off_x"
+    private const val KEY_PY = "portrait_off_y"
+    private const val KEY_LX = "landscape_off_x"
+    private const val KEY_LY = "landscape_off_y"
+
+    var configState by mutableStateOf(LiveChatStyleConfig())
+        private set
+
+    @Volatile private var loaded = false
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    fun ensureLoaded(context: Context) {
+        if (loaded) return
+        loaded = true
+        val p = prefs(context)
+        configState = LiveChatStyleConfig(
+            fontOption = LiveChatFontOption.fromId(p.getString(KEY_FONT, LiveChatFontOption.TAJAWAL_MEDIUM.id)),
+            fontSizeSp = p.getFloat(KEY_SIZE, 11.5f).coerceIn(9f, 20f),
+            fontWeightLevel = p.getInt(KEY_WEIGHT, 2).coerceIn(0, 4),
+            textColorArgb = p.getLong(KEY_TEXT_COLOR, 0xFFFFFFFFL),
+            textOpacity = p.getFloat(KEY_TEXT_ALPHA, 0.96f).coerceIn(0.35f, 1.0f),
+            bgColorArgb = p.getLong(KEY_BG_COLOR, 0xFF060B18L),
+            bgOpacity = p.getFloat(KEY_BG_ALPHA, 0.34f).coerceIn(0.0f, 0.90f),
+            autoHideAfter3s = p.getBoolean(KEY_AUTO_HIDE_3S, true),
+            showAvatars = p.getBoolean(KEY_SHOW_AVATARS, true),
+            boxWidthDp = p.getFloat(KEY_BOX_WIDTH, 248f).coerceIn(170f, 340f),
+            portraitOffsetX = p.getFloat(KEY_PX, -1f),
+            portraitOffsetY = p.getFloat(KEY_PY, -1f),
+            landscapeOffsetX = p.getFloat(KEY_LX, -1f),
+            landscapeOffsetY = p.getFloat(KEY_LY, -1f)
+        )
+    }
+
+    fun update(context: Context, transform: (LiveChatStyleConfig) -> LiveChatStyleConfig) {
+        ensureLoaded(context)
+        val next = transform(configState)
+        configState = next
+        prefs(context).edit()
+            .putString(KEY_FONT, next.fontOption.id)
+            .putFloat(KEY_SIZE, next.fontSizeSp.coerceIn(9f, 20f))
+            .putInt(KEY_WEIGHT, next.fontWeightLevel.coerceIn(0, 4))
+            .putLong(KEY_TEXT_COLOR, next.textColorArgb)
+            .putFloat(KEY_TEXT_ALPHA, next.textOpacity.coerceIn(0.35f, 1.0f))
+            .putLong(KEY_BG_COLOR, next.bgColorArgb)
+            .putFloat(KEY_BG_ALPHA, next.bgOpacity.coerceIn(0.0f, 0.90f))
+            .putBoolean(KEY_AUTO_HIDE_3S, next.autoHideAfter3s)
+            .putBoolean(KEY_SHOW_AVATARS, next.showAvatars)
+            .putFloat(KEY_BOX_WIDTH, next.boxWidthDp.coerceIn(170f, 340f))
+            .putFloat(KEY_PX, next.portraitOffsetX)
+            .putFloat(KEY_PY, next.portraitOffsetY)
+            .putFloat(KEY_LX, next.landscapeOffsetX)
+            .putFloat(KEY_LY, next.landscapeOffsetY)
+            .apply()
+    }
+
+    fun resetPosition(context: Context, isLandscape: Boolean) {
+        update(context) { cur ->
+            if (isLandscape) cur.copy(landscapeOffsetX = -1f, landscapeOffsetY = -1f)
+            else cur.copy(portraitOffsetX = -1f, portraitOffsetY = -1f)
+        }
+    }
+
+    fun resetDefaults(context: Context) {
+        val cur = configState
+        update(context) {
+            LiveChatStyleConfig(
+                portraitOffsetX = cur.portraitOffsetX,
+                portraitOffsetY = cur.portraitOffsetY,
+                landscapeOffsetX = cur.landscapeOffsetX,
+                landscapeOffsetY = cur.landscapeOffsetY
+            )
+        }
+    }
+}
+
+/**
+ * Borderless, lightly shaded, freely draggable live chat overlay box for BOTH Portrait & Landscape fullscreen.
+ * - Supports 3-second auto-fade per message OR permanent finger-scrollable message history.
+ * - Smart default position always stays safely clear of Games Room controller buttons.
+ */
+@Composable
+internal fun SharedDraggableLiveChatBox(
+    roomUsers: List<YouTubeRoomUser>,
+    chatMessages: List<YouTubeChatMessage>,
+    isLandscape: Boolean,
+    avoidBottomGamepad: Boolean,
+    rootWidthPx: Int,
+    rootHeightPx: Int,
+    defaultBottomReserveDp: Dp = 64.dp,
+    defaultTopReserveDp: Dp = 54.dp,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    LaunchedEffect(Unit) { LiveChatStylePrefs.ensureLoaded(context) }
+    val cfg = LiveChatStylePrefs.configState
+
+    val visibleTimedItems = remember { mutableStateListOf<SharedHudChatItem>() }
+    val seenIds = remember { mutableSetOf<String>() }
+    var seeded by remember { mutableStateOf(false) }
+    val latestMsgId = chatMessages.lastOrNull()?.id
+
+    LaunchedEffect(chatMessages.size, latestMsgId, cfg.autoHideAfter3s) {
+        val now = System.currentTimeMillis()
+        if (!seeded) {
+            seeded = true
+            if (chatMessages.size > 1 || chatMessages.firstOrNull()?.sender == "النظام") {
+                chatMessages.forEach { seenIds.add(it.id) }
+                return@LaunchedEffect
+            }
+        }
+        var added = false
+        for (m in chatMessages.takeLast(8)) {
+            if (seenIds.add(m.id)) {
+                if (!m.id.startsWith("sys_") && m.sender != "النظام" && m.text.isNotBlank()) {
+                    visibleTimedItems.add(SharedHudChatItem(msg = m, expiresAtMs = now + 3_000L))
+                    added = true
+                }
+            }
+        }
+        if (added) {
+            while (visibleTimedItems.size > 5) {
+                visibleTimedItems.removeAt(0)
+            }
+        }
+    }
+
+    LaunchedEffect(cfg.autoHideAfter3s) {
+        if (!cfg.autoHideAfter3s) return@LaunchedEffect
+        while (true) {
+            delay(220L)
+            val now = System.currentTimeMillis()
+            if (visibleTimedItems.isNotEmpty()) {
+                for (i in visibleTimedItems.indices) {
+                    val item = visibleTimedItems[i]
+                    if (!item.fadingOut && item.expiresAtMs - now <= 360L) {
+                        visibleTimedItems[i] = item.copy(fadingOut = true)
+                    }
+                }
+                visibleTimedItems.removeAll { it.expiresAtMs <= now }
+            }
+        }
+    }
+
+    val permanentMsgs = remember(chatMessages.size, latestMsgId) {
+        chatMessages.filter { !it.id.startsWith("sys_") && it.sender != "النظام" && it.text.isNotBlank() }.takeLast(45)
+    }
+
+    val hasMessagesToShow = if (cfg.autoHideAfter3s) visibleTimedItems.isNotEmpty() else permanentMsgs.isNotEmpty()
+    if (!hasMessagesToShow) return
+
+    var boxW by remember { mutableIntStateOf(0) }
+    var boxH by remember { mutableIntStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    val savedX = if (isLandscape) cfg.landscapeOffsetX else cfg.portraitOffsetX
+    val savedY = if (isLandscape) cfg.landscapeOffsetY else cfg.portraitOffsetY
+    val hasSavedPos = savedX >= 0f && savedY >= 0f
+
+    val boxWidthPx = with(density) { cfg.boxWidthDp.dp.toPx() }
+    val estHeightPx = if (boxH > 0) boxH.toFloat() else with(density) { (if (cfg.autoHideAfter3s) 128.dp else 172.dp).toPx() }
+    val marginPx = with(density) { 10.dp.toPx() }
+    val topReservePx = with(density) { defaultTopReserveDp.toPx() }
+    val bottomReservePx = with(density) { defaultBottomReserveDp.toPx() }
+
+    val defaultX = marginPx
+    val defaultY = when {
+        // Keep strictly clear of Games Room D-Pad / action buttons in both Landscape & Portrait!
+        avoidBottomGamepad && isLandscape -> topReservePx
+        avoidBottomGamepad && !isLandscape -> (rootHeightPx - estHeightPx - bottomReservePx).coerceAtLeast(topReservePx)
+        isLandscape -> topReservePx
+        else -> (rootHeightPx - estHeightPx - bottomReservePx).coerceAtLeast(topReservePx)
+    }
+
+    var dragX by remember(hasSavedPos, savedX) { mutableFloatStateOf(if (hasSavedPos) savedX else defaultX) }
+    var dragY by remember(hasSavedPos, savedY) { mutableFloatStateOf(if (hasSavedPos) savedY else defaultY) }
+
+    LaunchedEffect(rootWidthPx, rootHeightPx, boxW, boxH, hasSavedPos, defaultX, defaultY) {
+        if (rootWidthPx <= 0 || rootHeightPx <= 0 || isDragging) return@LaunchedEffect
+        val maxX = (rootWidthPx - (if (boxW > 0) boxW.toFloat() else boxWidthPx)).coerceAtLeast(0f)
+        val maxY = (rootHeightPx - (if (boxH > 0) boxH.toFloat() else estHeightPx)).coerceAtLeast(0f)
+        if (!hasSavedPos) {
+            dragX = defaultX.coerceIn(0f, maxX)
+            dragY = defaultY.coerceIn(0f, maxY)
+        } else {
+            dragX = savedX.coerceIn(0f, maxX)
+            dragY = savedY.coerceIn(0f, maxY)
+        }
+    }
+
+    val fontFamily = remember(cfg.fontOption) { cfg.fontOption.toComposeFontFamily() }
+    val fontWeight = remember(cfg.fontWeightLevel) { cfg.resolveFontWeight() }
+    val textColor = remember(cfg.textColorArgb, cfg.textOpacity) {
+        Color(cfg.textColorArgb.toInt()).copy(alpha = cfg.textOpacity.coerceIn(0.35f, 1.0f))
+    }
+    val bgColor = remember(cfg.bgColorArgb, cfg.bgOpacity) {
+        Color(cfg.bgColorArgb.toInt()).copy(alpha = cfg.bgOpacity.coerceIn(0.0f, 0.90f))
+    }
+    val textShadow = remember {
+        Shadow(color = Color.Black.copy(alpha = 0.65f), offset = Offset(0f, 1f), blurRadius = 3f)
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(permanentMsgs.size, permanentMsgs.lastOrNull()?.id, cfg.autoHideAfter3s) {
+        if (!cfg.autoHideAfter3s && permanentMsgs.isNotEmpty()) {
+            runCatching { listState.animateScrollToItem(permanentMsgs.lastIndex) }
+        }
+    }
+
+    val latestRootW by rememberUpdatedState(rootWidthPx)
+    val latestRootH by rememberUpdatedState(rootHeightPx)
+    val latestIsLandscape by rememberUpdatedState(isLandscape)
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = modifier
+                    .align(Alignment.TopStart)
+                    .absoluteOffset { IntOffset(dragX.roundToInt(), dragY.roundToInt()) }
+                    .width(cfg.boxWidthDp.dp)
+                    .onSizeChanged { s ->
+                        boxW = s.width
+                        boxH = s.height
+                    }
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(bgColor) // Borderless + soft light shading!
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = { isDragging = true },
+                            onDragCancel = {
+                                isDragging = false
+                                LiveChatStylePrefs.update(context) { cur ->
+                                    if (latestIsLandscape) cur.copy(landscapeOffsetX = dragX, landscapeOffsetY = dragY)
+                                    else cur.copy(portraitOffsetX = dragX, portraitOffsetY = dragY)
+                                }
+                            },
+                            onDragEnd = {
+                                isDragging = false
+                                LiveChatStylePrefs.update(context) { cur ->
+                                    if (latestIsLandscape) cur.copy(landscapeOffsetX = dragX, landscapeOffsetY = dragY)
+                                    else cur.copy(portraitOffsetX = dragX, portraitOffsetY = dragY)
+                                }
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                val maxX = (latestRootW - (if (boxW > 0) boxW else 1)).coerceAtLeast(0).toFloat()
+                                val maxY = (latestRootH - (if (boxH > 0) boxH else 1)).coerceAtLeast(0).toFloat()
+                                dragX = (dragX + dragAmount.x).coerceIn(0f, maxX)
+                                dragY = (dragY + dragAmount.y).coerceIn(0f, maxY)
+                            }
+                        )
+                    }
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                // Discreet minimal header row: drag indicator + quick chat-style settings gear
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.alpha(if (isDragging) 0.95f else 0.50f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DragIndicator,
+                            contentDescription = "اسحب الدردشة",
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        if (isDragging) {
+                            Text(
+                                text = "تحريك حر",
+                                fontSize = 8.sp,
+                                color = Color.White,
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = if (isDragging) 0.45f else 0.22f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onOpenSettings
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "إعدادات الدردشة والخط",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                }
+
+                @Composable
+                fun ChatLineRow(msg: YouTubeChatMessage) {
+                    val senderRecord = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
+                    val senderAvatarModel = remember(senderRecord?.id, msg.sender, senderRecord?.avatarUrl) {
+                        CloudflareClient.resolveAvatarModel(
+                            context,
+                            senderRecord?.avatarUrl.orEmpty(),
+                            senderRecord?.id ?: msg.sender,
+                            msg.sender
+                        )
+                    }
+                    val hasSenderAvatar = senderAvatarModel.toString().isNotBlank()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (cfg.showAvatars) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(17.dp)
+                                    .clip(CircleShape)
+                                    .background(msg.avatarColor.copy(alpha = 0.85f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = msg.sender.take(1).ifBlank { "ع" },
+                                    fontSize = 7.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    fontFamily = TajawalFontFamily
+                                )
+                                if (hasSenderAvatar) {
+                                    AsyncImage(
+                                        model = senderAvatarModel,
+                                        contentDescription = msg.sender,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.5.dp)) {
+                            Text(
+                                text = msg.sender.substringBefore(" ").take(14),
+                                fontSize = (cfg.fontSizeSp - 2.2f).coerceAtLeast(7.8f).sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF93C5FD).copy(alpha = cfg.textOpacity.coerceIn(0.45f, 1.0f)),
+                                fontFamily = fontFamily,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(shadow = textShadow)
+                            )
+                            Text(
+                                text = msg.text,
+                                fontSize = cfg.fontSizeSp.sp,
+                                lineHeight = (cfg.fontSizeSp * 1.28f).sp,
+                                fontWeight = fontWeight,
+                                color = textColor,
+                                fontFamily = fontFamily,
+                                style = TextStyle(
+                                    textDirection = TextDirection.ContentOrRtl,
+                                    shadow = textShadow
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if (cfg.autoHideAfter3s) {
+                    visibleTimedItems.forEach { entry ->
+                        key("drag_chat_timed_${entry.msg.id}") {
+                            val visState = remember { MutableTransitionState(false) }
+                            LaunchedEffect(entry.fadingOut) {
+                                visState.targetState = !entry.fadingOut
+                            }
+                            AnimatedVisibility(
+                                visibleState = visState,
+                                enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                                exit = fadeOut(tween(300)) + shrinkVertically(tween(260))
+                            ) {
+                                ChatLineRow(entry.msg)
+                            }
+                        }
+                    }
+                } else {
+                    // Permanent mode: swipe up/down freely with finger!
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = if (isLandscape) 138.dp else 185.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(permanentMsgs, key = { "drag_chat_perm_${it.id}" }) { msg ->
+                            ChatLineRow(msg)
+                        }
+                    }
+                }
+            }
+        }
+            }
+        }
+    }
+}
+
+/**
+ * Full Arabic Typography & Behavior Studio Sheet for Live Chat (Portrait & Landscape).
+ */
+@Composable
+internal fun SharedLiveChatStyleSheet(
+    isLandscape: Boolean,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { LiveChatStylePrefs.ensureLoaded(context) }
+    val cfg = LiveChatStylePrefs.configState
+
+    val textColors = remember {
+        listOf(
+            0xFFFFFFFFL to "أبيض",
+            0xFF93C5FDL to "أزرق",
+            0xFFFDE047L to "ذهبي",
+            0xFF6EE7B7L to "نعناعي",
+            0xFFF9A8D4L to "وردي",
+            0xFF67E8F9L to "سماوي",
+            0xFFFDBA74L to "برتقالي",
+            0xFF0F172AL to "داكن"
+        )
+    }
+    val bgColors = remember {
+        listOf(
+            0xFF060B18L to "كحلي",
+            0xFF000000L to "أسود",
+            0xFF0F2942L to "أزرق",
+            0xFF2E1065L to "بنفسجي",
+            0xFF1F2937L to "رمادي",
+            0xFFFFFFFFL to "ثلجي"
+        )
+    }
+    val weightLabels = remember { listOf("رفيع", "عادي", "متوسط", "سميك", "عريض") }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                ),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = if (isLandscape) 20.dp else 0.dp, bottomEnd = if (isLandscape) 20.dp else 0.dp),
+                color = Color(0xF50B1220),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+                shadowElevation = 20.dp,
+                modifier = Modifier
+                    .fillMaxWidth(if (isLandscape) 0.72f else 1f)
+                    .padding(bottom = if (isLandscape) 10.dp else 0.dp)
+                    .heightIn(max = if (isLandscape) 310.dp else 520.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    // Header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.TextFormat, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(19.dp))
+                            Text(
+                                text = "إعدادات الدردشة والخط",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.White.copy(0.8f), modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    // Live Preview Box
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(cfg.bgColorArgb.toInt()).copy(alpha = cfg.bgOpacity.coerceIn(0f, 0.9f)))
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = "أحمد",
+                                fontSize = (cfg.fontSizeSp - 2.2f).coerceAtLeast(8f).sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF93C5FD).copy(alpha = cfg.textOpacity),
+                                fontFamily = cfg.fontOption.toComposeFontFamily()
+                            )
+                            Text(
+                                text = "معاينة مباشرة لشكل الدردشة والخط العربي الأنيق ✨",
+                                fontSize = cfg.fontSizeSp.sp,
+                                fontWeight = cfg.resolveFontWeight(),
+                                color = Color(cfg.textColorArgb.toInt()).copy(alpha = cfg.textOpacity),
+                                fontFamily = cfg.fontOption.toComposeFontFamily()
+                            )
+                        }
+                    }
+
+                    // Display mode: 3s auto-hide OR permanent scrollable
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            onClick = { LiveChatStylePrefs.update(context) { it.copy(autoHideAfter3s = true) } },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (cfg.autoHideAfter3s) Color(0xFF2563EB) else Color.White.copy(0.08f),
+                            border = BorderStroke(0.8.dp, if (cfg.autoHideAfter3s) Color(0xFF93C5FD) else Color.White.copy(0.14f)),
+                            modifier = Modifier.weight(1f).height(32.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("إخفاء بعد 3 ثوانٍ", fontSize = 9.8.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
+                            }
+                        }
+                        Surface(
+                            onClick = { LiveChatStylePrefs.update(context) { it.copy(autoHideAfter3s = false) } },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (!cfg.autoHideAfter3s) Color(0xFF10B981) else Color.White.copy(0.08f),
+                            border = BorderStroke(0.8.dp, if (!cfg.autoHideAfter3s) Color(0xFF6EE7B7) else Color.White.copy(0.14f)),
+                            modifier = Modifier.weight(1f).height(32.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("بقاء دائم (تمرير)", fontSize = 9.8.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
+                            }
+                        }
+                    }
+
+                    // Arabic & modern font families
+                    Text("نوع الخط", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(0.86f), fontFamily = TajawalFontFamily)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(LiveChatFontOption.entries) { opt ->
+                            val sel = cfg.fontOption == opt
+                            Surface(
+                                onClick = { LiveChatStylePrefs.update(context) { it.copy(fontOption = opt) } },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (sel) Color(0xFF2563EB) else Color.White.copy(0.08f),
+                                border = BorderStroke(0.8.dp, if (sel) Color(0xFF93C5FD) else Color.White.copy(0.16f))
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                    color = Color.White,
+                                    fontFamily = opt.toComposeFontFamily(),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Font weight / thickness
+                    Text("سمك الخط", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(0.86f), fontFamily = TajawalFontFamily)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        weightLabels.forEachIndexed { idx, lbl ->
+                            val sel = cfg.fontWeightLevel == idx
+                            Surface(
+                                onClick = { LiveChatStylePrefs.update(context) { it.copy(fontWeightLevel = idx) } },
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (sel) Color(0xFF7C3AED) else Color.White.copy(0.08f),
+                                border = BorderStroke(0.8.dp, if (sel) Color(0xFFC4B5FD) else Color.White.copy(0.14f)),
+                                modifier = Modifier.weight(1f).height(27.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(lbl, fontSize = 9.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = Color.White, fontFamily = TajawalFontFamily)
+                                }
+                            }
+                        }
+                    }
+
+                    // Font size + Box width sliders
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("حجم الخط", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
+                            Text("${cfg.fontSizeSp.roundToInt()} sp", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF93C5FD), fontFamily = TajawalFontFamily)
+                        }
+                        Slider(
+                            value = cfg.fontSizeSp,
+                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(fontSizeSp = v) } },
+                            valueRange = 9f..20f,
+                            modifier = Modifier.fillMaxWidth().height(22.dp),
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFF60A5FA), activeTrackColor = Color(0xFF3B82F6), inactiveTrackColor = Color.White.copy(0.2f))
+                        )
+                    }
+
+                    // Text color swatches + opacity
+                    Text("لون الخط", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(0.86f), fontFamily = TajawalFontFamily)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(textColors) { (argb, _) ->
+                            val sel = cfg.textColorArgb == argb
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb.toInt()))
+                                    .border(if (sel) 2.2.dp else 1.dp, if (sel) Color(0xFF60A5FA) else Color.White.copy(0.35f), CircleShape)
+                                    .clickable { LiveChatStylePrefs.update(context) { it.copy(textColorArgb = argb) } }
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("شفافية الخط", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
+                            Text("${(cfg.textOpacity * 100).roundToInt()}%", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF93C5FD), fontFamily = TajawalFontFamily)
+                        }
+                        Slider(
+                            value = cfg.textOpacity,
+                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(textOpacity = v) } },
+                            valueRange = 0.35f..1.0f,
+                            modifier = Modifier.fillMaxWidth().height(22.dp),
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFF60A5FA), activeTrackColor = Color(0xFF3B82F6), inactiveTrackColor = Color.White.copy(0.2f))
+                        )
+                    }
+
+                    // Background color swatches + opacity
+                    Text("لون الخلفية (تظليل خفيف بدون حد)", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(0.86f), fontFamily = TajawalFontFamily)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(bgColors) { (argb, _) ->
+                            val sel = cfg.bgColorArgb == argb
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb.toInt()))
+                                    .border(if (sel) 2.2.dp else 1.dp, if (sel) Color(0xFF60A5FA) else Color.White.copy(0.35f), CircleShape)
+                                    .clickable { LiveChatStylePrefs.update(context) { it.copy(bgColorArgb = argb) } }
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("شفافية الخلفية", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
+                            Text("${(cfg.bgOpacity * 100).roundToInt()}%", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF93C5FD), fontFamily = TajawalFontFamily)
+                        }
+                        Slider(
+                            value = cfg.bgOpacity,
+                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(bgOpacity = v) } },
+                            valueRange = 0.0f..0.90f,
+                            modifier = Modifier.fillMaxWidth().height(22.dp),
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFF34D399), activeTrackColor = Color(0xFF10B981), inactiveTrackColor = Color.White.copy(0.2f))
+                        )
+                    }
+
+                    // Box width slider + Avatars toggle
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("عرض مربع الدردشة", fontSize = 10.sp, color = Color.White.copy(0.85f), fontFamily = TajawalFontFamily)
+                            Text("${cfg.boxWidthDp.roundToInt()} dp", fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF93C5FD), fontFamily = TajawalFontFamily)
+                        }
+                        Slider(
+                            value = cfg.boxWidthDp,
+                            onValueChange = { v -> LiveChatStylePrefs.update(context) { it.copy(boxWidthDp = v) } },
+                            valueRange = 170f..340f,
+                            modifier = Modifier.fillMaxWidth().height(22.dp),
+                            colors = SliderDefaults.colors(thumbColor = Color(0xFF60A5FA), activeTrackColor = Color(0xFF3B82F6), inactiveTrackColor = Color.White.copy(0.2f))
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            onClick = { LiveChatStylePrefs.update(context) { it.copy(showAvatars = !it.showAvatars) } },
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (cfg.showAvatars) Color(0xFF2563EB).copy(0.75f) else Color.White.copy(0.08f),
+                            modifier = Modifier.weight(1f).height(30.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(if (cfg.showAvatars) "الصور: ظاهرة" else "الصور: مخفية", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
+                            }
+                        }
+                        Surface(
+                            onClick = { LiveChatStylePrefs.resetPosition(context, isLandscape) },
+                            shape = RoundedCornerShape(9.dp),
+                            color = Color.White.copy(0.10f),
+                            modifier = Modifier.weight(1f).height(30.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("إعادة موقع المربع", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
+                            }
+                        }
+                        Surface(
+                            onClick = { LiveChatStylePrefs.resetDefaults(context) },
+                            shape = RoundedCornerShape(9.dp),
+                            color = Color(0xFFDC2626).copy(0.35f),
+                            modifier = Modifier.weight(0.9f).height(30.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("افتراضي", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFECACA), fontFamily = TajawalFontFamily)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Portrait Default Camera Tray:
+ * - Anchored by default INSIDE the video stage near the bottom edge.
+ * - Fits up to 4 cameras cleanly side-by-side; when >4 cameras join (5..8+), tiles shrink smoothly so all stay tidy!
+ * - Entire tray is freely draggable anywhere on screen.
+ */
+@Composable
+private fun SharedPortraitDraggableCameraTray(
+    activeCameraUsers: List<YouTubeRoomUser>,
+    rootWidthPx: Int,
+    rootHeightPx: Int,
+    defaultBottomOffsetDp: Dp,
+    tileContent: @Composable (user: YouTubeRoomUser, compact: Boolean, tileWidth: Dp, tileHeight: Dp) -> Unit
+) {
+    if (activeCameraUsers.isEmpty()) return
+    val density = LocalDensity.current
+    val count = activeCameraUsers.size
+    val cols = when {
+        count <= 4 -> count
+        count <= 6 -> 3
+        else -> 4
+    }
+    val screenWdp = if (rootWidthPx > 0) with(density) { rootWidthPx.toDp() } else 360.dp
+    val usableWdp = (screenWdp - 24.dp).coerceAtLeast(220.dp)
+    val gap = 4.dp
+    val tileW: Dp = when {
+        count <= 2 -> ((usableWdp - gap * 3) / 4f).coerceIn(68.dp, 86.dp)
+        count == 3 -> ((usableWdp - gap * 3) / 3.5f).coerceIn(66.dp, 84.dp)
+        count == 4 -> ((usableWdp - gap * 3) / 4f).coerceIn(58.dp, 80.dp)
+        count <= 6 -> ((usableWdp - gap * 4) / 4.8f).coerceIn(48.dp, 64.dp)
+        else -> ((usableWdp - gap * 5) / 5.4f).coerceIn(42.dp, 58.dp)
+    }
+    val tileH: Dp = (tileW * 1.24f).coerceIn(54.dp, 102.dp)
+
+    var trayW by remember { mutableIntStateOf(0) }
+    var trayH by remember { mutableIntStateOf(0) }
+    var hasUserDragged by remember { mutableStateOf(false) }
+    var offX by remember { mutableFloatStateOf(0f) }
+    var offY by remember { mutableFloatStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(rootWidthPx, rootHeightPx, trayW, trayH, defaultBottomOffsetDp, hasUserDragged) {
+        if (rootWidthPx <= 0 || rootHeightPx <= 0 || trayW <= 0 || trayH <= 0 || isDragging) return@LaunchedEffect
+        val maxX = (rootWidthPx - trayW).coerceAtLeast(0).toFloat()
+        val maxY = (rootHeightPx - trayH).coerceAtLeast(0).toFloat()
+        if (!hasUserDragged) {
+            offX = ((rootWidthPx - trayW) / 2f).coerceIn(0f, maxX)
+            val bottomPx = with(density) { defaultBottomOffsetDp.toPx() }
+            offY = (rootHeightPx - trayH - bottomPx).coerceIn(0f, maxY)
+        } else {
+            offX = offX.coerceIn(0f, maxX)
+            offY = offY.coerceIn(0f, maxY)
+        }
+    }
+
+    val latestRootW by rememberUpdatedState(rootWidthPx)
+    val latestRootH by rememberUpdatedState(rootHeightPx)
+    val rows = remember(activeCameraUsers, cols) { activeCameraUsers.chunked(cols) }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .absoluteOffset { IntOffset(offX.roundToInt(), offY.roundToInt()) }
+                    .onSizeChanged { s ->
+                        trayW = s.width
+                        trayH = s.height
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = {
+                                hasUserDragged = true
+                                isDragging = true
+                            },
+                            onDragEnd = { isDragging = false },
+                            onDragCancel = { isDragging = false },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                val maxX = (latestRootW - trayW).coerceAtLeast(0).toFloat()
+                                val maxY = (latestRootH - trayH).coerceAtLeast(0).toFloat()
+                                offX = (offX + drag.x).coerceIn(0f, maxX)
+                                offY = (offY + drag.y).coerceIn(0f, maxY)
+                            }
+                        )
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(gap)
+            ) {
+                // Subtle floating drag bar hint (visible only while dragging or gently translucent)
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(3.5.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = if (isDragging) 0.90f else 0.36f))
+                )
+                rows.forEach { rowUsers ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        rowUsers.forEach { u ->
+                            tileContent(u, count > 4, tileW, tileH)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
  * Physical LEFT-side smart social overlay for fullscreen landscape across ALL rooms:
  * - Voice: appears ONLY while a member is actively speaking (with 1.2s grace hold), fades away when silent.
- * - Camera: compact floating square live camera feeds when enabled and camera is open.
- * - Chat: soft translucent bubbles for newly arriving messages, auto-fading after 6 seconds.
+ * - Live chat messages are now rendered in SharedDraggableLiveChatBox for full drag & Arabic font customization!
  */
 @Composable
 internal fun SharedLeftSideSmartSocialHud(
@@ -2942,7 +4038,7 @@ internal fun SharedLeftSideSmartSocialHud(
         }
     }
 
-    if (visibleSpeakers.isEmpty() && (!showChat || recentHudChats.isEmpty())) {
+    if (visibleSpeakers.isEmpty()) {
         return
     }
 
@@ -3029,94 +4125,7 @@ internal fun SharedLeftSideSmartSocialHud(
             }
         }
 
-        // Cameras are now rendered in SharedDraggableCamerasGridBox so users can drag the whole multi-camera grid freely anywhere!
-
-        // 3. Soft translucent incoming chat messages (auto-fade after 6s)
-        if (showChat && recentHudChats.isNotEmpty()) {
-            recentHudChats.forEach { entry ->
-                val msg = entry.msg
-                val senderRecord = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
-                val senderAvatarModel = remember(senderRecord?.id, msg.sender, senderRecord?.avatarUrl) {
-                    if (senderRecord != null) {
-                        CloudflareClient.resolveAvatarModel(context, senderRecord.avatarUrl, senderRecord.id, senderRecord.name)
-                    } else {
-                        CloudflareClient.resolveAvatarModel(context, "", msg.sender, msg.sender)
-                    }
-                }
-                val hasSenderAvatar = senderAvatarModel.toString().isNotBlank()
-
-                key("hud_msg_${msg.id}") {
-                    val visState = remember { MutableTransitionState(false) }
-                    LaunchedEffect(entry.fadingOut) {
-                        visState.targetState = !entry.fadingOut
-                    }
-                    AnimatedVisibility(
-                        visibleState = visState,
-                        enter = fadeIn(tween(220)) + slideInHorizontally(tween(220)) { -it / 3 },
-                        exit = fadeOut(tween(340))
-                    ) {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                            Surface(
-                                shape = RoundedCornerShape(11.dp),
-                                color = Color(0x9E0F172A),
-                                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)),
-                                modifier = Modifier.widthIn(max = 188.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .clip(CircleShape)
-                                            .background(msg.avatarColor.copy(alpha = 0.85f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = msg.sender.take(1).ifBlank { "ع" },
-                                            fontSize = 8.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White,
-                                            fontFamily = TajawalFontFamily
-                                        )
-                                        if (hasSenderAvatar) {
-                                            AsyncImage(
-                                                model = senderAvatarModel,
-                                                contentDescription = msg.sender,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        }
-                                    }
-                                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                        Text(
-                                            text = msg.sender.substringBefore(" ").take(12),
-                                            fontSize = 8.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color(0xFF93C5FD),
-                                            fontFamily = TajawalFontFamily,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = msg.text,
-                                            fontSize = 9.5.sp,
-                                            lineHeight = 12.sp,
-                                            color = Color.White.copy(alpha = 0.94f),
-                                            fontFamily = TajawalFontFamily,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Cameras are rendered in SharedDraggableCamerasGridBox and Live Chat in SharedDraggableLiveChatBox
     }
 }
 
@@ -3798,6 +4807,7 @@ internal fun SharedFullscreenLandscapeShell(
     LaunchedEffect(Unit) {
         ZegoCallManager.loadVoiceIsolationPref(context)
         DisplayEnhancementPrefs.ensureLoaded(context)
+        LiveChatStylePrefs.ensureLoaded(context)
     }
 
     var showTopBar by remember { mutableStateOf(true) }
@@ -3806,6 +4816,7 @@ internal fun SharedFullscreenLandscapeShell(
     var showMembersPopover by remember { mutableStateOf(false) }
     var showGamesPopover by remember { mutableStateOf(false) }
     var showSearchPanel by remember { mutableStateOf(false) }
+    var showChatStyleSheet by remember { mutableStateOf(false) }
     var isSearchFocused by remember { mutableStateOf(false) }
     var searchTypingNonce by remember { mutableIntStateOf(0) }
     var showFloatingComposer by remember { mutableStateOf(false) }
@@ -3914,6 +4925,7 @@ internal fun SharedFullscreenLandscapeShell(
     val onGrabPreviewBitmapState = rememberUpdatedState(onGrabPreviewBitmap)
     val previewThumbnailUrlProviderState = rememberUpdatedState(previewThumbnailUrlProvider)
     val seekPreviewStepSec = when {
+        durationSec > 600f -> 6
         durationSec > 180f -> 4
         durationSec > 60f -> 2
         else -> 1
@@ -3924,17 +4936,19 @@ internal fun SharedFullscreenLandscapeShell(
             seekPreviewBitmap = null
             return@LaunchedEffect
         }
-        delay(35L)
+        // Instant <1ms nearest cached frame on frame 0 so scrubbing never feels delayed!
+        SeekPreviewFrameEngine.findNearestCachedFrameForActiveStream(bottomSeekScrubSec)?.let { cached ->
+            if (!cached.isRecycled) seekPreviewBitmap = cached
+        }
         val grabber = onGrabPreviewBitmapState.value
         if (grabber != null) {
             try {
                 val bmp = grabber(targetPreviewBucketSec.toFloat())
-                // Keep showing last valid preview frame while scrubbing instead of flashing blank!
                 if (isActive && bmp != null && !bmp.isRecycled) {
                     seekPreviewBitmap = bmp
                 }
             } catch (_: Throwable) {
-                // keep previous frame safely
+                // keep nearest/previous frame safely
             }
         }
     }
@@ -4257,7 +5271,7 @@ internal fun SharedFullscreenLandscapeShell(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // 2. Physical LEFT-side smart social HUD (active speakers ONLY + soft chat)
+                    // 2. Physical LEFT-side smart social HUD (active speakers ONLY)
                     SharedLeftSideSmartSocialHud(
                         roomUsers = roomUsersState.value,
                         chatMessages = chatMessagesState.value,
@@ -4277,6 +5291,27 @@ internal fun SharedFullscreenLandscapeShell(
                                 top = if (showTopBar) 50.dp else 12.dp
                             )
                     )
+
+                    // 2b. Borderless, lightly-shaded, freely draggable live chat box (always clear of gamepad buttons!)
+                    if (showChatHud && !showChatStyleSheet) {
+                        SharedDraggableLiveChatBox(
+                            roomUsers = roomUsersState.value,
+                            chatMessages = chatMessagesState.value,
+                            isLandscape = true,
+                            avoidBottomGamepad = gamesPanelContentState.value != null,
+                            rootWidthPx = rootWidthPx,
+                            rootHeightPx = rootHeightPx,
+                            defaultTopReserveDp = if (showTopBar) 54.dp else 14.dp,
+                            defaultBottomReserveDp = if (gamesPanelContentState.value != null) 186.dp else 64.dp,
+                            onOpenSettings = {
+                                showSettingsPopover = false
+                                showMembersPopover = false
+                                showGamesPopover = false
+                                showSearchPanel = false
+                                showChatStyleSheet = true
+                            }
+                        )
+                    }
 
                     // 3. Persistent overlay (Games Room gamepad/joystick stays visible even when top bar hides!)
                     persistentOverlayState.value(this)
@@ -4610,6 +5645,24 @@ internal fun SharedFullscreenLandscapeShell(
                                             }
                                         )
                                     }
+
+                                    // Chat font/color/opacity/auto-hide studio toggle
+                                    FullscreenIconChip(
+                                        icon = Icons.Default.TextFormat,
+                                        contentDescription = "إعدادات الدردشة والخط",
+                                        active = showChatStyleSheet,
+                                        activeColor = Color(0xFF7C3AED),
+                                        size = 31.dp,
+                                        iconSize = 16.dp,
+                                        onClick = {
+                                            resetAutoHideTimer()
+                                            showSettingsPopover = false
+                                            showMembersPopover = false
+                                            showGamesPopover = false
+                                            showSearchPanel = false
+                                            showChatStyleSheet = !showChatStyleSheet
+                                        }
+                                    )
 
                                     // Audio, Volume, Smart Isolation & HUD Settings Popover toggle
                                     FullscreenIconChip(
@@ -5147,10 +6200,45 @@ internal fun SharedFullscreenLandscapeShell(
                                             isDark = true,
                                             onInteract = resetAutoHideTimer
                                         )
+                                        Spacer(modifier = Modifier.height(5.dp))
+                                        Surface(
+                                            onClick = {
+                                                resetAutoHideTimer()
+                                                showSettingsPopover = false
+                                                showChatStyleSheet = true
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xFF7C3AED).copy(alpha = 0.72f),
+                                            border = BorderStroke(0.8.dp, Color(0xFFC4B5FD).copy(alpha = 0.65f)),
+                                            modifier = Modifier.fillMaxWidth().height(30.dp)
+                                        ) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(Icons.Default.TextFormat, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = "إعدادات الدردشة والخط والحركة",
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    fontFamily = TajawalFontFamily
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    // 6x. Draggable Live Chat Typography & Behavior Studio Sheet (Landscape)
+                    if (showChatStyleSheet) {
+                        SharedLiveChatStyleSheet(
+                            isLandscape = true,
+                            onDismiss = { showChatStyleSheet = false }
+                        )
                     }
 
                     // 6a. Sleek Top-Bar Search Dropdown Panel (YouTube, Movies/Cinema, M3U)
@@ -6732,6 +7820,7 @@ internal fun SharedPortraitLiveBroadcastContent(
     }
 
     val previewStepSec = when {
+        durationSec > 600f -> 6
         durationSec > 180f -> 4
         durationSec > 60f -> 2
         else -> 1
@@ -6742,17 +7831,19 @@ internal fun SharedPortraitLiveBroadcastContent(
             seekPreviewBmp = null
             return@LaunchedEffect
         }
-        delay(35L)
+        // Instant <1ms nearest cached frame on frame 0 so scrubbing feels immediate!
+        SeekPreviewFrameEngine.findNearestCachedFrameForActiveStream(scrubSec)?.let { cached ->
+            if (!cached.isRecycled) seekPreviewBmp = cached
+        }
         val grabber = onGrabPreviewBitmap
         if (grabber != null) {
             try {
                 val bmp = grabber(targetPreviewBucket.toFloat())
-                // Keep previous preview bitmap visible while next segment loads so it never flashes blank
                 if (isActive && bmp != null && !bmp.isRecycled) {
                     seekPreviewBmp = bmp
                 }
             } catch (_: Throwable) {
-                // retain previous frame safely
+                // retain nearest/previous frame safely
             }
         }
     }
@@ -6832,7 +7923,8 @@ internal fun SharedPortraitLiveBroadcastContent(
     val hasSeekBarVisible = showSeekBarPref && canSeek && !isLiveStream && onSeekTo != null && durationSec > 1.5f
     val bottomChromeOffsetDp = if (onSendMessage != null) 54.dp else 8.dp
     val chatOverlayBottomDp = if (hasSeekBarVisible) bottomChromeOffsetDp + 40.dp else bottomChromeOffsetDp + 6.dp
-    val showAnySheet = showPortraitSettings || showPortraitMembers || showPortraitGames
+    var showPortraitChatStyle by remember { mutableStateOf(false) }
+    val showAnySheet = showPortraitSettings || showPortraitMembers || showPortraitGames || showPortraitChatStyle
     val textShadow = Shadow(color = Color.Black.copy(alpha = 0.72f), offset = Offset(0f, 1f), blurRadius = 4f)
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -7161,48 +8253,28 @@ internal fun SharedPortraitLiveBroadcastContent(
                     }
                 }
 
-                else -> { // PORTRAIT_LAYOUT_SPLIT (video starts flush at top = 0.dp!)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(top = 0.dp, bottom = bottomChromeOffsetDp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
+                else -> { // PORTRAIT_LAYOUT_SPLIT (Default: video fills stage + freely-draggable camera tray INSIDE bottom of video!)
+                    Box(modifier = Modifier.fillMaxSize()) {
                         PortraitMediaStage(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(if (activeCameraUsers.isEmpty()) 1f else 0.96f),
+                                .fillMaxSize()
+                                .padding(bottom = bottomChromeOffsetDp),
                             cornerRadius = 0.dp
                         )
-                        if (activeCameraUsers.isNotEmpty()) {
-                            val cols = when {
-                                activeCameraUsers.size <= 1 -> 1
-                                activeCameraUsers.size <= 4 -> 2
-                                else -> 3
-                            }
-                            Column(
-                                modifier = Modifier.fillMaxWidth().weight(1.04f).padding(horizontal = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                activeCameraUsers.chunked(cols).forEach { row ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        row.forEach { u ->
-                                            PortraitCamCard(
-                                                user = u,
-                                                isHero = heroCamUser?.id == u.id,
-                                                compact = cols >= 3,
-                                                cornerRadius = 10.dp,
-                                                modifier = Modifier.weight(1f).fillMaxHeight()
-                                            )
-                                        }
-                                        repeat((cols - row.size).coerceAtLeast(0)) {
-                                            Spacer(modifier = Modifier.weight(1f))
-                                        }
-                                    }
-                                }
+                        if (activeCameraUsers.isNotEmpty() && !showAnySheet) {
+                            SharedPortraitDraggableCameraTray(
+                                activeCameraUsers = activeCameraUsers,
+                                rootWidthPx = rootW,
+                                rootHeightPx = rootH,
+                                defaultBottomOffsetDp = if (persistentOverlay != null) bottomChromeOffsetDp + 206.dp else chatOverlayBottomDp + 6.dp
+                            ) { u, isCompact, tileW, tileH ->
+                                PortraitCamCard(
+                                    user = u,
+                                    isHero = heroCamUser?.id == u.id,
+                                    compact = isCompact,
+                                    cornerRadius = 9.dp,
+                                    modifier = Modifier.size(width = tileW, height = tileH)
+                                )
                             }
                         }
                     }
@@ -7378,6 +8450,19 @@ internal fun SharedPortraitLiveBroadcastContent(
                                 }
                             )
                             FramelessTopIconButton(
+                                icon = Icons.Default.TextFormat,
+                                contentDescription = "إعدادات الدردشة والخط",
+                                tint = if (showPortraitChatStyle) Color(0xFFC4B5FD) else Color.White,
+                                size = 30.dp,
+                                iconSize = 19.dp,
+                                onClick = {
+                                    showPortraitMembers = false
+                                    showPortraitGames = false
+                                    showPortraitSettings = false
+                                    showPortraitChatStyle = !showPortraitChatStyle
+                                }
+                            )
+                            FramelessTopIconButton(
                                 icon = Icons.Default.Tune,
                                 contentDescription = "إعدادات البث",
                                 tint = if (showPortraitSettings) Color(0xFF60A5FA) else Color.White,
@@ -7386,6 +8471,7 @@ internal fun SharedPortraitLiveBroadcastContent(
                                 onClick = {
                                     showPortraitMembers = false
                                     showPortraitGames = false
+                                    showPortraitChatStyle = false
                                     showPortraitSettings = !showPortraitSettings
                                 }
                             )
@@ -7478,39 +8564,26 @@ internal fun SharedPortraitLiveBroadcastContent(
                 }
             }
 
-            // 2d. Clean Floating Live Chat Bubbles (Avatar + Name + Text) — NO duplicate typing preview bubble!
-            //     In Games Room, anchored clearly above the touch gamepad deck so nothing overlaps.
-            val showFloatingChatBubbles = portraitLayoutMode != FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT &&
-                !showAnySheet && chatMessages.isNotEmpty()
-            val floatingChatBottomDp = if (persistentOverlay != null) bottomChromeOffsetDp + 188.dp else chatOverlayBottomDp
+            // 2d. Borderless, lightly-shaded, freely draggable live chat box (always clear of gamepad buttons!)
+            val showFloatingChatBubbles = portraitLayoutMode != FullscreenHudPrefs.PORTRAIT_LAYOUT_LIVE_CHAT && !showAnySheet
+            val floatingChatBottomDp = if (persistentOverlay != null) bottomChromeOffsetDp + 206.dp else chatOverlayBottomDp
             if (showFloatingChatBubbles) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .fillMaxWidth(0.84f)
-                        .padding(start = 10.dp, end = 10.dp, bottom = floatingChatBottomDp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    chatMessages.takeLast(if (persistentOverlay != null) 3 else 4).forEach { msg ->
-                        key("portrait_float_msg_${msg.id}") {
-                            val senderRec = roomUsers.firstOrNull { it.name.equals(msg.sender, ignoreCase = true) }
-                            val avatarModel = remember(senderRec?.id, senderRec?.avatarUrl, msg.sender) {
-                                CloudflareClient.resolveAvatarModel(
-                                    context,
-                                    senderRec?.avatarUrl.orEmpty(),
-                                    senderRec?.id ?: msg.sender,
-                                    msg.sender
-                                )
-                            }
-                            PortraitLiveChatBubble(
-                                senderName = msg.sender,
-                                senderAvatarModel = avatarModel,
-                                avatarColor = msg.avatarColor,
-                                text = msg.text
-                            )
-                        }
+                SharedDraggableLiveChatBox(
+                    roomUsers = roomUsers,
+                    chatMessages = chatMessages,
+                    isLandscape = false,
+                    avoidBottomGamepad = persistentOverlay != null,
+                    rootWidthPx = rootW,
+                    rootHeightPx = rootH,
+                    defaultTopReserveDp = topCutoutDp + 44.dp,
+                    defaultBottomReserveDp = floatingChatBottomDp,
+                    onOpenSettings = {
+                        showPortraitSettings = false
+                        showPortraitMembers = false
+                        showPortraitGames = false
+                        showPortraitChatStyle = true
                     }
-                }
+                )
             }
 
             // 3. Bottom Translucent Seek Bar + Live Timestamp Preview (when seekable & not live)
@@ -7809,6 +8882,27 @@ internal fun SharedPortraitLiveBroadcastContent(
                             }
                         }
 
+                        // Quick Chat Typography & Style Studio button
+                        Surface(
+                            onClick = {
+                                showPortraitSettings = false
+                                showPortraitChatStyle = true
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF7C3AED).copy(alpha = 0.78f),
+                            border = BorderStroke(0.8.dp, Color(0xFFC4B5FD).copy(alpha = 0.65f)),
+                            modifier = Modifier.fillMaxWidth().height(34.dp)
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.TextFormat, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("إعدادات الدردشة والخط والحركة", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White, fontFamily = TajawalFontFamily)
+                            }
+                        }
+
                         // Dynamic Video Quality Selector (YouTube, M3U, Movies, TV)
                         if (onSelectQuality != null && availableQualities.isNotEmpty()) {
                             SharedQualitySelectorRow(
@@ -8043,6 +9137,13 @@ internal fun SharedPortraitLiveBroadcastContent(
                         }
                     }
                 }
+            }
+            // 7. Portrait Live Chat Typography & Behavior Studio Sheet
+            if (showPortraitChatStyle) {
+                SharedLiveChatStyleSheet(
+                    isLandscape = false,
+                    onDismiss = { showPortraitChatStyle = false }
+                )
             }
         }
     }

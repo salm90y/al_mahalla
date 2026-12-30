@@ -299,6 +299,8 @@ fun Ps1GamesRoomScreen(
     var panelTouchMask by remember { mutableIntStateOf(0) }
     val fullscreenTouchButtons = remember { mutableStateMapOf<Int, Boolean>() }
     var fullscreenDirectionMask by remember { mutableIntStateOf(0) }
+    var isEditingGamepadLayout by remember { mutableStateOf(false) }
+    var gamepadLayoutRev by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(videoQualityMode) {
         GameControlPrefs.setVideoQuality(context, videoQualityMode)
@@ -2809,6 +2811,18 @@ fun Ps1GamesRoomScreen(
                 } else {
                     Spacer(modifier = Modifier.weight(1f))
                 }
+                if (showTouchControls) {
+                    FullscreenIconChip(
+                        icon = Icons.Default.OpenWith,
+                        contentDescription = "ترتيب وتحريك أزرار التحكم",
+                        active = isEditingGamepadLayout,
+                        activeColor = Color(0xFF10B981),
+                        onClick = {
+                            onInteract()
+                            isEditingGamepadLayout = !isEditingGamepadLayout
+                        }
+                    )
+                }
                 FullscreenIconChip(
                     icon = Icons.Default.Gamepad,
                     contentDescription = "أزرار التحكم",
@@ -2820,6 +2834,7 @@ fun Ps1GamesRoomScreen(
                         showTouchControls = next
                         GameControlPrefs.setShowTouch(context, next)
                         if (!next) {
+                            isEditingGamepadLayout = false
                             fullscreenTouchButtons.clear()
                             fullscreenDirectionMask = 0
                             panelTouchMask = 0
@@ -2839,6 +2854,10 @@ fun Ps1GamesRoomScreen(
                         actionScale = actionScale,
                         controlsAlpha = controlsAlpha,
                         transparentOverlay = true,
+                        isEditingLayout = isEditingGamepadLayout,
+                        layoutRevision = gamepadLayoutRev,
+                        onFinishEditing = { isEditingGamepadLayout = false },
+                        onResetLayout = { gamepadLayoutRev++ },
                         onSetBit = { bit, pressed ->
                             if (fullscreenTouchButtons[bit] != pressed) {
                                 fullscreenTouchButtons[bit] = pressed
@@ -2930,6 +2949,66 @@ fun Ps1GamesRoomScreen(
                             color = Color(0xFF93C5FD),
                             fontFamily = TajawalFontFamily
                         )
+                    }
+                }
+
+                // Independent Gamepad Group Positioning toggle (works in BOTH Portrait & Landscape!)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Surface(
+                        onClick = {
+                            onInteract()
+                            if (!showTouchControls) {
+                                showTouchControls = true
+                                GameControlPrefs.setShowTouch(context, true)
+                            }
+                            isEditingGamepadLayout = !isEditingGamepadLayout
+                        },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (isEditingGamepadLayout) Color(0xFF10B981) else Color(0xFF1D4ED8).copy(alpha = 0.65f),
+                        border = BorderStroke(0.7.dp, if (isEditingGamepadLayout) Color(0xFF6EE7B7) else Color(0xFF60A5FA).copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f).height(29.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.OpenWith, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isEditingGamepadLayout) "إنهاء ترتيب الأزرار" else "تحريك وترتيب الأزرار",
+                                fontSize = 8.8.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                fontFamily = TajawalFontFamily,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            onInteract()
+                            GameControlPrefs.resetAllGroupOffsets(context, isPortrait = false)
+                            GameControlPrefs.resetAllGroupOffsets(context, isPortrait = true)
+                            gamepadLayoutRev++
+                            Toast.makeText(context, "تمت إعادة أماكن الأزرار للوضع الافتراضي", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(9.dp),
+                        color = Color.White.copy(alpha = 0.12f),
+                        border = BorderStroke(0.7.dp, Color.White.copy(alpha = 0.2f)),
+                        modifier = Modifier.height(29.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                            Text(
+                                text = "إعادة ضبط",
+                                fontSize = 8.6.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFFDE68A),
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
                     }
                 }
 

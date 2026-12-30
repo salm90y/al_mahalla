@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -28,15 +29,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.res.Configuration
 import com.almahala.netplay.input.PS1InputFrame
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -239,6 +244,140 @@ object GameControlPrefs {
     fun getGameSpeedPercent(context: Context): Int = prefs(context).getInt(KEY_GAME_SPEED_PCT, 100).coerceIn(60, 100)
     fun setGameSpeedPercent(context: Context, pct: Int) {
         prefs(context).edit().putInt(KEY_GAME_SPEED_PCT, pct.coerceIn(60, 100)).apply()
+    }
+
+    // Per-group freely draggable gamepad layout offsets (separate saved layouts for Portrait & Landscape!)
+    private fun grpKey(groupId: String, isPortrait: Boolean, axis: String): String =
+        "grp_${groupId}_${if (isPortrait) "p" else "l"}_$axis"
+
+    fun getGroupOffset(context: Context, groupId: String, isPortrait: Boolean): Offset {
+        val p = prefs(context)
+        return Offset(
+            x = p.getFloat(grpKey(groupId, isPortrait, "x"), 0f),
+            y = p.getFloat(grpKey(groupId, isPortrait, "y"), 0f)
+        )
+    }
+
+    fun setGroupOffset(context: Context, groupId: String, isPortrait: Boolean, x: Float, y: Float) {
+        prefs(context).edit()
+            .putFloat(grpKey(groupId, isPortrait, "x"), x)
+            .putFloat(grpKey(groupId, isPortrait, "y"), y)
+            .apply()
+    }
+
+    fun resetAllGroupOffsets(context: Context, isPortrait: Boolean) {
+        val editor = prefs(context).edit()
+        for (g in GamepadGroupId.entries) {
+            editor.remove(grpKey(g.id, isPortrait, "x"))
+            editor.remove(grpKey(g.id, isPortrait, "y"))
+        }
+        editor.apply()
+    }
+}
+
+enum class GamepadGroupId(val id: String, val labelAr: String) {
+    SHOULDER_LEFT("sh_l", "شفتات يسار"),
+    SHOULDER_RIGHT("sh_r", "شفتات يمين"),
+    DPAD("dpad", "الاتجاهات"),
+    MENU("menu", "ستارت / سيلكت"),
+    ACTIONS("actions", "الأزرار")
+}
+
+@Composable
+private fun DraggableControlGroupBox(
+    group: GamepadGroupId,
+    isEditing: Boolean,
+    isPortrait: Boolean,
+    accentColor: Color,
+    layoutRevision: Int,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val context = LocalContext.current
+    var offX by remember(group, isPortrait, layoutRevision) {
+        mutableFloatStateOf(GameControlPrefs.getGroupOffset(context, group.id, isPortrait).x)
+    }
+    var offY by remember(group, isPortrait, layoutRevision) {
+        mutableFloatStateOf(GameControlPrefs.getGroupOffset(context, group.id, isPortrait).y)
+    }
+    var isDragging by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .absoluteOffset { IntOffset(offX.roundToInt(), offY.roundToInt()) }
+            .then(
+                if (isEditing) {
+                    Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (isDragging) accentColor.copy(alpha = 0.24f) else Color(0xFF0F172A).copy(alpha = 0.42f)
+                        )
+                        .border(
+                            width = if (isDragging) 1.8.dp else 1.2.dp,
+                            color = if (isDragging) Color(0xFF93C5FD) else accentColor.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .padding(4.dp)
+                } else {
+                    Modifier
+                }
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        content()
+        if (isEditing) {
+            // Top drag-catcher layer ABOVE buttons so dragging ALWAYS works cleanly without triggering button clicks!
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(Color.Transparent)
+                    .pointerInput(group, isPortrait) {
+                        detectDragGestures(
+                            onDragStart = { isDragging = true },
+                            onDragCancel = {
+                                isDragging = false
+                                GameControlPrefs.setGroupOffset(context, group.id, isPortrait, offX, offY)
+                            },
+                            onDragEnd = {
+                                isDragging = false
+                                GameControlPrefs.setGroupOffset(context, group.id, isPortrait, offX, offY)
+                            },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                offX = (offX + drag.x).coerceIn(-650f, 650f)
+                                offY = (offY + drag.y).coerceIn(-900f, 260f)
+                            }
+                        )
+                    }
+            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color(0xE60B1220),
+                border = BorderStroke(0.7.dp, accentColor.copy(alpha = 0.9f)),
+                modifier = Modifier.align(Alignment.TopCenter)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenWith,
+                        contentDescription = null,
+                        tint = Color(0xFF93C5FD),
+                        modifier = Modifier.size(9.dp)
+                    )
+                    Text(
+                        text = group.labelAr,
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        fontFamily = TajawalFontFamily,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1123,8 +1262,15 @@ fun MultiConsoleControllerDeck(
     transparentOverlay: Boolean = false,
     onSetBit: (Int, Boolean) -> Unit,
     onDirectionMaskChange: (Int) -> Unit,
+    isEditingLayout: Boolean = false,
+    layoutRevision: Int = 0,
+    onFinishEditing: (() -> Unit)? = null,
+    onResetLayout: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isPortrait = configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
     val dpadSize = (150f * dpadScale.coerceIn(0.75f, 1.35f)).dp
     val actionPadScale = actionScale.coerceIn(0.75f, 1.35f)
 
@@ -1144,28 +1290,94 @@ fun MultiConsoleControllerDeck(
             modifier = containerModifier,
             verticalArrangement = Arrangement.spacedBy(if (transparentOverlay) 8.dp else 10.dp)
         ) {
-            // 1. TOP SHOULDER ROW (style-accurate)
+            if (isEditingLayout) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xEB0B1220),
+                        border = BorderStroke(1.dp, style.accentColor.copy(alpha = 0.85f)),
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.OpenWith, contentDescription = null, tint = Color(0xFF93C5FD), modifier = Modifier.size(14.dp))
+                            Text(
+                                text = "اسحب كل مجموعة لمكانها المريح",
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                fontFamily = TajawalFontFamily
+                            )
+                            Surface(
+                                onClick = {
+                                    GameControlPrefs.resetAllGroupOffsets(context, isPortrait)
+                                    onResetLayout?.invoke()
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = Color.White.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    text = "إعادة ضبط",
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFFDE68A),
+                                    fontFamily = TajawalFontFamily,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                            if (onFinishEditing != null) {
+                                Surface(
+                                    onClick = onFinishEditing,
+                                    shape = RoundedCornerShape(50),
+                                    color = Color(0xFF10B981)
+                                ) {
+                                    Text(
+                                        text = "تم",
+                                        fontSize = 8.8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        fontFamily = TajawalFontFamily,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1. TOP SHOULDER ROW (Each side is independently draggable in Edit Mode!)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                when (style) {
-                    EmulatorControllerStyle.PLAYSTATION -> {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            DeckShoulderKey("L2", pressedBits[PS1InputFrame.BTN_L2] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L2, it) }
-                            DeckShoulderKey("L1", pressedBits[PS1InputFrame.BTN_L1] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                DraggableControlGroupBox(
+                    group = GamepadGroupId.SHOULDER_LEFT,
+                    isEditing = isEditingLayout,
+                    isPortrait = isPortrait,
+                    accentColor = style.accentColor,
+                    layoutRevision = layoutRevision
+                ) {
+                    when (style) {
+                        EmulatorControllerStyle.PLAYSTATION -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                DeckShoulderKey("L2", pressedBits[PS1InputFrame.BTN_L2] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L2, it) }
+                                DeckShoulderKey("L1", pressedBits[PS1InputFrame.BTN_L1] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                            }
                         }
-                    }
-                    EmulatorControllerStyle.NINTENDO -> {
-                        DeckShoulderKey("L", pressedBits[PS1InputFrame.BTN_L1] == true, style.accentColor, width = 70.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L1, it) }
-                    }
-                    EmulatorControllerStyle.SEGA -> {
-                        // Optional Mode / Pause quick strip on left
-                        DeckShoulderKey("MODE", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor, width = 62.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
-                    }
-                    EmulatorControllerStyle.ARCADE -> {
-                        DeckShoulderKey("COIN", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor, width = 62.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                        EmulatorControllerStyle.NINTENDO -> {
+                            DeckShoulderKey("L", pressedBits[PS1InputFrame.BTN_L1] == true, style.accentColor, width = 70.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                        }
+                        EmulatorControllerStyle.SEGA -> {
+                            DeckShoulderKey("MODE", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor, width = 62.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                        }
+                        EmulatorControllerStyle.ARCADE -> {
+                            DeckShoulderKey("COIN", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor, width = 62.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                        }
                     }
                 }
 
@@ -1191,155 +1403,184 @@ fun MultiConsoleControllerDeck(
                     Spacer(modifier = Modifier.weight(1f))
                 }
 
-                when (style) {
-                    EmulatorControllerStyle.PLAYSTATION -> {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            DeckShoulderKey("R1", pressedBits[PS1InputFrame.BTN_R1] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R1, it) }
-                            DeckShoulderKey("R2", pressedBits[PS1InputFrame.BTN_R2] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R2, it) }
+                DraggableControlGroupBox(
+                    group = GamepadGroupId.SHOULDER_RIGHT,
+                    isEditing = isEditingLayout,
+                    isPortrait = isPortrait,
+                    accentColor = style.accentColor,
+                    layoutRevision = layoutRevision
+                ) {
+                    when (style) {
+                        EmulatorControllerStyle.PLAYSTATION -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                DeckShoulderKey("R1", pressedBits[PS1InputFrame.BTN_R1] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                                DeckShoulderKey("R2", pressedBits[PS1InputFrame.BTN_R2] == true, style.accentColor, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R2, it) }
+                            }
                         }
-                    }
-                    EmulatorControllerStyle.NINTENDO -> {
-                        DeckShoulderKey("R", pressedBits[PS1InputFrame.BTN_R1] == true, style.accentColor, width = 70.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R1, it) }
-                    }
-                    EmulatorControllerStyle.SEGA, EmulatorControllerStyle.ARCADE -> {
-                        DeckShoulderKey("START", pressedBits[PS1InputFrame.BTN_START] == true, Color(0xFF22C55E), width = 68.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_START, it) }
+                        EmulatorControllerStyle.NINTENDO -> {
+                            DeckShoulderKey("R", pressedBits[PS1InputFrame.BTN_R1] == true, style.accentColor, width = 70.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                        }
+                        EmulatorControllerStyle.SEGA, EmulatorControllerStyle.ARCADE -> {
+                            DeckShoulderKey("START", pressedBits[PS1InputFrame.BTN_START] == true, Color(0xFF22C55E), width = 68.dp, alpha = controlsAlpha) { onSetBit(PS1InputFrame.BTN_START, it) }
+                        }
                     }
                 }
             }
 
-            // 2. MAIN CONTROLS ROW: LEFT (8-Way D-Pad OR Circular Joystick) | CENTER | RIGHT (Action Buttons)
+            // 2. MAIN CONTROLS ROW: LEFT (D-Pad/Joystick) | CENTER (Start/Select) | RIGHT (Action Buttons) — ALL independently draggable!
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // LEFT: Enlarged 8-way D-Pad or Circular Analog Joystick
-                if (movementMode == MovementPadMode.DPAD) {
-                    EightWayDiagonalDpad(
-                        directionMask = directionMask,
-                        accentColor = style.accentColor,
-                        sizeDp = dpadSize,
-                        alpha = controlsAlpha,
-                        onDirectionMaskChange = onDirectionMaskChange
-                    )
-                } else {
-                    CircularAnalogJoystick(
-                        directionMask = directionMask,
-                        accentColor = style.accentColor,
-                        sizeDp = dpadSize,
-                        alpha = controlsAlpha,
-                        onDirectionMaskChange = onDirectionMaskChange
-                    )
+                DraggableControlGroupBox(
+                    group = GamepadGroupId.DPAD,
+                    isEditing = isEditingLayout,
+                    isPortrait = isPortrait,
+                    accentColor = style.accentColor,
+                    layoutRevision = layoutRevision
+                ) {
+                    if (movementMode == MovementPadMode.DPAD) {
+                        EightWayDiagonalDpad(
+                            directionMask = directionMask,
+                            accentColor = style.accentColor,
+                            sizeDp = dpadSize,
+                            alpha = controlsAlpha,
+                            onDirectionMaskChange = onDirectionMaskChange
+                        )
+                    } else {
+                        CircularAnalogJoystick(
+                            directionMask = directionMask,
+                            accentColor = style.accentColor,
+                            sizeDp = dpadSize,
+                            alpha = controlsAlpha,
+                            onDirectionMaskChange = onDirectionMaskChange
+                        )
+                    }
                 }
 
                 // CENTER: SELECT/START (for PlayStation & Nintendo)
                 if (style == EmulatorControllerStyle.PLAYSTATION || style == EmulatorControllerStyle.NINTENDO) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .padding(horizontal = 2.dp)
-                            .alpha(controlsAlpha)
+                    DraggableControlGroupBox(
+                        group = GamepadGroupId.MENU,
+                        isEditing = isEditingLayout,
+                        isPortrait = isPortrait,
+                        accentColor = Color(0xFF22C55E),
+                        layoutRevision = layoutRevision
                     ) {
-                        DeckMenuKey("SELECT", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
-                        DeckMenuKey("START", pressedBits[PS1InputFrame.BTN_START] == true, Color(0xFF22C55E), isStart = true) { onSetBit(PS1InputFrame.BTN_START, it) }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .alpha(controlsAlpha)
+                        ) {
+                            DeckMenuKey("SELECT", pressedBits[PS1InputFrame.BTN_SELECT] == true, style.accentColor) { onSetBit(PS1InputFrame.BTN_SELECT, it) }
+                            DeckMenuKey("START", pressedBits[PS1InputFrame.BTN_START] == true, Color(0xFF22C55E), isStart = true) { onSetBit(PS1InputFrame.BTN_START, it) }
+                        }
                     }
                 }
 
                 // RIGHT: Style-accurate action cluster
-                when (style) {
-                    EmulatorControllerStyle.PLAYSTATION -> {
-                        val diamondSize = (132f * actionPadScale).dp
-                        val btnSize = (42f * actionPadScale).dp
-                        Box(
-                            modifier = Modifier.size(diamondSize).alpha(controlsAlpha),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (!transparentOverlay) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(diamondSize - 4.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF090F1D).copy(alpha = 0.72f))
-                                        .border(1.dp, Color(0xFF334155), CircleShape)
-                                )
-                            }
-                            DeckFaceButton("△", Color(0xFF22C55E), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize, Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
-                            DeckFaceButton("×", Color(0xFF3B82F6), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
-                            DeckFaceButton("□", Color(0xFFEC4899), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
-                            DeckFaceButton("○", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
-                        }
-                    }
-
-                    EmulatorControllerStyle.NINTENDO -> {
-                        val diamondSize = (132f * actionPadScale).dp
-                        val btnSize = (42f * actionPadScale).dp
-                        Box(
-                            modifier = Modifier.size(diamondSize).alpha(controlsAlpha),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (!transparentOverlay) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(diamondSize - 4.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF14161F).copy(alpha = 0.78f))
-                                        .border(1.dp, Color(0xFF4B5563), CircleShape)
-                                )
-                            }
-                            // Authentic SNES / Nintendo colors & positions
-                            DeckFaceButton("X", Color(0xFF3B82F6), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize, Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
-                            DeckFaceButton("B", Color(0xFFEAB308), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
-                            DeckFaceButton("Y", Color(0xFF22C55E), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
-                            DeckFaceButton("A", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
-                        }
-                    }
-
-                    EmulatorControllerStyle.SEGA -> {
-                        // Authentic Sega Genesis 6-Button curved arcade-style layout (X Y Z above A B C)
-                        val smallBtn = (40f * actionPadScale).dp
-                        val bigBtn = (45f * actionPadScale).dp
-                        Column(
-                            modifier = Modifier.alpha(controlsAlpha),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                DraggableControlGroupBox(
+                    group = GamepadGroupId.ACTIONS,
+                    isEditing = isEditingLayout,
+                    isPortrait = isPortrait,
+                    accentColor = style.accentColor,
+                    layoutRevision = layoutRevision
+                ) {
+                    when (style) {
+                        EmulatorControllerStyle.PLAYSTATION -> {
+                            val diamondSize = (132f * actionPadScale).dp
+                            val btnSize = (42f * actionPadScale).dp
+                            Box(
+                                modifier = Modifier.size(diamondSize).alpha(controlsAlpha),
+                                contentAlignment = Alignment.Center
                             ) {
-                                DeckFaceButton("X", Color(0xFF94A3B8), pressedBits[PS1InputFrame.BTN_L1] == true, smallBtn, modifier = Modifier.offset(y = 6.dp)) { onSetBit(PS1InputFrame.BTN_L1, it) }
-                                DeckFaceButton("Y", Color(0xFF38BDF8), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, smallBtn) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
-                                DeckFaceButton("Z", Color(0xFF818CF8), pressedBits[PS1InputFrame.BTN_R1] == true, smallBtn, modifier = Modifier.offset(y = (-4).dp)) { onSetBit(PS1InputFrame.BTN_R1, it) }
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                DeckFaceButton("A", Color(0xFF06B6D4), pressedBits[PS1InputFrame.BTN_SQUARE] == true, bigBtn, modifier = Modifier.offset(y = 6.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
-                                DeckFaceButton("B", Color(0xFF0EA5E9), pressedBits[PS1InputFrame.BTN_CROSS] == true, bigBtn) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
-                                DeckFaceButton("C", Color(0xFF22D3EE), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, bigBtn, modifier = Modifier.offset(y = (-4).dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                                if (!transparentOverlay) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(diamondSize - 4.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF090F1D).copy(alpha = 0.72f))
+                                            .border(1.dp, Color(0xFF334155), CircleShape)
+                                    )
+                                }
+                                DeckFaceButton("△", Color(0xFF22C55E), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize, Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                                DeckFaceButton("×", Color(0xFF3B82F6), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                                DeckFaceButton("□", Color(0xFFEC4899), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                                DeckFaceButton("○", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
                             }
                         }
-                    }
 
-                    EmulatorControllerStyle.ARCADE -> {
-                        // Classic 6-Button Fight Deck (D E F above A B C)
-                        val btnSize = (43f * actionPadScale).dp
-                        Column(
-                            modifier = Modifier.alpha(controlsAlpha),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                DeckFaceButton("D", Color(0xFF38BDF8), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
-                                DeckFaceButton("E", Color(0xFFA855F7), pressedBits[PS1InputFrame.BTN_L1] == true, btnSize) { onSetBit(PS1InputFrame.BTN_L1, it) }
-                                DeckFaceButton("F", Color(0xFFF43F5E), pressedBits[PS1InputFrame.BTN_R1] == true, btnSize) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                        EmulatorControllerStyle.NINTENDO -> {
+                            val diamondSize = (132f * actionPadScale).dp
+                            val btnSize = (42f * actionPadScale).dp
+                            Box(
+                                modifier = Modifier.size(diamondSize).alpha(controlsAlpha),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (!transparentOverlay) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(diamondSize - 4.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF14161F).copy(alpha = 0.78f))
+                                            .border(1.dp, Color(0xFF4B5563), CircleShape)
+                                    )
+                                }
+                                DeckFaceButton("X", Color(0xFF3B82F6), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize, Modifier.align(Alignment.TopCenter).padding(top = 4.dp)) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                                DeckFaceButton("B", Color(0xFFEAB308), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp)) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                                DeckFaceButton("Y", Color(0xFF22C55E), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize, Modifier.align(Alignment.CenterStart).padding(start = 4.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                                DeckFaceButton("A", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                DeckFaceButton("A", Color(0xFFF59E0B), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
-                                DeckFaceButton("B", Color(0xFF10B981), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
-                                DeckFaceButton("C", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                        }
+
+                        EmulatorControllerStyle.SEGA -> {
+                            val smallBtn = (40f * actionPadScale).dp
+                            val bigBtn = (45f * actionPadScale).dp
+                            Column(
+                                modifier = Modifier.alpha(controlsAlpha),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DeckFaceButton("X", Color(0xFF94A3B8), pressedBits[PS1InputFrame.BTN_L1] == true, smallBtn, modifier = Modifier.offset(y = 6.dp)) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                                    DeckFaceButton("Y", Color(0xFF38BDF8), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, smallBtn) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                                    DeckFaceButton("Z", Color(0xFF818CF8), pressedBits[PS1InputFrame.BTN_R1] == true, smallBtn, modifier = Modifier.offset(y = (-4).dp)) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DeckFaceButton("A", Color(0xFF06B6D4), pressedBits[PS1InputFrame.BTN_SQUARE] == true, bigBtn, modifier = Modifier.offset(y = 6.dp)) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                                    DeckFaceButton("B", Color(0xFF0EA5E9), pressedBits[PS1InputFrame.BTN_CROSS] == true, bigBtn) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                                    DeckFaceButton("C", Color(0xFF22D3EE), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, bigBtn, modifier = Modifier.offset(y = (-4).dp)) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                                }
+                            }
+                        }
+
+                        EmulatorControllerStyle.ARCADE -> {
+                            val btnSize = (43f * actionPadScale).dp
+                            Column(
+                                modifier = Modifier.alpha(controlsAlpha),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                    DeckFaceButton("D", Color(0xFF38BDF8), pressedBits[PS1InputFrame.BTN_TRIANGLE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_TRIANGLE, it) }
+                                    DeckFaceButton("E", Color(0xFFA855F7), pressedBits[PS1InputFrame.BTN_L1] == true, btnSize) { onSetBit(PS1InputFrame.BTN_L1, it) }
+                                    DeckFaceButton("F", Color(0xFFF43F5E), pressedBits[PS1InputFrame.BTN_R1] == true, btnSize) { onSetBit(PS1InputFrame.BTN_R1, it) }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                    DeckFaceButton("A", Color(0xFFF59E0B), pressedBits[PS1InputFrame.BTN_SQUARE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_SQUARE, it) }
+                                    DeckFaceButton("B", Color(0xFF10B981), pressedBits[PS1InputFrame.BTN_CROSS] == true, btnSize) { onSetBit(PS1InputFrame.BTN_CROSS, it) }
+                                    DeckFaceButton("C", Color(0xFFEF4444), pressedBits[PS1InputFrame.BTN_CIRCLE] == true, btnSize) { onSetBit(PS1InputFrame.BTN_CIRCLE, it) }
+                                }
                             }
                         }
                     }
