@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
 #include <sys/stat.h>
 
 #define LOG_TAG "PS1NativeBridge"
@@ -103,6 +104,7 @@ static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 static bool g_is_genesis_core = false;
 static bool g_is_psp_core = false;
 static std::atomic<bool> g_is_play_ps2_core{false};
+static std::atomic<bool> g_core_fatal_error{false};
 static std::atomic<unsigned> g_play_frames_since_reset{0};
 static void *g_gles3_dl_handle = nullptr;
 static float g_core_aspect_ratio = 0.0f;
@@ -1910,24 +1912,70 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         return JNI_FALSE;
     }
 
+    const bool isPlayCore = (cp.find("play_libretro") != std::string::npos);
+    g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
+    g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
+    g_is_play_ps2_core.store(isPlayCore, std::memory_order_release);
+    g_core_fatal_error.store(false, std::memory_order_release);
+    g_play_frames_since_reset.store(0, std::memory_order_relaxed);
+
     se(retro_environment_cb);
     sv(retro_video_refresh_cb);
     if (sa) sa(retro_audio_sample_cb);
     if (sb) sb(retro_audio_sample_batch_cb);
     si(retro_input_state_cb);
     sp(retro_input_poll_cb);
-    g_retro_init();
+
+    // CRITICAL FIX for Play! PS2 (verified directly in play_libretro_android.so @ 0x207f38):
+    // Play! ignores RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY and calls getenv("EXTERNAL_STORAGE")
+    // directly -> SetFilesDirPath() -> EnsurePathExists("/sdcard/Play Data Files"), which throws
+    // uncaught std::runtime_error (SIGABRT) under Android 10-15 Scoped Storage!
+    bool restoredExtStorage = false;
+    bool hadPrevExtStorage = false;
+    std::string prevExtStorage;
+    if (isPlayCore && !g_save_directory.empty()) {
+        ensure_directory(g_save_directory);
+        ensure_directory(g_save_directory + "/Play Data Files");
+        ensure_directory(g_save_directory + "/Play Data Files/bios");
+        const char *orig = getenv("EXTERNAL_STORAGE");
+        if (orig) {
+            hadPrevExtStorage = true;
+            prevExtStorage = orig;
+        }
+        setenv("EXTERNAL_STORAGE", g_save_directory.c_str(), 1);
+        restoredExtStorage = true;
+        LOGI("Play! PS2 EXTERNAL_STORAGE redirected to writable dir: %s", g_save_directory.c_str());
+    }
+
+    bool initOk = true;
+    try {
+        g_retro_init();
+    } catch (...) {
+        initOk = false;
+    }
+
+    if (restoredExtStorage) {
+        if (hadPrevExtStorage) setenv("EXTERNAL_STORAGE", prevExtStorage.c_str(), 1);
+        else unsetenv("EXTERNAL_STORAGE");
+    }
+
+    if (!initOk) {
+        g_is_play_ps2_core.store(false, std::memory_order_release);
+        g_is_genesis_core = false;
+        g_is_psp_core = false;
+        set_error("فشل تهيئة نواة المحاكي بسبب استثناء داخلي (تحقق من مساحة التخزين وصلاحية الملفات)");
+        dlclose(g_core_dl_handle);
+        g_core_dl_handle = nullptr;
+        return JNI_FALSE;
+    }
+
     g_core_initialized = true;
-    g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
-    g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
-    g_is_play_ps2_core.store(cp.find("play_libretro") != std::string::npos, std::memory_order_release);
-    g_play_frames_since_reset.store(0, std::memory_order_relaxed);
     g_core_aspect_ratio = g_is_psp_core ? (480.0f / 272.0f) : 0.0f;
     if (g_is_psp_core) {
         const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
         g_hw_expected_w = 480u * pScale;
         g_hw_expected_h = 272u * pScale;
-    } else if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
+    } else if (isPlayCore) {
         const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
         g_hw_expected_w = 640u * playScale;
         g_hw_expected_h = 512u * playScale;
@@ -1950,7 +1998,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         g_mirror_h = 0;
     }
     g_last_error.clear();
-    LOGI("Core initialized: %s (genesis=%d psp=%d play_ps2=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0, g_is_psp_core ? 1 : 0, g_is_play_ps2_core.load(std::memory_order_relaxed) ? 1 : 0);
+    LOGI("Core initialized: %s (genesis=%d psp=%d play_ps2=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0, g_is_psp_core ? 1 : 0, isPlayCore ? 1 : 0);
     (void)g_get_av_info;
     return JNI_TRUE;
 }
@@ -1997,12 +2045,24 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         }
     }
 
-    const bool ok = g_retro_load_game(&info);
+    bool ok = false;
+    bool threw = false;
+    try {
+        ok = g_retro_load_game(&info);
+    } catch (...) {
+        threw = true;
+        ok = false;
+    }
     g_game_loaded = ok;
     if (!ok) {
-        set_error("Libretro rejected the game image: " + gp);
+        if (threw) {
+            set_error("تعذر فتح ملف اللعبة داخل النواة — قد يكون الملف تالفاً أو ناقصاً أو غير متوافق مع محاكي PS2 (Play!)");
+        } else {
+            set_error("Libretro rejected the game image: " + gp);
+        }
         return JNI_FALSE;
     }
+    g_core_fatal_error.store(false, std::memory_order_release);
     if (g_core_dl_handle) {
         auto get_av_info = (void (*)(struct retro_system_av_info *))dlsym(g_core_dl_handle, "retro_get_system_av_info");
         if (get_av_info) {
@@ -2044,12 +2104,19 @@ JNIEXPORT jstring JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_native
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRunFrame(JNIEnv*, jobject, jint p1, jint p2) {
     std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_run) return;
+    if (g_core_fatal_error.load(std::memory_order_acquire)) return;
     if (g_hw_render_requested && !hw_ensure_egl_context()) {
         return;
     }
     g_p1_input_mask.store(static_cast<uint16_t>(p1), std::memory_order_relaxed);
     g_p2_input_mask.store(static_cast<uint16_t>(p2), std::memory_order_relaxed);
-    g_retro_run();
+    try {
+        g_retro_run();
+    } catch (...) {
+        g_core_fatal_error.store(true, std::memory_order_release);
+        set_error("توقف محاكي PS2 (Play!) بسبب خطأ أثناء قراءة أو تشغيل اللعبة — تأكد أن ملف ISO سليم ويحتوي على SYSTEM.CNF و BOOT2");
+        return;
+    }
     if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
         g_play_frames_since_reset.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2066,6 +2133,7 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_is_genesis_core = false;
         g_is_psp_core = false;
         g_is_play_ps2_core.store(false, std::memory_order_release);
+        g_core_fatal_error.store(false, std::memory_order_release);
         g_play_frames_since_reset.store(0, std::memory_order_relaxed);
         g_core_fps.store(60.0, std::memory_order_relaxed);
         g_core_aspect_ratio = 0.0f;

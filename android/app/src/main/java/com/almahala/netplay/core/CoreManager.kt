@@ -601,6 +601,16 @@ private fun selectSupportedAbi(): String {
             }
         }
 
+        // Thoroughly audit PS2 disc/file BEFORE launching Play! so BootFromCDROM() never throws uncaught SIGABRT
+        if (cleanEmuId == "ps2") {
+            val auditErr = auditPs2GameFile(File(actualPath))
+            if (auditErr != null) {
+                lastUserError = auditErr
+                Log.e(tag, "PS2 game audit failed for $actualPath: $auditErr")
+                return false
+            }
+        }
+
         if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(effectiveCoreUrl, cleanEmuId, effectiveCoreFileName, onStatus)) {
             return false
         }
@@ -662,6 +672,163 @@ private fun selectSupportedAbi(): String {
             Log.e(tag, "Native loadGame failed for $actualPath: $lastUserError")
         }
         return isGameLoaded
+    }
+
+    /**
+     * Audits a PS2 game file before passing it to Play! libretro.
+     * Play! validates ISO/SYSTEM.CNF/BOOT2/CSO/CHD/ELF lazily on frame 1 inside retro_run() and throws
+     * uncaught C++ exceptions on invalid files. Returning a clear Arabic reason prevents silent crashes.
+     */
+    private fun auditPs2GameFile(file: File): String? {
+        if (!file.isFile) return "ملف اللعبة غير موجود على الجهاز — أعد اختياره أو تنزيله"
+        val len = file.length()
+        if (len < 64L * 1024L) return "ملف اللعبة صغير جداً أو تالف (${len / 1024} KB)"
+        val freeBytes = runCatching { context.filesDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+        if (freeBytes < 32L * 1024L * 1024L) {
+            return "المساحة الحرة غير كافية لتشغيل PS2 (المتوفر ${freeBytes / (1024L * 1024L)} MB — المطلوب 32 MB على الأقل)"
+        }
+        val ext = file.extension.lowercase()
+        return try {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                when (ext) {
+                    "iso" -> {
+                        if (len < 1024L * 1024L) return@use "ملف ISO ناقص أو غير مكتمل (${len / 1024} KB)"
+                        if (len < 0x8800L) return@use "ملف ISO مقطوع قبل ترويسة ISO-9660"
+                        val pvd = ByteArray(2048)
+                        raf.seek(0x8000L)
+                        raf.readFully(pvd)
+                        val isIso9660 = pvd[0].toInt() == 1 &&
+                            pvd[1] == 'C'.code.toByte() && pvd[2] == 'D'.code.toByte() &&
+                            pvd[3] == '0'.code.toByte() && pvd[4] == '0'.code.toByte() &&
+                            pvd[5] == '1'.code.toByte() && pvd[6].toInt() == 1
+                        if (!isIso9660) {
+                            return@use "ملف ISO غير صالح كقرص DVD (ISO-9660 غير موجود عند 0x8000) — قد يكون التحميل ناقصاً أو بصيغة BIN/RAW"
+                        }
+                        val sysId = String(pvd, 8, 32, Charsets.ISO_8859_1).uppercase()
+                        if (sysId.contains("PSP GAME")) {
+                            return@use "هذا الملف لعبة PSP وليس PS2 — اختر منصة PSP (PPSSPP) لتشغيله بسلاسة عالية"
+                        }
+                        fun le32(buf: ByteArray, off: Int): Long =
+                            (buf[off].toLong() and 0xFFL) or
+                                ((buf[off + 1].toLong() and 0xFFL) shl 8) or
+                                ((buf[off + 2].toLong() and 0xFFL) shl 16) or
+                                ((buf[off + 3].toLong() and 0xFFL) shl 24)
+                        val rootLba = le32(pvd, 156 + 2)
+                        val rootSize = le32(pvd, 156 + 10).coerceIn(0L, 512L * 1024L)
+                        val rootOff = rootLba * 2048L
+                        if (rootLba <= 0L || rootSize < 34L || rootOff + rootSize > len) {
+                            return@use "ملف ISO مقطوع أو جدول المجلدات خارج حجم الملف (${len / (1024L * 1024L)} MB) — أعد تحميل اللعبة كاملة"
+                        }
+                        val rootBuf = ByteArray(rootSize.toInt())
+                        raf.seek(rootOff)
+                        raf.readFully(rootBuf)
+                        var pos = 0
+                        var foundCnf = false
+                        var cnfStr = ""
+                        while (pos + 33 < rootBuf.size) {
+                            val recLen = rootBuf[pos].toInt() and 0xFF
+                            if (recLen == 0) {
+                                val nextSector = ((pos / 2048) + 1) * 2048
+                                if (nextSector <= pos || nextSector >= rootBuf.size) break
+                                pos = nextSector
+                                continue
+                            }
+                            if (pos + recLen > rootBuf.size) break
+                            val nameLen = rootBuf[pos + 32].toInt() and 0xFF
+                            if (nameLen > 0 && pos + 33 + nameLen <= rootBuf.size) {
+                                val name = String(rootBuf, pos + 33, nameLen, Charsets.ISO_8859_1).uppercase()
+                                if (name.startsWith("SYSTEM.CNF")) {
+                                    foundCnf = true
+                                    val cnfLba = le32(rootBuf, pos + 2)
+                                    val cnfSize = le32(rootBuf, pos + 10).coerceIn(1L, 8192L)
+                                    val cnfOff = cnfLba * 2048L
+                                    if (cnfLba <= 0L || cnfOff + cnfSize > len) {
+                                        return@use "ملف SYSTEM.CNF داخل ISO مقطوع — حجم الملف (${len / (1024L * 1024L)} MB) غير مكتمل"
+                                    }
+                                    val cnfBytes = ByteArray(cnfSize.toInt())
+                                    raf.seek(cnfOff)
+                                    raf.readFully(cnfBytes)
+                                    cnfStr = String(cnfBytes, Charsets.ISO_8859_1)
+                                    break
+                                }
+                            }
+                            pos += recLen
+                        }
+                        if (!foundCnf) {
+                            return@use "ملف ISO لا يحتوي على SYSTEM.CNF — القرص غير صالح أو التحميل ناقص أو ليست لعبة PS2"
+                        }
+                        val upperCnf = cnfStr.uppercase()
+                        if (!upperCnf.contains("BOOT2")) {
+                            if (upperCnf.contains("BOOT") && upperCnf.contains("CDROM")) {
+                                return@use "هذا الملف قرص PS1 (BOOT) وليس PS2 (BOOT2) — شغّله على منصة PS1"
+                            }
+                            return@use "ملف SYSTEM.CNF داخل القرص لا يحتوي على BOOT2 — ليست صورة PS2 صالحة"
+                        }
+                        val bootLine = cnfStr.lines().firstOrNull { it.uppercase().contains("BOOT2") }?.trim().orEmpty()
+                        Log.i(tag, "PS2 ISO audit OK: ${file.name} (${len / (1024L * 1024L)} MB) | $bootLine")
+                        null
+                    }
+                    "cso" -> {
+                        if (len < 24L) return@use "ملف CSO تالف أو صغير جداً"
+                        val hdr = ByteArray(24)
+                        raf.readFully(hdr)
+                        val magic = String(hdr, 0, 4, Charsets.ISO_8859_1)
+                        if (magic != "CISO") return@use "ملف CSO غير صالح (التوقيع ليس CISO)"
+                        val ver = hdr[20].toInt() and 0xFF
+                        if (ver > 1) return@use "إصدار CSO غير مدعوم (v$ver) — محاكي Play! يدعم CSOv1 أو ISO فقط"
+                        val totalBytes = (0..7).fold(0L) { acc, i -> acc or ((hdr[8 + i].toLong() and 0xFFL) shl (8 * i)) }
+                        val blockSize = (0..3).fold(0L) { acc, i -> acc or ((hdr[16 + i].toLong() and 0xFFL) shl (8 * i)) }
+                        if (blockSize < 2048L || (blockSize and (blockSize - 1L)) != 0L) {
+                            return@use "حجم إطار CSO غير صالح — أعد ضغط اللعبة بصيغة ISO أو CHD"
+                        }
+                        if (totalBytes <= 0L) return@use "حجم القرص داخل ترويسة CSO غير صالح"
+                        Log.i(tag, "PS2 CSO audit OK: ${file.name} (file=${len / (1024L * 1024L)}MB, raw=${totalBytes / (1024L * 1024L)}MB, block=$blockSize)")
+                        null
+                    }
+                    "chd" -> {
+                        if (len < 16L) return@use "ملف CHD تالف أو صغير جداً"
+                        val hdr = ByteArray(16)
+                        raf.readFully(hdr)
+                        val magic = String(hdr, 0, 8, Charsets.ISO_8859_1)
+                        if (magic != "MComprHD") return@use "ملف CHD غير صالح (التوقيع ليس MComprHD)"
+                        val ver = ((hdr[12].toInt() and 0xFF) shl 24) or ((hdr[13].toInt() and 0xFF) shl 16) or
+                            ((hdr[14].toInt() and 0xFF) shl 8) or (hdr[15].toInt() and 0xFF)
+                        if (ver !in 1..5) return@use "إصدار CHD غير مدعوم (v$ver) — يُنصح بتحويله إلى ISO أو CHD v5"
+                        Log.i(tag, "PS2 CHD audit OK: ${file.name} (v$ver, ${len / (1024L * 1024L)} MB)")
+                        null
+                    }
+                    "elf" -> {
+                        val hdr = ByteArray(8)
+                        raf.readFully(hdr)
+                        if (hdr[0] != 0x7F.toByte() || hdr[1] != 'E'.code.toByte() ||
+                            hdr[2] != 'L'.code.toByte() || hdr[3] != 'F'.code.toByte()
+                        ) {
+                            return@use "ملف ELF غير صالح"
+                        }
+                        if (hdr[4].toInt() != 1) {
+                            return@use "ملف ELF ليس بنية 32-بت MIPS الخاصة بـ PS2"
+                        }
+                        null
+                    }
+                    "cue" -> {
+                        val text = runCatching { file.readText() }.getOrDefault("")
+                        if (text.isBlank()) return@use "ملف CUE فارغ"
+                        val fileMatch = Regex("FILE\\s+\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(text)
+                            ?: Regex("FILE\\s+(\\S+)", RegexOption.IGNORE_CASE).find(text)
+                        val refName = fileMatch?.groupValues?.getOrNull(1)?.trim()
+                        if (refName.isNullOrBlank()) return@use "ملف CUE لا يشير إلى أي ملف بيانات (BIN/ISO)"
+                        val trackFile = File(file.parentFile, File(refName).name)
+                        if (!trackFile.isFile || trackFile.length() == 0L) {
+                            return@use "ملف البيانات المرتبط بـ CUE مفقود: ${File(refName).name} — استخدم ملف ISO واحد مباشر"
+                        }
+                        null
+                    }
+                    else -> null
+                }
+            }
+        } catch (e: Exception) {
+            "تعذر فحص ملف PS2: ${e.message ?: "خطأ في القراءة"}"
+        }
     }
 
     private fun extractBundledSystemPack(assetZipPath: String, targetRoot: File, markerName: String, stripPrefix: String = "") {

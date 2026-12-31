@@ -498,6 +498,19 @@ fun Ps1GamesRoomScreen(
 
                 NativeCoreBridge.safeRunFrame(p1Mask, p2Mask)
 
+                if (isPs2Run && (frameIdx <= 30L || frameIdx % 20L == 0L)) {
+                    val coreErr = NativeCoreBridge.lastError()
+                    if (coreErr.isNotBlank()) {
+                        isEmuLoopAliveRef.set(false)
+                        coroutineScope.launch(Dispatchers.Main) {
+                            runCatching { audioPlayer.stop() }
+                            isGameRunning = false
+                            emulatorErrorText = coreErr
+                        }
+                        break
+                    }
+                }
+
                 nextFrame += (frameNanos + adaptiveFrameOffsetNanos)
                 val remaining = nextFrame - System.nanoTime()
                 if (remaining > 500_000L) {
