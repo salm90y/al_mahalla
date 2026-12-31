@@ -754,9 +754,9 @@ object Ps1GamesManager {
         }
         // PS2 (Play! / optional LRPS2) stores optional retail BIOS inside system/pcsx2/bios/ AND saves/Play Data Files/bios/
         if (emulatorId.equals("ps2", true) || emulatorId.equals("play", true) || emulatorId.equals("pcsx2", true)) {
-            val ps2BiosDirs = listOf(
+            val ps2BiosDirs = listOfNotNull(
                 File(sysDir, "pcsx2/bios").apply { if (!exists()) mkdirs() },
-                File(context.filesDir, "saves/Play Data Files/bios").apply { if (!exists()) mkdirs() }
+                sysDir.parentFile?.let { File(it, "saves/Play Data Files/bios").apply { if (!exists()) mkdirs() } }
             )
             ps2BiosDirs.forEach { ps2BiosDir ->
                 File(ps2BiosDir, safeName).writeBytes(bytes)
