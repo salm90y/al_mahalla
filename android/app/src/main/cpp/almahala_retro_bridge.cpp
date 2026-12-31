@@ -102,7 +102,9 @@ static retro_unserialize_t g_retro_unserialize = nullptr;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 static bool g_is_genesis_core = false;
 static bool g_is_psp_core = false;
-static bool g_is_play_ps2_core = false;
+static std::atomic<bool> g_is_play_ps2_core{false};
+static std::atomic<unsigned> g_play_frames_since_reset{0};
+static void *g_gles3_dl_handle = nullptr;
 static float g_core_aspect_ratio = 0.0f;
 static unsigned g_hw_expected_w = 0;
 static unsigned g_hw_expected_h = 0;
@@ -123,8 +125,9 @@ static int resolve_effective_psp_scale() {
 }
 
 static int resolve_effective_play_scale() {
+    // Keep Play! PS2 at native 1x in Standard & HD to avoid 4x VRAM/GPU stalls & ANR on heavy games like PES 2010
     const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
-    return (qm >= 1) ? 2 : 1;
+    return (qm >= 2) ? 2 : 1;
 }
 
 static const char *psp_resolution_str(int scale) {
@@ -355,7 +358,7 @@ static void hw_compute_desired_fbo_size(unsigned reqW, unsigned reqH, unsigned &
         const unsigned pspH = (qm >= 2) ? 816u : ((qm == 1) ? 544u : 272u);
         targetW = std::max(targetW, pspW);
         targetH = std::max(targetH, pspH);
-    } else if (g_is_play_ps2_core) {
+    } else if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
         const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
         targetW = std::max(targetW, 640u * playScale);
         targetH = std::max(targetH, 512u * playScale); // Fits both NTSC 640x448 and PAL 640x512 (PES 2010)
@@ -458,8 +461,18 @@ static uintptr_t hw_get_current_framebuffer_cb(void) {
 }
 
 static retro_proc_address_t hw_get_proc_address_cb(const char *sym) {
-    if (!sym) return nullptr;
-    return reinterpret_cast<retro_proc_address_t>(eglGetProcAddress(sym));
+    if (!sym || !sym[0]) return nullptr;
+    __eglMustCastToProperFunctionPointerType proc = eglGetProcAddress(sym);
+    if (proc) return reinterpret_cast<retro_proc_address_t>(proc);
+    if (!g_gles3_dl_handle) {
+        g_gles3_dl_handle = dlopen("libGLESv3.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (g_gles3_dl_handle) {
+        void *ds = dlsym(g_gles3_dl_handle, sym);
+        if (ds) return reinterpret_cast<retro_proc_address_t>(ds);
+    }
+    void *fallback = dlsym(RTLD_DEFAULT, sym);
+    return reinterpret_cast<retro_proc_address_t>(fallback);
 }
 
 static void hw_destroy_window_surface() {
@@ -481,19 +494,18 @@ static void hw_destroy_window_surface() {
 }
 
 static void hw_destroy_egl() {
-    if (g_hw_render_requested && g_hw_render_cb.context_destroy && g_egl_display != EGL_NO_DISPLAY && g_egl_context != EGL_NO_CONTEXT) {
-        EGLSurface tmp = (g_egl_surface != EGL_NO_SURFACE) ? g_egl_surface : g_egl_pbuffer;
-        if (tmp != EGL_NO_SURFACE) {
-            eglMakeCurrent(g_egl_display, tmp, tmp, g_egl_context);
-        }
-        g_hw_render_cb.context_destroy();
-    }
     if (g_egl_display != EGL_NO_DISPLAY && g_egl_context != EGL_NO_CONTEXT) {
         EGLSurface tmp = (g_egl_surface != EGL_NO_SURFACE) ? g_egl_surface : g_egl_pbuffer;
-        if (tmp != EGL_NO_SURFACE) {
-            eglMakeCurrent(g_egl_display, tmp, tmp, g_egl_context);
+        const bool madeCurrent = (tmp != EGL_NO_SURFACE) &&
+            (eglGetCurrentContext() == g_egl_context || eglMakeCurrent(g_egl_display, tmp, tmp, g_egl_context));
+        if (madeCurrent) {
+            if (g_hw_render_requested && g_hw_render_cb.context_destroy) {
+                g_hw_render_cb.context_destroy();
+            }
             hw_destroy_blit_resources();
             hw_destroy_fbo();
+        } else {
+            LOGW("hw_destroy_egl: eglMakeCurrent failed (0x%x); skipping GL teardown on unowned thread", eglGetError());
         }
     }
     if (g_egl_display != EGL_NO_DISPLAY) {
@@ -584,18 +596,19 @@ static bool hw_ensure_egl_context() {
             return false;
         }
 
+        const bool isPlayPs2 = g_is_play_ps2_core.load(std::memory_order_relaxed);
         EGLint ctxClientVer = wantGles3 ? 3 : 2;
         EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, ctxClientVer, EGL_NONE };
         g_egl_context = eglCreateContext(g_egl_display, g_egl_config, EGL_NO_CONTEXT, ctxAttribs);
-        if (g_egl_context == EGL_NO_CONTEXT && ctxClientVer == 3 && !g_is_play_ps2_core) {
+        if (g_egl_context == EGL_NO_CONTEXT && ctxClientVer == 3 && !isPlayPs2) {
             ctxAttribs[1] = 2;
             g_egl_context = eglCreateContext(g_egl_display, g_egl_config, EGL_NO_CONTEXT, ctxAttribs);
         }
         if (g_egl_context == EGL_NO_CONTEXT) {
-            if (g_is_play_ps2_core && ctxClientVer == 3) {
+            if (isPlayPs2 && ctxClientVer == 3) {
                 set_error("محاكي PS2 (Play!) يتطلب دعم OpenGL ES 3.0 على هذا الجهاز");
             }
-            LOGE("eglCreateContext failed: 0x%x (wantVer=%d play=%d)", eglGetError(), ctxClientVer, g_is_play_ps2_core ? 1 : 0);
+            LOGE("eglCreateContext failed: 0x%x (wantVer=%d play=%d)", eglGetError(), ctxClientVer, isPlayPs2 ? 1 : 0);
             return false;
         }
         g_egl_context_version = ctxAttribs[1];
@@ -655,6 +668,7 @@ static bool hw_ensure_egl_context() {
 
     if (g_hw_context_needs_reset) {
         g_hw_context_needs_reset = false;
+        g_play_frames_since_reset.store(0, std::memory_order_relaxed);
         if (g_hw_render_cb.context_reset) {
             LOGI("Invoking HW core context_reset() (GLES %d.0, fbo=%u)", g_egl_context_version, fboReady ? g_hw_fbo : 0u);
             g_hw_render_cb.context_reset();
@@ -667,11 +681,14 @@ static bool hw_ensure_egl_context() {
 static void capture_hw_mirror_frame_if_needed(unsigned frameW, unsigned frameH) {
     if (!g_mirror_capture_enabled.load(std::memory_order_relaxed)) return;
     if (g_hw_fbo == 0 || frameW == 0 || frameH == 0) return;
+    const bool isPlayPs2 = g_is_play_ps2_core.load(std::memory_order_relaxed);
+    if (isPlayPs2 && g_play_frames_since_reset.load(std::memory_order_relaxed) < 15u) return;
     const uint64_t nowMs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t minIntervalMs = isPlayPs2 ? 750ULL : 220ULL;
     uint64_t prevMs = g_mirror_last_capture_ms.load(std::memory_order_relaxed);
-    if (nowMs - prevMs < 220) return;
+    if (nowMs - prevMs < minIntervalMs) return;
     if (!g_mirror_last_capture_ms.compare_exchange_weak(prevMs, nowMs)) return;
 
     const int srcW = static_cast<int>(std::min(frameW, g_hw_fbo_w));
@@ -681,12 +698,25 @@ static void capture_hw_mirror_frame_if_needed(unsigned frameW, unsigned frameH) 
     if (needed > 16 * 1024 * 1024) return;
     g_hw_readback_rgba.resize(needed);
 
-    GLint prevFbo = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
+    GLint prevFbo = 0, prevReadFbo = 0, prevDrawFbo = 0, prevPackAlign = 4;
+    if (g_egl_context_version >= 3) {
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_hw_fbo);
+    } else {
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
+    }
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, srcW, srcH, GL_RGBA, GL_UNSIGNED_BYTE, g_hw_readback_rgba.data());
-    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
+    if (g_egl_context_version >= 3) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    }
 
     const unsigned dstW = std::min(static_cast<unsigned>(srcW), 320u);
     const unsigned dstH = std::max(1u, std::min(240u, static_cast<unsigned>((static_cast<uint64_t>(srcH) * dstW) / std::max(1, srcW))));
@@ -761,17 +791,20 @@ static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
         dstY = (surfH - dstH) / 2;
     }
 
-    // Save core GL state completely (works identically on both GLES 2.0 and GLES 3.0)
-    GLint prevFbo = 0, prevProg = 0, prevActiveTex = GL_TEXTURE0, prevTex0 = 0, prevArrBuf = 0, prevVao = 0;
+    // Save core GL state completely (preserves separate GL_READ/DRAW_FRAMEBUFFER on GLES 3.0 for Play! glBlitFramebuffer)
+    GLint prevFbo = 0, prevReadFbo = 0, prevDrawFbo = 0, prevProg = 0, prevActiveTex = GL_TEXTURE0, prevTex0 = 0, prevArrBuf = 0, prevVao = 0;
     GLint prevViewport[4] = { 0, 0, surfW, surfH };
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    if (g_egl_context_version >= 3) {
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    } else {
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    }
     glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
     glGetIntegerv(GL_VIEWPORT, prevViewport);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrBuf);
-    if (g_egl_context_version >= 3) {
-        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
-    }
     const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
     const GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
     const GLboolean prevStencil = glIsEnabled(GL_STENCIL_TEST);
@@ -850,7 +883,12 @@ static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
     if (prevBlend) glEnable(GL_BLEND);
     if (prevCull) glEnable(GL_CULL_FACE);
     if (prevDither) glEnable(GL_DITHER);
-    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    if (g_egl_context_version >= 3) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    }
 
     eglSwapBuffers(g_egl_display, g_egl_surface);
 }
@@ -1541,17 +1579,17 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "auto";
                 return true;
             }
-            // Play! PS2 options (HLE BIOS-free PS2 — cap at 2x to keep heavy titles like PES 2010 responsive)
+            // Play! PS2 options (exact values verified inside play_libretro_android.so: 1x|2x|4x|8x, false|true, Fit Screen|Fill Screen|Original Size)
             if (strcmp(var->key, "play_res_multi") == 0) {
-                var->value = (resolve_effective_play_scale() >= 2) ? "2" : "1";
+                var->value = (resolve_effective_play_scale() >= 2) ? "2x" : "1x";
                 return true;
             }
             if (strcmp(var->key, "play_bilinear_filtering") == 0) {
-                var->value = (g_video_quality_mode.load(std::memory_order_relaxed) >= 1) ? "enabled" : "disabled";
+                var->value = (g_video_quality_mode.load(std::memory_order_relaxed) >= 1) ? "true" : "false";
                 return true;
             }
             if (strcmp(var->key, "play_presentation_mode") == 0) {
-                var->value = "fit";
+                var->value = "Fit Screen";
                 return true;
             }
             // FinalBurn Neo (Arcade) options
@@ -1749,6 +1787,12 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
             update_core_geometry(geom);
             return true;
         }
+        case RETRO_ENVIRONMENT_SET_MESSAGE: {
+            struct retro_message { const char *msg; unsigned frames; };
+            const auto *m = static_cast<const retro_message *>(data);
+            if (m && m->msg) LOGI("Core message: %s", m->msg);
+            return true;
+        }
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
         case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
@@ -1756,8 +1800,10 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_SET_VARIABLES:
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
         case RETRO_ENVIRONMENT_GET_OVERSCAN:
-        case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
             return true;
+        case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
+            // Do not promise a shared background GL context to Play! PS2 since we bind a single EGL context on AlMahala-EmuLoop
+            return !g_is_play_ps2_core.load(std::memory_order_relaxed);
         case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
             *static_cast<unsigned *>(data) = RETRO_HW_CONTEXT_OPENGLES3;
             return true;
@@ -1874,13 +1920,14 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_core_initialized = true;
     g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
     g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
-    g_is_play_ps2_core = (cp.find("play_libretro") != std::string::npos);
+    g_is_play_ps2_core.store(cp.find("play_libretro") != std::string::npos, std::memory_order_release);
+    g_play_frames_since_reset.store(0, std::memory_order_relaxed);
     g_core_aspect_ratio = g_is_psp_core ? (480.0f / 272.0f) : 0.0f;
     if (g_is_psp_core) {
         const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
         g_hw_expected_w = 480u * pScale;
         g_hw_expected_h = 272u * pScale;
-    } else if (g_is_play_ps2_core) {
+    } else if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
         const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
         g_hw_expected_w = 640u * playScale;
         g_hw_expected_h = 512u * playScale;
@@ -1903,7 +1950,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         g_mirror_h = 0;
     }
     g_last_error.clear();
-    LOGI("Core initialized: %s (genesis=%d psp=%d play_ps2=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0, g_is_psp_core ? 1 : 0, g_is_play_ps2_core ? 1 : 0);
+    LOGI("Core initialized: %s (genesis=%d psp=%d play_ps2=%d)", cp.c_str(), g_is_genesis_core ? 1 : 0, g_is_psp_core ? 1 : 0, g_is_play_ps2_core.load(std::memory_order_relaxed) ? 1 : 0);
     (void)g_get_av_info;
     return JNI_TRUE;
 }
@@ -2003,6 +2050,9 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRun
     g_p1_input_mask.store(static_cast<uint16_t>(p1), std::memory_order_relaxed);
     g_p2_input_mask.store(static_cast<uint16_t>(p2), std::memory_order_relaxed);
     g_retro_run();
+    if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
+        g_play_frames_since_reset.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnloadGame(JNIEnv*, jobject) {
@@ -2015,7 +2065,8 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_core_initialized = false;
         g_is_genesis_core = false;
         g_is_psp_core = false;
-        g_is_play_ps2_core = false;
+        g_is_play_ps2_core.store(false, std::memory_order_release);
+        g_play_frames_since_reset.store(0, std::memory_order_relaxed);
         g_core_fps.store(60.0, std::memory_order_relaxed);
         g_core_aspect_ratio = 0.0f;
         g_hw_expected_w = 0;
@@ -2074,6 +2125,8 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
 }
 
 JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSaveState(JNIEnv *env, jobject) {
+    // Play! PS2 savestates are huge (40-64MB+) and invoke GL FlushMailBox off the EGL thread -> instant freeze/SIGSEGV
+    if (g_is_play_ps2_core.load(std::memory_order_acquire)) return nullptr;
     std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_serialize_size || !g_retro_serialize) return nullptr;
     const size_t size = g_retro_serialize_size();
@@ -2086,6 +2139,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nat
 }
 
 JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeLoadState(JNIEnv *env, jobject, jbyteArray state) {
+    if (g_is_play_ps2_core.load(std::memory_order_acquire)) return JNI_FALSE;
     std::lock_guard<std::mutex> coreLock(g_core_mutex);
     if (!g_core_initialized || !g_game_loaded || !g_retro_unserialize || !state) return JNI_FALSE;
     const jsize size = env->GetArrayLength(state);
@@ -2193,7 +2247,7 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSet
         const unsigned pScale = static_cast<unsigned>(resolve_effective_psp_scale());
         g_hw_expected_w = 480u * pScale;
         g_hw_expected_h = 272u * pScale;
-    } else if (g_is_play_ps2_core) {
+    } else if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
         const unsigned playScale = static_cast<unsigned>(resolve_effective_play_scale());
         g_hw_expected_w = 640u * playScale;
         g_hw_expected_h = 512u * playScale;

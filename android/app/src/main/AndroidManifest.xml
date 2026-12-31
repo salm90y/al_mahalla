@@ -63,6 +63,7 @@
     <application
         android:name=".AlMahalaApp"
         android:allowBackup="false"
+        android:largeHeap="true"
         android:hardwareAccelerated="true"
         android:extractNativeLibs="true"
         android:usesCleartextTraffic="true"

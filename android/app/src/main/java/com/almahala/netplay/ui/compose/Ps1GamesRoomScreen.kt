@@ -369,8 +369,14 @@ fun Ps1GamesRoomScreen(
             return@DisposableEffect onDispose { }
         }
         isEmuLoopAliveRef.set(true)
-        val emuThread = Thread({
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+        val isPs2Run = coreManager.getLoadedCoreId().equals("ps2", ignoreCase = true)
+        val emuThread = Thread(null, {
+            runCatching {
+                // Keep Play! PS2 JIT/shader compilation from starving the main UI thread into an ANR
+                Process.setThreadPriority(
+                    if (isPs2Run) Process.THREAD_PRIORITY_DEFAULT else Process.THREAD_PRIORITY_URGENT_DISPLAY
+                )
+            }
             var coreFps = NativeCoreBridge.safeGetCoreFps().coerceIn(24.0, 60.1)
             var lastSpeedPct = gameSpeedPercentRef.get().coerceIn(60, 100)
             var effectiveFps = (coreFps * (lastSpeedPct / 100.0)).coerceIn(20.0, 60.1)
@@ -501,7 +507,7 @@ fun Ps1GamesRoomScreen(
                     nextFrame = System.nanoTime()
                 }
             }
-        }, "AlMahala-EmuLoop")
+        }, "AlMahala-EmuLoop", 4L * 1024L * 1024L)
         emuThread.isDaemon = true
         emuThread.start()
         onDispose {
@@ -513,6 +519,8 @@ fun Ps1GamesRoomScreen(
     fun sendHostStateSnapshot(targetUserId: String = "", force: Boolean = false) {
         val gId = runningGameId ?: return
         if (!isHostRef.get() || !isGameRunningRef.get()) return
+        // Play! PS2 savestates are too large for WS and trigger unsafe off-thread GL access
+        if (coreManager.getLoadedCoreId().equals("ps2", ignoreCase = true)) return
         val nowMs = System.currentTimeMillis()
         val prevMs = lastHostSnapshotMsRef.get()
         val prevTarget = lastHostSnapshotTargetRef.get()
@@ -952,14 +960,20 @@ fun Ps1GamesRoomScreen(
                         hostId = roomHostId.ifBlank { currentUserId }
                     )
                     if (isHostRef.get()) {
-                        // Brief initial mirror window so guests see the screen instantly while downloading / loading
-                        needMirrorFramesUntilMs.set(System.currentTimeMillis() + 12_000L)
-                        syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
-                        coroutineScope.launch {
-                            delay(700)
-                            if (isGameRunning && runningGameId == effectiveGame.id) {
-                                sendHostStateSnapshot(force = true)
+                        if (!actualPlatform.equals("ps2", ignoreCase = true)) {
+                            // Brief initial mirror window so guests see the screen instantly while downloading / loading
+                            needMirrorFramesUntilMs.set(System.currentTimeMillis() + 12_000L)
+                            syncStatusLabel = "أنت تبث اللعبة للغرفة الآن"
+                            coroutineScope.launch {
+                                delay(700)
+                                if (isGameRunning && runningGameId == effectiveGame.id) {
+                                    sendHostStateSnapshot(force = true)
+                                }
                             }
+                        } else {
+                            // Let Play! finish compiling shaders cleanly before any lightweight mirror capture
+                            needMirrorFramesUntilMs.set(System.currentTimeMillis() + 6_000L)
+                            syncStatusLabel = "أنت تلعب PS2 — تم إيقاف المزامنة الثقيلة للحفاظ على الاستقرار"
                         }
                     } else {
                         // Moderator switched the room's game: stay synced with the single authoritative Host leader
@@ -990,10 +1004,12 @@ fun Ps1GamesRoomScreen(
                                 hostId = roomHostId.ifBlank { currentUserId }
                             )
                         }
-                        coroutineScope.launch {
-                            delay(700)
-                            if (isGameRunning && runningGameId == effectiveGame.id) {
-                                sendHostStateSnapshot(force = true)
+                        if (!actualPlatform.equals("ps2", ignoreCase = true)) {
+                            coroutineScope.launch {
+                                delay(700)
+                                if (isGameRunning && runningGameId == effectiveGame.id) {
+                                    sendHostStateSnapshot(force = true)
+                                }
                             }
                         }
                     } else {
