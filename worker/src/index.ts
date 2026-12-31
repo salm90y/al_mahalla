@@ -785,36 +785,276 @@ async function safeKvPut(
 }
 
 const M3U_ROOMS_R2_KEY = "_state/m3u_rooms.json";
+const YT_ROOMS_R2_KEY = "_state/youtube_rooms.json";
+const MOV_ROOMS_R2_KEY = "_state/movies_rooms.json";
+const TV_ROOMS_R2_KEY = "_state/tv_rooms.json";
+const PS1_ROOMS_R2_KEY = "_state/ps1_rooms.json";
+const ROOM_INVITES_R2_KEY = "_state/room_invites.json";
+
+function getMediaRoomsR2Key(roomType: string): string {
+  const t = String(roomType || "").trim().toLowerCase();
+  if (t === "m3u") return M3U_ROOMS_R2_KEY;
+  if (t === "movies") return MOV_ROOMS_R2_KEY;
+  if (t === "tv") return TV_ROOMS_R2_KEY;
+  return YT_ROOMS_R2_KEY;
+}
+
+function markD1QuotaError(err: any): boolean {
+  if (isD1HardQuotaError(err)) {
+    isolateLastD1Error = String(err?.message || err).slice(0, 180);
+    isolateD1CooldownUntil = Date.now() + 600_000;
+    return true;
+  }
+  if (isD1QuotaOrLockError(err)) {
+    isolateLastD1Error = String(err?.message || err).slice(0, 180);
+    isolateD1CooldownUntil = Date.now() + 15_000;
+    return true;
+  }
+  return false;
+}
+
+function getRoomIdFromObj(r: any): string {
+  return String(r?.roomId || r?.room_id || r?.id || "").trim();
+}
+
+function getRoomLastActiveFromObj(r: any): number {
+  return Number(r?.lastActive || r?.last_active || r?.createdAt || r?.created_at || 0);
+}
+
+async function readR2MediaRooms(env: Env | undefined, roomType: string, maxAgeMs = 10_000): Promise<any[]> {
+  const data = await readR2JsonState<any[]>(env, getMediaRoomsR2Key(roomType), maxAgeMs);
+  return Array.isArray(data) ? data.filter((r) => r && getRoomIdFromObj(r)) : [];
+}
+
+async function upsertR2MediaRoom(env: Env | undefined, roomType: string, roomData: any): Promise<boolean> {
+  const idStr = getRoomIdFromObj(roomData);
+  if (!env?.MEDIA_BUCKET || !idStr) return false;
+  try {
+    const key = getMediaRoomsR2Key(roomType);
+    const list = await readR2MediaRooms(env, roomType, 0);
+    const filtered = list.filter((r: any) => getRoomIdFromObj(r) !== idStr);
+    const next = [roomData, ...filtered]
+      .sort((a: any, b: any) => getRoomLastActiveFromObj(b) - getRoomLastActiveFromObj(a))
+      .slice(0, 150);
+    return await writeR2JsonState(env, key, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function deleteR2MediaRoom(env: Env | undefined, roomType: string, roomId: string): Promise<boolean> {
+  const idStr = String(roomId || "").trim();
+  if (!env?.MEDIA_BUCKET || !idStr) return false;
+  try {
+    const key = getMediaRoomsR2Key(roomType);
+    const list = await readR2MediaRooms(env, roomType, 0);
+    const next = list.filter((r: any) => getRoomIdFromObj(r) !== idStr);
+    if (next.length === list.length) return true;
+    return await writeR2JsonState(env, key, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function clearR2MediaRoomsByType(env: Env | undefined, roomType: string): Promise<string[]> {
+  if (!env?.MEDIA_BUCKET) return [];
+  const types = roomType === "all" ? ["youtube", "movies", "tv", "m3u"] : [roomType];
+  const removedIds: string[] = [];
+  for (const t of types) {
+    try {
+      const list = await readR2MediaRooms(env, t, 0);
+      for (const r of list) {
+        const id = getRoomIdFromObj(r);
+        if (id) removedIds.push(id);
+      }
+      await writeR2JsonState(env, getMediaRoomsR2Key(t), []);
+    } catch (_) {}
+  }
+  return removedIds;
+}
+
+async function seedR2MediaRoomsIfMissing(env: Env | undefined, roomType: string, rooms: any[]): Promise<void> {
+  if (!env?.MEDIA_BUCKET || !Array.isArray(rooms) || rooms.length === 0) return;
+  try {
+    const key = getMediaRoomsR2Key(roomType);
+    const existing = await readR2MediaRooms(env, roomType, 15_000);
+    const existingIds = new Set(existing.map((r) => getRoomIdFromObj(r)).filter(Boolean));
+    const missing = rooms.filter((r) => {
+      const id = getRoomIdFromObj(r);
+      return id && !existingIds.has(id);
+    });
+    if (missing.length === 0) return;
+    const merged = [...existing, ...missing]
+      .sort((a: any, b: any) => getRoomLastActiveFromObj(b) - getRoomLastActiveFromObj(a))
+      .slice(0, 150);
+    await writeR2JsonState(env, key, merged);
+  } catch (_) {}
+}
+
+async function backfillR2MediaRoomsToD1(env: Env | undefined, roomType: string, d1ReadOk: boolean): Promise<number> {
+  if (!d1ReadOk || !env?.DB || !env?.MEDIA_BUCKET || Date.now() < isolateD1CooldownUntil) return 0;
+  let synced = 0;
+  try {
+    const r2Rooms = await readR2MediaRooms(env, roomType, 10_000);
+    const pending = r2Rooms.filter((r: any) => r?.needs_d1_sync);
+    if (pending.length === 0) return 0;
+    let changed = false;
+    for (const r of pending.slice(0, 30)) {
+      const rid = getRoomIdFromObj(r);
+      if (!rid) continue;
+      const nowSync = Date.now();
+      const syncedRoom = { ...r, needs_d1_sync: false };
+      try {
+        await env.DB.prepare(
+          `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        ).bind(
+          rid,
+          roomType,
+          String(r.roomCode || r.room_code || ""),
+          String(r.title || "غرفة"),
+          String(r.hostId || r.host_id || ""),
+          String(r.hostName || r.host_name || "مضيف"),
+          String(r.privacyMode || r.privacy_mode || (roomType === "m3u" ? "PRIVATE" : "PUBLIC")).toUpperCase(),
+          JSON.stringify(syncedRoom),
+          Number(r.createdAt || r.created_at || nowSync),
+          Number(r.lastActive || r.last_active || nowSync)
+        ).run();
+        r.needs_d1_sync = false;
+        changed = true;
+        synced++;
+      } catch (e: any) {
+        if (markD1QuotaError(e)) break;
+      }
+    }
+    if (changed) {
+      await writeR2JsonState(env, getMediaRoomsR2Key(roomType), r2Rooms.slice(0, 150));
+    }
+  } catch (_) {}
+  return synced;
+}
+
+async function findR2MediaRoomByIdOrCode(
+  env: Env | undefined,
+  roomType: string,
+  rawRoomId: string,
+  rawCodeAlpha: string,
+  rawCodeDigits: string
+): Promise<any | null> {
+  if (!env?.MEDIA_BUCKET) return null;
+  const r2Rooms = await readR2MediaRooms(env, roomType, 5_000);
+  if (rawRoomId) {
+    const byId = r2Rooms.find((r: any) => getRoomIdFromObj(r) === rawRoomId);
+    if (byId) return byId;
+  }
+  if (rawCodeAlpha || rawCodeDigits) {
+    const prefix = roomType === "movies" ? "MOV" : roomType === "tv" ? "TV" : roomType === "m3u" ? "M3U" : "YT";
+    return r2Rooms.find((r: any) => {
+      const cRaw = String(r?.roomCode || r?.room_code || "");
+      const cAlpha = cRaw.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
+      const cDigits = cRaw.replace(/[^0-9]/g, "");
+      if (rawCodeAlpha && (cAlpha === rawCodeAlpha || cAlpha === `${prefix}${rawCodeAlpha}`)) return true;
+      if (rawCodeDigits && cDigits === rawCodeDigits) return true;
+      return false;
+    }) || null;
+  }
+  return null;
+}
+
+async function readR2RoomInvites(env: Env | undefined, maxAgeMs = 8_000): Promise<any[]> {
+  const data = await readR2JsonState<any[]>(env, ROOM_INVITES_R2_KEY, maxAgeMs);
+  return Array.isArray(data) ? data.filter((i) => i && i.roomId && i.inviteeId) : [];
+}
+
+async function upsertR2RoomInvite(env: Env | undefined, invitePayload: any, aliases: string[] = []): Promise<boolean> {
+  if (!env?.MEDIA_BUCKET || !invitePayload?.roomId || !invitePayload?.inviteeId) return false;
+  try {
+    const list = await readR2RoomInvites(env, 0);
+    const cleanRoomId = String(invitePayload.roomId).trim();
+    const aliasSet = Array.from(new Set(
+      [invitePayload.inviteeId, ...aliases]
+        .map((a) => String(a || "").trim().toLowerCase())
+        .filter(Boolean)
+    )).slice(0, 8);
+    const entry = { ...invitePayload, inviteeAliases: aliasSet };
+    const filtered = list.filter((i: any) => {
+      if (i?.id && entry.id && i.id === entry.id) return false;
+      if (
+        String(i?.roomId || "") === cleanRoomId &&
+        String(i?.inviteeId || "").toLowerCase() === String(entry.inviteeId).toLowerCase() &&
+        i?.status === "pending"
+      ) return false;
+      return true;
+    });
+    const cutoff = Date.now() - 7 * 86_400_000;
+    const next = [entry, ...filtered.filter((i: any) => Number(i?.updatedAt || i?.createdAt || 0) > cutoff)].slice(0, 400);
+    return await writeR2JsonState(env, ROOM_INVITES_R2_KEY, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function updateR2RoomInviteStatus(env: Env | undefined, inviteId: string, aliasesLower: Set<string>, status: string): Promise<boolean> {
+  if (!env?.MEDIA_BUCKET || !inviteId) return false;
+  try {
+    const list = await readR2RoomInvites(env, 0);
+    const now = Date.now();
+    let changed = false;
+    const next = list.map((item: any) => {
+      if (item?.id !== inviteId) return item;
+      const itemInvitee = String(item?.inviteeId || "").trim().toLowerCase();
+      const itemAliases: string[] = Array.isArray(item?.inviteeAliases) ? item.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+      if (aliasesLower.has(itemInvitee) || itemAliases.some((a) => aliasesLower.has(a))) {
+        changed = true;
+        return { ...item, status, updatedAt: now };
+      }
+      return item;
+    });
+    if (!changed) return false;
+    return await writeR2JsonState(env, ROOM_INVITES_R2_KEY, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function removeR2RoomInvitesByRoom(env: Env | undefined, roomId: string, targetAliasesLower?: Set<string>): Promise<boolean> {
+  if (!env?.MEDIA_BUCKET || !roomId) return false;
+  try {
+    const list = await readR2RoomInvites(env, 0);
+    const cleanRoomId = String(roomId).trim();
+    const next = list.filter((item: any) => {
+      if (String(item?.roomId || "").trim() !== cleanRoomId) return true;
+      if (!targetAliasesLower || targetAliasesLower.size === 0) return false;
+      const itemInvitee = String(item?.inviteeId || "").trim().toLowerCase();
+      const itemAliases: string[] = Array.isArray(item?.inviteeAliases) ? item.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+      return !(targetAliasesLower.has(itemInvitee) || itemAliases.some((a) => targetAliasesLower.has(a)));
+    });
+    if (next.length === list.length) return true;
+    return await writeR2JsonState(env, ROOM_INVITES_R2_KEY, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function safeEnsureMediaRoomsTable(db: any): Promise<void> {
+  if (!db || Date.now() < isolateD1CooldownUntil) return;
+  try {
+    await ensureMediaRoomsTable(db);
+  } catch (e: any) {
+    markD1QuotaError(e);
+  }
+}
 
 async function readR2M3uRooms(env: Env | undefined, maxAgeMs = 15_000): Promise<any[]> {
-  const data = await readR2JsonState<any[]>(env, M3U_ROOMS_R2_KEY, maxAgeMs);
-  return Array.isArray(data) ? data.filter((r) => r && r.roomId) : [];
+  return await readR2MediaRooms(env, "m3u", maxAgeMs);
 }
 
 async function upsertR2M3uRoom(env: Env | undefined, roomData: any): Promise<boolean> {
-  if (!env?.MEDIA_BUCKET || !roomData?.roomId) return false;
-  try {
-    const list = await readR2M3uRooms(env, 0);
-    const idStr = String(roomData.roomId).trim();
-    const filtered = list.filter((r: any) => String(r?.roomId || "").trim() !== idStr);
-    const next = [roomData, ...filtered].slice(0, 120);
-    return await writeR2JsonState(env, M3U_ROOMS_R2_KEY, next);
-  } catch (_) {
-    return false;
-  }
+  return await upsertR2MediaRoom(env, "m3u", roomData);
 }
 
 async function deleteR2M3uRoom(env: Env | undefined, roomId: string): Promise<boolean> {
-  if (!env?.MEDIA_BUCKET || !roomId) return false;
-  try {
-    const list = await readR2M3uRooms(env, 0);
-    const idStr = String(roomId).trim();
-    const next = list.filter((r: any) => String(r?.roomId || "").trim() !== idStr);
-    if (next.length === list.length) return true;
-    return await writeR2JsonState(env, M3U_ROOMS_R2_KEY, next);
-  } catch (_) {
-    return false;
-  }
+  return await deleteR2MediaRoom(env, "m3u", roomId);
 }
 
 function sanitizeR2KeyPart(raw: string): string {
@@ -1053,11 +1293,11 @@ async function getDeletedMediaRoomIds(env: Env | undefined): Promise<Set<string>
       if (s) out.add(s);
     }
   }
-  if (out.size === 0 && env?.SESSIONS) {
+  if (out.size === 0 && env?.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
     try {
-      const kvRaw = await env.SESSIONS.get(DELETED_MEDIA_ROOMS_KV_KEY);
-      if (kvRaw) {
-        const parsed = JSON.parse(kvRaw);
+      const kvRes = await safeKvGet(env, DELETED_MEDIA_ROOMS_KV_KEY);
+      if (kvRes.value) {
+        const parsed = JSON.parse(kvRes.value);
         if (Array.isArray(parsed)) {
           for (const id of parsed) {
             const s = String(id || "").trim();
@@ -1782,7 +2022,8 @@ async function readUserPermsOverrideKv(
 
   let best: any = null;
   try {
-    const vals = await Promise.all(keys.map((k) => env.SESSIONS!.get(k).catch(() => null)));
+    if (Date.now() < isolateKvGetQuotaExceededUntil) return null;
+    const vals = await Promise.all(keys.map(async (k) => (await safeKvGet(env, k)).value));
     for (const raw of vals) {
       if (!raw) continue;
       try {
@@ -4210,12 +4451,12 @@ function getOfficialTvRooms(customFirstChannel?: { streamUrl?: string; title?: s
 
 async function ensureAllTables(db: any, env?: Env, forceRefresh = false) {
   if (!db) return;
-  if (!forceRefresh && (isolateSchemaReady || Date.now() < isolateSchemaCooldownUntil)) return;
+  if (!forceRefresh && (isolateSchemaReady || Date.now() < isolateSchemaCooldownUntil || Date.now() < isolateD1CooldownUntil)) return;
 
   let kvSchemaCached = false;
-  if (!forceRefresh && env?.SESSIONS) {
+  if (!forceRefresh && env?.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
     try {
-      const cachedFlag = await env.SESSIONS.get("schema_ready_v16");
+      const cachedFlag = (await safeKvGet(env, "schema_ready_v16")).value;
       if (cachedFlag === "1") {
         isolateSchemaReady = true;
         kvSchemaCached = true;
@@ -4949,9 +5190,9 @@ export default {
             iat: Number(verified.iat || 0)
           });
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const sessionData = await env.SESSIONS.get(`session:${token}`);
+            const sessionData = (await safeKvGet(env, `session:${token}`)).value;
             if (sessionData) {
               const s = JSON.parse(sessionData);
               if (s && s.id) return normalizeAuthIdentity(s);
@@ -4990,9 +5231,9 @@ export default {
       }
 
       if (!email || !role) {
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const kvProf = await env.SESSIONS.get(`user_profile:${auth.id}`);
+            const kvProf = (await safeKvGet(env, `user_profile:${auth.id}`)).value;
             if (kvProf) {
               const parsed = JSON.parse(kvProf);
               if (!email && parsed.email) email = String(parsed.email).trim().toLowerCase();
@@ -5000,7 +5241,16 @@ export default {
             }
           } catch (_) {}
         }
-        if ((!email || !role) && env.DB) {
+        if ((!email || !role) && env.MEDIA_BUCKET) {
+          try {
+            const r2Lookup = await lookupUserInR2OrMemory(env, { id: auth.id, username: auth.username, email });
+            if (r2Lookup.user) {
+              if (!email && r2Lookup.user.email) email = String(r2Lookup.user.email).trim().toLowerCase();
+              if (!role && r2Lookup.user.role) role = String(r2Lookup.user.role).trim().toLowerCase();
+            }
+          } catch (_) {}
+        }
+        if ((!email || !role) && env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const row = await env.DB.prepare("SELECT email, role, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
               .bind(auth.id).first<any>();
@@ -5008,7 +5258,9 @@ export default {
               if (!email && row.email) email = String(row.email).trim().toLowerCase();
               if (!role && row.role) role = String(row.role).trim().toLowerCase();
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
       }
 
@@ -5029,7 +5281,7 @@ export default {
       if (!auth) return parseRoomPermissions(null, false);
       if (isManagerUserIdentity(auth)) return parseRoomPermissions(null, true);
       let d1Row: any = null;
-      if (env.DB) {
+      if (env.DB && Date.now() >= isolateD1CooldownUntil) {
         try {
           d1Row = await env.DB.prepare(
             "SELECT id, room_permissions, admin_updated_at, email, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1"
@@ -5046,7 +5298,11 @@ export default {
               d1Row = await env.DB.prepare("SELECT id, room_permissions, email, username FROM users WHERE id = ? COLLATE NOCASE LIMIT 1")
                 .bind(auth.id).first<any>();
               if (d1Row && isManagerUserIdentity(d1Row)) return parseRoomPermissions(null, true);
-            } catch (_) {}
+            } catch (e2: any) {
+              markD1QuotaError(e2);
+            }
+          } else {
+            markD1QuotaError(e);
           }
         }
       }
@@ -5142,7 +5398,7 @@ export default {
         updatedAt: now
       };
 
-      if (env.DB) {
+      if (env.DB && Date.now() >= isolateD1CooldownUntil) {
         try {
           await env.DB.prepare(
             `INSERT OR REPLACE INTO room_invites
@@ -5161,10 +5417,15 @@ export default {
             now,
             now
           ).run();
-        } catch (_) {}
+        } catch (e: any) {
+          markD1QuotaError(e);
+        }
       }
 
-      if (env.SESSIONS) {
+      // R2 State Shield: ALWAYS persist room invite in R2 so invited members can see & enter rooms during D1+KV outages
+      await upsertR2RoomInvite(env, invitePayload, aliases).catch(() => {});
+
+      if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
         const seenAliasKeys = new Set<string>();
         for (const al of aliases) {
           const low = al.toLowerCase();
@@ -5172,7 +5433,7 @@ export default {
           seenAliasKeys.add(low);
           try {
             const kvKey = `yt_user_invites:${low}`;
-            const existingRaw = await env.SESSIONS.get(kvKey);
+            const existingRaw = (await safeKvGet(env, kvKey)).value;
             const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
             const filtered = existing.filter((i: any) => i?.id !== inviteId && !(i?.roomId === cleanRoomId && i?.status === "pending"));
             filtered.unshift(invitePayload);
@@ -5194,7 +5455,7 @@ export default {
       if (isManagerUserIdentity(auth)) return true;
       const aliasesLower = new Set(getIdentityAliases(auth).map((a) => a.toLowerCase()));
       if (roomObj) {
-        const hostLower = String(roomObj.hostId || "").trim().toLowerCase();
+        const hostLower = String(roomObj.hostId || roomObj.host_id || "").trim().toLowerCase();
         if (hostLower && aliasesLower.has(hostLower)) return true;
         const invArr: any[] = Array.isArray(roomObj.invitedUserIds) ? roomObj.invitedUserIds : [];
         if (invArr.some((id) => {
@@ -5203,47 +5464,80 @@ export default {
         })) return true;
       }
       if (!roomId) return false;
-      if (env.DB) {
+      if (env.DB && Date.now() >= isolateD1CooldownUntil) {
         for (const al of Array.from(aliasesLower).slice(0, 4)) {
           try {
             const invHit = await env.DB.prepare(
               `SELECT 1 FROM room_invites WHERE room_id = ? AND LOWER(invitee_id) = LOWER(?) AND status IN ('pending', 'accepted', 'ignored') LIMIT 1`
             ).bind(roomId, al).first();
             if (invHit) return true;
-          } catch (_) {}
+          } catch (e: any) {
+            if (markD1QuotaError(e)) break;
+          }
         }
-        try {
-          const mrRow = await env.DB.prepare(
-            `SELECT host_id, payload_json FROM media_rooms WHERE room_id = ? LIMIT 1`
-          ).bind(roomId).first<any>();
-          if (mrRow) {
-            if (mrRow.host_id && aliasesLower.has(String(mrRow.host_id).trim().toLowerCase())) return true;
-            if (mrRow.payload_json) {
-              const p = JSON.parse(mrRow.payload_json);
-              const invArr: any[] = Array.isArray(p?.invitedUserIds) ? p.invitedUserIds : [];
-              if (invArr.some((id) => aliasesLower.has(String(id || "").trim().toLowerCase()))) return true;
+        if (Date.now() >= isolateD1CooldownUntil) {
+          try {
+            const mrRow = await env.DB.prepare(
+              `SELECT host_id, payload_json FROM media_rooms WHERE room_id = ? LIMIT 1`
+            ).bind(roomId).first<any>();
+            if (mrRow) {
+              if (mrRow.host_id && aliasesLower.has(String(mrRow.host_id).trim().toLowerCase())) return true;
+              if (mrRow.payload_json) {
+                const p = JSON.parse(mrRow.payload_json);
+                const invArr: any[] = Array.isArray(p?.invitedUserIds) ? p.invitedUserIds : [];
+                if (invArr.some((id) => aliasesLower.has(String(id || "").trim().toLowerCase()))) return true;
+              }
             }
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
+        }
+      }
+      // R2 State Shield: verify invites & room membership even when D1 + KV are exhausted
+      if (env.MEDIA_BUCKET) {
+        try {
+          const r2Invites = await readR2RoomInvites(env, 8_000);
+          if (r2Invites.some((i: any) => {
+            if (String(i?.roomId || "").trim() !== roomId) return false;
+            if (i?.status === "declined") return false;
+            const invTarget = String(i?.inviteeId || "").trim().toLowerCase();
+            const invAliases: string[] = Array.isArray(i?.inviteeAliases) ? i.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+            return aliasesLower.has(invTarget) || invAliases.some((a) => aliasesLower.has(a));
+          })) return true;
+          const r2Rooms = await readR2MediaRooms(env, roomType, 10_000);
+          const matchedRoom = r2Rooms.find((r: any) => getRoomIdFromObj(r) === roomId);
+          if (matchedRoom) {
+            const hLow = String(matchedRoom.hostId || matchedRoom.host_id || "").trim().toLowerCase();
+            if (hLow && aliasesLower.has(hLow)) return true;
+            const invArr: any[] = Array.isArray(matchedRoom.invitedUserIds) ? matchedRoom.invitedUserIds : [];
+            if (invArr.some((id) => {
+              const n = String(id || "").trim().toLowerCase();
+              return n !== "" && n !== "*" && aliasesLower.has(n);
+            })) return true;
           }
         } catch (_) {}
       }
-      if (env.SESSIONS) {
+      if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
         for (const al of Array.from(aliasesLower).slice(0, 4)) {
           try {
-            const raw = await env.SESSIONS.get(`yt_user_invites:${al}`);
-            const arr: any[] = raw ? JSON.parse(raw) : [];
+            const kvRes = await safeKvGet(env, `yt_user_invites:${al}`);
+            if (kvRes.quotaError) break;
+            const arr: any[] = kvRes.value ? JSON.parse(kvRes.value) : [];
             if (arr.some((i) => i?.roomId === roomId && i?.status !== "declined")) return true;
           } catch (_) {}
         }
-        try {
-          const prefix = roomType === "movies" ? "mov_room:" : roomType === "tv" ? "tv_room:" : roomType === "m3u" ? "m3u_room:" : "yt_room:";
-          const rRaw = await env.SESSIONS.get(`${prefix}${roomId}`);
-          if (rRaw) {
-            const p = JSON.parse(rRaw);
-            if (p?.hostId && aliasesLower.has(String(p.hostId).trim().toLowerCase())) return true;
-            const invArr: any[] = Array.isArray(p?.invitedUserIds) ? p.invitedUserIds : [];
-            if (invArr.some((id) => aliasesLower.has(String(id || "").trim().toLowerCase()))) return true;
-          }
-        } catch (_) {}
+        if (Date.now() >= isolateKvGetQuotaExceededUntil) {
+          try {
+            const prefix = roomType === "movies" ? "mov_room:" : roomType === "tv" ? "tv_room:" : roomType === "m3u" ? "m3u_room:" : "yt_room:";
+            const rRaw = (await safeKvGet(env, `${prefix}${roomId}`)).value;
+            if (rRaw) {
+              const p = JSON.parse(rRaw);
+              if (p?.hostId && aliasesLower.has(String(p.hostId).trim().toLowerCase())) return true;
+              const invArr: any[] = Array.isArray(p?.invitedUserIds) ? p.invitedUserIds : [];
+              if (invArr.some((id) => aliasesLower.has(String(id || "").trim().toLowerCase()))) return true;
+            }
+          } catch (_) {}
+        }
       }
       return false;
     }
@@ -6444,7 +6738,7 @@ export default {
 
         if (!statsCacheFresh && env.DB && d1Healthy && now >= isolateD1CooldownUntil) {
           try {
-            await ensureMediaRoomsTable(env.DB);
+            await safeEnsureMediaRoomsTable(env.DB);
             const mrRes = await env.DB.prepare(
               "SELECT room_id, room_type, payload_json, last_active FROM media_rooms WHERE is_live = 1 AND (room_type = 'm3u' OR last_active > ?) LIMIT 250"
             ).bind(roomCutoff).all();
@@ -6751,29 +7045,39 @@ export default {
         isolateKvPutQuotaExceededUntil = 0;
         const unified = await getAllUnifiedUsers(env, { allowBackfill: true, forceFresh: true });
         let syncedM3uRooms = 0;
+        let syncedAllRooms = 0;
         if (unified.d1Healthy && env.DB && env.MEDIA_BUCKET) {
           try {
-            await ensureMediaRoomsTable(env.DB).catch(() => {});
-            const r2Rooms = await readR2M3uRooms(env, 0);
-            for (const r of r2Rooms.slice(0, 60)) {
-              if (!r?.roomId) continue;
-              const nowSync = Date.now();
-              await env.DB.prepare(
-                `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-                 VALUES (?, 'm3u', ?, ?, ?, ?, 'PRIVATE', ?, 1, ?, ?)`
-              ).bind(
-                String(r.roomId),
-                String(r.roomCode || ""),
-                String(r.title || "غرفة M3U"),
-                String(r.hostId || ""),
-                String(r.hostName || "مضيف"),
-                JSON.stringify({ ...r, needs_d1_sync: false }),
-                Number(r.createdAt || nowSync),
-                Number(r.lastActive || nowSync)
-              ).run();
-              syncedM3uRooms++;
+            await safeEnsureMediaRoomsTable(env.DB);
+            for (const rType of ["m3u", "youtube", "movies", "tv"]) {
+              const r2Rooms = await readR2MediaRooms(env, rType, 0);
+              for (const r of r2Rooms.slice(0, 60)) {
+                const rid = getRoomIdFromObj(r);
+                if (!rid) continue;
+                const nowSync = Date.now();
+                const priv = String(r.privacyMode || r.privacy_mode || (rType === "m3u" ? "PRIVATE" : "PUBLIC")).toUpperCase();
+                await env.DB.prepare(
+                  `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+                ).bind(
+                  rid,
+                  rType,
+                  String(r.roomCode || r.room_code || ""),
+                  String(r.title || (rType === "m3u" ? "غرفة M3U" : "غرفة مشاهدة")),
+                  String(r.hostId || r.host_id || ""),
+                  String(r.hostName || r.host_name || "مضيف"),
+                  priv,
+                  JSON.stringify({ ...r, needs_d1_sync: false }),
+                  Number(r.createdAt || r.created_at || nowSync),
+                  Number(r.lastActive || r.last_active || nowSync)
+                ).run();
+                if (rType === "m3u") syncedM3uRooms++;
+                syncedAllRooms++;
+              }
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
         if (!unified.d1Healthy && unified.users.length === 0) {
           return json({ error: "قاعدة البيانات مشغولة مؤقتاً", users: [], d1_healthy: false, d1_error: unified.d1Error, d1_source: unified.d1Source }, 503);
@@ -6783,6 +7087,7 @@ export default {
           total: unified.users.length,
           users: unified.users,
           synced_m3u_rooms: syncedM3uRooms,
+          synced_rooms: syncedAllRooms,
           d1_healthy: unified.d1Healthy,
           d1_error: unified.d1Error,
           d1_source: unified.d1Source,
@@ -9777,13 +10082,15 @@ export default {
 
       const readPs1Rooms = async (): Promise<any[]> => {
         const nowRooms = Date.now();
-        if (isolatePs1RoomsCache && (nowRooms - isolatePs1RoomsCache.ts) < 60_000) {
+        if (isolatePs1RoomsCache && (nowRooms - isolatePs1RoomsCache.ts) < 15_000) {
           return isolatePs1RoomsCache.rooms;
         }
         const byId = new Map<string, any>();
+        let d1ReadOk = false;
         if (env.DB && nowRooms >= isolateD1CooldownUntil) {
           const queryAll = async () => {
             const rows = await env.DB!.prepare(`SELECT * FROM ps1_rooms ORDER BY created_at DESC LIMIT 100`).all<any>();
+            d1ReadOk = true;
             for (const r of (rows?.results || []) as any[]) {
               if (r?.room_id) byId.set(String(r.room_id), r);
             }
@@ -9791,26 +10098,50 @@ export default {
           try {
             await queryAll();
           } catch (e: any) {
-            if (isD1HardQuotaError(e)) {
-              isolateD1CooldownUntil = Date.now() + 600_000;
-            } else {
+            if (!markD1QuotaError(e)) {
               await ensurePs1RoomsTable();
-              await queryAll().catch(() => {});
+              await queryAll().catch((e2: any) => markD1QuotaError(e2));
             }
           }
         }
-        if (byId.size === 0 && env.MEDIA_BUCKET) {
-          const r2Rooms = await readR2JsonState<any[]>(env, "_state/ps1_rooms.json", 30_000);
+        // Always merge R2 State Shield (_state/ps1_rooms.json) so newly created rooms appear even with partial D1 rows or D1+KV outage
+        if (env.MEDIA_BUCKET) {
+          const r2Rooms = await readR2JsonState<any[]>(env, PS1_ROOMS_R2_KEY, 10_000);
           if (Array.isArray(r2Rooms)) {
+            let r2Changed = false;
             for (const r of r2Rooms) {
-              if (r?.room_id && !byId.has(String(r.room_id))) byId.set(String(r.room_id), r);
+              const rid = String(r?.room_id || "").trim();
+              if (!rid) continue;
+              if (!byId.has(rid)) {
+                byId.set(rid, r);
+              }
+              if (d1ReadOk && env.DB && r.needs_d1_sync && Date.now() >= isolateD1CooldownUntil) {
+                try {
+                  await env.DB.prepare(
+                    `INSERT OR REPLACE INTO ps1_rooms (
+                      room_id, room_code, title, platform, current_game_title, cover_url,
+                      host_id, host_name, privacy_mode, members_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                  ).bind(
+                    r.room_id, r.room_code, r.title, r.platform, r.current_game_title,
+                    r.cover_url, r.host_id, r.host_name, r.privacy_mode, r.members_count, r.created_at
+                  ).run();
+                  r.needs_d1_sync = false;
+                  r2Changed = true;
+                } catch (e: any) {
+                  if (markD1QuotaError(e)) break;
+                }
+              }
+            }
+            if (r2Changed) {
+              await writeR2JsonState(env, PS1_ROOMS_R2_KEY, r2Rooms.slice(0, 100)).catch(() => {});
             }
           }
         }
-        if (byId.size === 0 && env.SESSIONS) {
+        if (byId.size === 0 && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const raw = await env.SESSIONS.get("ps1_rooms_v1");
-            const arr = raw ? JSON.parse(raw) : [];
+            const kvRes = await safeKvGet(env, "ps1_rooms_v1");
+            const arr = kvRes.value ? JSON.parse(kvRes.value) : [];
             if (Array.isArray(arr)) {
               for (const r of arr) {
                 if (r?.room_id && !byId.has(String(r.room_id))) byId.set(String(r.room_id), r);
@@ -9825,6 +10156,7 @@ export default {
 
       const savePs1Room = async (room: any) => {
         invalidatePs1RoomsCache();
+        let d1Saved = false;
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const writeOne = async () => {
             await env.DB!.prepare(
@@ -9836,28 +10168,32 @@ export default {
               room.room_id, room.room_code, room.title, room.platform, room.current_game_title,
               room.cover_url, room.host_id, room.host_name, room.privacy_mode, room.members_count, room.created_at
             ).run();
+            d1Saved = true;
           };
           try {
             await writeOne();
-          } catch (_) {
-            await ensurePs1RoomsTable();
-            await writeOne().catch(() => {});
+          } catch (e: any) {
+            if (!markD1QuotaError(e)) {
+              await ensurePs1RoomsTable();
+              await writeOne().catch((e2: any) => markD1QuotaError(e2));
+            }
           }
         }
+        const roomToStore = { ...room, needs_d1_sync: !d1Saved };
         if (env.MEDIA_BUCKET) {
           try {
-            const cur = (await readR2JsonState<any[]>(env, "_state/ps1_rooms.json", 0)) || [];
-            const next = [room, ...(Array.isArray(cur) ? cur.filter((x: any) => x?.room_id !== room.room_id) : [])]
+            const cur = (await readR2JsonState<any[]>(env, PS1_ROOMS_R2_KEY, 0)) || [];
+            const next = [roomToStore, ...(Array.isArray(cur) ? cur.filter((x: any) => x?.room_id !== room.room_id) : [])]
               .sort((a: any, b: any) => Number(b?.created_at || 0) - Number(a?.created_at || 0))
               .slice(0, 100);
-            await writeR2JsonState(env, "_state/ps1_rooms.json", next);
+            await writeR2JsonState(env, PS1_ROOMS_R2_KEY, next);
           } catch (_) {}
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           try {
-            const raw = await env.SESSIONS.get("ps1_rooms_v1");
+            const raw = (await safeKvGet(env, "ps1_rooms_v1")).value;
             const arr = raw ? JSON.parse(raw) : [];
-            const next = [room, ...(Array.isArray(arr) ? arr.filter((x: any) => x?.room_id !== room.room_id) : [])]
+            const next = [roomToStore, ...(Array.isArray(arr) ? arr.filter((x: any) => x?.room_id !== room.room_id) : [])]
               .sort((a: any, b: any) => Number(b?.created_at || 0) - Number(a?.created_at || 0))
               .slice(0, 100);
             await safeKvPut(env, "ps1_rooms_v1", JSON.stringify(next));
@@ -9935,9 +10271,9 @@ export default {
             }
           } catch (_) {}
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           try {
-            const raw = await env.SESSIONS.get("ps1_rooms_v1");
+            const raw = (await safeKvGet(env, "ps1_rooms_v1")).value;
             const arr = raw ? JSON.parse(raw) : [];
             if (Array.isArray(arr)) {
               await safeKvPut(env, "ps1_rooms_v1", JSON.stringify(arr.filter((x: any) => String(x?.room_id) !== targetRoomId)));
@@ -10433,9 +10769,9 @@ export default {
           }
         };
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            await ensureMediaRoomsTable(env.DB);
+            await safeEnsureMediaRoomsTable(env.DB);
             const res = await env.DB.prepare(
               "SELECT room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, created_at, last_active FROM media_rooms WHERE is_live = 1 AND (room_type = 'm3u' OR last_active > ?) ORDER BY last_active DESC LIMIT 250"
             ).bind(cutoff).all();
@@ -10457,10 +10793,24 @@ export default {
                 last_active: row.last_active || parsedPayload.lastActive
               }, String(row.room_type || "youtube"));
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
 
-        if (env.SESSIONS) {
+        // R2 State Shield: always merge all active rooms from R2 so Admin sees newly created rooms even when D1 + KV are exhausted
+        if (env.MEDIA_BUCKET) {
+          for (const rType of ["youtube", "movies", "tv", "m3u"]) {
+            try {
+              const r2List = await readR2MediaRooms(env, rType, 10_000);
+              for (const r of r2List) {
+                pushNormalizedRoom(r, rType);
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           const buckets: Array<{ keys: string[]; prefix: string; type: string }> = [
             { keys: ["yt_all_rooms", "yt_public_rooms"], prefix: "yt_room:", type: "youtube" },
             { keys: ["mov_all_rooms", "mov_public_rooms"], prefix: "mov_room:", type: "movies" },
@@ -10469,7 +10819,7 @@ export default {
           ];
           try {
             const rawLists = await Promise.all(
-              buckets.flatMap((b) => b.keys.map((k) => env.SESSIONS!.get(k).catch(() => null)))
+              buckets.flatMap((b) => b.keys.map(async (k) => (await safeKvGet(env, k)).value))
             );
             const kvKeysToFetch: string[] = [];
             const typeHint = new Map<string, string>();
@@ -10524,17 +10874,27 @@ export default {
         if (!roomId) return json({ error: "معرف الغرفة مطلوب" }, 400);
 
         let knownCodeDigits = "";
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            await ensureMediaRoomsTable(env.DB);
+            await safeEnsureMediaRoomsTable(env.DB);
             const row = await env.DB.prepare("SELECT room_code FROM media_rooms WHERE room_id = ? LIMIT 1").bind(roomId).first<any>();
             if (row?.room_code) {
               knownCodeDigits = String(row.room_code).replace(/[^0-9A-Za-z]/g, "");
             }
             await env.DB.prepare("DELETE FROM room_invites WHERE room_id = ?").bind(roomId).run().catch(() => {});
             await env.DB.prepare("DELETE FROM media_rooms WHERE room_id = ?").bind(roomId).run();
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
+        // R2 State Shield: also remove from R2 room & invite stores so closed rooms stay gone
+        const r2TypesToClean = (roomType === "youtube" || roomType === "movies" || roomType === "tv" || roomType === "m3u")
+          ? [roomType]
+          : ["youtube", "movies", "tv", "m3u"];
+        for (const rt of r2TypesToClean) {
+          await deleteR2MediaRoom(env, rt, roomId).catch(() => {});
+        }
+        await removeR2RoomInvitesByRoom(env, roomId).catch(() => {});
 
         const bucketConfigs: Array<{ listKeys: string[]; roomPrefix: string; codePrefix: string }> =
           roomType === "youtube"
@@ -10622,9 +10982,9 @@ export default {
         const roomIdsToClose = new Set<string>();
         let deletedCount = 0;
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            await ensureMediaRoomsTable(env.DB);
+            await safeEnsureMediaRoomsTable(env.DB);
             const rowsRes = targetType === "all"
               ? await env.DB.prepare("SELECT room_id FROM media_rooms").all()
               : await env.DB.prepare("SELECT room_id FROM media_rooms WHERE room_type = ?").bind(targetType).all();
@@ -10641,7 +11001,19 @@ export default {
               const delRes = await env.DB.prepare("DELETE FROM media_rooms WHERE room_type = ?").bind(targetType).run();
               deletedCount += Number(delRes?.meta?.changes || 0);
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
+        }
+        if (env.MEDIA_BUCKET) {
+          const clearedIds = await clearR2MediaRoomsByType(env, targetType).catch(() => [] as string[]);
+          for (const cid of clearedIds) roomIdsToClose.add(cid);
+          if (targetType === "all") {
+            await writeR2JsonState(env, ROOM_INVITES_R2_KEY, []).catch(() => {});
+          } else {
+            for (const cid of clearedIds) await removeR2RoomInvitesByRoom(env, cid).catch(() => {});
+          }
+          deletedCount = Math.max(deletedCount, roomIdsToClose.size);
         }
 
         if (env.SESSIONS) {
@@ -14067,7 +14439,7 @@ export default {
       // 1. Create real room with unique code (Strongly consistent in D1 + KV mirror)
       if ((url.pathname === "/api/youtube/rooms/create" || url.pathname === "/youtube/rooms/create") && method === "POST") {
         try {
-          if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+          if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
           const auth = await getAuthUser().catch(() => null);
           if (auth) {
             const perms = await getUserRoomPermissions(auth);
@@ -14090,7 +14462,7 @@ export default {
           const codeAlpha = roomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase() || codeDigits;
           const now = Date.now();
 
-          const roomData = {
+          const roomData: any = {
             roomId,
             roomCode,
             title,
@@ -14103,33 +14475,42 @@ export default {
             isLive: true,
             privacyMode,
             createdAt: now,
-            lastActive: now
+            lastActive: now,
+            needs_d1_sync: false
           };
 
-          if (env.DB) {
+          let d1Saved = false;
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               await env.DB.prepare(
                 `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
                  VALUES (?, 'youtube', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
               ).bind(roomId, roomCode, title, hostId, hostName, privacyMode, JSON.stringify(roomData), now, now).run();
-            } catch (_) {}
+              d1Saved = true;
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
           }
+          roomData.needs_d1_sync = !d1Saved;
 
-          if (env.SESSIONS) {
+          // R2 State Shield: always persist YouTube room so rooms survive D1 + KV quota exhaustion
+          await upsertR2MediaRoom(env, "youtube", roomData).catch(() => {});
+
+          if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
             try {
               await safeKvPut(env, `yt_room:${roomId}`, JSON.stringify(roomData), { expirationTtl: 86400 });
               await safeKvPut(env, `yt_code:${codeDigits}`, roomId, { expirationTtl: 86400 });
               if (codeAlpha && codeAlpha !== codeDigits) {
                 await safeKvPut(env, `yt_code:${codeAlpha}`, roomId, { expirationTtl: 86400 });
               }
-              const allListRaw = await env.SESSIONS.get("yt_all_rooms");
+              const allListRaw = (await safeKvGet(env, "yt_all_rooms")).value;
               const allList: string[] = allListRaw ? JSON.parse(allListRaw) : [];
               if (!allList.includes(roomId)) {
                 allList.unshift(roomId);
                 await safeKvPut(env, "yt_all_rooms", JSON.stringify(allList.slice(0, 100)), { expirationTtl: 86400 });
               }
               if (privacyMode === "PUBLIC") {
-                const currentListRaw = await env.SESSIONS.get("yt_public_rooms");
+                const currentListRaw = (await safeKvGet(env, "yt_public_rooms")).value;
                 const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
                 if (!currentList.includes(roomId)) {
                   currentList.unshift(roomId);
@@ -14147,7 +14528,7 @@ export default {
 
       // 2. Get public active rooms + invited private/friends rooms for the requesting user
       if ((url.pathname === "/api/youtube/rooms/public" || url.pathname === "/youtube/rooms/public") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         if (auth) {
           const perms = await getUserRoomPermissions(auth);
@@ -14157,14 +14538,17 @@ export default {
         }
         const requesterId = (auth?.id || url.searchParams.get("userId") || "").trim();
         const requesterAliases = auth ? getIdentityAliases(auth) : (requesterId ? [requesterId] : []);
+        const requesterAliasesLower = new Set(requesterAliases.map((a) => a.toLowerCase()));
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
-        if (env.DB) {
+        let d1ReadOk = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND UPPER(privacy_mode) = 'PUBLIC' AND last_active > ? ORDER BY last_active DESC LIMIT 60`
             ).bind(cutoff).all();
+            d1ReadOk = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -14174,10 +14558,12 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
 
           // Also include private / friends rooms where the current user was explicitly invited, hosted, or is a confirmed friend
-          if (requesterAliases.length > 0) {
+          if (requesterAliases.length > 0 && Date.now() >= isolateD1CooldownUntil) {
             for (const alias of requesterAliases.slice(0, 4)) {
               try {
                 const invRes = await env.DB.prepare(
@@ -14200,9 +14586,12 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
 
               // Host's own active rooms
+              if (Date.now() < isolateD1CooldownUntil) break;
               try {
                 const ownRes = await env.DB.prepare(
                   `SELECT payload_json FROM media_rooms
@@ -14218,9 +14607,12 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
 
               // Friends-only rooms created by confirmed friends
+              if (Date.now() < isolateD1CooldownUntil) break;
               try {
                 const friendsRoomsRes = await env.DB.prepare(
                   `SELECT mr.payload_json FROM media_rooms mr
@@ -14247,19 +14639,55 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
             }
           }
         }
-        if (env.SESSIONS) {
+        // R2 State Shield: merge public, hosted, and invited YouTube rooms so rooms stay live during D1 + KV quota exhaustion
+        if (env.MEDIA_BUCKET) {
+          const r2YtRooms = await readR2MediaRooms(env, "youtube", 10_000);
+          const r2Invites = requesterAliasesLower.size > 0 ? await readR2RoomInvites(env, 8_000) : [];
+          const invitedMap = new Map<string, any>();
+          for (const inv of r2Invites) {
+            if (!inv?.roomId || inv.status === "declined") continue;
+            const t = String(inv.inviteeId || "").trim().toLowerCase();
+            const alList: string[] = Array.isArray(inv.inviteeAliases) ? inv.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+            if (requesterAliasesLower.has(t) || alList.some((a) => requesterAliasesLower.has(a))) {
+              invitedMap.set(String(inv.roomId).trim(), inv);
+            }
+          }
+          for (const r of r2YtRooms) {
+            const rid = getRoomIdFromObj(r);
+            if (!rid || seenIds.has(rid) || getRoomLastActiveFromObj(r) <= cutoff) continue;
+            const priv = String(r.privacyMode || "PUBLIC").toUpperCase();
+            const hostLow = String(r.hostId || "").trim().toLowerCase();
+            const isHost = hostLow !== "" && requesterAliasesLower.has(hostLow);
+            const matchedInv = invitedMap.get(rid);
+            if (priv === "PUBLIC" || isHost || matchedInv) {
+              seenIds.add(rid);
+              const out = matchedInv
+                ? { ...r, isInvited: true, ...(matchedInv.inviterName ? { invitedByName: String(matchedInv.inviterName) } : {}) }
+                : r;
+              rooms.push(out);
+            }
+          }
+          if (d1ReadOk) {
+            await backfillR2MediaRoomsToD1(env, "youtube", true).catch(() => {});
+            await seedR2MediaRoomsIfMissing(env, "youtube", rooms).catch(() => {});
+          }
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const currentListRaw = await env.SESSIONS.get("yt_public_rooms");
+            const currentListRaw = (await safeKvGet(env, "yt_public_rooms")).value;
             const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
             for (const rId of currentList) {
               if (!rId || seenIds.has(rId)) continue;
-              const rRaw = await env.SESSIONS.get(`yt_room:${rId}`);
-              if (rRaw) {
-                const parsed = JSON.parse(rRaw);
+              const rRes = await safeKvGet(env, `yt_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) {
+                const parsed = JSON.parse(rRes.value);
                 if (!parsed.privacyMode || String(parsed.privacyMode).toUpperCase() === "PUBLIC") {
                   seenIds.add(parsed.roomId || rId);
                   rooms.push(parsed);
@@ -14267,14 +14695,16 @@ export default {
               }
             }
             for (const alias of requesterAliases.slice(0, 4)) {
-              const invListRaw = await env.SESSIONS.get(`yt_user_invites:${alias.toLowerCase()}`);
+              if (Date.now() < isolateKvGetQuotaExceededUntil) break;
+              const invListRaw = (await safeKvGet(env, `yt_user_invites:${alias.toLowerCase()}`)).value;
               const invList: any[] = invListRaw ? JSON.parse(invListRaw) : [];
               for (const inv of invList) {
                 if (!inv?.roomId || seenIds.has(inv.roomId)) continue;
                 if (inv.status !== "pending" && inv.status !== "accepted" && inv.status !== "ignored") continue;
-                const rRaw = await env.SESSIONS.get(`yt_room:${inv.roomId}`);
-                if (rRaw) {
-                  const parsed = JSON.parse(rRaw);
+                const rRes = await safeKvGet(env, `yt_room:${inv.roomId}`);
+                if (rRes.quotaError) break;
+                if (rRes.value) {
+                  const parsed = JSON.parse(rRes.value);
                   seenIds.add(parsed.roomId || inv.roomId);
                   parsed.isInvited = true;
                   if (inv.inviterName) parsed.invitedByName = inv.inviterName;
@@ -14289,14 +14719,14 @@ export default {
 
       // 3. Get room by code or id (Strict Validation + Invited Bypass)
       if ((url.pathname === "/api/youtube/rooms/get" || url.pathname === "/youtube/rooms/get") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         const rawCodeAlpha = (url.searchParams.get("code") || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
         const rawCodeDigits = (url.searchParams.get("code") || "").replace(/[^0-9]/g, "");
         const rawRoomId = (url.searchParams.get("id") || "").trim();
 
         let foundRoom: any = null;
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             let row: any = null;
             if (rawRoomId) {
@@ -14310,21 +14740,28 @@ export default {
             if (row?.payload_json) {
               foundRoom = JSON.parse(row.payload_json);
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
 
-        if (!foundRoom) {
+        // R2 State Shield lookup by id or code
+        if (!foundRoom && env.MEDIA_BUCKET) {
+          foundRoom = await findR2MediaRoomByIdOrCode(env, "youtube", rawRoomId, rawCodeAlpha, rawCodeDigits);
+        }
+
+        if (!foundRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           let targetRoomId = rawRoomId;
-          if (!targetRoomId && (rawCodeDigits || rawCodeAlpha) && env.SESSIONS) {
+          if (!targetRoomId && (rawCodeDigits || rawCodeAlpha)) {
             try {
-              targetRoomId = (rawCodeDigits ? (await env.SESSIONS.get(`yt_code:${rawCodeDigits}`)) : null)
-                || (rawCodeAlpha ? (await env.SESSIONS.get(`yt_code:${rawCodeAlpha}`)) : null)
-                || "";
+              const c1 = rawCodeDigits ? (await safeKvGet(env, `yt_code:${rawCodeDigits}`)).value : null;
+              const c2 = (!c1 && rawCodeAlpha) ? (await safeKvGet(env, `yt_code:${rawCodeAlpha}`)).value : null;
+              targetRoomId = c1 || c2 || "";
             } catch (_) {}
           }
-          if (targetRoomId && env.SESSIONS) {
+          if (targetRoomId) {
             try {
-              const rRaw = await env.SESSIONS.get(`yt_room:${targetRoomId}`);
+              const rRaw = (await safeKvGet(env, `yt_room:${targetRoomId}`)).value;
               if (rRaw) foundRoom = JSON.parse(rRaw);
             } catch (_) {}
           }
@@ -14350,7 +14787,7 @@ export default {
 
       // 4. Update room video and state in real-time (D1 + KV + Durable Object live sync state)
       if ((url.pathname === "/api/youtube/rooms/update" || url.pathname === "/youtube/rooms/update") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const roomId = String(body.roomId || "").trim();
         const videoId = String(body.videoId || "").trim();
@@ -14362,42 +14799,49 @@ export default {
         const now = Date.now();
         if (roomId && videoId) {
           let updatedRoom: any = null;
-          if (env.DB) {
+          let d1Updated = false;
+          const applyUpdateFields = (obj: any) => {
+            obj.videoId = videoId;
+            if (videoTitle) obj.currentVideoTitle = videoTitle;
+            if (nextIsPlaying !== undefined) obj.isPlaying = nextIsPlaying;
+            if (nextPos !== undefined) obj.positionSec = Number(nextPos.toFixed(2));
+            obj.playbackUpdatedAt = now;
+            obj.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+            obj.lastActive = now;
+            return obj;
+          };
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
               if (row?.payload_json) {
-                updatedRoom = JSON.parse(row.payload_json);
-                updatedRoom.videoId = videoId;
-                if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
-                if (nextIsPlaying !== undefined) updatedRoom.isPlaying = nextIsPlaying;
-                if (nextPos !== undefined) updatedRoom.positionSec = Number(nextPos.toFixed(2));
-                updatedRoom.playbackUpdatedAt = now;
-                updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-                updatedRoom.lastActive = now;
+                updatedRoom = applyUpdateFields(JSON.parse(row.payload_json));
+                updatedRoom.needs_d1_sync = false;
                 await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
                   .bind(JSON.stringify(updatedRoom), now, roomId).run();
+                d1Updated = true;
               }
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
+          }
+          if (!updatedRoom && env.MEDIA_BUCKET) {
+            const r2Room = await findR2MediaRoomByIdOrCode(env, "youtube", roomId, "", "");
+            if (r2Room) {
+              updatedRoom = applyUpdateFields({ ...r2Room });
+            }
+          }
+          if (!updatedRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+            try {
+              const rRaw = (await safeKvGet(env, `yt_room:${roomId}`)).value;
+              if (rRaw) updatedRoom = applyUpdateFields(JSON.parse(rRaw));
             } catch (_) {}
           }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  updatedRoom.videoId = videoId;
-                  if (videoTitle) updatedRoom.currentVideoTitle = videoTitle;
-                  if (nextIsPlaying !== undefined) updatedRoom.isPlaying = nextIsPlaying;
-                  if (nextPos !== undefined) updatedRoom.positionSec = Number(nextPos.toFixed(2));
-                  updatedRoom.playbackUpdatedAt = now;
-                  updatedRoom.thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await safeKvPut(env, `yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
+          if (updatedRoom) {
+            updatedRoom.needs_d1_sync = !d1Updated;
+            await upsertR2MediaRoom(env, "youtube", updatedRoom).catch(() => {});
+            if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
+              await safeKvPut(env, `yt_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 }).catch(() => {});
+            }
           }
           try {
             const doId = env.CHAT_ROOM.idFromName(roomId);
@@ -14419,7 +14863,7 @@ export default {
 
       // 4b. Delete/Close room (Authorized for Room Host OR App Owner / Admin; terminates active WS session)
       if ((url.pathname === "/api/youtube/rooms/delete" || url.pathname === "/youtube/rooms/delete") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -14436,24 +14880,37 @@ export default {
 
         let roomHostId = "";
         let roomHostName = "";
-        if (env.DB) {
+        let deletedRoomCode = "";
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const existingRow = await env.DB.prepare(
-              `SELECT host_id, host_name FROM media_rooms WHERE room_id = ? LIMIT 1`
+              `SELECT host_id, host_name, room_code FROM media_rooms WHERE room_id = ? LIMIT 1`
             ).bind(roomId).first<any>();
             if (existingRow) {
               roomHostId = String(existingRow.host_id || "");
               roomHostName = String(existingRow.host_name || "");
+              deletedRoomCode = String(existingRow.room_code || "");
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (!roomHostId && env.SESSIONS) {
+        if ((!roomHostId || !deletedRoomCode) && env.MEDIA_BUCKET) {
+          const r2Room = await findR2MediaRoomByIdOrCode(env, "youtube", roomId, "", "");
+          if (r2Room) {
+            if (!roomHostId) roomHostId = String(r2Room.hostId || "");
+            if (!roomHostName) roomHostName = String(r2Room.hostName || "");
+            if (!deletedRoomCode) deletedRoomCode = String(r2Room.roomCode || "");
+          }
+        }
+        if (!roomHostId && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
+            const rRaw = (await safeKvGet(env, `yt_room:${roomId}`)).value;
             if (rRaw) {
               const rObj = JSON.parse(rRaw);
               roomHostId = String(rObj?.hostId || "");
               roomHostName = String(rObj?.hostName || "");
+              if (!deletedRoomCode && rObj?.roomCode) deletedRoomCode = String(rObj.roomCode);
             }
           } catch (_) {}
         }
@@ -14468,42 +14925,46 @@ export default {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
         }
 
-        let deletedRoomCode = "";
+        await deleteR2MediaRoom(env, "youtube", roomId).catch(() => {});
+        await removeR2RoomInvitesByRoom(env, roomId).catch(() => {});
+
         const deletedInvitees = new Set<string>();
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
-            const mrRow = await env.DB.prepare(`SELECT room_code, payload_json FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
-            if (mrRow?.room_code) deletedRoomCode = String(mrRow.room_code);
+            const mrRow = await env.DB.prepare(`SELECT room_code FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
+            if (mrRow?.room_code && !deletedRoomCode) deletedRoomCode = String(mrRow.room_code);
             const invRows = await env.DB.prepare(`SELECT DISTINCT invitee_id FROM room_invites WHERE room_id = ?`).bind(roomId).all();
             for (const r of (invRows.results || []) as any[]) {
               if (r?.invitee_id) deletedInvitees.add(String(r.invitee_id).trim().toLowerCase());
             }
             await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
             await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           try {
-            const rRaw = await env.SESSIONS.get(`yt_room:${roomId}`);
+            const rRaw = (await safeKvGet(env, `yt_room:${roomId}`)).value;
             if (rRaw && !deletedRoomCode) {
               const rObj = JSON.parse(rRaw);
               if (rObj?.roomCode) deletedRoomCode = String(rObj.roomCode);
             }
-            await env.SESSIONS.delete(`yt_room:${roomId}`);
+            await env.SESSIONS.delete(`yt_room:${roomId}`).catch(() => {});
             const codeAlpha = deletedRoomCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
             const codeDigits = deletedRoomCode.replace(/[^0-9]/g, "");
             if (codeAlpha) await env.SESSIONS.delete(`yt_code:${codeAlpha}`).catch(() => {});
             if (codeDigits) await env.SESSIONS.delete(`yt_code:${codeDigits}`).catch(() => {});
             for (const invAlias of deletedInvitees) {
               const kvKey = `yt_user_invites:${invAlias}`;
-              const invRaw = await env.SESSIONS.get(kvKey);
+              const invRaw = (await safeKvGet(env, kvKey)).value;
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
                 await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             for (const key of ["yt_public_rooms", "yt_all_rooms"]) {
-              const currentListRaw = await env.SESSIONS.get(key);
+              const currentListRaw = (await safeKvGet(env, key)).value;
               if (currentListRaw) {
                 const currentList: string[] = JSON.parse(currentListRaw);
                 const updatedList = currentList.filter((id: string) => id !== roomId);
@@ -14525,7 +14986,7 @@ export default {
 
       // 4c. Invite a friend to a YouTube room (works for Public, Friends, and Private rooms)
       if ((url.pathname === "/api/youtube/rooms/invite" || url.pathname === "/youtube/rooms/invite") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -14552,8 +15013,8 @@ export default {
         }
         const inviterName = String(body.inviterName || auth.username || "صديق").trim();
 
-        // Hydrate authoritative room details if present in D1/KV
-        if (env.DB) {
+        // Hydrate authoritative room details if present in D1/R2/KV
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const row = await env.DB.prepare(
               `SELECT room_type, title, room_code, privacy_mode FROM media_rooms WHERE room_id = ? LIMIT 1`
@@ -14564,12 +15025,22 @@ export default {
               if (row.room_code) roomCode = String(row.room_code);
               if (row.privacy_mode) privacyMode = String(row.privacy_mode).toUpperCase();
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (!roomCode && env.SESSIONS) {
+        if (!roomCode && env.MEDIA_BUCKET) {
+          const r2Room = await findR2MediaRoomByIdOrCode(env, resolvedRoomType, roomId, "", "");
+          if (r2Room) {
+            if (r2Room.title) roomTitle = String(r2Room.title);
+            if (r2Room.roomCode) roomCode = String(r2Room.roomCode);
+            if (r2Room.privacyMode) privacyMode = String(r2Room.privacyMode).toUpperCase();
+          }
+        }
+        if (!roomCode && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
             const prefix = resolvedRoomType === "movies" ? "mov_room:" : resolvedRoomType === "tv" ? "tv_room:" : resolvedRoomType === "m3u" ? "m3u_room:" : "yt_room:";
-            const rRaw = await env.SESSIONS.get(`${prefix}${roomId}`);
+            const rRaw = (await safeKvGet(env, `${prefix}${roomId}`)).value;
             if (rRaw) {
               const rObj = JSON.parse(rRaw);
               if (rObj?.title) roomTitle = String(rObj.title);
@@ -14583,15 +15054,20 @@ export default {
           const adminCheck = await checkAdminAuthorized(auth);
           const myAliases = getIdentityAliases(auth).map(a => a.toLowerCase());
           let m3uRoom: any = null;
-          if (env.DB) {
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               const rRow = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
               if (rRow?.payload_json) m3uRoom = JSON.parse(rRow.payload_json);
-            } catch (_) {}
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
           }
-          if (!m3uRoom && env.SESSIONS) {
+          if (!m3uRoom && env.MEDIA_BUCKET) {
+            m3uRoom = await findR2MediaRoomByIdOrCode(env, "m3u", roomId, "", "");
+          }
+          if (!m3uRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
             try {
-              const rRaw = await env.SESSIONS.get(`m3u_room:${roomId}`);
+              const rRaw = (await safeKvGet(env, `m3u_room:${roomId}`)).value;
               if (rRaw) m3uRoom = JSON.parse(rRaw);
             } catch (_) {}
           }
@@ -14613,13 +15089,19 @@ export default {
               m3uRoom.invitedUserIds = cleanedInv;
               m3uRoom.privacyMode = "PRIVATE";
               m3uRoom.lastActive = Date.now();
-              if (env.DB) {
+              let m3uD1Updated = false;
+              if (env.DB && Date.now() >= isolateD1CooldownUntil) {
                 try {
                   await env.DB.prepare(`UPDATE media_rooms SET privacy_mode = 'PRIVATE', payload_json = ?, last_active = ? WHERE room_id = ?`)
-                    .bind(JSON.stringify(m3uRoom), m3uRoom.lastActive, roomId).run();
-                } catch (_) {}
+                    .bind(JSON.stringify({ ...m3uRoom, needs_d1_sync: false }), m3uRoom.lastActive, roomId).run();
+                  m3uD1Updated = true;
+                } catch (e: any) {
+                  markD1QuotaError(e);
+                }
               }
-              if (env.SESSIONS) {
+              m3uRoom.needs_d1_sync = !m3uD1Updated;
+              await upsertR2M3uRoom(env, m3uRoom).catch(() => {});
+              if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
                 await safeKvPut(env, `m3u_room:${roomId}`, JSON.stringify(m3uRoom), { expirationTtl: 604800 }).catch(() => {});
               }
             }
@@ -14642,18 +15124,27 @@ export default {
 
       // 4d. Get pending YouTube/Movies/TV/M3U room invites for current user
       if ((url.pathname === "/api/youtube/rooms/invites" || url.pathname === "/youtube/rooms/invites") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
         }
         const aliases = getIdentityAliases(auth);
+        const aliasesLower = new Set(aliases.map((a) => a.toLowerCase()));
         const cutoff = Date.now() - 86400000;
         const invites: any[] = [];
         const seenInvIds = new Set<string>();
         const seenRoomIds = new Set<string>();
 
-        if (env.DB) {
+        const isRoomAliveInR2 = async (rId: string, rType: string): Promise<boolean> => {
+          if (!env.MEDIA_BUCKET) return false;
+          const r2Room = await findR2MediaRoomByIdOrCode(env, rType, rId, "", "");
+          if (!r2Room) return false;
+          const activeCutoff = rType === "m3u" ? Date.now() - 7 * 86400000 : cutoff;
+          return getRoomLastActiveFromObj(r2Room) > activeCutoff;
+        };
+
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           for (const alias of aliases.slice(0, 6)) {
             try {
               const res = await env.DB.prepare(
@@ -14670,16 +15161,18 @@ export default {
                 if (!invId || !rId || seenInvIds.has(invId) || seenRoomIds.has(rId)) continue;
                 const inferredType = String(row.room_type || "").trim().toLowerCase()
                   || (rId.startsWith("mov_") ? "movies" : rId.startsWith("tv_") ? "tv" : rId.startsWith("m3u_") ? "m3u" : "youtube");
+                let alive = false;
                 if (row.mr_room_id) {
                   const activeCutoff = inferredType === "m3u" ? Date.now() - 7 * 86400000 : cutoff;
-                  if (Number(row.mr_last_active || 0) <= activeCutoff) continue;
-                } else if (env.SESSIONS) {
+                  alive = Number(row.mr_last_active || 0) > activeCutoff;
+                } else if (await isRoomAliveInR2(rId, inferredType)) {
+                  alive = true;
+                } else if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
                   const prefix = inferredType === "movies" ? "mov_room:" : inferredType === "tv" ? "tv_room:" : inferredType === "m3u" ? "m3u_room:" : "yt_room:";
-                  const kvRoom = await env.SESSIONS.get(`${prefix}${rId}`).catch(() => null);
-                  if (!kvRoom) continue;
-                } else {
-                  continue;
+                  const kvRoom = (await safeKvGet(env, `${prefix}${rId}`)).value;
+                  alive = !!kvRoom;
                 }
+                if (!alive) continue;
                 seenInvIds.add(invId);
                 seenRoomIds.add(rId);
                 invites.push({
@@ -14696,27 +15189,53 @@ export default {
                   createdAt: Number(row.created_at || Date.now())
                 });
               }
-            } catch (_) {}
+            } catch (e: any) {
+              if (markD1QuotaError(e)) break;
+            }
           }
         }
 
-        if (env.SESSIONS) {
+        // R2 State Shield: include pending invites stored in R2 when D1/KV are exhausted
+        if (env.MEDIA_BUCKET) {
+          try {
+            const r2Invites = await readR2RoomInvites(env, 8_000);
+            for (const item of r2Invites) {
+              if (!item?.id || !item?.roomId || item?.status !== "pending") continue;
+              if (seenInvIds.has(item.id) || seenRoomIds.has(item.roomId) || Number(item.createdAt || 0) <= cutoff) continue;
+              const target = String(item.inviteeId || "").trim().toLowerCase();
+              const itemAliases: string[] = Array.isArray(item.inviteeAliases) ? item.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+              if (!aliasesLower.has(target) && !itemAliases.some((a) => aliasesLower.has(a))) continue;
+              const rType = String(item.roomType || "").trim().toLowerCase()
+                || (item.roomId.startsWith("mov_") ? "movies" : item.roomId.startsWith("tv_") ? "tv" : item.roomId.startsWith("m3u_") ? "m3u" : "youtube");
+              if (!(await isRoomAliveInR2(String(item.roomId), rType))) continue;
+              seenInvIds.add(item.id);
+              seenRoomIds.add(item.roomId);
+              invites.push(item);
+            }
+          } catch (_) {}
+        }
+
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           for (const alias of aliases.slice(0, 6)) {
             try {
-              const raw = await env.SESSIONS.get(`yt_user_invites:${alias.toLowerCase()}`);
-              const arr: any[] = raw ? JSON.parse(raw) : [];
+              const kvRes = await safeKvGet(env, `yt_user_invites:${alias.toLowerCase()}`);
+              if (kvRes.quotaError) break;
+              const arr: any[] = kvRes.value ? JSON.parse(kvRes.value) : [];
               for (const item of arr) {
                 if (!item?.id || !item?.roomId || item?.status !== "pending") continue;
                 if (seenInvIds.has(item.id) || seenRoomIds.has(item.roomId) || Number(item.createdAt || 0) <= cutoff) continue;
                 const rType = String(item.roomType || "").toLowerCase();
                 const prefix = rType === "movies" ? "mov_room:" : rType === "tv" ? "tv_room:" : rType === "m3u" ? "m3u_room:" : "yt_room:";
                 let roomStillActive = false;
-                if (env.DB) {
+                if (env.DB && Date.now() >= isolateD1CooldownUntil) {
                   const row = await env.DB.prepare(`SELECT 1 FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(String(item.roomId)).first().catch(() => null);
                   if (row) roomStillActive = true;
                 }
-                if (!roomStillActive) {
-                  const kvRoom = await env.SESSIONS.get(`${prefix}${item.roomId}`).catch(() => null);
+                if (!roomStillActive && await isRoomAliveInR2(String(item.roomId), rType || "youtube")) {
+                  roomStillActive = true;
+                }
+                if (!roomStillActive && Date.now() >= isolateKvGetQuotaExceededUntil) {
+                  const kvRoom = (await safeKvGet(env, `${prefix}${item.roomId}`)).value;
                   if (kvRoom) roomStillActive = true;
                 }
                 if (!roomStillActive) continue;
@@ -14733,7 +15252,7 @@ export default {
 
       // 4e. Respond to a YouTube room invite (accepted | declined | ignored)
       if ((url.pathname === "/api/youtube/rooms/invites/respond" || url.pathname === "/youtube/rooms/invites/respond") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -14746,22 +15265,27 @@ export default {
         }
         const now = Date.now();
         const aliases = getIdentityAliases(auth);
+        const aliasesLower = new Set(aliases.map((a) => a.toLowerCase()));
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           for (const alias of aliases.slice(0, 4)) {
             try {
               await env.DB.prepare(
                 `UPDATE room_invites SET status = ?, updated_at = ? WHERE id = ? AND LOWER(invitee_id) = LOWER(?)`
               ).bind(action, now, inviteId, alias).run();
-            } catch (_) {}
+            } catch (e: any) {
+              if (markD1QuotaError(e)) break;
+            }
           }
         }
 
-        if (env.SESSIONS) {
+        await updateR2RoomInviteStatus(env, inviteId, aliasesLower, action).catch(() => {});
+
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           for (const alias of aliases.slice(0, 4)) {
             try {
               const kvKey = `yt_user_invites:${alias.toLowerCase()}`;
-              const raw = await env.SESSIONS.get(kvKey);
+              const raw = (await safeKvGet(env, kvKey)).value;
               if (raw) {
                 const arr: any[] = JSON.parse(raw);
                 const updated = arr.map((item: any) => item?.id === inviteId ? { ...item, status: action, updatedAt: now } : item);
@@ -15121,7 +15645,7 @@ export default {
 
       // 5. Get all rooms (Manager/Admin gets all; regular users only see PUBLIC or explicitly invited/hosted rooms)
       if ((url.pathname === "/api/youtube/rooms/all" || url.pathname === "/youtube/rooms/all") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         const adminCheck = await checkAdminAuthorized(auth);
         const myAliasesLower = new Set((auth ? getIdentityAliases(auth) : []).map(a => a.toLowerCase()));
@@ -15135,11 +15659,13 @@ export default {
           const hostLower = String(r?.hostId || "").trim().toLowerCase();
           return hostLower !== "" && myAliasesLower.has(hostLower);
         };
-        if (env.DB) {
+        let d1ReadOkAll = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'youtube' AND last_active > ? ORDER BY last_active DESC LIMIT 100`
             ).bind(cutoff).all();
+            d1ReadOkAll = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -15149,21 +15675,38 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (env.SESSIONS) {
+        if (env.MEDIA_BUCKET) {
+          const r2YtRooms = await readR2MediaRooms(env, "youtube", 10_000);
+          for (const r of r2YtRooms) {
+            const rid = getRoomIdFromObj(r);
+            if (!rid || seenIds.has(rid) || getRoomLastActiveFromObj(r) <= cutoff) continue;
+            if (canSeeYtRoom(r)) {
+              seenIds.add(rid);
+              rooms.push(r);
+            }
+          }
+          if (d1ReadOkAll) {
+            await backfillR2MediaRoomsToD1(env, "youtube", true).catch(() => {});
+          }
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const allRaw = await env.SESSIONS.get("yt_all_rooms");
-            const pubRaw = await env.SESSIONS.get("yt_public_rooms");
+            const allRaw = (await safeKvGet(env, "yt_all_rooms")).value;
+            const pubRaw = (await safeKvGet(env, "yt_public_rooms")).value;
             const combinedIds = [
               ...(allRaw ? JSON.parse(allRaw) : []),
               ...(pubRaw ? JSON.parse(pubRaw) : [])
             ];
             for (const rId of combinedIds) {
               if (!rId || seenIds.has(rId)) continue;
-              const rRaw = await env.SESSIONS.get(`yt_room:${rId}`);
-              if (rRaw) {
-                const parsed = JSON.parse(rRaw);
+              const rRes = await safeKvGet(env, `yt_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) {
+                const parsed = JSON.parse(rRes.value);
                 if (canSeeYtRoom(parsed)) {
                   seenIds.add(rId);
                   rooms.push(parsed);
@@ -15449,7 +15992,7 @@ export default {
 
       // 4. Get Public Active + Invited + Friends + Official Movies Rooms
       if ((url.pathname === "/api/movies/rooms/public" || url.pathname === "/movies/rooms/public") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         if (auth) {
           const perms = await getUserRoomPermissions(auth);
@@ -15459,14 +16002,17 @@ export default {
         }
         const requesterId = (auth?.id || url.searchParams.get("userId") || "").trim();
         const requesterAliases = auth ? getIdentityAliases(auth) : (requesterId ? [requesterId] : []);
+        const requesterAliasesLower = new Set(requesterAliases.map((a) => a.toLowerCase()));
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
-        if (env.DB) {
+        let d1MovOk = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'movies' AND UPPER(privacy_mode) = 'PUBLIC' AND last_active > ? ORDER BY last_active DESC LIMIT 60`
             ).bind(cutoff).all();
+            d1MovOk = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -15476,9 +16022,11 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
 
-          if (requesterAliases.length > 0) {
+          if (requesterAliases.length > 0 && Date.now() >= isolateD1CooldownUntil) {
             for (const alias of requesterAliases.slice(0, 4)) {
               try {
                 const invRes = await env.DB.prepare(
@@ -15501,8 +16049,11 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
 
+              if (Date.now() < isolateD1CooldownUntil) break;
               try {
                 const ownRes = await env.DB.prepare(
                   `SELECT payload_json FROM media_rooms
@@ -15518,8 +16069,11 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
 
+              if (Date.now() < isolateD1CooldownUntil) break;
               try {
                 const friendsRoomsRes = await env.DB.prepare(
                   `SELECT mr.payload_json FROM media_rooms mr
@@ -15546,19 +16100,48 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
             }
           }
         }
-        if (env.SESSIONS) {
+        // R2 State Shield: merge movies rooms & invites
+        if (env.MEDIA_BUCKET) {
+          const r2MovRooms = await readR2MediaRooms(env, "movies", 10_000);
+          const r2Invites = requesterAliasesLower.size > 0 ? await readR2RoomInvites(env, 8_000) : [];
+          const invitedMovIds = new Set<string>();
+          for (const inv of r2Invites) {
+            if (!inv?.roomId || inv.status === "declined") continue;
+            const t = String(inv.inviteeId || "").trim().toLowerCase();
+            const alList: string[] = Array.isArray(inv.inviteeAliases) ? inv.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+            if (requesterAliasesLower.has(t) || alList.some((a) => requesterAliasesLower.has(a))) invitedMovIds.add(String(inv.roomId).trim());
+          }
+          for (const r of r2MovRooms) {
+            const rid = getRoomIdFromObj(r);
+            if (!rid || seenIds.has(rid) || getRoomLastActiveFromObj(r) <= cutoff) continue;
+            const priv = String(r.privacyMode || "PUBLIC").toUpperCase();
+            const hostLow = String(r.hostId || "").trim().toLowerCase();
+            if (priv === "PUBLIC" || (hostLow && requesterAliasesLower.has(hostLow)) || invitedMovIds.has(rid)) {
+              seenIds.add(rid);
+              rooms.push(invitedMovIds.has(rid) ? { ...r, isInvited: true } : r);
+            }
+          }
+          if (d1MovOk) {
+            await backfillR2MediaRoomsToD1(env, "movies", true).catch(() => {});
+            await seedR2MediaRoomsIfMissing(env, "movies", rooms).catch(() => {});
+          }
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const currentListRaw = await env.SESSIONS.get("mov_public_rooms");
+            const currentListRaw = (await safeKvGet(env, "mov_public_rooms")).value;
             const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
             for (const rId of currentList) {
               if (!rId || seenIds.has(rId)) continue;
-              const rRaw = await env.SESSIONS.get(`mov_room:${rId}`);
-              if (rRaw) {
-                const parsed = JSON.parse(rRaw);
+              const rRes = await safeKvGet(env, `mov_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) {
+                const parsed = JSON.parse(rRes.value);
                 if (!parsed.privacyMode || String(parsed.privacyMode).toUpperCase() === "PUBLIC") {
                   seenIds.add(parsed.roomId || rId);
                   rooms.push(parsed);
@@ -15591,15 +16174,17 @@ export default {
 
       // 4b. Get ALL Active Movies Rooms (private + public for App Owner / Admin)
       if ((url.pathname === "/api/movies/rooms/all" || url.pathname === "/movies/rooms/all") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
-        if (env.DB) {
+        let d1MovAllOk = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'movies' AND last_active > ? ORDER BY last_active DESC LIMIT 100`
             ).bind(cutoff).all();
+            d1MovAllOk = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -15609,12 +16194,24 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (env.SESSIONS) {
+        if (env.MEDIA_BUCKET) {
+          const r2MovRooms = await readR2MediaRooms(env, "movies", 10_000);
+          for (const r of r2MovRooms) {
+            const rid = getRoomIdFromObj(r);
+            if (!rid || seenIds.has(rid) || getRoomLastActiveFromObj(r) <= cutoff) continue;
+            seenIds.add(rid);
+            rooms.push(r);
+          }
+          if (d1MovAllOk) await backfillR2MediaRoomsToD1(env, "movies", true).catch(() => {});
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const allRaw = await env.SESSIONS.get("mov_all_rooms");
-            const pubRaw = await env.SESSIONS.get("mov_public_rooms");
+            const allRaw = (await safeKvGet(env, "mov_all_rooms")).value;
+            const pubRaw = (await safeKvGet(env, "mov_public_rooms")).value;
             const combinedIds = [
               ...(allRaw ? JSON.parse(allRaw) : []),
               ...(pubRaw ? JSON.parse(pubRaw) : [])
@@ -15622,8 +16219,9 @@ export default {
             for (const rId of combinedIds) {
               if (!rId || seenIds.has(rId)) continue;
               seenIds.add(rId);
-              const rRaw = await env.SESSIONS.get(`mov_room:${rId}`);
-              if (rRaw) rooms.push(JSON.parse(rRaw));
+              const rRes = await safeKvGet(env, `mov_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) rooms.push(JSON.parse(rRes.value));
             }
           } catch (e) {}
         }
@@ -15642,7 +16240,7 @@ export default {
 
       // 5. Get Movie Room by Code or ID
       if ((url.pathname === "/api/movies/rooms/get" || url.pathname === "/movies/rooms/get") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         const rawCodeAlpha = (url.searchParams.get("code") || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
         const rawCodeDigits = (url.searchParams.get("code") || "").replace(/[^0-9]/g, "");
@@ -15652,7 +16250,7 @@ export default {
           : rawRoomId;
 
         let foundMovieRoom: any = null;
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             let row: any = null;
             if (resolvedAliasRoomId) {
@@ -15666,18 +16264,22 @@ export default {
               ).bind(`MOV${d}`, d, rawCodeAlpha, codeWithoutPrefix).first();
             }
             if (row?.payload_json) foundMovieRoom = JSON.parse(row.payload_json);
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-
-        if (!foundMovieRoom) {
+        if (!foundMovieRoom && env.MEDIA_BUCKET) {
+          foundMovieRoom = await findR2MediaRoomByIdOrCode(env, "movies", resolvedAliasRoomId, rawCodeAlpha, rawCodeDigits);
+        }
+        if (!foundMovieRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           let targetRoomId = resolvedAliasRoomId;
-          if (!targetRoomId && (rawCodeDigits || rawCodeAlpha) && env.SESSIONS) {
-            targetRoomId = (rawCodeDigits ? await env.SESSIONS.get(`mov_code:${rawCodeDigits}`).catch(() => null) : null)
-              || (rawCodeAlpha ? await env.SESSIONS.get(`mov_code:${rawCodeAlpha}`).catch(() => null) : null)
+          if (!targetRoomId && (rawCodeDigits || rawCodeAlpha)) {
+            targetRoomId = (rawCodeDigits ? (await safeKvGet(env, `mov_code:${rawCodeDigits}`)).value : null)
+              || (rawCodeAlpha ? (await safeKvGet(env, `mov_code:${rawCodeAlpha}`)).value : null)
               || "";
           }
-          if (targetRoomId && env.SESSIONS) {
-            const rRaw = await env.SESSIONS.get(`mov_room:${targetRoomId}`).catch(() => null);
+          if (targetRoomId) {
+            const rRaw = (await safeKvGet(env, `mov_room:${targetRoomId}`)).value;
             if (rRaw) {
               try { foundMovieRoom = JSON.parse(rRaw); } catch (_) {}
             }
@@ -15730,7 +16332,7 @@ export default {
 
       // 6. Update Movie Room stream & state
       if ((url.pathname === "/api/movies/rooms/update" || url.pathname === "/movies/rooms/update") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const roomId = body.roomId;
         const streamUrl = body.streamUrl;
@@ -15739,7 +16341,8 @@ export default {
         const now = Date.now();
         if (roomId) {
           let updatedRoom: any = null;
-          if (env.DB) {
+          let d1MovUpdated = false;
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'movies' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
               if (row?.payload_json) {
@@ -15748,40 +16351,64 @@ export default {
                 if (movieTitle) updatedRoom.movieTitle = movieTitle;
                 if (posterUrl) updatedRoom.posterUrl = posterUrl;
                 updatedRoom.lastActive = now;
+                updatedRoom.needs_d1_sync = false;
                 await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
                   .bind(JSON.stringify(updatedRoom), now, roomId).run();
+                d1MovUpdated = true;
+              }
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
+          }
+          if (!updatedRoom && env.MEDIA_BUCKET) {
+            const r2Mov = await findR2MediaRoomByIdOrCode(env, "movies", String(roomId), "", "");
+            if (r2Mov) {
+              updatedRoom = { ...r2Mov };
+              if (streamUrl) updatedRoom.streamUrl = streamUrl;
+              if (movieTitle) updatedRoom.movieTitle = movieTitle;
+              if (posterUrl) updatedRoom.posterUrl = posterUrl;
+              updatedRoom.lastActive = now;
+            }
+          }
+          if (!updatedRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+            try {
+              const rRaw = (await safeKvGet(env, `mov_room:${roomId}`)).value;
+              if (rRaw) {
+                updatedRoom = JSON.parse(rRaw);
+                if (streamUrl) updatedRoom.streamUrl = streamUrl;
+                if (movieTitle) updatedRoom.movieTitle = movieTitle;
+                if (posterUrl) updatedRoom.posterUrl = posterUrl;
+                updatedRoom.lastActive = now;
               }
             } catch (_) {}
           }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`mov_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  if (streamUrl) updatedRoom.streamUrl = streamUrl;
-                  if (movieTitle) updatedRoom.movieTitle = movieTitle;
-                  if (posterUrl) updatedRoom.posterUrl = posterUrl;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await safeKvPut(env, `mov_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
+          if (updatedRoom) {
+            updatedRoom.needs_d1_sync = !d1MovUpdated;
+            await upsertR2MediaRoom(env, "movies", updatedRoom).catch(() => {});
+            if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
+              await safeKvPut(env, `mov_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 }).catch(() => {});
+            }
           }
-          if (!updatedRoom && roomId.startsWith("mov_main_")) {
-            const official = getOfficialMoviesRooms({ streamUrl, title: movieTitle, poster: posterUrl })[0];
+          if (!updatedRoom && String(roomId).startsWith("mov_main_")) {
+            const official: any = getOfficialMoviesRooms({ streamUrl, title: movieTitle, poster: posterUrl })[0];
             if (official) {
               official.roomId = roomId;
               official.lastActive = now;
-              if (env.DB) {
-                await env.DB.prepare(
-                  `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-                   VALUES (?, 'movies', ?, ?, ?, ?, 'PUBLIC', ?, 1, ?, ?)`
-                ).bind(official.roomId, official.roomCode, official.title, official.hostId, official.hostName, JSON.stringify(official), now, now).run().catch(() => {});
+              let offSaved = false;
+              if (env.DB && Date.now() >= isolateD1CooldownUntil) {
+                try {
+                  await env.DB.prepare(
+                    `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+                     VALUES (?, 'movies', ?, ?, ?, ?, 'PUBLIC', ?, 1, ?, ?)`
+                  ).bind(official.roomId, official.roomCode, official.title, official.hostId, official.hostName, JSON.stringify({ ...official, needs_d1_sync: false }), now, now).run();
+                  offSaved = true;
+                } catch (e: any) {
+                  markD1QuotaError(e);
+                }
               }
-              if (env.SESSIONS) {
+              official.needs_d1_sync = !offSaved;
+              await upsertR2MediaRoom(env, "movies", official).catch(() => {});
+              if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
                 await safeKvPut(env, `mov_room:${roomId}`, JSON.stringify(official), { expirationTtl: 86400 }).catch(() => {});
               }
             }
@@ -15792,7 +16419,7 @@ export default {
 
       // 7. Delete Movie Room (or deleteAll for admin; persists R2/KV tombstones so rooms never resurrect)
       if ((url.pathname === "/api/movies/rooms/delete" || url.pathname === "/movies/rooms/delete" || url.pathname === "/api/movies/rooms/delete-all") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) return json({ success: false, error: "Unauthorized" }, 401);
         const body: any = await request.json().catch(() => ({}));
@@ -15806,7 +16433,7 @@ export default {
             return json({ success: false, error: "Forbidden: Only admin can delete all rooms" }, 403);
           }
           const idsToTombstone = new Set<string>(["__all_movies__", ...getOfficialMoviesRooms().map((r) => r.roomId)]);
-          if (env.DB) {
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               const rows = await env.DB.prepare(`SELECT room_id FROM media_rooms WHERE room_type = 'movies'`).all();
               for (const r of (rows?.results || []) as any[]) {
@@ -15814,12 +16441,21 @@ export default {
               }
               await env.DB.prepare(`DELETE FROM room_invites WHERE room_id IN (SELECT room_id FROM media_rooms WHERE room_type = 'movies')`).run().catch(() => {});
               await env.DB.prepare(`DELETE FROM media_rooms WHERE room_type = 'movies'`).run();
-            } catch (_) {}
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
           }
-          if (env.SESSIONS) {
+          if (env.MEDIA_BUCKET) {
+            const clearedMov = await clearR2MediaRoomsByType(env, "movies").catch(() => [] as string[]);
+            for (const cid of clearedMov) {
+              idsToTombstone.add(cid);
+              await removeR2RoomInvitesByRoom(env, cid).catch(() => {});
+            }
+          }
+          if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
             try {
               for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
-                const raw = await env.SESSIONS.get(key);
+                const raw = (await safeKvGet(env, key)).value;
                 if (raw) {
                   for (const id of JSON.parse(raw)) {
                     if (id) {
@@ -15847,18 +16483,27 @@ export default {
 
         let roomHostId = "";
         let roomHostName = "";
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const existingRow = await env.DB.prepare(`SELECT host_id, host_name FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
             if (existingRow) {
               roomHostId = String(existingRow.host_id || "");
               roomHostName = String(existingRow.host_name || "");
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (!roomHostId && env.SESSIONS) {
+        if (!roomHostId && env.MEDIA_BUCKET) {
+          const r2Mov = await findR2MediaRoomByIdOrCode(env, "movies", roomId, "", "");
+          if (r2Mov) {
+            roomHostId = String(r2Mov.hostId || "");
+            roomHostName = String(r2Mov.hostName || "");
+          }
+        }
+        if (!roomHostId && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const rRaw = await env.SESSIONS.get(`mov_room:${roomId}`);
+            const rRaw = (await safeKvGet(env, `mov_room:${roomId}`)).value;
             if (rRaw) {
               const rObj = JSON.parse(rRaw);
               roomHostId = String(rObj?.hostId || "");
@@ -15876,9 +16521,12 @@ export default {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
         }
 
+        await deleteR2MediaRoom(env, "movies", roomId).catch(() => {});
+        await removeR2RoomInvitesByRoom(env, roomId).catch(() => {});
+
         let deletedMovCode = "";
         const deletedMovInvitees = new Set<string>();
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const mrRow = await env.DB.prepare(`SELECT room_code FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
             if (mrRow?.room_code) deletedMovCode = String(mrRow.room_code);
@@ -15888,30 +16536,32 @@ export default {
             }
             await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
             await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           try {
-            const rRaw = await env.SESSIONS.get(`mov_room:${roomId}`);
+            const rRaw = (await safeKvGet(env, `mov_room:${roomId}`)).value;
             if (rRaw && !deletedMovCode) {
               const rObj = JSON.parse(rRaw);
               if (rObj?.roomCode) deletedMovCode = String(rObj.roomCode);
             }
-            await env.SESSIONS.delete(`mov_room:${roomId}`);
+            await env.SESSIONS.delete(`mov_room:${roomId}`).catch(() => {});
             const codeAlpha = deletedMovCode.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
             const codeDigits = deletedMovCode.replace(/[^0-9]/g, "");
             if (codeAlpha) await env.SESSIONS.delete(`mov_code:${codeAlpha}`).catch(() => {});
             if (codeDigits) await env.SESSIONS.delete(`mov_code:${codeDigits}`).catch(() => {});
             for (const invAlias of deletedMovInvitees) {
               const kvKey = `yt_user_invites:${invAlias}`;
-              const invRaw = await env.SESSIONS.get(kvKey);
+              const invRaw = (await safeKvGet(env, kvKey)).value;
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
                 await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             for (const key of ["mov_public_rooms", "mov_all_rooms"]) {
-              const currentListRaw = await env.SESSIONS.get(key);
+              const currentListRaw = (await safeKvGet(env, key)).value;
               if (currentListRaw) {
                 const currentList: string[] = JSON.parse(currentListRaw);
                 const updatedList = currentList.filter((id: string) => id !== roomId);
@@ -16201,7 +16851,7 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/active" || url.pathname === "/tv/rooms/active" || url.pathname === "/api/tv/rooms/public") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         if (auth) {
           const perms = await getUserRoomPermissions(auth);
@@ -16211,14 +16861,17 @@ export default {
         }
         const requesterId = (auth?.id || url.searchParams.get("userId") || "").trim();
         const requesterAliases = auth ? getIdentityAliases(auth) : (requesterId ? [requesterId] : []);
+        const requesterAliasesLower = new Set(requesterAliases.map((a) => a.toLowerCase()));
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
-        if (env.DB) {
+        let d1TvOk = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND UPPER(privacy_mode) = 'PUBLIC' AND last_active > ? ORDER BY last_active DESC LIMIT 60`
             ).bind(cutoff).all();
+            d1TvOk = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -16228,9 +16881,11 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
 
-          if (requesterAliases.length > 0) {
+          if (requesterAliases.length > 0 && Date.now() >= isolateD1CooldownUntil) {
             for (const alias of requesterAliases.slice(0, 4)) {
               try {
                 const invRes = await env.DB.prepare(
@@ -16253,8 +16908,11 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
 
+              if (Date.now() < isolateD1CooldownUntil) break;
               try {
                 const ownRes = await env.DB.prepare(
                   `SELECT payload_json FROM media_rooms
@@ -16270,8 +16928,11 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
 
+              if (Date.now() < isolateD1CooldownUntil) break;
               try {
                 const friendsRoomsRes = await env.DB.prepare(
                   `SELECT mr.payload_json FROM media_rooms mr
@@ -16298,19 +16959,48 @@ export default {
                     }
                   } catch (_) {}
                 }
-              } catch (_) {}
+              } catch (e: any) {
+                if (markD1QuotaError(e)) break;
+              }
             }
           }
         }
-        if (env.SESSIONS) {
+        // R2 State Shield: merge TV rooms & invites
+        if (env.MEDIA_BUCKET) {
+          const r2TvRooms = await readR2MediaRooms(env, "tv", 10_000);
+          const r2Invites = requesterAliasesLower.size > 0 ? await readR2RoomInvites(env, 8_000) : [];
+          const invitedTvIds = new Set<string>();
+          for (const inv of r2Invites) {
+            if (!inv?.roomId || inv.status === "declined") continue;
+            const t = String(inv.inviteeId || "").trim().toLowerCase();
+            const alList: string[] = Array.isArray(inv.inviteeAliases) ? inv.inviteeAliases.map((a: any) => String(a || "").toLowerCase()) : [];
+            if (requesterAliasesLower.has(t) || alList.some((a) => requesterAliasesLower.has(a))) invitedTvIds.add(String(inv.roomId).trim());
+          }
+          for (const r of r2TvRooms) {
+            const rid = getRoomIdFromObj(r);
+            if (!rid || seenIds.has(rid) || getRoomLastActiveFromObj(r) <= cutoff) continue;
+            const priv = String(r.privacyMode || "PUBLIC").toUpperCase();
+            const hostLow = String(r.hostId || "").trim().toLowerCase();
+            if (priv === "PUBLIC" || (hostLow && requesterAliasesLower.has(hostLow)) || invitedTvIds.has(rid)) {
+              seenIds.add(rid);
+              rooms.push(invitedTvIds.has(rid) ? { ...r, isInvited: true } : r);
+            }
+          }
+          if (d1TvOk) {
+            await backfillR2MediaRoomsToD1(env, "tv", true).catch(() => {});
+            await seedR2MediaRoomsIfMissing(env, "tv", rooms).catch(() => {});
+          }
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const currentListRaw = await env.SESSIONS.get("tv_public_rooms");
+            const currentListRaw = (await safeKvGet(env, "tv_public_rooms")).value;
             const currentList: string[] = currentListRaw ? JSON.parse(currentListRaw) : [];
             for (const rId of currentList) {
               if (!rId || seenIds.has(rId)) continue;
-              const rRaw = await env.SESSIONS.get(`tv_room:${rId}`);
-              if (rRaw) {
-                const parsed = JSON.parse(rRaw);
+              const rRes = await safeKvGet(env, `tv_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) {
+                const parsed = JSON.parse(rRes.value);
                 if (!parsed.privacyMode || String(parsed.privacyMode).toUpperCase() === "PUBLIC") {
                   seenIds.add(parsed.roomId || rId);
                   rooms.push(parsed);
@@ -16341,7 +17031,7 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/get" || url.pathname === "/tv/rooms/get") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         const rawCode = (url.searchParams.get("code") || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
         const rawRoomId = (url.searchParams.get("id") || "").trim();
@@ -16356,7 +17046,7 @@ export default {
         const resolvedTvId = tvAliasMap[rawCode] || rawRoomId;
 
         let foundTvRoom: any = null;
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             let row: any = null;
             if (resolvedTvId) {
@@ -16366,15 +17056,20 @@ export default {
               row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND REPLACE(REPLACE(UPPER(room_code), '#', ''), '-', '') IN (?, ?) LIMIT 1`).bind(rawCode, `TV${rawCode}`).first();
             }
             if (row?.payload_json) foundTvRoom = JSON.parse(row.payload_json);
-          } catch (_) {}
-        }
-        if (!foundTvRoom) {
-          let targetRoomId = resolvedTvId;
-          if (!targetRoomId && rawCode && env.SESSIONS) {
-            targetRoomId = (await env.SESSIONS.get(`tv_code:${rawCode}`).catch(() => null)) || "";
+          } catch (e: any) {
+            markD1QuotaError(e);
           }
-          if (targetRoomId && env.SESSIONS) {
-            const rRaw = await env.SESSIONS.get(`tv_room:${targetRoomId}`).catch(() => null);
+        }
+        if (!foundTvRoom && env.MEDIA_BUCKET) {
+          foundTvRoom = await findR2MediaRoomByIdOrCode(env, "tv", resolvedTvId, rawCode, rawCode.replace(/[^0-9]/g, ""));
+        }
+        if (!foundTvRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+          let targetRoomId = resolvedTvId;
+          if (!targetRoomId && rawCode) {
+            targetRoomId = (await safeKvGet(env, `tv_code:${rawCode}`)).value || "";
+          }
+          if (targetRoomId) {
+            const rRaw = (await safeKvGet(env, `tv_room:${targetRoomId}`)).value;
             if (rRaw) {
               try { foundTvRoom = JSON.parse(rRaw); } catch (_) {}
             }
@@ -16425,15 +17120,17 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/all" || url.pathname === "/tv/rooms/all") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const rooms: any[] = [];
         const seenIds = new Set<string>();
         const cutoff = Date.now() - 86400000;
-        if (env.DB) {
+        let d1TvAllOk = false;
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const res = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND last_active > ? ORDER BY last_active DESC LIMIT 100`
             ).bind(cutoff).all();
+            d1TvAllOk = true;
             for (const row of (res.results || []) as any[]) {
               try {
                 const parsed = JSON.parse(row.payload_json);
@@ -16443,12 +17140,24 @@ export default {
                 }
               } catch (_) {}
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (env.SESSIONS) {
+        if (env.MEDIA_BUCKET) {
+          const r2TvRooms = await readR2MediaRooms(env, "tv", 10_000);
+          for (const r of r2TvRooms) {
+            const rid = getRoomIdFromObj(r);
+            if (!rid || seenIds.has(rid) || getRoomLastActiveFromObj(r) <= cutoff) continue;
+            seenIds.add(rid);
+            rooms.push(r);
+          }
+          if (d1TvAllOk) await backfillR2MediaRoomsToD1(env, "tv", true).catch(() => {});
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const allRaw = await env.SESSIONS.get("tv_all_rooms");
-            const pubRaw = await env.SESSIONS.get("tv_public_rooms");
+            const allRaw = (await safeKvGet(env, "tv_all_rooms")).value;
+            const pubRaw = (await safeKvGet(env, "tv_public_rooms")).value;
             const combinedIds = [
               ...(allRaw ? JSON.parse(allRaw) : []),
               ...(pubRaw ? JSON.parse(pubRaw) : [])
@@ -16456,8 +17165,9 @@ export default {
             for (const rId of combinedIds) {
               if (!rId || seenIds.has(rId)) continue;
               seenIds.add(rId);
-              const rRaw = await env.SESSIONS.get(`tv_room:${rId}`);
-              if (rRaw) rooms.push(JSON.parse(rRaw));
+              const rRes = await safeKvGet(env, `tv_room:${rId}`);
+              if (rRes.quotaError) break;
+              if (rRes.value) rooms.push(JSON.parse(rRes.value));
             }
           } catch (e) {}
         }
@@ -16475,7 +17185,7 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/verify" || url.pathname === "/tv/rooms/verify") && method === "GET") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser().catch(() => null);
         if (auth) {
           const perms = await getUserRoomPermissions(auth);
@@ -16494,7 +17204,7 @@ export default {
         };
         const resolvedTvId = tvAliasMap[rawCode] || "";
 
-        if (env.DB && rawCode) {
+        if (env.DB && rawCode && Date.now() >= isolateD1CooldownUntil) {
           try {
             const row = await env.DB.prepare(
               `SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND (REPLACE(REPLACE(UPPER(room_code), '#', ''), '-', '') IN (?, ?) OR room_id = ?) LIMIT 1`
@@ -16502,16 +17212,26 @@ export default {
             if (row?.payload_json) {
               return json({ success: true, ...JSON.parse(row.payload_json) });
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        let targetRoomId = resolvedTvId;
-        if (!targetRoomId && rawCode && env.SESSIONS) {
-          targetRoomId = (await env.SESSIONS.get(`tv_code:${rawCode}`).catch(() => null)) || "";
+        if (env.MEDIA_BUCKET) {
+          const r2Tv = await findR2MediaRoomByIdOrCode(env, "tv", resolvedTvId, rawCode, rawCode.replace(/[^0-9]/g, ""));
+          if (r2Tv) {
+            return json({ success: true, ...r2Tv });
+          }
         }
-        if (targetRoomId && env.SESSIONS) {
-          const rRaw = await env.SESSIONS.get(`tv_room:${targetRoomId}`).catch(() => null);
-          if (rRaw) {
-            try { return json({ success: true, ...JSON.parse(rRaw) }); } catch (_) {}
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+          let targetRoomId = resolvedTvId;
+          if (!targetRoomId && rawCode) {
+            targetRoomId = (await safeKvGet(env, `tv_code:${rawCode}`)).value || "";
+          }
+          if (targetRoomId) {
+            const rRaw = (await safeKvGet(env, `tv_room:${targetRoomId}`)).value;
+            if (rRaw) {
+              try { return json({ success: true, ...JSON.parse(rRaw) }); } catch (_) {}
+            }
           }
         }
         const deletedTvVerifyIds = await getDeletedMediaRoomIds(env);
@@ -16528,13 +17248,14 @@ export default {
       }
 
       if ((url.pathname === "/api/tv/rooms/update" || url.pathname === "/tv/rooms/update") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const body: any = await request.json().catch(() => ({}));
         const roomId = body.roomId;
         const now = Date.now();
         if (roomId) {
           let updatedRoom: any = null;
-          if (env.DB) {
+          let d1TvUpdated = false;
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               const row = await env.DB.prepare(`SELECT payload_json FROM media_rooms WHERE room_type = 'tv' AND room_id = ? LIMIT 1`).bind(roomId).first<any>();
               if (row?.payload_json) {
@@ -16543,42 +17264,66 @@ export default {
                 if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
                 if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
                 updatedRoom.lastActive = now;
+                updatedRoom.needs_d1_sync = false;
                 await env.DB.prepare(`UPDATE media_rooms SET payload_json = ?, last_active = ? WHERE room_id = ?`)
                   .bind(JSON.stringify(updatedRoom), now, roomId).run();
+                d1TvUpdated = true;
+              }
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
+          }
+          if (!updatedRoom && env.MEDIA_BUCKET) {
+            const r2Tv = await findR2MediaRoomByIdOrCode(env, "tv", String(roomId), "", "");
+            if (r2Tv) {
+              updatedRoom = { ...r2Tv };
+              if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
+              if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
+              if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
+              updatedRoom.lastActive = now;
+            }
+          }
+          if (!updatedRoom && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+            try {
+              const rRaw = (await safeKvGet(env, `tv_room:${roomId}`)).value;
+              if (rRaw) {
+                updatedRoom = JSON.parse(rRaw);
+                if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
+                if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
+                if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
+                updatedRoom.lastActive = now;
               }
             } catch (_) {}
           }
-          if (env.SESSIONS) {
-            try {
-              if (!updatedRoom) {
-                const rRaw = await env.SESSIONS.get(`tv_room:${roomId}`);
-                if (rRaw) {
-                  updatedRoom = JSON.parse(rRaw);
-                  if (body.streamUrl) updatedRoom.streamUrl = body.streamUrl;
-                  if (body.channelTitle) updatedRoom.currentChannelTitle = body.channelTitle;
-                  if (body.logoUrl) updatedRoom.logoUrl = body.logoUrl;
-                  updatedRoom.lastActive = now;
-                }
-              }
-              if (updatedRoom) {
-                await safeKvPut(env, `tv_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 });
-              }
-            } catch (e) {}
+          if (updatedRoom) {
+            updatedRoom.needs_d1_sync = !d1TvUpdated;
+            await upsertR2MediaRoom(env, "tv", updatedRoom).catch(() => {});
+            if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
+              await safeKvPut(env, `tv_room:${roomId}`, JSON.stringify(updatedRoom), { expirationTtl: 86400 }).catch(() => {});
+            }
           }
-          if (!updatedRoom && roomId.startsWith("tv_main_")) {
-            const baseRoom = getOfficialTvRooms().find((r) => r.roomId === roomId) || getOfficialTvRooms()[0];
+          if (!updatedRoom && String(roomId).startsWith("tv_main_")) {
+            const baseRoom: any = getOfficialTvRooms().find((r) => r.roomId === roomId) || getOfficialTvRooms()[0];
             if (baseRoom) {
               if (body.streamUrl) baseRoom.streamUrl = body.streamUrl;
               if (body.channelTitle) baseRoom.currentChannelTitle = body.channelTitle;
               if (body.logoUrl) baseRoom.logoUrl = body.logoUrl;
               baseRoom.lastActive = now;
-              if (env.DB) {
-                await env.DB.prepare(
-                  `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
-                   VALUES (?, 'tv', ?, ?, ?, ?, 'PUBLIC', ?, 1, ?, ?)`
-                ).bind(baseRoom.roomId, baseRoom.roomCode, baseRoom.title, baseRoom.hostId, baseRoom.hostName, JSON.stringify(baseRoom), now, now).run().catch(() => {});
+              let baseSaved = false;
+              if (env.DB && Date.now() >= isolateD1CooldownUntil) {
+                try {
+                  await env.DB.prepare(
+                    `INSERT OR REPLACE INTO media_rooms (room_id, room_type, room_code, title, host_id, host_name, privacy_mode, payload_json, is_live, created_at, last_active)
+                     VALUES (?, 'tv', ?, ?, ?, ?, 'PUBLIC', ?, 1, ?, ?)`
+                  ).bind(baseRoom.roomId, baseRoom.roomCode, baseRoom.title, baseRoom.hostId, baseRoom.hostName, JSON.stringify({ ...baseRoom, needs_d1_sync: false }), now, now).run();
+                  baseSaved = true;
+                } catch (e: any) {
+                  markD1QuotaError(e);
+                }
               }
-              if (env.SESSIONS) {
+              baseRoom.needs_d1_sync = !baseSaved;
+              await upsertR2MediaRoom(env, "tv", baseRoom).catch(() => {});
+              if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
                 await safeKvPut(env, `tv_room:${roomId}`, JSON.stringify(baseRoom), { expirationTtl: 86400 }).catch(() => {});
               }
             }
@@ -16589,7 +17334,7 @@ export default {
 
       // Delete TV Room (or deleteAll for admin; persists R2/KV tombstones so rooms never resurrect)
       if ((url.pathname === "/api/tv/rooms/delete" || url.pathname === "/tv/rooms/delete" || url.pathname === "/api/tv/rooms/delete-all") && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) return json({ success: false, error: "Unauthorized" }, 401);
         const body: any = await request.json().catch(() => ({}));
@@ -16603,7 +17348,7 @@ export default {
             return json({ success: false, error: "Forbidden: Only admin can delete all rooms" }, 403);
           }
           const idsToTombstone = new Set<string>(["__all_tv__", ...getOfficialTvRooms().map((r) => r.roomId)]);
-          if (env.DB) {
+          if (env.DB && Date.now() >= isolateD1CooldownUntil) {
             try {
               const rows = await env.DB.prepare(`SELECT room_id FROM media_rooms WHERE room_type = 'tv'`).all();
               for (const r of (rows?.results || []) as any[]) {
@@ -16611,12 +17356,21 @@ export default {
               }
               await env.DB.prepare(`DELETE FROM room_invites WHERE room_id IN (SELECT room_id FROM media_rooms WHERE room_type = 'tv')`).run().catch(() => {});
               await env.DB.prepare(`DELETE FROM media_rooms WHERE room_type = 'tv'`).run();
-            } catch (_) {}
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
           }
-          if (env.SESSIONS) {
+          if (env.MEDIA_BUCKET) {
+            const clearedTv = await clearR2MediaRoomsByType(env, "tv").catch(() => [] as string[]);
+            for (const cid of clearedTv) {
+              idsToTombstone.add(cid);
+              await removeR2RoomInvitesByRoom(env, cid).catch(() => {});
+            }
+          }
+          if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
             try {
               for (const key of ["tv_public_rooms", "tv_all_rooms"]) {
-                const raw = await env.SESSIONS.get(key);
+                const raw = (await safeKvGet(env, key)).value;
                 if (raw) {
                   for (const id of JSON.parse(raw)) {
                     if (id) {
@@ -16645,7 +17399,7 @@ export default {
         let roomHostId = "";
         let roomHostName = "";
         let roomCodeClean = "";
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const existingRow = await env.DB.prepare(`SELECT host_id, host_name, room_code FROM media_rooms WHERE room_id = ? LIMIT 1`).bind(roomId).first<any>();
             if (existingRow) {
@@ -16653,11 +17407,21 @@ export default {
               roomHostName = String(existingRow.host_name || "");
               roomCodeClean = String(existingRow.room_code || "").replace(/[^0-9A-Za-z]/g, "");
             }
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        if (env.SESSIONS) {
+        if (!roomHostId && env.MEDIA_BUCKET) {
+          const r2Tv = await findR2MediaRoomByIdOrCode(env, "tv", roomId, "", "");
+          if (r2Tv) {
+            roomHostId = String(r2Tv.hostId || "");
+            roomHostName = String(r2Tv.hostName || "");
+            if (!roomCodeClean && r2Tv.roomCode) roomCodeClean = String(r2Tv.roomCode).replace(/[^0-9A-Za-z]/g, "");
+          }
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const rRaw = await env.SESSIONS.get(`tv_room:${roomId}`);
+            const rRaw = (await safeKvGet(env, `tv_room:${roomId}`)).value;
             if (rRaw) {
               const rObj = JSON.parse(rRaw);
               if (!roomHostId) roomHostId = String(rObj?.hostId || "");
@@ -16677,35 +17441,44 @@ export default {
           return json({ success: false, error: "Forbidden: Only host or admin can delete this room" }, 403);
         }
 
+        await deleteR2MediaRoom(env, "tv", roomId).catch(() => {});
+        await removeR2RoomInvitesByRoom(env, roomId).catch(() => {});
+
         const tvInvitees = new Set<string>();
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const invRows = await env.DB.prepare(`SELECT DISTINCT invitee_id FROM room_invites WHERE room_id = ?`).bind(roomId).all();
             for (const ir of (invRows.results || []) as any[]) {
               if (ir?.invitee_id) tvInvitees.add(String(ir.invitee_id).trim().toLowerCase());
             }
-          } catch (_) {}
-          try {
-            await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
-            await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
-          } catch (_) {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
+          if (Date.now() >= isolateD1CooldownUntil) {
+            try {
+              await env.DB.prepare(`DELETE FROM media_rooms WHERE room_id = ?`).bind(roomId).run();
+              await env.DB.prepare(`DELETE FROM room_invites WHERE room_id = ?`).bind(roomId).run();
+            } catch (e: any) {
+              markD1QuotaError(e);
+            }
+          }
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           try {
-            await env.SESSIONS.delete(`tv_room:${roomId}`);
+            await env.SESSIONS.delete(`tv_room:${roomId}`).catch(() => {});
             if (roomCodeClean) {
-              await env.SESSIONS.delete(`tv_code:${roomCodeClean}`);
+              await env.SESSIONS.delete(`tv_code:${roomCodeClean}`).catch(() => {});
             }
             for (const invAlias of tvInvitees) {
               const kvKey = `yt_user_invites:${invAlias}`;
-              const invRaw = await env.SESSIONS.get(kvKey);
+              const invRaw = (await safeKvGet(env, kvKey)).value;
               if (invRaw) {
                 const invArr: any[] = JSON.parse(invRaw);
                 await safeKvPut(env, kvKey, JSON.stringify(invArr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 86400 });
               }
             }
             for (const key of ["tv_public_rooms", "tv_all_rooms"]) {
-              const currentListRaw = await env.SESSIONS.get(key);
+              const currentListRaw = (await safeKvGet(env, key)).value;
               if (currentListRaw) {
                 const currentList: string[] = JSON.parse(currentListRaw);
                 const updatedList = currentList.filter((id: string) => id !== roomId);
@@ -17082,9 +17855,9 @@ export default {
           } catch (_) {}
         }
 
-        // Seed R2 mirror once D1 succeeds so future quota hits keep every room intact
-        if (d1ReadOk && env.MEDIA_BUCKET && allRooms.length > 0 && isolateR2StateCache.get(M3U_ROOMS_R2_KEY)?.data == null) {
-          await writeR2JsonState(env, M3U_ROOMS_R2_KEY, allRooms.slice(0, 120)).catch(() => {});
+        // Seed missing D1 rooms into R2 mirror so future quota hits keep every room intact
+        if (d1ReadOk && env.MEDIA_BUCKET && allRooms.length > 0) {
+          await seedR2MediaRoomsIfMissing(env, "m3u", allRooms).catch(() => {});
         }
 
         const sanitized = allRooms.map((r: any) => ({
@@ -17226,7 +17999,7 @@ export default {
       }
 
       if (url.pathname === "/api/m3u/rooms/members" && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB).catch(() => {});
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -17311,10 +18084,10 @@ export default {
               await env.DB.prepare(`UPDATE room_invites SET status = 'declined', updated_at = ? WHERE room_id = ? AND LOWER(invitee_id) = LOWER(?)`)
                 .bind(now, roomId, ra).run().catch(() => {});
             }
-            if (env.SESSIONS) {
+            if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
               try {
                 const kvKey = `yt_user_invites:${ra.toLowerCase()}`;
-                const invRaw = await env.SESSIONS.get(kvKey);
+                const invRaw = (await safeKvGet(env, kvKey)).value;
                 if (invRaw) {
                   const arr: any[] = JSON.parse(invRaw);
                   await safeKvPut(env, kvKey, JSON.stringify(arr.filter((i: any) => i?.roomId !== roomId)), { expirationTtl: 604800 });
@@ -17322,12 +18095,13 @@ export default {
               } catch (_) {}
             }
           }
+          await removeR2RoomInvitesByRoom(env, roomId, new Set(remAliases.map((a) => a.toLowerCase()))).catch(() => {});
         }
         return json({ success: true, room: existing });
       }
 
       if (url.pathname === "/api/m3u/rooms/update" && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -17400,7 +18174,7 @@ export default {
       }
 
       if (url.pathname === "/api/m3u/rooms/delete" && method === "POST") {
-        if (env.DB) await ensureMediaRoomsTable(env.DB);
+        if (env.DB) await safeEnsureMediaRoomsTable(env.DB);
         const auth = await getAuthUser();
         if (!auth) {
           return json({ success: false, error: "Unauthorized" }, 401);
@@ -17457,6 +18231,7 @@ export default {
         }
 
         await deleteR2M3uRoom(env, roomId).catch(() => {});
+        await removeR2RoomInvitesByRoom(env, roomId).catch(() => {});
 
         if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
@@ -17531,9 +18306,9 @@ export default {
         const target = String(record.target_room || "").trim().toLowerCase();
         const parsedItems: any[] = Array.isArray(record.items) ? record.items : [];
 
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           await ensureAllTables(env.DB, env).catch(() => {});
-          await ensureMediaRoomsTable(env.DB).catch(() => {});
+          await safeEnsureMediaRoomsTable(env.DB);
         }
 
         if (target === "tv" && parsedItems.length > 0) {
