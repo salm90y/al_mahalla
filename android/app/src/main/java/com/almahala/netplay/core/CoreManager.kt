@@ -278,9 +278,20 @@ class CoreManager(private val context: Context) {
             return false
         }
         val packagedCore = File(coreDir, cleanCoreName)
-        if (!packagedCore.isFile || packagedCore.length() < 50_000L) {
+        val assetZipName = "cores/$abi/$cleanCoreName.zip"
+        val stampFile = File(coreDir, "$cleanCoreName.asset_stamp")
+        val bundledZipSize = runCatching {
+            context.assets.openFd(assetZipName).use { it.length }
+        }.getOrElse {
+            runCatching {
+                context.assets.open(assetZipName).use { it.available().toLong() }
+            }.getOrDefault(-1L)
+        }
+        val expectedStamp = if (bundledZipSize > 0L) "zip:$abi:$bundledZipSize" else ""
+        val needsAssetRefresh = expectedStamp.isNotBlank() &&
+            (!stampFile.isFile || runCatching { stampFile.readText().trim() }.getOrDefault("") != expectedStamp)
+        if (!packagedCore.isFile || packagedCore.length() < 50_000L || needsAssetRefresh) {
             val assetName = "cores/$abi/$cleanCoreName"
-            val assetZipName = "cores/$abi/$cleanCoreName.zip"
             var assetExtracted = false
             // 1) Try raw .so asset
             try {
@@ -321,6 +332,7 @@ class CoreManager(private val context: Context) {
                         }
                         packagedCore.setReadable(true, false)
                         packagedCore.setExecutable(true, false)
+                        if (expectedStamp.isNotBlank()) runCatching { stampFile.writeText(expectedStamp) }
                         assetExtracted = true
                         Log.i(tag, "Extracted bundled zip core: $assetZipName (${packagedCore.length()} bytes)")
                     } else {
@@ -345,7 +357,9 @@ class CoreManager(private val context: Context) {
             return false
         }
         isCoreLoaded = NativeCoreBridge.safeLoadCore(packagedCore.absolutePath)
-        if (!isCoreLoaded) {
+        val initialCoreErr = if (!isCoreLoaded) NativeCoreBridge.lastError() else ""
+        val isInitException = initialCoreErr.contains("استثناء داخلي")
+        if (!isCoreLoaded && !isInitException) {
             // Core might be corrupted or wrong ABI; delete and re-download clean copy
             onStatus?.invoke("جاري تحديث محرك ${cleanEmuId.uppercase()}...")
             runCatching { packagedCore.delete() }
@@ -603,12 +617,16 @@ private fun selectSupportedAbi(): String {
 
         // Thoroughly audit PS2 disc/file BEFORE launching Play! so BootFromCDROM() never throws uncaught SIGABRT
         if (cleanEmuId == "ps2") {
-            val auditErr = auditPs2GameFile(File(actualPath))
+            val f = File(actualPath)
+            writePs2BootTraceHeader(f)
+            val auditErr = auditPs2GameFile(f)
             if (auditErr != null) {
+                appendPs2BootTrace("AUDIT=FAIL REASON=$auditErr")
                 lastUserError = auditErr
                 Log.e(tag, "PS2 game audit failed for $actualPath: $auditErr")
                 return false
             }
+            appendPs2BootTrace("AUDIT=OK FILE=${f.name} SIZE_MB=${f.length() / (1024L * 1024L)}")
         }
 
         if ((!isCoreLoaded || loadedCoreId != cleanEmuId) && !loadCore(effectiveCoreUrl, cleanEmuId, effectiveCoreFileName, onStatus)) {
@@ -1220,6 +1238,57 @@ private fun selectSupportedAbi(): String {
     }
 
     fun getLastError(): String = lastUserError.ifBlank { NativeCoreBridge.lastError() }
+
+    private fun ps2BootTraceFile(): File = File(File(context.filesDir, "saves"), "ps2_boot_trace.txt")
+
+    private fun writePs2BootTraceHeader(gameFile: File) {
+        runCatching {
+            val f = ps2BootTraceFile()
+            f.parentFile?.let { if (!it.exists()) it.mkdirs() }
+            val freeMb = runCatching { context.filesDir.usableSpace / (1024L * 1024L) }.getOrDefault(-1L)
+            f.writeText(
+                "PS2_TRACE_START ts=${System.currentTimeMillis()} android=${Build.VERSION.SDK_INT} abi=${selectSupportedAbi()} " +
+                    "device=${Build.MANUFACTURER} ${Build.MODEL} freeMB=$freeMb file=${gameFile.name} sizeMB=${gameFile.length() / (1024L * 1024L)}\n"
+            )
+        }
+    }
+
+    private fun appendPs2BootTrace(line: String) {
+        runCatching {
+            ps2BootTraceFile().appendText("$line\n")
+        }
+    }
+
+    fun readLastPs2CrashReport(): String? {
+        return runCatching {
+            val f = ps2BootTraceFile()
+            if (!f.isFile) return@runCatching null
+            val txt = f.readText().trim()
+            if (txt.isBlank()) return@runCatching null
+            // No report needed if the last launch completed frame 3 cleanly
+            if (txt.contains("STAGE=retro_run_frame3_COMPLETE") || txt.contains("AUDIT=FAIL")) return@runCatching null
+            val lines = txt.lines().filter { it.isNotBlank() }
+            val lastStage = lines.lastOrNull { it.startsWith("STAGE=") || it.startsWith("CRASH_SIGNAL=") }
+                ?: lines.lastOrNull().orEmpty()
+            val humanReason = when {
+                txt.contains("CRASH_SIGNAL=SIGABRT") -> "توقف مفاجئ بإشارة SIGABRT"
+                txt.contains("CRASH_SIGNAL=SIGBUS") -> "توقف مفاجئ بإشارة SIGBUS"
+                lastStage.contains("retro_init_START") -> "انهيار داخل تهيئة نواة Play! (retro_init)"
+                lastStage.contains("retro_load_game_START") -> "انهيار أثناء فتح ملف اللعبة داخل Play!"
+                lastStage.contains("context_reset_START") -> "انهيار أثناء تهيئة رسوميات OpenGL ES 3.0 في Play!"
+                lastStage.contains("retro_run_frame1_START") -> "انهيار في أول إطار داخل محرك Play! (JIT/SIGSEGV/BIOS/ملف ISO)"
+                lastStage.contains("retro_run_frame") -> "انهيار أثناء تشغيل الإطارات الأولى داخل Play!"
+                lastStage.contains("dlopen") -> "انهيار أثناء تحميل مكتبة play_libretro_android.so"
+                else -> "توقف غير متوقع في المرحلة: $lastStage"
+            }
+            val header = lines.firstOrNull().orEmpty()
+            "تشخيص آخر إغلاق لـ PS2:\n$humanReason\n($lastStage)\n$header\nإذا تكرر الخلل على هذا الهاتف مع ألعاب كبيرة مثل PES 2010، يمكنك تشغيل اللعبة عبر تطبيق AetherSX2 أو NetherSX2."
+        }.getOrNull()
+    }
+
+    fun clearLastPs2CrashTrace() {
+        runCatching { ps2BootTraceFile().delete() }
+    }
 
     fun unload() {
         if (isGameLoaded || isCoreLoaded) NativeCoreBridge.safeUnloadGame()

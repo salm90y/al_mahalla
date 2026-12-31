@@ -1281,6 +1281,17 @@ fun M3uRoomScreen(
     var browserLastUrl by remember(roomId) { mutableStateOf("https://www.google.com") }
     val browserCapturedStreams = remember(roomId) { mutableStateListOf<M3uCapturedStreamItem>() }
     val browserRejectedUrls = remember(roomId) { mutableStateListOf<String>() }
+    val movieSites = remember { mutableStateListOf<CloudflareClient.MovieSiteItem>().apply { addAll(CloudflareClient.getCachedMovieSites(context)) } }
+    var showMovieSitesMenuNormal by remember { mutableStateOf(false) }
+    var showMovieSitesMenuFullscreen by remember { mutableStateOf(false) }
+    LaunchedEffect(roomId) {
+        CloudflareClient.fetchMovieSites(context) { ok, list ->
+            if (ok || movieSites.isEmpty()) {
+                movieSites.clear()
+                movieSites.addAll(list)
+            }
+        }
+    }
     var settingsShowShortCaptured by remember(roomId) { mutableStateOf(false) }
     var showChannelsCapturedSection by remember(roomId) { mutableStateOf(true) }
     val savedPlaylists = remember { mutableStateListOf<CloudflareClient.AdminM3uPlaylistItem>() }
@@ -2770,6 +2781,69 @@ fun M3uRoomScreen(
                                                         )
                                                     }
                                                 }
+                                                Box {
+                                                    Surface(
+                                                        onClick = {
+                                                            if (movieSites.isEmpty()) {
+                                                                Toast.makeText(context, "لم تتم إضافة مواقع أفلام من تطبيق الأدمن بعد", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                showMovieSitesMenuNormal = true
+                                                            }
+                                                        },
+                                                        shape = CircleShape,
+                                                        color = if (movieSites.isNotEmpty()) Color(0xFF7C3AED).copy(alpha = 0.14f) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)),
+                                                        border = BorderStroke(1.dp, if (movieSites.isNotEmpty()) Color(0xFFA855F7).copy(alpha = 0.65f) else (if (isDark) DarkBorder else Color(0xFFCBD5E1))),
+                                                        modifier = Modifier.size(34.dp)
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.MovieFilter,
+                                                                contentDescription = "مواقع الأفلام",
+                                                                tint = if (movieSites.isNotEmpty()) Color(0xFFA855F7) else (if (isDark) DarkTextSecondary else Color(0xFF64748B)),
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                            if (movieSites.size > 1) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .align(Alignment.TopEnd)
+                                                                        .padding(4.dp)
+                                                                        .size(7.dp)
+                                                                        .clip(CircleShape)
+                                                                        .background(Color(0xFF22C55E))
+                                                                        .border(1.dp, Color.White, CircleShape)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    DropdownMenu(
+                                                        expanded = showMovieSitesMenuNormal,
+                                                        onDismissRequest = { showMovieSitesMenuNormal = false }
+                                                    ) {
+                                                        movieSites.forEach { site ->
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        text = site.name,
+                                                                        fontFamily = TajawalFontFamily,
+                                                                        fontSize = 13.sp,
+                                                                        fontWeight = FontWeight.SemiBold,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis
+                                                                    )
+                                                                },
+                                                                leadingIcon = {
+                                                                    Icon(Icons.Default.Movie, contentDescription = null, tint = Color(0xFFA855F7), modifier = Modifier.size(18.dp))
+                                                                },
+                                                                onClick = {
+                                                                    showMovieSitesMenuNormal = false
+                                                                    browserLastUrl = site.url
+                                                                    isBrowserCaptureActive = true
+                                                                    showGoogleWebBrowser = true
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                                 Surface(
                                                     shape = RoundedCornerShape(8.dp),
                                                     color = if (isHost) (if (isDark) Color(0xFF1E3A8A).copy(alpha = 0.5f) else Color(0xFFEFF6FF)) else (if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9))
@@ -3217,6 +3291,59 @@ fun M3uRoomScreen(
                         showGoogleWebBrowser = true
                     }
                 )
+                if (movieSites.isNotEmpty()) {
+                    Box {
+                        FullscreenIconChip(
+                            icon = Icons.Default.MovieFilter,
+                            contentDescription = "مواقع الأفلام",
+                            active = showMovieSitesMenuFullscreen,
+                            activeColor = Color(0xFF7C3AED),
+                            onClick = {
+                                onInteract()
+                                showMovieSitesMenuFullscreen = true
+                            }
+                        )
+                        if (movieSites.size > 1) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(2.dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF22C55E))
+                                    .border(1.dp, Color.White, CircleShape)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMovieSitesMenuFullscreen,
+                            onDismissRequest = { showMovieSitesMenuFullscreen = false }
+                        ) {
+                            movieSites.forEach { site ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = site.name,
+                                            fontFamily = TajawalFontFamily,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Movie, contentDescription = null, tint = Color(0xFFA855F7), modifier = Modifier.size(18.dp))
+                                    },
+                                    onClick = {
+                                        showMovieSitesMenuFullscreen = false
+                                        browserLastUrl = site.url
+                                        isBrowserCaptureActive = true
+                                        showGoogleWebBrowser = true
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             },
             mediaVolume = MediaStreamPlaybackHolder.userVolume,
             isMediaMuted = isLocalVolMuted,
@@ -3320,6 +3447,7 @@ fun M3uRoomScreen(
             isCaptureActive = isBrowserCaptureActive,
             capturedStreams = browserCapturedStreams,
             rejectedUrls = browserRejectedUrls,
+            movieSites = movieSites.toList(),
             isDark = isDark,
             onToggleCapture = { isBrowserCaptureActive = it },
             onUrlChanged = { rawUrl ->
@@ -3715,11 +3843,55 @@ private suspend fun probeCapturedStreamMetadata(
     item.copy(probeCompleted = true)
 }
 
+private fun extractTitleFromUrlSlug(pageUrl: String): String {
+    return runCatching {
+        val path = Uri.parse(pageUrl).path.orEmpty().trim('/')
+        if (path.isBlank()) return@runCatching ""
+        val ignored = setOf("watch", "movie", "movies", "film", "films", "video", "embed", "player", "stream", "ar", "en", "play", "v")
+        val segments = path.split('/').map { it.trim() }.filter { it.isNotBlank() }
+        val candidate = segments.reversed().firstOrNull { seg ->
+            val low = seg.lowercase()
+            low !in ignored && low.length >= 3 && !low.all { it.isDigit() }
+        }.orEmpty()
+        if (candidate.isBlank()) return@runCatching ""
+        Uri.decode(candidate)
+            .replace(Regex("\\.(html?|php|aspx?|mp4|m3u8|mkv)$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("[-_+]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(72)
+    }.getOrDefault("")
+}
+
+private fun cleanExtractedMovieTitle(rawTitle: String, pageUrl: String): String {
+    val noisePatterns = listOf(
+        Regex("مشاهدة\\s+(فيلم|فلم|مسلسل|انمي|أنمي|حلقة)", RegexOption.IGNORE_CASE),
+        Regex("اون\\s*لاين|أون\\s*لاين|online|watch\\s+free|free\\s+streaming", RegexOption.IGNORE_CASE),
+        Regex("مترجم(ة)?|مدبلج(ة)?|كامل(ة)?|بجودة\\s*عالية", RegexOption.IGNORE_CASE),
+        Regex("\\b(1080p|720p|480p|4k|uhd|web-dl|webrip|bluray|hdrip|hdtv|hd)\\b", RegexOption.IGNORE_CASE)
+    )
+    var candidate = rawTitle.trim()
+    if (candidate.contains('|')) candidate = candidate.substringBefore('|').trim()
+    if (candidate.contains(" - ")) candidate = candidate.substringBefore(" - ").trim()
+    if (candidate.contains(" – ")) candidate = candidate.substringBefore(" – ").trim()
+    noisePatterns.forEach { rx -> candidate = candidate.replace(rx, " ") }
+    candidate = candidate.replace(Regex("\\s+"), " ").trim(' ', '-', '_', '|', ':')
+    val lower = candidate.lowercase()
+    val generic = candidate.length < 2 || lower in setOf("google", "home", "player", "video", "embed", "loading", "index")
+    if (generic) {
+        val slug = extractTitleFromUrlSlug(pageUrl)
+        if (slug.isNotBlank()) return slug
+    }
+    return candidate.take(64)
+}
+
 private class M3uWebSnifferJsBridge(
     private val onUrlFound: (String, Boolean) -> Unit,
     private val onVideoTapGestureCb: (String, Boolean) -> Unit = { _, _ -> },
     private val onVideoTappedCb: (String, String, String) -> Unit = { _, _, _ -> },
-    private val onSpaRouteChangedCb: (String) -> Unit = {}
+    private val onSpaRouteChangedCb: (String) -> Unit = {},
+    private val onSubtitleFoundCb: (String, String, String) -> Unit = { _, _, _ -> },
+    private val onPageMetadataCb: (String, String) -> Unit = { _, _ -> }
 ) {
     @JavascriptInterface
     fun onMediaFound(rawUrl: String?) {
@@ -3731,6 +3903,23 @@ private class M3uWebSnifferJsBridge(
         val u = rawUrl?.trim().orEmpty()
         if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
             onUrlFound(u, isHistoryResource)
+        }
+    }
+
+    @JavascriptInterface
+    fun onSubtitleFound(rawUrl: String?, label: String?, lang: String?) {
+        val u = rawUrl?.trim().orEmpty()
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            onSubtitleFoundCb(u, label?.trim().orEmpty(), lang?.trim().orEmpty())
+        }
+    }
+
+    @JavascriptInterface
+    fun onPageMetadata(smartTitle: String?, pageUrl: String?) {
+        val t = smartTitle?.trim().orEmpty()
+        val p = pageUrl?.trim().orEmpty()
+        if (t.isNotBlank() || p.isNotBlank()) {
+            onPageMetadataCb(t, p)
         }
     }
 
@@ -4071,6 +4260,89 @@ private val M3U_BROWSER_SNIFFER_JS = """
       }
       return bestVideo || '';
     }
+    function reportSubtitle(u, label, lang) {
+      var abs = toAbsUrl(u);
+      if (!abs) return;
+      try {
+        if (window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onSubtitleFound === 'function') {
+          window.AlmahalaSniffer.onSubtitleFound(abs, label || '', lang || '');
+        } else {
+          reportUrl(abs, false);
+        }
+      } catch (e) {}
+    }
+    function extractSmartPageTitle() {
+      try {
+        var og = document.querySelector('meta[property="og:title"], meta[name="og:title"]');
+        if (og && og.content && og.content.trim().length > 2) return og.content.trim();
+        var tw = document.querySelector('meta[name="twitter:title"], meta[property="twitter:title"]');
+        if (tw && tw.content && tw.content.trim().length > 2) return tw.content.trim();
+        var ldNodes = document.querySelectorAll('script[type="application/ld+json"]');
+        for (var li = 0; li < ldNodes.length; li++) {
+          var rawLd = (ldNodes[li].textContent || '').trim();
+          if (!rawLd) continue;
+          try {
+            var parsed = JSON.parse(rawLd);
+            var arr = Array.isArray(parsed) ? parsed : [parsed];
+            for (var ai = 0; ai < arr.length; ai++) {
+              var obj = arr[ai];
+              if (obj && (obj['@type'] === 'Movie' || obj['@type'] === 'VideoObject' || obj['@type'] === 'TVEpisode' || obj['@type'] === 'TVSeries') && obj.name) {
+                return String(obj.name).trim();
+              }
+            }
+          } catch (e) {}
+        }
+        var h1 = document.querySelector('h1');
+        if (h1 && h1.innerText && h1.innerText.trim().length > 2) return h1.innerText.trim();
+      } catch (e) {}
+      return (document.title || '').trim();
+    }
+    function reportPageMeta() {
+      try {
+        var bestTitle = extractSmartPageTitle();
+        if (window.AlmahalaSniffer && typeof window.AlmahalaSniffer.onPageMetadata === 'function') {
+          window.AlmahalaSniffer.onPageMetadata(bestTitle || '', window.location.href || '');
+        }
+      } catch (e) {}
+    }
+    function scanSubtitles() {
+      try {
+        var tracks = document.querySelectorAll('track[src]');
+        for (var ti = 0; ti < tracks.length; ti++) {
+          var tr = tracks[ti];
+          var kind = (tr.getAttribute('kind') || 'subtitles').toLowerCase();
+          if (kind === 'subtitles' || kind === 'captions' || kind === '') {
+            var tSrc = tr.getAttribute('src') || tr.src || '';
+            var tLabel = tr.getAttribute('label') || '';
+            var tLang = tr.getAttribute('srclang') || '';
+            if (tSrc) reportSubtitle(tSrc, tLabel, tLang);
+          }
+        }
+        var links = document.querySelectorAll('a[href]');
+        for (var ai = 0; ai < links.length; ai++) {
+          var href = links[ai].getAttribute('href') || '';
+          var lowH = href.toLowerCase().split('?')[0].split('#')[0];
+          if (lowH.endsWith('.vtt') || lowH.endsWith('.srt') || lowH.endsWith('.ass') || lowH.endsWith('.ssa')) {
+            reportSubtitle(href, (links[ai].innerText || '').trim().slice(0, 40), '');
+          }
+        }
+        var subRegex = new RegExp('https?:[^"\\x27\\s<>]+\\.(?:vtt|srt|ass|ssa)(?:\\?[^"\\x27\\s<>]*)?', 'gi');
+        var scripts = document.querySelectorAll('script:not([src])');
+        for (var si = 0; si < scripts.length; si++) {
+          var txt = scripts[si].textContent || '';
+          if (txt.length > 200000 || (txt.indexOf('.vtt') === -1 && txt.indexOf('.srt') === -1 && txt.indexOf('.ass') === -1)) continue;
+          var matches = txt.match(subRegex);
+          if (matches) {
+            for (var mi = 0; mi < Math.min(matches.length, 12); mi++) {
+              var foundSub = matches[mi].replace(/\\\//g, '/');
+              var ctxLow = foundSub.toLowerCase();
+              var langGuess = (ctxLow.indexOf('arab') !== -1 || ctxLow.indexOf('_ar') !== -1 || ctxLow.indexOf('.ar.') !== -1 || ctxLow.indexOf('/ar/') !== -1) ? 'ar' : '';
+              reportSubtitle(foundSub, langGuess === 'ar' ? 'العربية' : '', langGuess);
+            }
+          }
+        }
+      } catch (e) {}
+    }
     function scanDom() {
       try {
         var vids = document.querySelectorAll('video, source');
@@ -4083,6 +4355,8 @@ private val M3U_BROWSER_SNIFFER_JS = """
           var attrSrc = el.getAttribute && el.getAttribute('src');
           if (attrSrc) reportUrl(attrSrc, false);
         }
+        scanSubtitles();
+        reportPageMeta();
         if (window.performance && performance.getEntriesByType) {
           var res = performance.getEntriesByType('resource') || [];
           for (var j = 0; j < res.length; j++) {
@@ -4208,6 +4482,7 @@ private fun M3uWebBrowserSnifferDialog(
     isCaptureActive: Boolean,
     capturedStreams: List<M3uCapturedStreamItem>,
     rejectedUrls: List<String>,
+    movieSites: List<CloudflareClient.MovieSiteItem> = emptyList(),
     isDark: Boolean,
     onToggleCapture: (Boolean) -> Unit,
     onUrlChanged: (String) -> Unit,
@@ -4238,10 +4513,13 @@ private fun M3uWebBrowserSnifferDialog(
     var addressText by remember { mutableStateOf(initialSafeUrl) }
     var isUrlEditing by remember { mutableStateOf(false) }
     var currentPageTitle by remember { mutableStateOf("Google") }
+    var smartPageTitle by remember { mutableStateOf("") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var showCapturedDrawer by remember { mutableStateOf(false) }
+    var showBrowserSitesMenu by remember { mutableStateOf(false) }
+    var pendingPlayerTransfer by remember { mutableStateOf<M3uCapturedStreamItem?>(null) }
     var onlyOver10Min by remember { mutableStateOf(true) }
     val probingUrls = remember { mutableStateListOf<String>() }
     var lastDiscoveryAtMs by remember { mutableLongStateOf(0L) }
@@ -4492,6 +4770,7 @@ private fun M3uWebBrowserSnifferDialog(
         currentPageDetectedUrls.clear()
         preTapUrlsSnapshot.clear()
         currentPageLatestPlayableUrl.set("")
+        smartPageTitle = ""
     }
 
     fun isAudioAndVideoValid(s: M3uCapturedStreamItem): Boolean {
@@ -4522,7 +4801,10 @@ private fun M3uWebBrowserSnifferDialog(
     fun launchDirectStreamToPlayer(rawUrl: String, explicitTitle: String = "") {
         val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
         val initialFmt = detectCapturedMediaFormat(cleanUrl)
-        val title = explicitTitle.ifBlank { pageTitleState }.ifBlank { "فيديو ${initialFmt ?: "مباشر"}" }.take(64)
+        val bestRawTitle = smartPageTitle.ifBlank { explicitTitle }.ifBlank { pageTitleState }
+        val title = cleanExtractedMovieTitle(bestRawTitle, pageUrlState)
+            .ifBlank { "فيديو ${initialFmt ?: "مباشر"}" }
+            .take(64)
 
         // Build prioritized list of candidate URLs: prefer current page master M3U8 / muxed streams, never audio-only
         val candidateUrls = LinkedHashSet<String>()
@@ -4611,14 +4893,11 @@ private fun M3uWebBrowserSnifferDialog(
                 }
 
                 lastUserVideoTapAtMs.set(0L)
-                runCatching {
-                    webViewRef.get()?.evaluateJavascript(
-                        "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(e){}",
-                        null
-                    )
-                }
-                showCapturedDrawer = false
-                onConfirmConvertToPlayer(finalItem)
+                val resolvedTitle = cleanExtractedMovieTitle(
+                    smartPageTitle.ifBlank { finalItem.title }.ifBlank { pageTitleState },
+                    pageUrlState
+                ).ifBlank { finalItem.title }
+                pendingPlayerTransfer = finalItem.copy(title = resolvedTitle)
             } finally {
                 mainHandler.postDelayed({ directLaunchLock.set(false) }, 1200L)
             }
@@ -4629,7 +4908,7 @@ private fun M3uWebBrowserSnifferDialog(
         val cleanUrl = unwrapWebProxyTargetUrl(rawUrl)
         val lowerClean = cleanUrl.lowercase().substringBefore('?').substringBefore('#')
         if (lowerClean.endsWith(".srt") || lowerClean.endsWith(".vtt") || lowerClean.endsWith(".ass") || lowerClean.endsWith(".ssa")) {
-            M3uSubtitleManager.registerBrowserSubtitleUrl(cleanUrl)
+            M3uSubtitleManager.registerBrowserSubtitleCandidate(cleanUrl)
             return
         }
         val format = detectCapturedMediaFormat(cleanUrl) ?: return
@@ -4718,6 +4997,17 @@ private fun M3uWebBrowserSnifferDialog(
         resetPageMediaGeneration(home)
         onUrlChanged(home)
         webViewRef.get()?.loadUrl(home)
+    }
+
+    fun navigateToSiteUrl(targetUrl: String) {
+        val clean = targetUrl.trim()
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) return
+        addressText = clean
+        isUrlEditing = false
+        focusManager.clearFocus(force = true)
+        resetPageMediaGeneration(clean)
+        onUrlChanged(clean)
+        webViewRef.get()?.loadUrl(clean)
     }
 
     fun toggleProxyShield() {
@@ -4952,6 +5242,70 @@ private fun M3uWebBrowserSnifferDialog(
                                         tint = primaryBlue,
                                         modifier = Modifier.size(21.dp)
                                     )
+                                }
+
+                                Box {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                if (movieSites.isNotEmpty()) Color(0xFF7C3AED).copy(alpha = 0.14f)
+                                                else Color.Transparent
+                                            )
+                                            .clickable {
+                                                if (movieSites.isEmpty()) {
+                                                    Toast.makeText(context, "لا توجد مواقع أفلام مضافة من الأدمن بعد", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    showBrowserSitesMenu = true
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MovieFilter,
+                                            contentDescription = "مواقع الأفلام",
+                                            tint = if (movieSites.isNotEmpty()) Color(0xFFA855F7) else textSecondary,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                        if (movieSites.size > 1) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(4.dp)
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF22C55E))
+                                                    .border(1.dp, Color.White, CircleShape)
+                                            )
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = showBrowserSitesMenu,
+                                        onDismissRequest = { showBrowserSitesMenu = false }
+                                    ) {
+                                        movieSites.forEach { site ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = site.name,
+                                                        fontFamily = TajawalFontFamily,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(Icons.Default.Movie, contentDescription = null, tint = Color(0xFFA855F7), modifier = Modifier.size(18.dp))
+                                                },
+                                                onClick = {
+                                                    showBrowserSitesMenu = false
+                                                    navigateToSiteUrl(site.url)
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
 
                                 Row(
@@ -5267,6 +5621,23 @@ private fun M3uWebBrowserSnifferDialog(
                                                             onSpaRouteChangedCb = { newHref ->
                                                                 mainHandler.post {
                                                                     resetPageMediaGeneration(newHref)
+                                                                }
+                                                            },
+                                                            onSubtitleFoundCb = { subUrl, subLabel, subLang ->
+                                                                mainHandler.post {
+                                                                    M3uSubtitleManager.registerBrowserSubtitleCandidate(
+                                                                        rawUrl = subUrl,
+                                                                        label = subLabel,
+                                                                        lang = subLang
+                                                                    )
+                                                                }
+                                                            },
+                                                            onPageMetadataCb = { rawSmartTitle, pageHref ->
+                                                                mainHandler.post {
+                                                                    val cleaned = cleanExtractedMovieTitle(rawSmartTitle, pageHref.ifBlank { pageUrlState })
+                                                                    if (cleaned.isNotBlank()) {
+                                                                        smartPageTitle = cleaned
+                                                                    }
                                                                 }
                                                             }
                                                         ),
@@ -5865,8 +6236,11 @@ private fun M3uWebBrowserSnifferDialog(
                                                     items(eligibleDisplayStreams, key = { it.url }) { stream ->
                                                         Surface(
                                                             onClick = {
-                                                                showCapturedDrawer = false
-                                                                onConfirmConvertToPlayer(stream)
+                                                                val resolvedTitle = cleanExtractedMovieTitle(
+                                                                    smartPageTitle.ifBlank { stream.title }.ifBlank { pageTitleState },
+                                                                    pageUrlState
+                                                                ).ifBlank { stream.title }
+                                                                pendingPlayerTransfer = stream.copy(title = resolvedTitle)
                                                             },
                                                             shape = RoundedCornerShape(12.dp),
                                                             color = subtleBg,
@@ -6031,6 +6405,117 @@ private fun M3uWebBrowserSnifferDialog(
                 }
             }
         }
+    }
+
+    pendingPlayerTransfer?.let { pending ->
+        val detectedSubCount = M3uSubtitleManager.capturedBrowserSubUrls.size
+        val hasArabicSiteSub = M3uSubtitleManager.capturedBrowserSubMeta.values.any { it.isArabic } ||
+            M3uSubtitleManager.capturedBrowserSubUrls.any { SubtitleSmartEngine.isArabicSubtitleUrl(it) }
+        AlertDialog(
+            onDismissRequest = { pendingPlayerTransfer = null },
+            containerColor = surfaceBg,
+            title = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Movie, contentDescription = null, tint = primaryBlue, modifier = Modifier.size(22.dp))
+                        Text(
+                            text = "تحويل إلى المشغل العام",
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = textPrimary
+                        )
+                    }
+                }
+            },
+            text = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "سوف يتم تحويل رابط الفلم إلى المشغل العام — تأكيد؟",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = textPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = subtleBg,
+                            border = BorderStroke(1.dp, borderColor),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "الفلم: ${pending.title.ifBlank { "فيديو مباشر" }}",
+                                    fontFamily = TajawalFontFamily,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val metaParts = buildList {
+                                    add(pending.formatLabel)
+                                    if (pending.resolutionLabel.isNotBlank()) add(pending.resolutionLabel)
+                                    val durLabel = if (pending.probeCompleted) formatCapturedDuration(pending.durationSec, pending.isLive) else ""
+                                    if (durLabel.isNotBlank()) add(durLabel)
+                                }.joinToString(" • ")
+                                if (metaParts.isNotBlank()) {
+                                    Text(
+                                        text = metaParts,
+                                        fontFamily = TajawalFontFamily,
+                                        fontSize = 11.sp,
+                                        color = textSecondary
+                                    )
+                                }
+                                val subStatusText = when {
+                                    hasArabicSiteSub -> "ترجمة الموقع: تم العثور على ترجمة عربية داخل الموقع ✓"
+                                    detectedSubCount > 0 -> "ترجمة الموقع: تم العثور على $detectedSubCount ملف ترجمة داخل الصفحة"
+                                    else -> "ترجمة الموقع: لا توجد ترجمة مضمّنة (سيبحث المحرك تلقائياً)"
+                                }
+                                Text(
+                                    text = subStatusText,
+                                    fontFamily = TajawalFontFamily,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (hasArabicSiteSub) Color(0xFF16A34A) else textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingPlayerTransfer = null
+                        runCatching {
+                            webViewRef.get()?.evaluateJavascript(
+                                "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(e){}",
+                                null
+                            )
+                        }
+                        showCapturedDrawer = false
+                        onConfirmConvertToPlayer(pending)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = primaryBlue)
+                ) {
+                    Text("نعم", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPlayerTransfer = null }) {
+                    Text("لا", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFFDC2626))
+                }
+            }
+        )
     }
 }
 

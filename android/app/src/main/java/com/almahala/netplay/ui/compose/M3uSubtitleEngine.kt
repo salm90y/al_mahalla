@@ -1366,7 +1366,15 @@ object M3uSubtitleManager {
     val cues = mutableStateListOf<SubtitleCue>()
     var immutableCues by mutableStateOf<List<SubtitleCue>>(emptyList())
         private set
+    data class BrowserSubtitleCandidateMeta(
+        val url: String,
+        val label: String = "",
+        val lang: String = "",
+        val isArabic: Boolean = false
+    )
+
     val capturedBrowserSubUrls = mutableStateListOf<String>()
+    val capturedBrowserSubMeta = mutableStateMapOf<String, BrowserSubtitleCandidateMeta>()
 
     var offsetMs by mutableLongStateOf(0L)
         private set
@@ -1430,15 +1438,47 @@ object M3uSubtitleManager {
     }
 
     fun registerBrowserSubtitleUrl(url: String) {
-        val clean = url.trim()
+        registerBrowserSubtitleCandidate(url, "", "")
+    }
+
+    fun registerBrowserSubtitleCandidate(rawUrl: String, label: String = "", lang: String = "") {
+        val clean = rawUrl.trim()
         if (clean.isBlank()) return
-        val lower = clean.lowercase().substringBefore('?')
-        if (!(lower.endsWith(".srt") || lower.endsWith(".vtt") || lower.endsWith(".ass") || lower.endsWith(".ssa") || clean.contains("subtitle", true))) return
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) return
+        val lower = clean.lowercase().substringBefore('?').substringBefore('#')
+        val cleanLabel = label.trim().take(48)
+        val cleanLang = lang.trim().lowercase().take(12)
+        val hasSubExt = lower.endsWith(".srt") || lower.endsWith(".vtt") || lower.endsWith(".ass") || lower.endsWith(".ssa")
+        val hasSubHint = clean.contains("subtitle", true) || cleanLabel.isNotBlank() || cleanLang.isNotBlank()
+        if (!hasSubExt && !hasSubHint) return
+
+        val isArabic = cleanLang.startsWith("ar") ||
+            cleanLabel.contains("عرب", ignoreCase = true) ||
+            cleanLabel.contains("arabic", ignoreCase = true) ||
+            SubtitleSmartEngine.isArabicSubtitleUrl(clean)
+
         mainHandler.post {
-            if (capturedBrowserSubUrls.none { it.equals(clean, ignoreCase = true) }) {
-                capturedBrowserSubUrls.add(0, clean)
-                if (capturedBrowserSubUrls.size > 15) {
-                    capturedBrowserSubUrls.removeAt(capturedBrowserSubUrls.lastIndex)
+            capturedBrowserSubMeta[clean] = BrowserSubtitleCandidateMeta(
+                url = clean,
+                label = cleanLabel,
+                lang = cleanLang,
+                isArabic = isArabic
+            )
+            val existingIdx = capturedBrowserSubUrls.indexOfFirst { it.equals(clean, ignoreCase = true) }
+            if (existingIdx >= 0) {
+                if (isArabic && existingIdx > 0) {
+                    capturedBrowserSubUrls.removeAt(existingIdx)
+                    capturedBrowserSubUrls.add(0, clean)
+                }
+            } else {
+                if (isArabic) {
+                    capturedBrowserSubUrls.add(0, clean)
+                } else {
+                    capturedBrowserSubUrls.add(clean)
+                }
+                if (capturedBrowserSubUrls.size > 20) {
+                    val removed = capturedBrowserSubUrls.removeAt(capturedBrowserSubUrls.lastIndex)
+                    capturedBrowserSubMeta.remove(removed)
                 }
             }
         }
@@ -1459,6 +1499,7 @@ object M3uSubtitleManager {
         activeCandidate = null
         replaceCues(emptyList())
         capturedBrowserSubUrls.clear()
+        capturedBrowserSubMeta.clear()
         offsetMs = 0L
         timeScale = 1.0f
         userManuallySetScale = false
@@ -1591,21 +1632,28 @@ object M3uSubtitleManager {
 
             val foundCandidates = mutableListOf<SubtitleTrackCandidate>()
 
-            // 1. Sniffed browser subtitle files (.srt/.vtt/.ass) — strict Arabic token check
+            // 1. Sniffed browser subtitle files (.srt/.vtt/.ass) — prioritize site-declared Arabic metadata
             extraSnapshot.forEachIndexed { i, subUrl ->
-                val looksArabic = SubtitleSmartEngine.isArabicSubtitleUrl(subUrl)
-                val looksNonArabic = SubtitleSmartEngine.isExplicitlyNonArabicUrl(subUrl)
+                val meta = capturedBrowserSubMeta[subUrl]
+                val looksArabic = meta?.isArabic == true || SubtitleSmartEngine.isArabicSubtitleUrl(subUrl)
+                val looksNonArabic = !looksArabic && (
+                    (meta != null && meta.lang.isNotBlank() && !meta.lang.startsWith("ar")) ||
+                        SubtitleSmartEngine.isExplicitlyNonArabicUrl(subUrl)
+                    )
+                val labelHint = meta?.label?.takeIf { it.isNotBlank() }
                 foundCandidates.add(
                     SubtitleTrackCandidate(
                         id = "sniffed_$i",
                         label = when {
-                            looksArabic -> "ترجمة عربية ملتقطة #${i + 1}"
-                            looksNonArabic -> "ترجمة ملتقطة (غير عربية) #${i + 1}"
+                            labelHint != null -> labelHint
+                            looksArabic -> "ترجمة عربية داخل الموقع #${i + 1}"
+                            looksNonArabic -> "ترجمة الموقع (${meta?.lang?.uppercase().orEmpty().ifBlank { "أجنبية" }}) #${i + 1}"
                             else -> "ترجمة ملتقطة من الموقع #${i + 1}"
                         },
                         sourceName = "مُلتقط من الموقع",
                         lang = when {
                             looksArabic -> "ar"
+                            !meta?.lang.isNullOrBlank() -> meta!!.lang
                             looksNonArabic -> "en"
                             else -> "auto"
                         },
@@ -1613,12 +1661,12 @@ object M3uSubtitleManager {
                         url = subUrl,
                         releaseName = subUrl.substringAfterLast('/').substringBefore('?').take(70),
                         matchScore = when {
-                            looksArabic -> 600
-                            looksNonArabic -> 160
-                            else -> 130
+                            looksArabic -> 650
+                            looksNonArabic -> 165
+                            else -> 135
                         },
                         scoreReason = when {
-                            looksArabic -> "عربي مباشر من نفس مصدر الفيلم"
+                            looksArabic -> "عربي مباشر من داخل صفحة الفيلم"
                             looksNonArabic -> "توقيت مطابق — متاح للترجمة الفورية للعربية"
                             else -> "لغة غير معروفة (سيتم التحقق)"
                         }

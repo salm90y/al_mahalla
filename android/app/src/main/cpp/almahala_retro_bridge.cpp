@@ -17,6 +17,9 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 #define LOG_TAG "PS1NativeBridge"
@@ -105,7 +108,80 @@ static bool g_is_genesis_core = false;
 static bool g_is_psp_core = false;
 static std::atomic<bool> g_is_play_ps2_core{false};
 static std::atomic<bool> g_core_fatal_error{false};
+static std::atomic<bool> g_core_init_exception{false};
 static std::atomic<unsigned> g_play_frames_since_reset{0};
+static char g_boot_trace_path_buf[512] = {0};
+static char g_last_trace_stage[128] = "idle";
+static std::atomic<bool> g_crash_handlers_installed{false};
+static struct sigaction g_prev_sigabrt{};
+static struct sigaction g_prev_sigbus{};
+
+static void ps2_trace_write_raw(const char *msg, bool truncate = false) {
+    if (g_boot_trace_path_buf[0] == '\0' || !msg) return;
+    const int flags = O_WRONLY | O_CREAT | (truncate ? O_TRUNC : O_APPEND);
+    const int fd = open(g_boot_trace_path_buf, flags, 0600);
+    if (fd >= 0) {
+        size_t len = 0;
+        while (msg[len] != '\0' && len < 512) ++len;
+        if (len > 0) (void)write(fd, msg, len);
+        (void)write(fd, "\n", 1);
+        close(fd);
+    }
+}
+
+static void ps2_trace_stage(const char *stage, bool truncate = false) {
+    if (stage) {
+        size_t i = 0;
+        while (stage[i] != '\0' && i < sizeof(g_last_trace_stage) - 1) {
+            g_last_trace_stage[i] = stage[i];
+            ++i;
+        }
+        g_last_trace_stage[i] = '\0';
+    }
+    if (g_is_play_ps2_core.load(std::memory_order_relaxed) || truncate) {
+        ps2_trace_write_raw(stage, truncate);
+    }
+}
+
+static void ps2_crash_signal_handler(int sig, siginfo_t *info, void *uctx) {
+    if (g_is_play_ps2_core.load(std::memory_order_relaxed) && g_boot_trace_path_buf[0] != '\0') {
+        const int fd = open(g_boot_trace_path_buf, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) {
+            const char *sigName = (sig == SIGABRT) ? "CRASH_SIGNAL=SIGABRT" :
+                                  (sig == SIGBUS)  ? "CRASH_SIGNAL=SIGBUS"  : "CRASH_SIGNAL=OTHER";
+            size_t slen = 0;
+            while (sigName[slen] != '\0') ++slen;
+            (void)write(fd, sigName, slen);
+            (void)write(fd, " LAST_STAGE=", 12);
+            size_t tlen = 0;
+            while (g_last_trace_stage[tlen] != '\0' && tlen < sizeof(g_last_trace_stage)) ++tlen;
+            (void)write(fd, g_last_trace_stage, tlen);
+            (void)write(fd, "\n", 1);
+            close(fd);
+        }
+    }
+    const struct sigaction &prev = (sig == SIGABRT) ? g_prev_sigabrt : g_prev_sigbus;
+    if (prev.sa_flags & SA_SIGINFO) {
+        if (prev.sa_sigaction) { prev.sa_sigaction(sig, info, uctx); return; }
+    } else if (prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN && prev.sa_handler != nullptr) {
+        prev.sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void ps2_install_crash_handlers_once() {
+    bool expected = false;
+    if (!g_crash_handlers_installed.compare_exchange_strong(expected, true)) return;
+    struct sigaction sa{};
+    sa.sa_sigaction = ps2_crash_signal_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    // Intentionally leave SIGSEGV untouched because Play! CEeExecutor installs its own SIGSEGV handler
+    sigaction(SIGABRT, &sa, &g_prev_sigabrt);
+    sigaction(SIGBUS, &sa, &g_prev_sigbus);
+}
 static void *g_gles3_dl_handle = nullptr;
 static float g_core_aspect_ratio = 0.0f;
 static unsigned g_hw_expected_w = 0;
@@ -673,7 +749,16 @@ static bool hw_ensure_egl_context() {
         g_play_frames_since_reset.store(0, std::memory_order_relaxed);
         if (g_hw_render_cb.context_reset) {
             LOGI("Invoking HW core context_reset() (GLES %d.0, fbo=%u)", g_egl_context_version, fboReady ? g_hw_fbo : 0u);
-            g_hw_render_cb.context_reset();
+            ps2_trace_stage("STAGE=context_reset_START");
+            try {
+                g_hw_render_cb.context_reset();
+                ps2_trace_stage("STAGE=context_reset_OK");
+            } catch (...) {
+                ps2_trace_stage("STAGE=context_reset_THREW");
+                g_core_fatal_error.store(true, std::memory_order_release);
+                set_error("فشل تهيئة رسوميات PS2 (OpenGL ES 3.0) داخل النواة — قد يكون معالج الرسوميات في هذا الهاتف غير متوافق مع Play!");
+                return false;
+            }
         }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fboReady ? g_hw_fbo : 0);
@@ -1857,6 +1942,10 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     env->ReleaseStringUTFChars(save_path, v);
     ensure_directory(g_system_directory);
     ensure_directory(g_save_directory);
+    const std::string tracePath = g_save_directory + "/ps2_boot_trace.txt";
+    if (tracePath.size() < sizeof(g_boot_trace_path_buf)) {
+        memcpy(g_boot_trace_path_buf, tracePath.c_str(), tracePath.size() + 1);
+    }
     LOGI("system=%s saves=%s", g_system_directory.c_str(), g_save_directory.c_str());
     return JNI_TRUE;
 }
@@ -1917,7 +2006,12 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
     g_is_play_ps2_core.store(isPlayCore, std::memory_order_release);
     g_core_fatal_error.store(false, std::memory_order_release);
+    g_core_init_exception.store(false, std::memory_order_release);
     g_play_frames_since_reset.store(0, std::memory_order_relaxed);
+    if (isPlayCore) {
+        ps2_install_crash_handlers_once();
+        ps2_trace_stage("STAGE=dlopen_OK", false);
+    }
 
     se(retro_environment_cb);
     sv(retro_video_refresh_cb);
@@ -1944,14 +2038,18 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
         }
         setenv("EXTERNAL_STORAGE", g_save_directory.c_str(), 1);
         restoredExtStorage = true;
+        ps2_trace_stage("STAGE=EXTERNAL_STORAGE_REDIRECTED");
         LOGI("Play! PS2 EXTERNAL_STORAGE redirected to writable dir: %s", g_save_directory.c_str());
     }
 
     bool initOk = true;
+    ps2_trace_stage("STAGE=retro_init_START");
     try {
         g_retro_init();
+        ps2_trace_stage("STAGE=retro_init_OK");
     } catch (...) {
         initOk = false;
+        ps2_trace_stage("STAGE=retro_init_THREW");
     }
 
     if (restoredExtStorage) {
@@ -1961,9 +2059,10 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
     if (!initOk) {
         g_is_play_ps2_core.store(false, std::memory_order_release);
+        g_core_init_exception.store(true, std::memory_order_release);
         g_is_genesis_core = false;
         g_is_psp_core = false;
-        set_error("فشل تهيئة نواة المحاكي بسبب استثناء داخلي (تحقق من مساحة التخزين وصلاحية الملفات)");
+        set_error("فشل تهيئة نواة PS2 (Play!) بسبب استثناء داخلي — قد يكون الهاتف غير متوافق مع ذاكرة/نظام Play! (جرّب مشغل AetherSX2/NetherSX2)");
         dlclose(g_core_dl_handle);
         g_core_dl_handle = nullptr;
         return JNI_FALSE;
@@ -2047,6 +2146,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
     bool ok = false;
     bool threw = false;
+    ps2_trace_stage("STAGE=retro_load_game_START");
     try {
         ok = g_retro_load_game(&info);
     } catch (...) {
@@ -2056,12 +2156,15 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     g_game_loaded = ok;
     if (!ok) {
         if (threw) {
+            ps2_trace_stage("STAGE=retro_load_game_THREW");
             set_error("تعذر فتح ملف اللعبة داخل النواة — قد يكون الملف تالفاً أو ناقصاً أو غير متوافق مع محاكي PS2 (Play!)");
         } else {
-            set_error("Libretro rejected the game image: " + gp);
+            ps2_trace_stage("STAGE=retro_load_game_REJECTED");
+            set_error("رفض محاكي PS2 ملف اللعبة (تأكد من أنه ISO/CHD/CSOv1 سليم): " + gp);
         }
         return JNI_FALSE;
     }
+    ps2_trace_stage("STAGE=retro_load_game_OK");
     g_core_fatal_error.store(false, std::memory_order_release);
     if (g_core_dl_handle) {
         auto get_av_info = (void (*)(struct retro_system_av_info *))dlsym(g_core_dl_handle, "retro_get_system_av_info");
@@ -2110,14 +2213,27 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeRun
     }
     g_p1_input_mask.store(static_cast<uint16_t>(p1), std::memory_order_relaxed);
     g_p2_input_mask.store(static_cast<uint16_t>(p2), std::memory_order_relaxed);
+    const bool isPlayNow = g_is_play_ps2_core.load(std::memory_order_relaxed);
+    const unsigned playFrameNum = isPlayNow ? g_play_frames_since_reset.load(std::memory_order_relaxed) : 99u;
+    if (isPlayNow && playFrameNum < 3u) {
+        ps2_trace_stage(playFrameNum == 0u ? "STAGE=retro_run_frame1_START" :
+                        playFrameNum == 1u ? "STAGE=retro_run_frame2_START" :
+                                             "STAGE=retro_run_frame3_START");
+    }
     try {
         g_retro_run();
     } catch (...) {
+        if (isPlayNow) ps2_trace_stage("STAGE=retro_run_THREW");
         g_core_fatal_error.store(true, std::memory_order_release);
-        set_error("توقف محاكي PS2 (Play!) بسبب خطأ أثناء قراءة أو تشغيل اللعبة — تأكد أن ملف ISO سليم ويحتوي على SYSTEM.CNF و BOOT2");
+        set_error("توقف محاكي PS2 (Play!) بسبب خطأ أثناء تشغيل اللعبة — تأكد من سلامة ISO أو استخدم مشغل AetherSX2/NetherSX2");
         return;
     }
-    if (g_is_play_ps2_core.load(std::memory_order_relaxed)) {
+    if (isPlayNow) {
+        if (playFrameNum < 3u) {
+            ps2_trace_stage(playFrameNum == 0u ? "STAGE=retro_run_frame1_OK" :
+                            playFrameNum == 1u ? "STAGE=retro_run_frame2_OK" :
+                                                 "STAGE=retro_run_frame3_COMPLETE");
+        }
         g_play_frames_since_reset.fetch_add(1, std::memory_order_relaxed);
     }
 }

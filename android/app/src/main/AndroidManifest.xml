@@ -35,6 +35,8 @@
         <package android:name="com.facebook.katana" />
         <package android:name="com.facebook.lite" />
         <package android:name="com.android.chrome" />
+        <package android:name="xyz.aethersx2.android" />
+        <package android:name="com.virtualapplications.play" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />

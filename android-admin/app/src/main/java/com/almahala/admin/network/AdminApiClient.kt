@@ -2067,6 +2067,101 @@ object AdminApiClient {
         }
     }
 
+    // ----------------- Admin Movie Sites Management (M3U Room Dropdown) -----------------
+    private fun parseMovieSiteItem(o: JSONObject): com.almahala.admin.model.AdminMovieSite {
+        return com.almahala.admin.model.AdminMovieSite(
+            id = o.optString("id", ""),
+            name = o.optString("name", ""),
+            url = o.optString("url", ""),
+            isEnabled = o.optBoolean("isEnabled", true),
+            sortOrder = o.optInt("sortOrder", 0),
+            updatedAt = o.optLong("updatedAt", 0L)
+        )
+    }
+
+    fun fetchMovieSites(
+        context: Context,
+        callback: (Boolean, List<com.almahala.admin.model.AdminMovieSite>, String?) -> Unit
+    ) {
+        executeWithFallback(context, "/api/admin/movie-sites", "GET") { ok, body, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(body).optJSONArray("sites") ?: JSONArray()
+                val list = mutableListOf<com.almahala.admin.model.AdminMovieSite>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    list.add(parseMovieSiteItem(o))
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(false, emptyList(), "تعذر قراءة قائمة مواقع الأفلام")
+            }
+        }
+    }
+
+    fun saveMovieSite(
+        context: Context,
+        id: String = "",
+        name: String,
+        url: String,
+        isEnabled: Boolean = true,
+        sortOrder: Int = 0,
+        callback: (Boolean, List<com.almahala.admin.model.AdminMovieSite>, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            if (id.isNotBlank()) put("id", id.trim())
+            put("name", name.trim())
+            put("url", url.trim())
+            put("isEnabled", isEnabled)
+            put("sortOrder", sortOrder)
+        }
+        executeWithFallback(context, "/api/admin/movie-sites", "POST", body.toString()) { ok, resp, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(resp).optJSONArray("sites") ?: JSONArray()
+                val list = mutableListOf<com.almahala.admin.model.AdminMovieSite>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    list.add(parseMovieSiteItem(o))
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(true, emptyList(), null)
+            }
+        }
+    }
+
+    fun deleteMovieSite(
+        context: Context,
+        id: String,
+        callback: (Boolean, List<com.almahala.admin.model.AdminMovieSite>, String?) -> Unit
+    ) {
+        val encodedId = URLEncoder.encode(id.trim(), "UTF-8")
+        executeWithFallback(context, "/api/admin/movie-sites/$encodedId", "DELETE") { ok, resp, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(resp).optJSONArray("sites") ?: JSONArray()
+                val list = mutableListOf<com.almahala.admin.model.AdminMovieSite>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    list.add(parseMovieSiteItem(o))
+                }
+                callback(true, list, null)
+            } catch (_: Exception) {
+                callback(true, emptyList(), null)
+            }
+        }
+    }
+
     fun fetchBrowserProxies(
         context: Context,
         callback: (Boolean, List<AdminBrowserProxyItem>, String?, String?) -> Unit

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.media.MediaRecorder
@@ -81,6 +82,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -273,6 +275,12 @@ fun Ps1GamesRoomScreen(
     var isGameRunning by remember { mutableStateOf(false) }
     var runningGameId by remember { mutableStateOf<String?>(null) }
     var emulatorErrorText by remember { mutableStateOf("") }
+    LaunchedEffect(roomId) {
+        val lastPs2Report = withContext(Dispatchers.IO) { coreManager.readLastPs2CrashReport() }
+        if (!lastPs2Report.isNullOrBlank() && emulatorErrorText.isBlank()) {
+            emulatorErrorText = lastPs2Report
+        }
+    }
     var isGameMuted by remember { mutableStateOf(false) }
     var gameVolume by remember { mutableFloatStateOf(emulatorConfig.defaultVolume.coerceIn(0f, 1f)) }
 
@@ -1981,6 +1989,13 @@ fun Ps1GamesRoomScreen(
                     onHostSurfaceReady = { sv -> hostSurfaceRef[0] = WeakReference(sv) },
                     height = playerHeight,
                     isDark = isDark,
+                    onDismissError = {
+                        emulatorErrorText = ""
+                        coreManager.clearLastPs2CrashTrace()
+                    },
+                    onLaunchExternalPs2 = { localPath ->
+                        launchExternalPs2Emulator(context, localPath)
+                    },
                     onPlayClick = {
                         if (!canControlGameRoom) {
                             Toast.makeText(context, "تشغيل اللعبة متاح للمضيف والمشرفين فقط", Toast.LENGTH_SHORT).show()
@@ -3395,6 +3410,50 @@ fun Ps1GamesRoomScreen(
     }
 }
 
+private fun launchExternalPs2Emulator(context: Context, localPath: String): Boolean {
+    val candidates = listOf("xyz.aethersx2.android", "com.virtualapplications.play")
+    val pm = context.packageManager
+    val targetPkg = candidates.firstOrNull { pkg ->
+        runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
+    }
+    if (targetPkg == null) {
+        Toast.makeText(
+            context,
+            "يرجى تثبيت تطبيق NetherSX2 أو AetherSX2 (أو Play!) لتشغيل ألعاب PS2 الثقيلة بثبات أعلى",
+            Toast.LENGTH_LONG
+        ).show()
+        return false
+    }
+    val gameFile = localPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }
+    if (gameFile != null) {
+        val openedWithUri = runCatching {
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                gameFile
+            )
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/octet-stream")
+                setPackage(targetPkg)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(viewIntent)
+            true
+        }.getOrDefault(false)
+        if (openedWithUri) return true
+    }
+    val launchOk = runCatching {
+        val launchIntent = pm.getLaunchIntentForPackage(targetPkg) ?: return false
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(launchIntent)
+        true
+    }.getOrDefault(false)
+    if (!launchOk) {
+        Toast.makeText(context, "تعذر فتح المحاكي الخارجي", Toast.LENGTH_SHORT).show()
+    }
+    return launchOk
+}
+
 @Composable
 private fun Ps1EmbeddedStageBox(
     selectedGame: Ps1GameItem?,
@@ -3413,6 +3472,8 @@ private fun Ps1EmbeddedStageBox(
     onHostSurfaceReady: (GameSurfaceView) -> Unit = {},
     height: androidx.compose.ui.unit.Dp,
     isDark: Boolean,
+    onDismissError: () -> Unit = {},
+    onLaunchExternalPs2: (String) -> Unit = {},
     onPlayClick: () -> Unit,
     onOpenStoreClick: () -> Unit
 ) {
@@ -3620,14 +3681,72 @@ private fun Ps1EmbeddedStageBox(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (emulatorErrorText.isNotBlank()) {
-                        Text(
-                            text = emulatorErrorText,
-                            fontSize = 10.sp,
-                            fontFamily = TajawalFontFamily,
-                            color = Color(0xFFFCA5A5),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF450A0A).copy(alpha = 0.88f),
+                            border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = emulatorErrorText,
+                                        fontSize = 10.sp,
+                                        lineHeight = 14.sp,
+                                        fontFamily = TajawalFontFamily,
+                                        color = Color(0xFFFECACA),
+                                        maxLines = 6,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = onDismissError,
+                                        modifier = Modifier.size(22.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "إغلاق التنبيه",
+                                            tint = Color(0xFFFCA5A5),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                                if (selectedGame.platform.equals("ps2", ignoreCase = true) ||
+                                    emulatorErrorText.contains("PS2", ignoreCase = true) ||
+                                    emulatorErrorText.contains("Play!", ignoreCase = true)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onLaunchExternalPs2(selectedGame.localPath) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.85f)),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.OpenInNew,
+                                            contentDescription = null,
+                                            tint = Color(0xFF7DD3FC),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = "تشغيل عبر AetherSX2 / NetherSX2",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color(0xFFBAE6FD)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

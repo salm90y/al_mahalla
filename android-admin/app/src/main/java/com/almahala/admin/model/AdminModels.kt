@@ -248,6 +248,15 @@ data class AdminAgoraConfig(
     val updatedAt: Long = 0L
 )
 
+data class AdminMovieSite(
+    val id: String = "",
+    val name: String = "",
+    val url: String = "",
+    val isEnabled: Boolean = true,
+    val sortOrder: Int = 0,
+    val updatedAt: Long = 0L
+)
+
 data class AdminRoomMediaItem(
     val id: String = "",
     val targetRoom: String = "movies", // "movies" | "tv" | "m3u_private"

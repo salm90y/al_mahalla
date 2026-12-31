@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.almahala.admin.model.AdminMovieSite
 import com.almahala.admin.model.AdminRoomMediaItem
 import com.almahala.admin.model.AdminUser
 import com.almahala.admin.model.formatByteSize
@@ -46,9 +47,18 @@ fun AdminRoomMediaTab(
     val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
     val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
 
-    var selectedTarget by remember { mutableStateOf("movies") } // "movies" | "tv" | "m3u_private"
+    var selectedTarget by remember { mutableStateOf("movies") } // "movies" | "tv" | "m3u_private" | "movie_sites"
     var mediaItems by remember { mutableStateOf<List<AdminRoomMediaItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+
+    var movieSites by remember { mutableStateOf<List<AdminMovieSite>>(emptyList()) }
+    var isMovieSitesLoading by remember { mutableStateOf(false) }
+    var siteEditId by remember { mutableStateOf("") }
+    var siteNameInput by remember { mutableStateOf("") }
+    var siteUrlInput by remember { mutableStateOf("") }
+    var siteEnabledInput by remember { mutableStateOf(true) }
+    var isSavingSite by remember { mutableStateOf(false) }
+    var deletingSite by remember { mutableStateOf<AdminMovieSite?>(null) }
 
     var titleInput by remember { mutableStateOf("") }
     var streamUrlInput by remember { mutableStateOf("") }
@@ -64,7 +74,23 @@ fun AdminRoomMediaTab(
     var uploadBytesText by remember { mutableStateOf("") }
     var deletingItem by remember { mutableStateOf<AdminRoomMediaItem?>(null) }
 
+    fun reloadMovieSites() {
+        isMovieSitesLoading = true
+        AdminApiClient.fetchMovieSites(context) { ok, list, err ->
+            isMovieSitesLoading = false
+            if (ok) {
+                movieSites = list
+            } else if (!err.isNullOrBlank()) {
+                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     fun reloadMedia() {
+        if (selectedTarget == "movie_sites") {
+            reloadMovieSites()
+            return
+        }
         isLoading = true
         AdminApiClient.fetchRoomMediaList(context, selectedTarget) { ok, list, err ->
             isLoading = false
@@ -133,6 +159,7 @@ fun AdminRoomMediaTab(
     val targetHint = when (selectedTarget) {
         "movies" -> "يقبل ملفات M3U أو روابط قوائم M3U — تضاف تلقائياً داخل غرفة الأفلام الرسمية"
         "tv" -> "يقبل ملفات M3U أو روابط قوائم M3U — تضاف وتُزامن تلقائياً في غرفة القنوات"
+        "movie_sites" -> "أضف موقع أفلام أو أكثر لتظهر داخل قائمة منسدلة صغيرة في متصفح غرفة M3U"
         else -> "يقبل ملفات وروابط (.m3u / .ts / .m3u8 / .mp4) — تُنشر مباشرة لغرفة المشاهدة الخاصة"
     }
 
@@ -191,7 +218,8 @@ fun AdminRoomMediaTab(
                         val targets = listOf(
                             Triple("movies", "غرفة الأفلام\n(.m3u)", CommandGold),
                             Triple("tv", "غرفة القنوات\n(.m3u)", CommandCyan),
-                            Triple("m3u_private", "المشاهدة الخاصة\n(m3u/ts/m3u8/mp4)", primaryAccent)
+                            Triple("m3u_private", "الخاصة\n(m3u/mp4)", primaryAccent),
+                            Triple("movie_sites", "مواقع\nالأفلام", Color(0xFFA855F7))
                         )
                         targets.forEach { (key, label, accent) ->
                             val active = selectedTarget == key
@@ -209,12 +237,12 @@ fun AdminRoomMediaTab(
                             ) {
                                 Text(
                                     text = label,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Medium,
                                     fontFamily = TajawalFontFamily,
                                     color = if (active) accent else textMuted,
-                                    lineHeight = 14.sp,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp)
+                                    lineHeight = 13.5.sp,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 9.dp)
                                 )
                             }
                         }
@@ -222,6 +250,282 @@ fun AdminRoomMediaTab(
                 }
             }
         }
+
+        if (selectedTarget == "movie_sites") {
+            item {
+                val siteAccent = Color(0xFFA855F7)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = panel,
+                    border = BorderStroke(1.dp, border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (siteEditId.isBlank()) "إضافة موقع أفلام جديد لغرفة M3U" else "تعديل موقع الأفلام",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            if (siteEditId.isNotBlank()) {
+                                TextButton(onClick = {
+                                    siteEditId = ""
+                                    siteNameInput = ""
+                                    siteUrlInput = ""
+                                    siteEnabledInput = true
+                                }) {
+                                    Text("إلغاء التعديل", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = CommandRose)
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = siteNameInput,
+                            onValueChange = { siteNameInput = it },
+                            label = { Text("اسم الموقع (يظهر في القائمة المنسدلة)", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = siteUrlInput,
+                            onValueChange = { siteUrlInput = it },
+                            label = { Text("رابط الموقع (https://...)", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("تفعيل الموقع داخل الغرفة", fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                                Text("المواقع المعطلة تبقى محفوظة دون ظهورها للمستخدمين", fontSize = 10.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                            }
+                            Switch(checked = siteEnabledInput, onCheckedChange = { siteEnabledInput = it })
+                        }
+
+                        Button(
+                            onClick = {
+                                val cleanName = siteNameInput.trim()
+                                val cleanUrl = siteUrlInput.trim()
+                                if (cleanName.isBlank()) {
+                                    Toast.makeText(context, "يرجى إدخال اسم الموقع", Toast.LENGTH_SHORT).show()
+                                    return@Button
+                                }
+                                if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+                                    Toast.makeText(context, "يجب أن يبدأ الرابط بـ http:// أو https://", Toast.LENGTH_SHORT).show()
+                                    return@Button
+                                }
+                                isSavingSite = true
+                                AdminApiClient.saveMovieSite(
+                                    context = context,
+                                    id = siteEditId,
+                                    name = cleanName,
+                                    url = cleanUrl,
+                                    isEnabled = siteEnabledInput,
+                                    sortOrder = if (siteEditId.isBlank()) movieSites.size else movieSites.firstOrNull { it.id == siteEditId }?.sortOrder ?: 0
+                                ) { ok, updatedList, err ->
+                                    isSavingSite = false
+                                    if (ok) {
+                                        movieSites = updatedList
+                                        siteEditId = ""
+                                        siteNameInput = ""
+                                        siteUrlInput = ""
+                                        siteEnabledInput = true
+                                        Toast.makeText(context, "تم حفظ موقع الأفلام ومزامنته مع غرفة M3U", Toast.LENGTH_SHORT).show()
+                                        if (updatedList.isEmpty()) reloadMovieSites()
+                                    } else {
+                                        Toast.makeText(context, err ?: "فشل حفظ الموقع", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            },
+                            enabled = !isSavingSite,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = siteAccent),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(if (siteEditId.isBlank()) Icons.Default.Add else Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (siteEditId.isBlank()) "إضافة موقع الأفلام" else "حفظ التعديلات",
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "المواقع المحفوظة (${movieSites.size})",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = TajawalFontFamily,
+                        color = textPrimary
+                    )
+                    if (isMovieSitesLoading) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, color = Color(0xFFA855F7), modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            if (movieSites.isEmpty() && !isMovieSitesLoading) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = panel,
+                        border = BorderStroke(1.dp, border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "لم تتم إضافة أي موقع أفلام بعد",
+                                fontSize = 13.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(movieSites, key = { it.id }) { site ->
+                    val statusColor = if (site.isEnabled) primaryAccent else textMuted
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = panel,
+                        border = BorderStroke(1.dp, if (site.isEnabled) Color(0xFFA855F7).copy(alpha = 0.45f) else border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = statusColor.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
+                                    ) {
+                                        Text(
+                                            text = if (site.isEnabled) "مفعّل" else "معطّل",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = statusColor,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = site.name,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = TajawalFontFamily,
+                                        color = textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Switch(
+                                        checked = site.isEnabled,
+                                        onCheckedChange = { checked ->
+                                            AdminApiClient.saveMovieSite(
+                                                context = context,
+                                                id = site.id,
+                                                name = site.name,
+                                                url = site.url,
+                                                isEnabled = checked,
+                                                sortOrder = site.sortOrder
+                                            ) { ok, updatedList, err ->
+                                                if (ok) {
+                                                    movieSites = updatedList
+                                                } else {
+                                                    Toast.makeText(context, err ?: "تعذر تحديث الحالة", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.padding(end = 2.dp)
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            siteEditId = site.id
+                                            siteNameInput = site.name
+                                            siteUrlInput = site.url
+                                            siteEnabledInput = site.isEnabled
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "تعديل", tint = CommandCyan, modifier = Modifier.size(17.dp))
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("url", site.url))
+                                            Toast.makeText(context, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = "نسخ", tint = CommandGold, modifier = Modifier.size(16.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { deletingSite = site },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "حذف", tint = CommandRose, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                            Text(
+                                text = site.url,
+                                fontSize = 11.sp,
+                                color = textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = formatTimestampArabic(site.updatedAt),
+                                fontSize = 10.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = textMuted
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
 
         // Upload File & Save URL Card
         item {
@@ -665,6 +969,50 @@ fun AdminRoomMediaTab(
                 }
             }
         }
+        }
+    }
+
+    deletingSite?.let { site ->
+        AlertDialog(
+            onDismissRequest = { deletingSite = null },
+            containerColor = panel,
+            title = {
+                Text("حذف موقع الأفلام", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = textPrimary)
+            },
+            text = {
+                Text("هل تريد حذف الموقع \"${site.name}\"؟", fontFamily = TajawalFontFamily, color = textMuted)
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val id = site.id
+                        deletingSite = null
+                        AdminApiClient.deleteMovieSite(context, id) { ok, updatedList, err ->
+                            if (ok) {
+                                movieSites = updatedList
+                                if (siteEditId == id) {
+                                    siteEditId = ""
+                                    siteNameInput = ""
+                                    siteUrlInput = ""
+                                    siteEnabledInput = true
+                                }
+                                Toast.makeText(context, "تم حذف الموقع", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, err ?: "فشل حذف الموقع", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CommandRose)
+                ) {
+                    Text("حذف", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSite = null }) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = textMuted)
+                }
+            }
+        )
     }
 
     deletingItem?.let { item ->

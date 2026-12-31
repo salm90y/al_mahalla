@@ -5809,4 +5809,88 @@ override fun onResponse(call: Call, response: Response) {
             }
         })
     }
+
+    data class MovieSiteItem(
+        val id: String = "",
+        val name: String = "",
+        val url: String = "",
+        val isEnabled: Boolean = true,
+        val sortOrder: Int = 0,
+        val updatedAt: Long = 0L
+    )
+
+    private const val MOVIE_SITES_CACHE_PREF = "almahala_movie_sites_cache"
+    private const val KEY_MOVIE_SITES_JSON = "sites_json_v1"
+
+    private fun parseMovieSitesArray(raw: String): List<MovieSiteItem> {
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<MovieSiteItem>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val u = o.optString("url", "").trim()
+                if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) continue
+                list.add(
+                    MovieSiteItem(
+                        id = o.optString("id", ""),
+                        name = o.optString("name", "").trim().ifBlank { "موقع أفلام" },
+                        url = u,
+                        isEnabled = o.optBoolean("isEnabled", true),
+                        sortOrder = o.optInt("sortOrder", i),
+                        updatedAt = o.optLong("updatedAt", 0L)
+                    )
+                )
+            }
+            list.filter { it.isEnabled }.sortedWith(compareBy<MovieSiteItem> { it.sortOrder }.thenByDescending { it.updatedAt })
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getCachedMovieSites(context: Context): List<MovieSiteItem> {
+        val raw = context.applicationContext
+            .getSharedPreferences(MOVIE_SITES_CACHE_PREF, Context.MODE_PRIVATE)
+            .getString(KEY_MOVIE_SITES_JSON, "[]")
+            .orEmpty()
+        return parseMovieSitesArray(raw)
+    }
+
+    fun fetchMovieSites(
+        context: Context,
+        callback: (Boolean, List<MovieSiteItem>) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        val req = Request.Builder()
+            .url("${effectiveApiBaseUrl(appCtx)}/api/movie-sites")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, getCachedMovieSites(appCtx)) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        mainHandler.post { callback(false, getCachedMovieSites(appCtx)) }
+                        return
+                    }
+                    try {
+                        val arr = JSONObject(raw).optJSONArray("sites") ?: JSONArray()
+                        val arrStr = arr.toString()
+                        appCtx.getSharedPreferences(MOVIE_SITES_CACHE_PREF, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(KEY_MOVIE_SITES_JSON, arrStr)
+                            .apply()
+                        val parsed = parseMovieSitesArray(arrStr)
+                        mainHandler.post { callback(true, parsed) }
+                    } catch (_: Exception) {
+                        mainHandler.post { callback(false, getCachedMovieSites(appCtx)) }
+                    }
+                }
+            }
+        })
+    }
 }

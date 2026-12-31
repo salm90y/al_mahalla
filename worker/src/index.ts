@@ -18881,6 +18881,131 @@ export default {
         });
       }
 
+      // ----------------- Movie Sites Management (Admin -> M3U Room Dropdown) -----------------
+      const MOVIE_SITES_CONFIG_KEY = "movie_sites_store_v1";
+      type StoredMovieSite = {
+        id: string;
+        name: string;
+        url: string;
+        isEnabled: boolean;
+        sortOrder: number;
+        updatedAt: number;
+      };
+
+      const loadMovieSitesStore = async (): Promise<StoredMovieSite[]> => {
+        try {
+          const raw = await readAppConfigValue(MOVIE_SITES_CONFIG_KEY);
+          if (!raw) return [];
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return [];
+          return parsed
+            .filter((item: any) => item && typeof item.id === "string" && typeof item.url === "string")
+            .map((item: any, idx: number) => ({
+              id: String(item.id).trim(),
+              name: String(item.name || "").trim().slice(0, 80) || "موقع أفلام",
+              url: String(item.url).trim(),
+              isEnabled: item.isEnabled !== false,
+              sortOrder: Number.isFinite(Number(item.sortOrder)) ? Math.floor(Number(item.sortOrder)) : idx,
+              updatedAt: Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : 0
+            }))
+            .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt - a.updatedAt);
+        } catch {
+          return [];
+        }
+      };
+
+      const saveMovieSitesStore = async (sites: StoredMovieSite[]) => {
+        const sorted = [...sites].sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt - a.updatedAt);
+        await writeAppConfigValue(MOVIE_SITES_CONFIG_KEY, JSON.stringify(sorted));
+      };
+
+      const validateMovieSiteUrl = (rawUrl: string): { ok: boolean; normalized?: string; error?: string } => {
+        const trimmed = String(rawUrl || "").trim();
+        if (!trimmed) return { ok: false, error: "يرجى إدخال رابط الموقع" };
+        let parsed: URL;
+        try {
+          parsed = new URL(trimmed);
+        } catch {
+          return { ok: false, error: "صيغة الرابط غير صالحة" };
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          return { ok: false, error: "يُسمح فقط بروابط http:// أو https://" };
+        }
+        if (isPrivateOrDisallowedHost(parsed.hostname)) {
+          return { ok: false, error: "عنوان الموقع غير مسموح به" };
+        }
+        return { ok: true, normalized: parsed.toString() };
+      };
+
+      if (url.pathname === "/api/movie-sites" && method === "GET") {
+        const sites = await loadMovieSitesStore();
+        const enabled = sites.filter((s) => s.isEnabled);
+        return json({ success: true, sites: enabled });
+      }
+
+      if (url.pathname === "/api/admin/movie-sites" && method === "GET") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const sites = await loadMovieSitesStore();
+        return json({ success: true, sites });
+      }
+
+      if (url.pathname === "/api/admin/movie-sites" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const name = String(bodyData?.name || "").trim().slice(0, 80);
+        if (!name) return json({ error: "يرجى إدخال اسم الموقع" }, 400);
+        const urlCheck = validateMovieSiteUrl(String(bodyData?.url || ""));
+        if (!urlCheck.ok || !urlCheck.normalized) return json({ error: urlCheck.error || "رابط غير صالح" }, 400);
+        const sites = await loadMovieSitesStore();
+        const now = Date.now();
+        const editId = String(bodyData?.id || "").trim();
+        const isEnabled = bodyData?.isEnabled !== false;
+        const sortOrderRaw = Number(bodyData?.sortOrder);
+        let saved: StoredMovieSite;
+        if (editId && sites.some((s) => s.id === editId)) {
+          const existing = sites.find((s) => s.id === editId)!;
+          saved = {
+            ...existing,
+            name,
+            url: urlCheck.normalized,
+            isEnabled,
+            sortOrder: Number.isFinite(sortOrderRaw) ? Math.floor(sortOrderRaw) : existing.sortOrder,
+            updatedAt: now
+          };
+          const next = sites.map((s) => (s.id === editId ? saved : s));
+          await saveMovieSitesStore(next);
+          return json({ success: true, site: saved, sites: await loadMovieSitesStore() });
+        } else {
+          saved = {
+            id: "ms_" + crypto.randomUUID().slice(0, 12),
+            name,
+            url: urlCheck.normalized,
+            isEnabled,
+            sortOrder: Number.isFinite(sortOrderRaw) ? Math.floor(sortOrderRaw) : sites.length,
+            updatedAt: now
+          };
+          await saveMovieSitesStore([...sites, saved]);
+          return json({ success: true, site: saved, sites: await loadMovieSitesStore() });
+        }
+      }
+
+      if (url.pathname.startsWith("/api/admin/movie-sites/") && method === "DELETE") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const siteId = decodeURIComponent(url.pathname.slice("/api/admin/movie-sites/".length)).trim();
+        if (!siteId) return json({ error: "معرف الموقع مفقود" }, 400);
+        const sites = await loadMovieSitesStore();
+        const next = sites.filter((s) => s.id !== siteId);
+        if (next.length === sites.length) return json({ error: "الموقع غير موجود" }, 404);
+        await saveMovieSitesStore(next);
+        return json({ success: true, sites: await loadMovieSitesStore() });
+      }
+
       if (url.pathname === "/api/admin/proxies" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
