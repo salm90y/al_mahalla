@@ -1498,6 +1498,17 @@ function humanTitleFromRomKey(key: string): { gameId: string; fileName: string; 
   return { gameId, fileName, title };
 }
 
+function normalizeGameStem(rawName: string): string {
+  let decoded = String(rawName || "").trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch (_) {}
+  return decoded
+    .replace(/\.[a-z0-9]{1,6}$/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06ff]+/g, "");
+}
+
 async function discoverGamesFromR2(env: Env | undefined): Promise<any[]> {
   if (!env?.MEDIA_BUCKET) return [];
   const now = Date.now();
@@ -1505,30 +1516,40 @@ async function discoverGamesFromR2(env: Env | undefined): Promise<any[]> {
     return isolateR2GamesDiscovered.games;
   }
   try {
-    const listed = await env.MEDIA_BUCKET.list({ prefix: "ps1_games/roms/", limit: 500 });
     const games: any[] = [];
-    for (const obj of listed?.objects || []) {
-      const key = String(obj?.key || "").trim();
-      if (!key || key.endsWith("/")) continue;
-      const { gameId, fileName, title } = humanTitleFromRomKey(key);
-      const fileSize = Math.max(0, Number(obj?.size || 0));
-      const uploadedMs = obj?.uploaded ? new Date(obj.uploaded).getTime() : now;
-      games.push({
-        id: gameId,
-        title,
-        description: "",
-        cover_key: "",
-        cover_url: "",
-        rom_key: key,
-        rom_url: "",
-        file_name: fileName,
-        file_size: fileSize,
-        category: "كلاسيك",
-        platform: inferPlatformFromFileName(fileName, fileSize),
-        published_by: "r2_recovered",
-        created_at: Number.isFinite(uploadedMs) && uploadedMs > 0 ? uploadedMs : now
+    let cursor: string | undefined = undefined;
+    let pages = 0;
+    do {
+      const listed: any = await env.MEDIA_BUCKET.list({
+        prefix: "ps1_games/roms/",
+        limit: 500,
+        ...(cursor ? { cursor } : {})
       });
-    }
+      for (const obj of listed?.objects || []) {
+        const key = String(obj?.key || "").trim();
+        if (!key || key.endsWith("/")) continue;
+        const { gameId, fileName, title } = humanTitleFromRomKey(key);
+        const fileSize = Math.max(0, Number(obj?.size || 0));
+        const uploadedMs = obj?.uploaded ? new Date(obj.uploaded).getTime() : now;
+        games.push({
+          id: gameId,
+          title,
+          description: "",
+          cover_key: "",
+          cover_url: "",
+          rom_key: key,
+          rom_url: "",
+          file_name: fileName,
+          file_size: fileSize,
+          category: "كلاسيك",
+          platform: inferPlatformFromFileName(fileName, fileSize),
+          published_by: "r2_recovered",
+          created_at: Number.isFinite(uploadedMs) && uploadedMs > 0 ? uploadedMs : now
+        });
+      }
+      cursor = listed?.truncated && listed?.cursor ? String(listed.cursor) : undefined;
+      pages++;
+    } while (cursor && pages < 10);
     isolateR2GamesDiscovered.ts = now;
     isolateR2GamesDiscovered.games = games;
     return games;
@@ -8559,18 +8580,75 @@ export default {
             }
           } catch (_) {}
         }
-        // 4. Auto-recover any uploaded ROM files directly from R2 (resurrects games uploaded even while D1/KV failed!)
+        // 4. Auto-recover missing R2 entries & auto-heal orphaned 404 rom_keys against actual R2 objects
         if (env.MEDIA_BUCKET) {
           const discovered = await discoverGamesFromR2(env);
-          let recoveredNew = false;
+          const realByKey = new Map<string, any>();
+          const realByFileLower = new Map<string, any>();
+          const realByStem = new Map<string, any[]>();
           for (const g of discovered) {
-            if (g?.rom_key && !knownRomKeys.has(String(g.rom_key)) && !byId.has(String(g.id))) {
-              trackRecord(g);
-              recoveredNew = true;
+            const rk = String(g?.rom_key || "").trim();
+            if (!rk) continue;
+            realByKey.set(rk, g);
+            const fnLower = String(g?.file_name || "").trim().toLowerCase();
+            if (fnLower && !realByFileLower.has(fnLower)) realByFileLower.set(fnLower, g);
+            const stem = normalizeGameStem(g?.file_name || g?.title || "");
+            if (stem.length >= 6) {
+              const bucket = realByStem.get(stem) || [];
+              bucket.push(g);
+              realByStem.set(stem, bucket);
+            }
+          }
+
+          let recoveredNew = false;
+          if (realByKey.size > 0) {
+            const healedKnownKeys = new Set<string>();
+            for (const [id, row] of Array.from(byId.entries())) {
+              const rk = String(row?.rom_key || row?.romKey || "").trim();
+              if (!rk || !rk.startsWith("ps1_games/roms/")) continue;
+              if (realByKey.has(rk)) {
+                healedKnownKeys.add(rk);
+                continue;
+              }
+              const parsed = humanTitleFromRomKey(rk);
+              const rawFnLower = String(row?.file_name || parsed.fileName || "").trim().toLowerCase();
+              const stem = normalizeGameStem(row?.file_name || parsed.fileName || row?.title || "");
+              const byFile = rawFnLower ? realByFileLower.get(rawFnLower) : undefined;
+              const stemCandidates = stem.length >= 6 ? (realByStem.get(stem) || []) : [];
+              const replacement = byFile || (stemCandidates.length === 1 ? stemCandidates[0] : undefined);
+              if (replacement?.rom_key) {
+                const healedRow = {
+                  ...row,
+                  rom_key: replacement.rom_key,
+                  rom_url: "",
+                  file_name: replacement.file_name || row.file_name,
+                  file_size: Number(replacement.file_size || row.file_size || 0)
+                };
+                byId.set(id, healedRow);
+                healedKnownKeys.add(String(replacement.rom_key));
+                recoveredNew = true;
+              } else {
+                // Genuinely missing/deleted ROM file with no R2 counterpart: drop ghost entry to stop 404s
+                byId.delete(id);
+                recoveredNew = true;
+              }
+            }
+            for (const g of discovered) {
+              if (g?.rom_key && !healedKnownKeys.has(String(g.rom_key)) && !knownRomKeys.has(String(g.rom_key)) && !byId.has(String(g.id))) {
+                trackRecord(g);
+                recoveredNew = true;
+              }
+            }
+          } else {
+            for (const g of discovered) {
+              if (g?.rom_key && !knownRomKeys.has(String(g.rom_key)) && !byId.has(String(g.id))) {
+                trackRecord(g);
+                recoveredNew = true;
+              }
             }
           }
           if (recoveredNew && byId.size > 0) {
-            const merged = Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 200);
+            const merged = Array.from(byId.values()).sort((a, b) => Number(b?.created_at || 0) - Number(a?.created_at || 0)).slice(0, 500);
             ctx.waitUntil(writeR2JsonState(env, "_state/ps1_games_catalog.json", merged));
           }
         }
@@ -8778,7 +8856,8 @@ export default {
         if (!key.startsWith("ps1_games/") || key.includes("..")) {
           return new Response("Invalid game asset key", { status: 400 });
         }
-        // Resolve exact R2 key with safe fallback inside ps1_games/roms/ (handles space/'+' encoding mismatches)
+        // Resolve exact R2 key with safe paginated fallback inside ps1_games/roms/
+        // Handles space/'+' encoding mismatches, stale duplicate upload IDs, and extension swaps (e.g. .zip -> .md)
         const resolveGameR2Key = async (rawKey: string): Promise<{ resolvedKey: string; headObj: R2Object | null }> => {
           const directHead = await env.MEDIA_BUCKET.head(rawKey).catch(() => null);
           if (directHead) return { resolvedKey: rawKey, headObj: directHead };
@@ -8788,43 +8867,58 @@ export default {
             if (spHead) return { resolvedKey: spaceKey, headObj: spHead };
           }
           if (rawKey.startsWith("ps1_games/roms/")) {
-            const fileName = rawKey.slice("ps1_games/roms/".length);
-            const idPrefix = fileName.includes("_") ? fileName.split("_")[0] : "";
-            const listed = await env.MEDIA_BUCKET.list({ prefix: "ps1_games/roms/", limit: 250 }).catch(() => null);
-            const objs = Array.isArray(listed?.objects) ? listed.objects : [];
-            const match = objs.find((o: any) => {
-              const ok = String(o?.key || "");
-              const lowOk = ok.toLowerCase();
-              const lowRaw = rawKey.toLowerCase();
-              return lowOk === lowRaw ||
-                (idPrefix.length >= 6 && ok.startsWith(`ps1_games/roms/${idPrefix}_`)) ||
-                (fileName.length >= 4 && lowOk.endsWith(fileName.toLowerCase()));
+            const parsedReq = humanTitleFromRomKey(rawKey);
+            const reqId = String(parsedReq.gameId || "").trim();
+            const reqFileLower = String(parsedReq.fileName || "").trim().toLowerCase();
+            const reqStem = normalizeGameStem(parsedReq.fileName || "");
+            const lowRaw = rawKey.toLowerCase();
+            const discovered = await discoverGamesFromR2(env);
+
+            // Priority 1: exact case-insensitive key or exact real gameId prefix
+            let match = discovered.find((g: any) => {
+              const ok = String(g?.rom_key || "");
+              return ok.toLowerCase() === lowRaw || (reqId.length >= 8 && ok.startsWith(`ps1_games/roms/${reqId}_`));
             });
-            if (match?.key) {
-              const mHead = await env.MEDIA_BUCKET.head(match.key).catch(() => null);
-              if (mHead) return { resolvedKey: match.key, headObj: mHead };
+            // Priority 2: exact filename (after stripping ps1_<ts>_<rand>_ prefix!)
+            if (!match && reqFileLower.length >= 4) {
+              match = discovered.find((g: any) => String(g?.file_name || "").trim().toLowerCase() === reqFileLower);
+            }
+            // Priority 3: unique normalized stem match ignoring extension (e.g. .zip -> .md)
+            if (!match && reqStem.length >= 6) {
+              const stemMatches = discovered.filter((g: any) => normalizeGameStem(g?.file_name || "") === reqStem);
+              if (stemMatches.length === 1) {
+                match = stemMatches[0];
+              }
+            }
+            if (match?.rom_key) {
+              const mHead = await env.MEDIA_BUCKET.head(match.rom_key).catch(() => null);
+              if (mHead) return { resolvedKey: String(match.rom_key), headObj: mHead };
             }
           }
           return { resolvedKey: rawKey, headObj: null };
         };
         const isCover = key.startsWith("ps1_games/covers/");
-        const contentType = guessPs1ContentType(key);
-        const fileName = (key.split("/").pop() || "ps1_file").replace(/["\r\n]/g, "_");
+        const buildDownloadHeaders = (resolvedKey: string, obj: R2Object, sizeOverride?: number, rangeStr?: string) => {
+          const contentType = guessPs1ContentType(resolvedKey);
+          const fileName = (resolvedKey.split("/").pop() || "ps1_file").replace(/["\r\n]/g, "_");
+          const headers = new Headers();
+          obj.writeHttpMetadata(headers);
+          headers.set("Content-Type", contentType);
+          headers.set("Content-Length", String(sizeOverride ?? obj.size));
+          if (rangeStr) headers.set("Content-Range", rangeStr);
+          headers.set("Accept-Ranges", "bytes");
+          headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
+          headers.set("etag", obj.httpEtag);
+          headers.set("Access-Control-Allow-Origin", "*");
+          if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
+          return headers;
+        };
         const rangeHeader = request.headers.get("Range");
 
         if (method === "HEAD") {
-          const { headObj } = await resolveGameR2Key(key);
+          const { resolvedKey, headObj } = await resolveGameR2Key(key);
           if (!headObj) return new Response("File not found", { status: 404 });
-          const headers = new Headers();
-          headObj.writeHttpMetadata(headers);
-          headers.set("Content-Type", contentType);
-          headers.set("Content-Length", String(headObj.size));
-          headers.set("Accept-Ranges", "bytes");
-          headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
-          headers.set("etag", headObj.httpEtag);
-          headers.set("Access-Control-Allow-Origin", "*");
-          if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
-          return new Response(null, { status: 200, headers });
+          return new Response(null, { status: 200, headers: buildDownloadHeaders(resolvedKey, headObj) });
         }
 
         if (rangeHeader) {
@@ -8844,33 +8938,17 @@ export default {
             const length = end - start + 1;
             const rangedObj = await env.MEDIA_BUCKET.get(resolvedKey, { range: { offset: start, length } });
             if (!rangedObj) return new Response("File not found", { status: 404 });
-            const headers = new Headers();
-            rangedObj.writeHttpMetadata(headers);
-            headers.set("Content-Type", contentType);
-            headers.set("Content-Length", String(length));
-            headers.set("Content-Range", `bytes ${start}-${end}/${totalSize}`);
-            headers.set("Accept-Ranges", "bytes");
-            headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
-            headers.set("etag", rangedObj.httpEtag);
-            headers.set("Access-Control-Allow-Origin", "*");
-            if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
-            return new Response(rangedObj.body, { status: 206, headers });
+            return new Response(rangedObj.body, {
+              status: 206,
+              headers: buildDownloadHeaders(resolvedKey, rangedObj, length, `bytes ${start}-${end}/${totalSize}`)
+            });
           }
         }
 
         const { resolvedKey } = await resolveGameR2Key(key);
         const obj = await env.MEDIA_BUCKET.get(resolvedKey);
         if (!obj) return new Response("File not found", { status: 404 });
-        const headers = new Headers();
-        obj.writeHttpMetadata(headers);
-        headers.set("Content-Type", contentType);
-        headers.set("Content-Length", String(obj.size));
-        headers.set("Accept-Ranges", "bytes");
-        headers.set("Cache-Control", isCover ? "public, max-age=86400" : "no-transform, public, max-age=3600");
-        headers.set("etag", obj.httpEtag);
-        headers.set("Access-Control-Allow-Origin", "*");
-        if (!isCover) headers.set("Content-Disposition", `attachment; filename="${fileName}"`);
-        return new Response(obj.body, { status: 200, headers });
+        return new Response(obj.body, { status: 200, headers: buildDownloadHeaders(resolvedKey, obj) });
       }
 
       // Admin: POST /api/admin/ps1-games/cover - Upload game cover image to R2

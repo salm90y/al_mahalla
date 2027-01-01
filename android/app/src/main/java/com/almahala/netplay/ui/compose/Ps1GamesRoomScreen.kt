@@ -1916,13 +1916,38 @@ fun Ps1GamesRoomScreen(
                     if (!isCancel && !alreadyRetried) {
                         downloadAutoRetrySet[game.id] = true
                         Ps1GamesManager.fetchCatalog(context) { catOk, freshList, _ ->
-                            val freshGame = if (catOk) {
-                                freshList.firstOrNull { it.id == game.id }
-                                    ?: freshList.firstOrNull { game.fileName.isNotBlank() && it.fileName.equals(game.fileName, ignoreCase = true) }
-                            } else null
+                            if (freshList.isNotEmpty()) {
+                                catalogGames.clear()
+                                catalogGames.addAll(freshList)
+                            }
+                            fun normKey(raw: String): String =
+                                Ps1GamesManager.cleanDisplayTitle(raw)
+                                    .substringBeforeLast('.')
+                                    .lowercase()
+                                    .replace(Regex("[^a-z0-9\\u0600-\\u06ff]+"), "")
+                            val targetFn = game.fileName.trim().lowercase()
+                            val targetStem = normKey(game.fileName.ifBlank { game.title })
+                            val targetTitleStem = normKey(game.title)
+                            val failedUrl = game.romUrl.trim()
+                            val candidates = if (catOk || freshList.isNotEmpty()) {
+                                freshList.filter { it.romUrl.isNotBlank() }
+                            } else emptyList()
+                            val freshGame =
+                                candidates.firstOrNull { !it.romUrl.trim().equals(failedUrl, ignoreCase = true) && targetFn.isNotBlank() && it.fileName.trim().lowercase() == targetFn }
+                                    ?: candidates.firstOrNull { !it.romUrl.trim().equals(failedUrl, ignoreCase = true) && targetStem.length >= 6 && normKey(it.fileName) == targetStem }
+                                    ?: candidates.firstOrNull { !it.romUrl.trim().equals(failedUrl, ignoreCase = true) && targetTitleStem.length >= 6 && normKey(it.title) == targetTitleStem }
+                                    ?: candidates.firstOrNull { !it.romUrl.trim().equals(failedUrl, ignoreCase = true) && it.id == game.id }
+                                    ?: candidates.firstOrNull { it.id == game.id }
                             if (freshGame != null && freshGame.romUrl.isNotBlank()) {
-                                val retryIdx = catalogGames.indexOfFirst { it.id == freshGame.id }
-                                if (retryIdx >= 0) catalogGames[retryIdx] = freshGame
+                                if (freshGame.id != game.id) {
+                                    downloadProgressMap.remove(game.id)
+                                    downloadBytesMap.remove(game.id)
+                                    downloadAutoRetrySet.remove(game.id)
+                                    downloadAutoRetrySet[freshGame.id] = true
+                                }
+                                selectedGame = freshGame
+                                if (syncedRemoteGame?.id == game.id) syncedRemoteGame = freshGame
+                                if (pendingAutoLaunchGameId == game.id) pendingAutoLaunchGameId = freshGame.id
                                 startDownloadingGame(freshGame, autoLaunchOnFinish)
                             } else {
                                 downloadProgressMap.remove(game.id)

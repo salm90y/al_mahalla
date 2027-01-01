@@ -523,9 +523,20 @@ object Ps1GamesManager {
                             mainHandler.post { onFinished(false, null, "ملف اللعبة المحمل صغير جداً أو غير صالح") }
                             return
                         }
-                        if (finalFile.exists()) finalFile.delete()
-                        if (!partFile.renameTo(finalFile)) {
-                            partFile.copyTo(finalFile, overwrite = true)
+                        val cdHeader = resp.header("Content-Disposition").orEmpty()
+                        val cdFileName = Regex("""filename="?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
+                            .find(cdHeader)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                        val serverExt = cdFileName.substringAfterLast('.', "").lowercase()
+                            .takeIf { it.matches(Regex("[a-z0-9]{1,6}")) }.orEmpty()
+                        val localExt = finalFile.extension.lowercase()
+                        val resolvedFinalFile = if (serverExt.isNotBlank() && serverExt != localExt) {
+                            File(romsDir, finalFile.nameWithoutExtension + "." + serverExt)
+                        } else {
+                            finalFile
+                        }
+                        if (resolvedFinalFile.exists()) resolvedFinalFile.delete()
+                        if (!partFile.renameTo(resolvedFinalFile)) {
+                            partFile.copyTo(resolvedFinalFile, overwrite = true)
                             partFile.delete()
                         }
 
@@ -548,9 +559,12 @@ object Ps1GamesManager {
                         }
 
                         val downloadedItem = game.copy(
-                            localPath = finalFile.absolutePath,
+                            localPath = resolvedFinalFile.absolutePath,
                             localCoverPath = cachedCoverPath,
-                            fileSize = finalFile.length(),
+                            fileName = if (serverExt.isNotBlank() && serverExt != localExt) {
+                                game.fileName.substringBeforeLast('.') + "." + serverExt
+                            } else game.fileName,
+                            fileSize = resolvedFinalFile.length(),
                             isDownloaded = true,
                             createdAt = if (game.createdAt > 0L) game.createdAt else System.currentTimeMillis()
                         )
